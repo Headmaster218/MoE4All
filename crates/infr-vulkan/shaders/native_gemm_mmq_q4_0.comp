@@ -89,6 +89,22 @@ uint rb(uint byte) { return (nw[byte >> 2] >> ((byte & 3u) * 8u)) & 0xFFu; }
 uint ru16(uint byte) { return rb(byte) | (rb(byte + 1u) << 8u); }
 float f16tof32(uint bits) { return unpackHalf2x16(bits & 0xffffu).x; }
 
+// Q4_0's 18-byte blocks alternate between word-aligned and half-word-aligned payloads.
+// Read four packed nibbles at once, including the next word only when the payload straddles it.
+uint read_word_unaligned(uint byte) {
+#if defined(PAGED) || defined(STREAMED)
+    uint a = arena_word(byte >> 2u);
+    if ((byte & 3u) == 0u) return a;
+    uint b = arena_word((byte >> 2u) + 1u);
+#else
+    uint a = nw[byte >> 2u];
+    if ((byte & 3u) == 0u) return a;
+    uint b = nw[(byte >> 2u) + 1u];
+#endif
+    uint shift = (byte & 3u) * 8u;
+    return (a >> shift) | (b << (32u - shift));
+}
+
 void main() {
 #ifdef STREAMED
     w_addr = arena_base(pc.arena_lo, pc.arena_hi); // resident tensor base byte address; NO LUT/slot multiply
@@ -149,12 +165,9 @@ void main() {
             uint p = idx % WPB;
             uint gelem = wbase + (wgCol + cc) * pc.k + blk * BLK;
             uint bd = (gelem / 32u) * 18u;
-            uint packed = 0u;
-            [[unroll]] for (uint b = 0u; b < 4u; b++) {
-                uint j = p * 4u + b;
-                uint val = (j < 16u) ? (rb(bd + 2u + j) & 0xFu) : (rb(bd + 2u + j - 16u) >> 4u);
-                packed |= (uint(int(val) - 8) & 0xFFu) << (b * 8u);
-            }
+            uint q = read_word_unaligned(bd + 2u + (p & 3u) * 4u);
+            q = (p < 4u) ? (q & 0x0F0F0F0Fu) : ((q >> 4u) & 0x0F0F0F0Fu);
+            uint packed = (q + 0x78787878u) ^ 0x80808080u;
             Bs[cc * SP + p] = packed;
         }
         barrier();
