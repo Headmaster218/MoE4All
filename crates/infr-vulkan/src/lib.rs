@@ -783,6 +783,8 @@ struct VulkanShared {
     /// Must be dropped before the device is destroyed.
     allocator: ManuallyDrop<Mutex<Allocator>>,
     caps: Capabilities,
+    max_compute_workgroup_invocations: u32,
+    max_compute_workgroup_size_x: u32,
     /// Subgroup operations actually available to compute shaders; empty means scalar fallback.
     compute_subgroup_operations: vk::SubgroupFeatureFlags,
     /// Architecture bucket retained for narrow Vulkan kernel-policy decisions that must not leak
@@ -5375,6 +5377,8 @@ impl VulkanBackend {
                 recorder_submit_query_pools: Mutex::new(Vec::new()),
                 allocator: ManuallyDrop::new(Mutex::new(allocator)),
                 caps,
+                max_compute_workgroup_invocations: props.limits.max_compute_work_group_invocations,
+                max_compute_workgroup_size_x: props.limits.max_compute_work_group_size[0],
                 compute_subgroup_operations,
                 device_arch,
                 largest_device_local_heap_only: uses_largest_device_local_heap_only(

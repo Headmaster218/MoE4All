@@ -40,13 +40,18 @@
 #ifndef HD_MAX
 #define HD_MAX 128
 #endif
-#if HD_MAX > 256
-#define BM 16u // hd=512: halve the row tile so Os stays 32 KiB
+#if HD_MAX > 256 || defined(LOW_SHARED_BM16)
+#define BM 16u // hd=512 or low-shared devices: use a smaller query tile
 #else
 #define BM 32u
 #endif
 
 const uint BN = 64u; // kv positions per block
+#ifdef PAD_SCORE
+const uint SCORE_STRIDE = BN + 1u;
+#else
+const uint SCORE_STRIDE = BN;
+#endif
 const uint BK = 32u; // staged dims per QK chunk (= staged dims per PV chunk)
 const uint THREADS = 256u;
 const uint SK = BK + 1u; // +1 pad de-conflicts strided column reads
@@ -73,7 +78,7 @@ layout(binding = 3) writeonly buffer OB { float o[]; };   // [q_len, nh, hd]
 
 shared float Qs[BM * SK];      // BK-dim chunk of the query tile
 shared float KVs[BN * SK];     // BK-dim chunk of the K block, then 32-dim chunks of V
-shared float Ss[BM * BN];      // raw scores, then probabilities
+shared float Ss[BM * SCORE_STRIDE]; // raw scores, then probabilities
 shared float Os[BM * HD_MAX];  // O accumulator (rescaled online)
 shared float mrow[BM];         // running row max
 shared float lrow[BM];         // running row sum
@@ -164,22 +169,22 @@ void main() {
             uint j = tj0 * E + e;
             uint kpos = b0 + j;
             bool dead = kpos >= pc.kv_len || kpos > qpos || kpos < lo_r;
-            Ss[tr * BN + j] = dead ? -1e30 : accs[e] * scale;
+            Ss[tr * SCORE_STRIDE + j] = dead ? -1e30 : accs[e] * scale;
         }
         barrier();
 
         // ── online softmax for this block (one thread per row) ──
         if (li < BM) {
             float rmax = mrow[li];
-            for (uint j = 0u; j < BN; j++) { rmax = max(rmax, Ss[li * BN + j]); }
+            for (uint j = 0u; j < BN; j++) { rmax = max(rmax, Ss[li * SCORE_STRIDE + j]); }
             float cf = exp(mrow[li] - rmax);
             float rsum = 0.0;
             for (uint j = 0u; j < BN; j++) {
-                float s = Ss[li * BN + j];
+                float s = Ss[li * SCORE_STRIDE + j];
                 // dead scores stay EXACTLY zero even in an all-dead block (where rmax would be
                 // -1e30 and exp(s - rmax) = exp(0) = 1 — pad rows / window edges hit this).
                 float p = (s > -1e29) ? exp(s - rmax) : 0.0;
-                Ss[li * BN + j] = p;
+                Ss[li * SCORE_STRIDE + j] = p;
                 rsum += p;
             }
             lrow[li] = lrow[li] * cf + rsum;
@@ -214,7 +219,7 @@ void main() {
                 uint dl = tj0 + TPR * u;
                 if (d0 + dl < hd) {
                     float s = 0.0;
-                    for (uint j = 0u; j < BN; j++) { s += Ss[tr * BN + j] * KVs[j * SK + dl]; }
+                    for (uint j = 0u; j < BN; j++) { s += Ss[tr * SCORE_STRIDE + j] * KVs[j * SK + dl]; }
                     Os[tr * hd + d0 + dl] += s;
                 }
             }

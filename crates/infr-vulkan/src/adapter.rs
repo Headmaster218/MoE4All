@@ -7511,6 +7511,13 @@ fn lower_op(
                     && canvas_lo.is_none()
                     && hd % 4 == 0
                     && hd <= 512
+                    && crate::gemm::attn_nc_fa_variant(
+                        hd,
+                        be_.max_shared_memory_bytes(),
+                        be_.shared.max_compute_workgroup_invocations,
+                        be_.shared.max_compute_workgroup_size_x,
+                    )
+                    .is_some()
                     && !(k_q8_eff || v_q8_eff)
                     && be_.cfg().kernels.vulkan.nc_fa;
                 // Decode (rows==1) AND small-m suffix prefill (rows 2..63, below the flash/nonfa

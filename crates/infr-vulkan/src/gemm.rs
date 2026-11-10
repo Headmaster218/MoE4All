@@ -1448,9 +1448,66 @@ pub(crate) fn native_gemm_fma_kernel_name(dtype: infr_core::DType) -> Option<&'s
 /// SPIR-V for the non-coopmat shared-memory fma flash-attention prefill (the "nc_fa" tier, see
 /// `attn_nc_fa.comp`): fused QK^T → online softmax → PV for devices without a usable f16 coopmat
 /// (adapter.rs `nc_fa_ok`). Three shared-Os builds; returns the smallest that fits `hd` as
-/// `(kernel_cache_name, spv, BM row tile)`, or `None` for hd > 512.
+/// `(kernel_cache_name, spv, BM row tile)` when the device can support its workgroup.
+pub(crate) fn attn_nc_fa_variant(
+    hd: usize,
+    shared_bytes: u32,
+    max_invocations: u32,
+    max_size_x: u32,
+) -> Option<(usize, bool)> {
+    if hd == 0 || hd > 512 || max_invocations < 256 || max_size_x < 256 {
+        return None;
+    }
+    let max_hd = if hd <= 128 {
+        128
+    } else if hd <= 256 {
+        256
+    } else {
+        512
+    };
+    let bm = if max_hd == 512 { 16 } else { 32 };
+    // Qs + KVs + scores + output + mrow/lrow/corr, all f32.
+    let shared_needed = |rows: usize, score_stride: usize| {
+        (4 * (rows * (33 + score_stride + max_hd + 3) + 64 * 33)) as u32
+    };
+    if shared_bytes >= shared_needed(bm, 64) {
+        Some((bm, false))
+    } else if max_hd <= 256 && shared_bytes >= shared_needed(16, 65) {
+        Some((16, true))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod nc_fa_resource_tests {
+    use super::attn_nc_fa_variant;
+
+    #[test]
+    fn selects_only_tiles_that_fit_device_limits() {
+        assert_eq!(attn_nc_fa_variant(128, 37_632, 256, 256), Some((32, false)));
+        assert_eq!(attn_nc_fa_variant(128, 37_631, 256, 256), Some((16, true)));
+        assert_eq!(attn_nc_fa_variant(128, 23_104, 256, 256), Some((16, true)));
+        assert_eq!(attn_nc_fa_variant(128, 23_103, 256, 256), None);
+        assert_eq!(attn_nc_fa_variant(256, 54_016, 256, 256), Some((32, false)));
+        assert_eq!(attn_nc_fa_variant(256, 31_296, 256, 256), Some((16, true)));
+        assert_eq!(attn_nc_fa_variant(256, 31_295, 256, 256), None);
+        assert_eq!(attn_nc_fa_variant(512, 47_616, 256, 256), Some((16, false)));
+        assert_eq!(attn_nc_fa_variant(512, 47_615, 256, 256), None);
+        assert_eq!(attn_nc_fa_variant(128, 65_536, 255, 256), None);
+        assert_eq!(attn_nc_fa_variant(128, 65_536, 256, 255), None);
+        assert_eq!(attn_nc_fa_variant(0, 65_536, 256, 256), None);
+        assert_eq!(attn_nc_fa_variant(513, 65_536, 256, 256), None);
+    }
+}
+
 #[cfg_attr(infr_profile, infr_prof::instrument)]
-pub(crate) fn attn_nc_fa_spv(hd: usize) -> Option<(&'static str, &'static [u32], usize)> {
+pub(crate) fn attn_nc_fa_spv(
+    hd: usize,
+    shared_bytes: u32,
+    max_invocations: u32,
+    max_size_x: u32,
+) -> Option<(&'static str, &'static [u32], usize)> {
     macro_rules! spv {
         ($name:literal, $bm:literal) => {{
             const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"));
@@ -1458,14 +1515,18 @@ pub(crate) fn attn_nc_fa_spv(hd: usize) -> Option<(&'static str, &'static [u32],
             ($name, S.get_or_init(|| spv_words(BYTES)).as_slice(), $bm)
         }};
     }
-    Some(if hd <= 128 {
+    let (bm, low_shared) = attn_nc_fa_variant(hd, shared_bytes, max_invocations, max_size_x)?;
+    Some(if low_shared && hd <= 128 {
+        spv!("attn_nc_fa_hd128_bm16", 16)
+    } else if low_shared {
+        spv!("attn_nc_fa_hd256_bm16", 16)
+    } else if hd <= 128 {
         spv!("attn_nc_fa_hd128", 32)
     } else if hd <= 256 {
         spv!("attn_nc_fa_hd256", 32)
-    } else if hd <= 512 {
-        spv!("attn_nc_fa_hd512", 16)
     } else {
-        return None;
+        debug_assert_eq!(bm, 16);
+        spv!("attn_nc_fa_hd512", 16)
     })
 }
 /// SPIR-V for the int8 cooperative-matrix (WMMA) prefill GEMM, Q8_0 only — measurement kernel

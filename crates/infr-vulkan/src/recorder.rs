@@ -7537,8 +7537,13 @@ impl<'a> Recorder<'a> {
         scale: f32,
         cap: usize,
     ) {
-        let (name, spv, bm) =
-            crate::gemm::attn_nc_fa_spv(hd).expect("attention_prefill_nc_fa: hd gated <= 512");
+        let (name, spv, bm) = crate::gemm::attn_nc_fa_spv(
+            hd,
+            self.be.max_shared_memory_bytes(),
+            self.be.shared.max_compute_workgroup_invocations,
+            self.be.shared.max_compute_workgroup_size_x,
+        )
+        .expect("attention_prefill_nc_fa: device resources must be gated");
         let k = self.be.kernel(name, spv, 4, 36);
         let mut p = [0u8; 36];
         p[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
@@ -22595,6 +22600,17 @@ mod tests {
         ring_rows: Option<usize>,
     ) {
         let be = VulkanBackend::new().unwrap();
+        if crate::gemm::attn_nc_fa_variant(
+            hd,
+            be.max_shared_memory_bytes(),
+            be.shared.max_compute_workgroup_invocations,
+            be.shared.max_compute_workgroup_size_x,
+        )
+        .is_none()
+        {
+            eprintln!("skip nc_fa hd={hd}: device workgroup limits");
+            return;
+        }
         let pos_offset = kv_len - q_len;
         let gen = |n: usize, salt: usize| -> Vec<f32> {
             (0..n)

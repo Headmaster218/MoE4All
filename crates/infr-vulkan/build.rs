@@ -3458,6 +3458,17 @@ fn main() {
         ("attn_nc_fa", "attn_nc_fa_hd128", &[]),
         ("attn_nc_fa", "attn_nc_fa_hd256", &["-DHD_MAX=256"]),
         ("attn_nc_fa", "attn_nc_fa_hd512", &["-DHD_MAX=512"]),
+        // Smaller, score-padded tiles for devices whose shared-memory limit cannot fit BM=32.
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd128_bm16",
+            &["-DLOW_SHARED_BM16", "-DPAD_SCORE"],
+        ),
+        (
+            "attn_nc_fa",
+            "attn_nc_fa_hd256_bm16",
+            &["-DHD_MAX=256", "-DLOW_SHARED_BM16", "-DPAD_SCORE"],
+        ),
         // int8 coopmat (WMMA) prefill GEMM, Q8_0 only — measurement kernel gated behind
         // INFR_I8_COOPMAT=1 (see adapter.rs / docs in the .comp file). Default-off; correctness
         // validated against native_gemm_mmq_q8_0/native_gemm_warp_q8_0.
