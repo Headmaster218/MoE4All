@@ -70,10 +70,13 @@ fn weight_bytes_for(dtype: DType, elems: usize) -> usize {
 /// 256-byte aligned to satisfy any natural alignment the pointer reads assume.
 fn nonzero_off(dtype: DType) -> usize {
     let (_, blk_bytes) = infr_gguf::block_layout(dtype);
-    let mut off = blk_bytes * 8;
-    off = off.div_ceil(256) * 256;
-    // Re-round UP to a block multiple; 256-alignment alone can land mid-block for odd block sizes.
-    off.div_ceil(blk_bytes) * blk_bytes
+    // Both requirements must hold simultaneously: re-rounding a 256-byte boundary to a block
+    // boundary can undo the original alignment (e.g. Q6_K: 1792 -> 1890, not even 4-aligned).
+    let mut off = 256;
+    while off % blk_bytes != 0 {
+        off += 256;
+    }
+    off
 }
 
 struct Case {
@@ -846,6 +849,57 @@ fn mmq_dense_matches_resident() {
         };
         assert_case(&trimmed);
         println!("ok: {}", trimmed.name);
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn mmq_q4_0_matches_resident_with_nonzero_weight_offset() {
+    let Ok(be) = VulkanBackend::new() else {
+        eprintln!("skip: no Vulkan device");
+        return;
+    };
+    // The tile reads all 64 activation rows, so allocate a full tile, not only live rows.
+    for (m, k, n) in [(64usize, 256usize, 64usize), (128, 960, 128)] {
+        let q = quantize_x(&be, m, k);
+        let case = run_mmv_case(
+            &be,
+            format!("mmq Q4_0 m={m} k={k} n={n}"),
+            DType::Q4_0,
+            k,
+            n,
+            m * n,
+            &q,
+            &|rec, w, y| {
+                rec.matmul_mmq(
+                    DType::Q4_0,
+                    q.qa.as_ref(),
+                    q.dact.as_ref(),
+                    q.sact.as_ref(),
+                    w,
+                    0,
+                    y,
+                    m,
+                    k,
+                    n,
+                )
+            },
+            &|rec, addr, y| {
+                rec.matmul_mmq_at(
+                    DType::Q4_0,
+                    q.qa.as_ref(),
+                    q.dact.as_ref(),
+                    q.sact.as_ref(),
+                    addr,
+                    0,
+                    y,
+                    m,
+                    k,
+                    n,
+                )
+            },
+        );
+        assert_case(&case);
     }
 }
 
