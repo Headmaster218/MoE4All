@@ -65,6 +65,9 @@ mod kquant_decode_contract;
 #[cfg(test)]
 #[path = "pair_verify_contract.rs"]
 mod pair_verify_contract;
+#[cfg(test)]
+#[path = "portable_kernel_ab_tests.rs"]
+mod portable_kernel_ab_tests;
 #[path = "recorder_verify_pair.rs"]
 mod verify_pairs;
 pub(crate) use verify_pairs::baseline_policy as verify_pair_baseline_policy;
@@ -561,6 +564,43 @@ fn splitk_reduce_extents(m: usize, n: usize) -> (usize, usize) {
         .and_then(|rows| rows.checked_mul(n))
         .expect("split-K partial plane element count overflow");
     (output_elems, plane_elems)
+}
+
+/// Compact the padded final row while preserving the shader's flattened workgroup order.
+fn compact_wide_grid(n: u32) -> (u32, u32) {
+    const LIMIT: u32 = 65_535;
+    let y = n.div_ceil(LIMIT).max(1);
+    (n.div_ceil(y), y)
+}
+
+#[cfg(test)]
+mod compact_wide_grid_tests {
+    use super::compact_wide_grid;
+
+    #[test]
+    fn covers_wide_outputs_without_excess_padding() {
+        for n in [
+            0,
+            1,
+            65_534,
+            65_535,
+            65_536,
+            75_968,
+            131_070,
+            131_071,
+            196_604,
+            65_535 * 65_535,
+        ] {
+            let (x, y) = compact_wide_grid(n);
+            assert!(x <= 65_535);
+            assert!(y <= 65_535);
+            assert!(u64::from(x) * u64::from(y) >= u64::from(n));
+            assert!(u64::from(x) * u64::from(y) - u64::from(n) < u64::from(y));
+            if n <= 65_535 {
+                assert_eq!((x, y), (n, 1));
+            }
+        }
+    }
 }
 
 /// A batched-MoE expert-GEMM kernel variant: `(kernel name, SPIR-V)`.
@@ -5179,7 +5219,12 @@ impl<'a> Recorder<'a> {
             bufs.push(Self::vkb(r));
         }
         bufs.push(Self::vkb(y));
-        self.dispatch_wide(k, &bufs, 1, &push, groups);
+        if !o4 && rows <= 8 {
+            let (gx, gy) = compact_wide_grid(groups);
+            self.dispatch3(k, &bufs, 1, &push, gx, gy, 1);
+        } else {
+            self.dispatch_wide(k, &bufs, 1, &push, groups);
+        }
     }
 
     /// `-DSTREAMED` twin of [`Self::linear_mmv_mw`] (slice A2 build-variant: see

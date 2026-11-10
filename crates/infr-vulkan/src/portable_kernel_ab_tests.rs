@@ -1,0 +1,424 @@
+//! Isolated timing and exact-output comparison for externally supplied MMV shaders.
+//! This is an explicit GPU experiment; it never changes production kernel selection.
+use super::*;
+use infr_core::backend::BufferUsage;
+use infr_core::{config::Config, DType};
+
+fn shader(env_name: &str) -> Vec<u32> {
+    let path = std::env::var_os(env_name).expect("supply an explicit SPIR-V path");
+    let bytes = std::fs::read(path).expect("read SPIR-V");
+    assert_eq!(bytes.len() % 4, 0);
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|x| u32::from_le_bytes(x.try_into().unwrap()))
+        .collect();
+    assert_eq!(words.first().copied(), Some(0x0723_0203));
+    words
+}
+
+struct Fixture {
+    be: VulkanBackend,
+    w: Box<dyn Buffer>,
+    w_plane: Option<Box<dyn Buffer>>,
+    qa: Box<dyn Buffer>,
+    dact: Box<dyn Buffer>,
+    sact: Box<dyn Buffer>,
+    y: Box<dyn Buffer>,
+    rows: usize,
+    k: usize,
+    n: usize,
+    group_outs: usize,
+}
+
+impl Fixture {
+    fn new(dt: DType, rows: usize, k: usize, n: usize, group_outs: usize) -> Self {
+        let mut config = Config::default();
+        config.device.dev = std::env::var("INFR_DEV").ok();
+        let be = VulkanBackend::new_with(Arc::new(config)).unwrap();
+        let (block, bytes) = infr_gguf::block_layout(dt);
+        let mut data = vec![0x33u8; n * k / block * bytes];
+        let randomized = std::env::var_os("MOE4ALL_AB_RANDOM_WEIGHTS").is_some()
+            || (dt == DType::Q6K && std::env::var_os("MOE4ALL_AB_Q6_PLANES").is_some());
+        if randomized {
+            for (i, byte) in data.iter_mut().enumerate() {
+                *byte = (i.wrapping_mul(37).wrapping_add(i / bytes * 13) & 255) as u8;
+            }
+        }
+        let scale = match dt {
+            DType::Q4_0 => 0,
+            DType::Q6K => bytes - 2,
+            _ => unreachable!(),
+        };
+        for (i, block) in data.chunks_exact_mut(bytes).enumerate() {
+            let bits = if randomized {
+                0x2000u16 + ((i.wrapping_mul(37) % 0x1c00) as u16)
+            } else {
+                0x2400
+            };
+            block[scale..scale + 2].copy_from_slice(&bits.to_le_bytes());
+        }
+        let w = be
+            .alloc(data.len().next_multiple_of(4), BufferUsage::Weights)
+            .unwrap();
+        be.upload(w.as_ref(), &data).unwrap();
+        let w_plane = if dt == DType::Q6K && std::env::var_os("MOE4ALL_AB_Q6_PLANES").is_some() {
+            let blocks = data.len() / 210;
+            let mut planar = vec![0; data.len().next_multiple_of(4)];
+            for (i, block) in data.chunks_exact(210).enumerate() {
+                planar[i * 128..(i + 1) * 128].copy_from_slice(&block[..128]);
+                let qh = blocks * 128 + i * 64;
+                planar[qh..qh + 64].copy_from_slice(&block[128..192]);
+                let scales = blocks * 192 + i * 16;
+                planar[scales..scales + 16].copy_from_slice(&block[192..208]);
+                let d = blocks * 208 + i * 2;
+                planar[d..d + 2].copy_from_slice(&block[208..210]);
+            }
+            let buffer = be.alloc(planar.len(), BufferUsage::Weights).unwrap();
+            be.upload(buffer.as_ref(), &planar).unwrap();
+            Some(buffer)
+        } else {
+            None
+        };
+        drop(data);
+        let qa = be.alloc(k * rows, BufferUsage::Activations).unwrap();
+        let dact = be
+            .alloc(k * rows / 32 * 2, BufferUsage::Activations)
+            .unwrap();
+        let sact = be
+            .alloc(k * rows / 32 * 2, BufferUsage::Activations)
+            .unwrap();
+        let y = be
+            .alloc(n * rows * 4 + 64, BufferUsage::Activations)
+            .unwrap();
+        let a: Vec<u8> = (0..k * rows)
+            .map(|i| (i.wrapping_mul(17) % 255) as u8)
+            .collect();
+        let scales: Vec<u8> = (0..k * rows / 32)
+            .flat_map(|i| {
+                let bits = if randomized {
+                    0x2000u16 + ((i.wrapping_mul(53) % 0x1c00) as u16)
+                } else {
+                    0x2400
+                };
+                bits.to_le_bytes()
+            })
+            .collect();
+        be.upload(qa.as_ref(), &a).unwrap();
+        be.upload(dact.as_ref(), &scales).unwrap();
+        be.upload(sact.as_ref(), &scales).unwrap();
+        be.upload(y.as_ref(), &vec![0xa5; n * rows * 4 + 64])
+            .unwrap();
+        Self {
+            be,
+            w,
+            w_plane,
+            qa,
+            dact,
+            sact,
+            y,
+            rows,
+            k,
+            n,
+            group_outs,
+        }
+    }
+
+    fn run(
+        &self,
+        kernel: ComputeKernel,
+        compact: bool,
+        reps: usize,
+        group_outs: usize,
+        use_planes: bool,
+    ) -> f64 {
+        let device = &self.be.shared.device;
+        let pool = unsafe {
+            device.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2),
+                None,
+            )
+        }
+        .unwrap();
+        let r = self.be.recorder().unwrap();
+        let weight = if use_planes {
+            self.w_plane.as_ref().expect("Q6 planes")
+        } else {
+            &self.w
+        };
+        let addr = weight.device_addr().unwrap();
+        let push = [
+            self.rows as u32,
+            self.k as u32,
+            self.n as u32,
+            0,
+            addr as u32,
+            (addr >> 32) as u32,
+        ];
+        let buffers = [
+            Recorder::vkb(self.qa.as_ref()),
+            Recorder::vkb(self.qa.as_ref()),
+            Recorder::vkb(self.dact.as_ref()),
+            Recorder::vkb(self.sact.as_ref()),
+            Recorder::vkb(self.y.as_ref()),
+        ];
+        let groups = (self.n as u32).div_ceil(group_outs as u32);
+        let (gx, gy) = if compact {
+            compact_wide_grid(groups)
+        } else if groups <= 65535 {
+            (groups, 1)
+        } else {
+            (65535, groups.div_ceil(65535))
+        };
+        unsafe {
+            device.cmd_reset_query_pool(r.cmd, pool, 0, 2);
+            device.cmd_write_timestamp(r.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 0);
+        }
+        for _ in 0..reps {
+            r.dispatch3(kernel, &buffers, 1, bytemuck::cast_slice(&push), gx, gy, 1);
+        }
+        unsafe {
+            device.cmd_write_timestamp(r.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 1);
+        }
+        r.finish().unwrap();
+        let mut ticks = [0u64; 2];
+        unsafe {
+            device
+                .get_query_pool_results(
+                    pool,
+                    0,
+                    &mut ticks,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                )
+                .unwrap();
+            device.destroy_query_pool(pool, None);
+        }
+        assert!(ticks[1] > ticks[0]);
+        (ticks[1] - ticks[0]) as f64 * self.be.shared.submit_timestamp_period_ns as f64
+            / 1000.0
+            / reps as f64
+    }
+
+    fn output(&self) -> Vec<u8> {
+        let mut result = vec![0u8; self.n * self.rows * 4 + 64];
+        self.be.download(self.y.as_ref(), &mut result).unwrap();
+        assert!(
+            result[result.len() - 64..].iter().all(|x| *x == 0xa5),
+            "output guard changed"
+        );
+        assert!(
+            result[..result.len() - 64]
+                .chunks_exact(4)
+                .all(|x| f32::from_le_bytes(x.try_into().unwrap()).is_finite()),
+            "non-finite output"
+        );
+        result
+    }
+}
+
+#[test]
+#[ignore = "explicit isolated Vulkan GPU A/B with caller-supplied SPIR-V"]
+fn portable_mmv_ab() {
+    let mode = std::env::var("MOE4ALL_AB_MODE").expect("set q4_o4, q4_pair, q6_pair, or q6_grid");
+    let (dt, k, n, outs) = match mode.as_str() {
+        "q4_o4" | "q4_o8" => (DType::Q4_0, 960, 2560, 4),
+        "q4_o4_1536" => (DType::Q4_0, 1536, 3072, 4),
+        "q4_o8_tail" => (DType::Q4_0, 960, 2563, 4),
+        "q4_pair" => (DType::Q4_0, 2048, 2048, 2),
+        "q6_pair" | "q6_planes" => (DType::Q6K, 2560, 8192, 2),
+        "q6_planes_head" => (DType::Q6K, 2048, 248320, 2),
+        "q6_planes_4b_head" => (DType::Q6K, 2560, 151936, 2),
+        "q6_grid" => (DType::Q6K, 2048, 248320, 2),
+        _ => panic!("unknown mode"),
+    };
+    let old_spv = shader("MOE4ALL_AB_OLD_SPV");
+    let new_spv = shader("MOE4ALL_AB_NEW_SPV");
+    let new_outs = std::env::var("MOE4ALL_AB_NEW_OUTS")
+        .ok()
+        .map(|v| v.parse::<usize>().unwrap())
+        .unwrap_or(outs);
+    for rows in if matches!(
+        mode.as_str(),
+        "q6_grid" | "q6_planes_head" | "q6_planes_4b_head"
+    ) {
+        vec![1]
+    } else {
+        vec![1, 2]
+    } {
+        let f = Fixture::new(dt, rows, k, n, outs);
+        let old = f.be.kernel("portable_ab_old", &old_spv, 5, 24);
+        let new = f.be.kernel("portable_ab_new", &new_spv, 5, 24);
+        let compact = mode == "q6_grid";
+        let planes = mode.starts_with("q6_planes");
+        let large = matches!(
+            mode.as_str(),
+            "q6_grid" | "q6_planes_head" | "q6_planes_4b_head"
+        );
+        let reps = if large { 12 } else { 256 };
+        let warm = if large { 4 } else { 128 };
+        f.run(old, false, warm, f.group_outs, false);
+        let expected = f.output();
+        f.run(new, compact, warm, new_outs, planes);
+        let got = f.output();
+        assert!(
+            expected == got,
+            "old/new shader output must be bit-identical"
+        );
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for _ in 0..4 {
+            a.push(f.run(old, false, reps, f.group_outs, false));
+            b.push(f.run(new, compact, reps, new_outs, planes));
+            b.push(f.run(new, compact, reps, new_outs, planes));
+            a.push(f.run(old, false, reps, f.group_outs, false));
+        }
+        println!("AB mode={mode} rows={rows} old_us={a:?} new_us={b:?}");
+    }
+}
+
+#[test]
+#[ignore = "explicit isolated Vulkan GPU A/B with caller-supplied Q8 attention SPIR-V"]
+fn portable_q8_attention_ab() {
+    let old_spv = shader("MOE4ALL_AB_OLD_SPV");
+    let new_spv = shader("MOE4ALL_AB_NEW_SPV");
+    let mut config = Config::default();
+    config.device.dev = std::env::var("INFR_DEV").ok();
+    let be = VulkanBackend::new_with(Arc::new(config)).unwrap();
+    let old = be.kernel_sg("portable_q8_ab_old", &old_spv, 6, 60, 32);
+    let new = be.kernel_sg("portable_q8_ab_new", &new_spv, 6, 60, 32);
+    let device = &be.shared.device;
+    let (nh, nkv, hd, chunk) = (16usize, 2usize, 256usize, 512usize);
+    for depth in [6144usize, 32768] {
+        let cap = depth * nkv * hd;
+        let chunks = depth.div_ceil(chunk);
+        let mut kv = vec![0u8; cap + cap / 32 * 2];
+        for (i, code) in kv[..cap].iter_mut().enumerate() {
+            *code = (i.wrapping_mul(17) % 255) as u8;
+        }
+        for (i, pair) in kv[cap..].chunks_exact_mut(2).enumerate() {
+            pair.copy_from_slice(&[(i & 0xff) as u8, 0x24]);
+        }
+        let q = be.alloc(nh * hd * 2, BufferUsage::Activations).unwrap();
+        let k = be.alloc(kv.len(), BufferUsage::KvCache).unwrap();
+        let v = be.alloc(kv.len(), BufferUsage::KvCache).unwrap();
+        let pm = be.alloc(nh * chunks * 4, BufferUsage::Activations).unwrap();
+        let pl = be.alloc(nh * chunks * 4, BufferUsage::Activations).unwrap();
+        let pacc = be
+            .alloc(nh * chunks * hd * 4, BufferUsage::Activations)
+            .unwrap();
+        let q_data: Vec<u8> = (0..nh * hd).flat_map(|_| [0, 0x34]).collect();
+        be.upload(q.as_ref(), &q_data).unwrap();
+        be.upload(k.as_ref(), &kv).unwrap();
+        be.upload(v.as_ref(), &kv).unwrap();
+        let ka = k.device_addr().unwrap();
+        let va = v.device_addr().unwrap();
+        let push = [
+            depth as u32,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            chunk as u32,
+            chunks as u32,
+            0,
+            0,
+            cap as u32,
+            (depth - 1) as u32,
+            0,
+            ka as u32,
+            (ka >> 32) as u32,
+            va as u32,
+            (va >> 32) as u32,
+        ];
+        let buffers = [
+            Recorder::vkb(q.as_ref()),
+            Recorder::vkb(k.as_ref()),
+            Recorder::vkb(v.as_ref()),
+            Recorder::vkb(pm.as_ref()),
+            Recorder::vkb(pl.as_ref()),
+            Recorder::vkb(pacc.as_ref()),
+        ];
+        let run = |kernel: ComputeKernel, reps: usize| {
+            let pool = unsafe {
+                device.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(2),
+                    None,
+                )
+            }
+            .unwrap();
+            let r = be.recorder().unwrap();
+            unsafe {
+                device.cmd_reset_query_pool(r.cmd, pool, 0, 2);
+                device.cmd_write_timestamp(r.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 0);
+            }
+            for _ in 0..reps {
+                r.dispatch3(
+                    kernel,
+                    &buffers,
+                    3,
+                    bytemuck::cast_slice(&push),
+                    (nh * chunks) as u32,
+                    1,
+                    1,
+                );
+            }
+            unsafe {
+                device.cmd_write_timestamp(r.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 1);
+            }
+            r.finish().unwrap();
+            let mut ticks = [0u64; 2];
+            unsafe {
+                device
+                    .get_query_pool_results(
+                        pool,
+                        0,
+                        &mut ticks,
+                        vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                    )
+                    .unwrap();
+                device.destroy_query_pool(pool, None);
+            }
+            assert!(ticks[1] > ticks[0]);
+            (ticks[1] - ticks[0]) as f64 * be.shared.submit_timestamp_period_ns as f64
+                / 1000.0
+                / reps as f64
+        };
+        let read = || {
+            [pm.as_ref(), pl.as_ref(), pacc.as_ref()]
+                .into_iter()
+                .map(|b| {
+                    let mut data = vec![0; b.len_bytes()];
+                    be.download(b, &mut data).unwrap();
+                    data
+                })
+                .collect::<Vec<_>>()
+        };
+        let reps = if depth > 10000 { 32 } else { 128 };
+        run(old, 8);
+        let expected = read();
+        run(new, 8);
+        let got = read();
+        assert!(
+            expected == got,
+            "Q8 attention old/new outputs must be bit-identical"
+        );
+        assert!(expected
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>()
+            .chunks_exact(4)
+            .all(|v| f32::from_le_bytes(v.try_into().unwrap()).is_finite()));
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for _ in 0..4 {
+            a.push(run(old, reps));
+            b.push(run(new, reps));
+            b.push(run(new, reps));
+            a.push(run(old, reps));
+        }
+        println!("AB mode=q8_attention depth={depth} old_us={a:?} new_us={b:?}");
+    }
+}
