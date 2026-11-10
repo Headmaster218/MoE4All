@@ -105,7 +105,9 @@ fn mmv_row1_matches_mrow_row0_exact() {
         DType::Q5_1,
         DType::Iq4Nl,
     ] {
-        for &(in_f, out_f) in &shapes {
+        // A real small Q4_0 model exercises the 960×2560 projection shape.
+        let selected_q4_shape = (dt == DType::Q4_0).then_some((960, 2560));
+        for (in_f, out_f) in shapes.iter().copied().chain(selected_q4_shape) {
             let (blk, belems) = blk_shape(dt);
             let wbytes = in_f * out_f / belems * blk;
             let mut wsrc: Vec<u8> = (0..wbytes)

@@ -424,9 +424,20 @@ void wdec(uint gelem, out uint qp[8], out float f0, out float f1) {
 // `(q + 0x78787878) ^ 0x80808080` == (q − 8) mod 256 per lane, borrow-free (120 = 128 − 8).
 void wdec(uint gelem, out uint qp[8], out float f0, out float f1) {
     uint bd = (gelem / 32u) * 18u;
-    f0 = f16tof32(ru16(bd));
     f1 = 0.0;
-    uvec4 qv = rw4(bd + 2u); // b128 the 4 qs words (same words as ru32u per word)
+    uvec4 qv;
+    if ((bd & 2u) == 0u) {
+        // The header and first payload bytes share a word. Load that word once.
+        uint wb = bd >> 2u;
+        uvec4 q = NW4(wb);
+        uint tail = NW(wb + 4u);
+        f0 = unpackHalf2x16(q.x).x;
+        qv = uvec4((q.x >> 16u) | (q.y << 16u), (q.y >> 16u) | (q.z << 16u),
+                    (q.z >> 16u) | (q.w << 16u), (q.w >> 16u) | (tail << 16u));
+    } else {
+        f0 = unpackHalf2x16(NW(bd >> 2u)).y;
+        qv = NW4((bd + 2u) >> 2u);
+    }
     for (uint j = 0u; j < 4u; j++) {
         uint w = qv[j];
         qp[j] = ((w & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
