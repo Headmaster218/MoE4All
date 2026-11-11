@@ -5010,6 +5010,8 @@ dyn_spv!(attn_decode_swa_spv, "attn_decode_swa");
 dyn_spv!(attn_decode_swa_dynac_spv, "attn_decode_swa_dynac");
 dyn_spv!(attn_decode_hd256_spv, "attn_decode_hd256");
 dyn_spv!(attn_decode_hd256_q8_spv, "attn_decode_hd256_q8");
+dyn_spv!(attn_decode_hd128_q8_spv, "attn_decode_hd128_q8");
+dyn_spv!(attn_decode_hd128_q8_dynac_spv, "attn_decode_hd128_q8_dynac");
 dyn_spv!(attn_decode_hd256_q8_dynac_spv, "attn_decode_hd256_q8_dynac");
 dyn_spv!(
     attn_decode_hd256_q8_i8_dynac_spv,
@@ -5091,9 +5093,8 @@ pub(crate) fn attn_decode_kernel(
     })
 }
 
-/// Coupled planar-Q8 decode-only specialization. Keep this deliberately narrow: Qwen3.6's hd256
-/// full-context static decode is the measured bottleneck; every other Q8 shape retains the mature
-/// `attn_partial` path until it has its own parity and performance evidence.
+/// Coupled planar-Q8 decode-only specialization. Only measured and validated full-context
+/// shapes are admitted; mixed K/V and windowed caches retain the general `attn_partial` path.
 pub(crate) fn attn_decode_q8_kernel(
     hd: usize,
     swa: bool,
@@ -5109,6 +5110,11 @@ pub(crate) fn attn_decode_q8_kernel(
     gqa4: bool,
 ) -> Option<(&'static str, &'static [u32])> {
     match (hd, swa, dynac) {
+        (128, false, false) => Some(("attn_decode_hd128_q8", attn_decode_hd128_q8_spv())),
+        (128, false, true) => Some((
+            "attn_decode_hd128_q8_dynac",
+            attn_decode_hd128_q8_dynac_spv(),
+        )),
         (256, false, true) if d8 && ls256 && qk_i8 && pv_f16 && chunk1024 => Some((
             "attn_decode_hd256_q8_i8_dynac",
             attn_decode_hd256_q8_i8_dynac_spv(),

@@ -1396,6 +1396,43 @@ fn mmv_decode_enabled(vk: &infr_core::config::VulkanCfg) -> bool {
     vk.mmv_decode && vk.mmv
 }
 
+/// Only these replay shaders were compiled with the 1024-entry score slab. A specialized
+/// attention shader existing is not sufficient: the hd128 Q8 shader still has 512 entries.
+fn q8_replay_has_1024_score_slab(name: Option<&str>) -> bool {
+    matches!(
+        name,
+        Some(
+            "attn_decode_hd256_q8_i8_dynac"
+                | "attn_decode_hd256_q8_gqa4_dynac"
+                | "attn_decode_hd256_q8_dynac"
+        )
+    )
+}
+
+#[cfg(test)]
+mod q8_replay_score_slab_tests {
+    use super::q8_replay_has_1024_score_slab;
+
+    #[test]
+    fn only_1024_entry_kernels_allow_1024_chunks() {
+        for name in [
+            "attn_decode_hd256_q8_i8_dynac",
+            "attn_decode_hd256_q8_gqa4_dynac",
+            "attn_decode_hd256_q8_dynac",
+        ] {
+            assert!(q8_replay_has_1024_score_slab(Some(name)));
+        }
+        for name in [
+            "attn_decode_hd128_q8_dynac",
+            "attn_decode_hd256_q8_i8_c512_dynac",
+            "unknown",
+        ] {
+            assert!(!q8_replay_has_1024_score_slab(Some(name)));
+        }
+        assert!(!q8_replay_has_1024_score_slab(None));
+    }
+}
+
 /// Multi-warp int8 dp4a decode GEMV route (`native_mmv_mw.comp`, llama's mul_mat_vec_q block:
 /// warp-per-row subgroupAdd, WARPS warps/block) for wave32-native GPUs (NVIDIA/Intel — on Intel
 /// the warps are pinned SG=16 via `caps.sg_pref`). There the AMD-tuned scalar-dequant decode GEMV
@@ -7087,7 +7124,7 @@ fn lower_op(
                         Some("attn_decode_hd256_q8_gqa4_dynac") => nh / 4,
                         _ => nh,
                     };
-                    let max_chunk = if fast_q8.is_some()
+                    let max_chunk = if q8_replay_has_1024_score_slab(fast_q8.map(|(name, _)| name))
                         && be_.cfg().kernels.vulkan.q8_decode_replay_chunk1024
                     {
                         Q8_HD256_DECODE_SPLIT.max_chunk

@@ -266,6 +266,12 @@ fn main() {
             &["-DSWA", "-DRING", "-DUSE_PARAMS", "-DSELF_CHUNK"],
         ),
         ("attn_decode", "attn_decode_hd256", &["-DDHD4=64"]),
+        ("attn_decode", "attn_decode_hd128_q8", &["-DKVQ8"]),
+        (
+            "attn_decode",
+            "attn_decode_hd128_q8_dynac",
+            &["-DKVQ8", "-DUSE_PARAMS", "-DSELF_CHUNK"],
+        ),
         // M9: coupled planar-Q8 decode keeps the compact cache but uses the same arm-pruned hd256
         // kernel as f16 instead of the multi-purpose attn_partial shader.
         (

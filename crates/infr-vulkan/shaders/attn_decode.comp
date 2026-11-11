@@ -832,7 +832,23 @@ void main() {
 #endif
 #ifndef KVQ8_D8
     for (; j < j1; j += nsg) {
-#if DHD4 == 32
+#if DHD4 == 32 && defined(KVQ8)
+        // Match attn_partial's guarded zero-initialized tail accumulation. A direct dot here can
+        // be reassociated differently by the driver, changing rounded scores for partial chunks.
+        uint hd4r = hd >> 2u;
+        uint qbase = h * hd4r;
+        vec4 tail_q[4];
+        for (uint i = 0u; i < 4u; i++) {
+            uint r = lane + 32u * i;
+            tail_q[i] = (r < hd4r) ? vec4(q4[qbase + r]) : vec4(0.0);
+        }
+        uint kbase4 = (RROW(j) * pc.nkv + kvh) * hd4r;
+        float part = 0.0;
+        for (uint i = 0u; i < 4u; i++) {
+            uint r = lane + 32u * i;
+            if (r < hd4r) { part += dot(tail_q[i], kread4(kbase4 + r)); }
+        }
+#elif DHD4 == 32
         float part = dot(qreg, kread4((RROW(j) * pc.nkv + kvh) * 32u + lane));
 #else
         // `attn_partial`'s tail, guard included. The `if (r < hd4)` is REDUNDANT here — with a
