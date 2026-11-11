@@ -489,6 +489,8 @@ struct Fixture {
     dact: Box<dyn Buffer>,
     sact: Box<dyn Buffer>,
     y: Box<dyn Buffer>,
+    residual: Option<Box<dyn Buffer>>,
+    w_base: usize,
     rows: usize,
     k: usize,
     n: usize,
@@ -501,7 +503,12 @@ impl Fixture {
         config.device.dev = std::env::var("INFR_DEV").ok();
         let be = VulkanBackend::new_with(Arc::new(config)).unwrap();
         let (block, bytes) = infr_gguf::block_layout(dt);
-        let mut data = vec![0x33u8; n * k / block * bytes];
+        let w_base = std::env::var("MOE4ALL_AB_WBASE_BLOCKS")
+            .ok()
+            .map(|v| v.parse::<usize>().unwrap())
+            .unwrap_or(0)
+            * block;
+        let mut data = vec![0x33u8; (n * k + w_base) / block * bytes];
         let randomized = std::env::var_os("MOE4ALL_AB_RANDOM_WEIGHTS").is_some()
             || (dt == DType::Q6K && std::env::var_os("MOE4ALL_AB_Q6_PLANES").is_some());
         if randomized {
@@ -510,7 +517,7 @@ impl Fixture {
             }
         }
         let scale = match dt {
-            DType::Q4_0 => 0,
+            DType::Q4_0 | DType::Q4K => 0,
             DType::Q6K => bytes - 2,
             _ => unreachable!(),
         };
@@ -521,6 +528,9 @@ impl Fixture {
                 0x2400
             };
             block[scale..scale + 2].copy_from_slice(&bits.to_le_bytes());
+            if dt == DType::Q4K {
+                block[2..4].copy_from_slice(&(bits + 17).to_le_bytes());
+            }
         }
         let w = be
             .alloc(data.len().next_multiple_of(4), BufferUsage::Weights)
@@ -573,6 +583,16 @@ impl Fixture {
         be.upload(sact.as_ref(), &scales).unwrap();
         be.upload(y.as_ref(), &vec![0xa5; n * rows * 4 + 64])
             .unwrap();
+        let residual = if std::env::var_os("MOE4ALL_AB_RESIDUAL").is_some() {
+            assert_eq!(rows, 1);
+            let buffer = be.alloc(n * 4, BufferUsage::Activations).unwrap();
+            let values: Vec<f32> = (0..n).map(|i| (i as f32 - 31.0) / 37.0).collect();
+            be.upload(buffer.as_ref(), bytemuck::cast_slice(&values))
+                .unwrap();
+            Some(buffer)
+        } else {
+            None
+        };
         Self {
             be,
             w,
@@ -581,6 +601,8 @@ impl Fixture {
             dact,
             sact,
             y,
+            residual,
+            w_base,
             rows,
             k,
             n,
@@ -617,17 +639,20 @@ impl Fixture {
             self.rows as u32,
             self.k as u32,
             self.n as u32,
-            0,
+            self.w_base as u32,
             addr as u32,
             (addr >> 32) as u32,
         ];
-        let buffers = [
+        let mut buffers = vec![
             Recorder::vkb(self.qa.as_ref()),
             Recorder::vkb(self.qa.as_ref()),
             Recorder::vkb(self.dact.as_ref()),
             Recorder::vkb(self.sact.as_ref()),
             Recorder::vkb(self.y.as_ref()),
         ];
+        if let Some(residual) = self.residual.as_ref() {
+            buffers.insert(4, Recorder::vkb(residual.as_ref()));
+        }
         let groups = (self.n as u32).div_ceil(group_outs as u32);
         let (gx, gy) = if compact {
             compact_wide_grid(groups)
@@ -692,28 +717,42 @@ fn portable_mmv_ab() {
         "q4_o8_tail" => (DType::Q4_0, 960, 2563, 4),
         "q4_pair" => (DType::Q4_0, 2048, 2048, 2),
         "q6_pair" | "q6_planes" => (DType::Q6K, 2560, 8192, 2),
+        "q4_single" => (DType::Q4_0, 2048, 2048, 2),
+        "q4k_single" => (DType::Q4K, 2048, 2048, 2),
         "q6_planes_head" => (DType::Q6K, 2048, 248320, 2),
         "q6_planes_4b_head" => (DType::Q6K, 2560, 151936, 2),
         "q6_grid" => (DType::Q6K, 2048, 248320, 2),
         _ => panic!("unknown mode"),
     };
+    let k = std::env::var("MOE4ALL_AB_K")
+        .ok()
+        .map(|v| v.parse::<usize>().unwrap())
+        .unwrap_or(k);
+    let n = std::env::var("MOE4ALL_AB_N")
+        .ok()
+        .map(|v| v.parse::<usize>().unwrap())
+        .unwrap_or(n);
+    let single = mode.ends_with("_single");
     let old_spv = shader("MOE4ALL_AB_OLD_SPV");
     let new_spv = shader("MOE4ALL_AB_NEW_SPV");
     let new_outs = std::env::var("MOE4ALL_AB_NEW_OUTS")
         .ok()
         .map(|v| v.parse::<usize>().unwrap())
         .unwrap_or(outs);
-    for rows in if matches!(
-        mode.as_str(),
-        "q6_grid" | "q6_planes_head" | "q6_planes_4b_head"
-    ) {
+    for rows in if single
+        || std::env::var_os("MOE4ALL_AB_RESIDUAL").is_some()
+        || matches!(
+            mode.as_str(),
+            "q6_grid" | "q6_planes_head" | "q6_planes_4b_head"
+        ) {
         vec![1]
     } else {
         vec![1, 2]
     } {
         let f = Fixture::new(dt, rows, k, n, outs);
-        let old = f.be.kernel("portable_ab_old", &old_spv, 5, 24);
-        let new = f.be.kernel("portable_ab_new", &new_spv, 5, 24);
+        let nbind = if f.residual.is_some() { 6 } else { 5 };
+        let old = f.be.kernel_sg("portable_ab_old", &old_spv, nbind, 24, 32);
+        let new = f.be.kernel_sg("portable_ab_new", &new_spv, nbind, 24, 32);
         let compact = mode == "q6_grid";
         let planes = mode.starts_with("q6_planes");
         let large = matches!(
@@ -730,6 +769,11 @@ fn portable_mmv_ab() {
             expected == got,
             "old/new shader output must be bit-identical"
         );
+        let warm_until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while std::time::Instant::now() < warm_until {
+            f.run(old, false, warm, f.group_outs, false);
+            f.run(new, compact, warm, new_outs, planes);
+        }
         let mut a = Vec::new();
         let mut b = Vec::new();
         for _ in 0..4 {
