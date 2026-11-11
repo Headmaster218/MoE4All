@@ -22586,6 +22586,11 @@ mod tests {
     fn attention_prefill_nc_fa_matches_cpu() {
         // causal, GQA, rows not a tile multiple (pad-row guards), hd128 build
         run_attn_nc_fa(100, 160, 4, 2, 128, 0, 0.0, None);
+        // Odd row counts straddle the two-query QK pairs and a partial BM16 tile.
+        for &(q, hd) in &[(1, 64), (15, 100), (17, 128), (31, 64), (33, 128)] {
+            run_attn_nc_fa(q, q + 67, 4, 2, hd, 32, 0.0, None);
+            run_attn_nc_fa(q, q + 195, 4, 2, hd, 32, 0.0, Some(96));
+        }
         // multi-block kv, qwen3-shaped
         run_attn_nc_fa(448, 2000, 16, 8, 128, 0, 0.0, None);
         // sliding window on a full-context cache + non-default scale (gemma4 pushes 1.0)

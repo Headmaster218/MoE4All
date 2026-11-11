@@ -139,7 +139,14 @@ void main() {
     for (uint b0 = lo_tile; b0 < kvend; b0 += BN) {
         // ── S = Q·Kᵀ over BK-dim chunks (native_gemm_fma's staging pattern) ──
         float accs[E];
+#ifdef Q_FULL_REUSE
+        // Adjacent query rows share the K reads. All invocations still take
+        // part in staging and barriers, including those not computing QK.
+        float accs2[E];
+        [[unroll]] for (uint e = 0u; e < E; e++) { accs[e] = 0.0; accs2[e] = 0.0; }
+#else
         [[unroll]] for (uint e = 0u; e < E; e++) accs[e] = 0.0;
+#endif
         for (uint k0 = 0u; k0 < hd; k0 += BK) {
 #ifndef Q_FULL_REUSE
             // stage Qs: BM rows × BK dims as vec4s (one per thread for BM=32; rows >= q_len and
@@ -175,26 +182,55 @@ void main() {
                 KVs[b + 3u] = kv.w;
             }
             barrier();
-            for (uint kk = 0u; kk < BK; kk++) {
 #ifdef Q_FULL_REUSE
-                float av = Qs[tr * (HD_MAX + 1u) + k0 + kk];
+            if (li < THREADS / 2u) {
+                uint qtr = (li / TPR) * 2u;
+                for (uint kk = 0u; kk < BK; kk++) {
+                    float av0 = Qs[qtr * (HD_MAX + 1u) + k0 + kk];
+                    float av1 = Qs[(qtr + 1u) * (HD_MAX + 1u) + k0 + kk];
+                    [[unroll]] for (uint e = 0u; e < E; e++) {
+                        float k = KVs[(tj0 * E + e) * SK + kk];
+                        accs[e] += av0 * k;
+                        accs2[e] += av1 * k;
+                    }
+                }
+            }
 #else
+            for (uint kk = 0u; kk < BK; kk++) {
                 float av = Qs[tr * SK + kk];
-#endif
                 [[unroll]] for (uint e = 0u; e < E; e++) {
                     accs[e] += av * KVs[(tj0 * E + e) * SK + kk];
                 }
             }
+#endif
             // AFTER all shared reads of this chunk (mmq race lesson).
             barrier();
         }
         // mask (causal end, window base, kv end) and publish this block's scores
+#ifdef Q_FULL_REUSE
+        if (li < THREADS / 2u) {
+            uint qtr = (li / TPR) * 2u;
+            [[unroll]] for (uint e = 0u; e < E; e++) {
+                uint j = tj0 * E + e;
+                uint kpos = b0 + j;
+                uint qp0 = pc.pos + qr0 + qtr;
+                uint lo0 = (pc.window > 0u && qp0 + 1u > pc.window) ? qp0 + 1u - pc.window : 0u;
+                uint qp1 = qp0 + 1u;
+                uint lo1 = (pc.window > 0u && qp1 + 1u > pc.window) ? qp1 + 1u - pc.window : 0u;
+                bool dead0 = kpos >= pc.kv_len || kpos > qp0 || kpos < lo0;
+                bool dead1 = kpos >= pc.kv_len || kpos > qp1 || kpos < lo1;
+                Ss[qtr * SCORE_STRIDE + j] = dead0 ? -1e30 : accs[e] * scale;
+                Ss[(qtr + 1u) * SCORE_STRIDE + j] = dead1 ? -1e30 : accs2[e] * scale;
+            }
+        }
+#else
         [[unroll]] for (uint e = 0u; e < E; e++) {
             uint j = tj0 * E + e;
             uint kpos = b0 + j;
             bool dead = kpos >= pc.kv_len || kpos > qpos || kpos < lo_r;
             Ss[tr * SCORE_STRIDE + j] = dead ? -1e30 : accs[e] * scale;
         }
+#endif
         barrier();
 
         // ── online softmax for this block (one thread per row) ──
