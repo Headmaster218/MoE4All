@@ -7,6 +7,8 @@ fn main() {
     // infr_prof::instrument)] annotations become live and inject profiling spans into every fn.
     // Default builds get NO cfg and zero profiling code. See docs/perf/playbook.md.
     println!("cargo:rerun-if-env-changed=INFR_PROFILE");
+    println!("cargo:rerun-if-env-changed=INFR_SHADER_BUILD_JOBS");
+    println!("cargo:rerun-if-env-changed=CARGO_BUILD_JOBS");
     println!("cargo:rustc-check-cfg=cfg(infr_profile)");
     if std::env::var("INFR_PROFILE").is_ok_and(|v| !v.is_empty() && v != "0") {
         println!("cargo:rustc-cfg=infr_profile");
@@ -4879,6 +4881,11 @@ fn main() {
             }
         })
         .collect();
+    // Construct in the original stable order. Parallel workers only compile independent files;
+    // fingerprint and registry generation below still walk `builds` in that order.
+    let mut shader_jobs = Vec::with_capacity(builds.len());
+    let mut destinations = std::collections::HashSet::new();
+    let mut has_duplicate_destinations = false;
     for (src_stem, dst_stem, defines) in &builds {
         let src = format!("shaders/{src_stem}.comp");
         let dst = format!("{out}/{dst_stem}.spv");
@@ -4919,13 +4926,45 @@ fn main() {
         }
         args.push(src.clone());
         args.push("-o".into());
+        has_duplicate_destinations |= !destinations.insert(dst.clone());
         args.push(dst);
-        let status = Command::new("glslc")
-            .args(&args)
-            .status()
-            .expect("failed to run glslc — install shaderc (provides glslc)");
-        assert!(status.success(), "glslc failed for {src}");
+        shader_jobs.push((src, args));
     }
+    // Keep shader compilation bounded even when the machine reports many CPUs. The explicit
+    // override is useful to packagers, while respecting an existing Cargo jobs limit by default.
+    let parse_jobs = |name: &str| -> Option<usize> {
+        std::env::var_os(name).map(|raw| {
+            let value = raw.to_string_lossy();
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .unwrap_or_else(|| panic!("{name} must be a positive integer"))
+        })
+    };
+    let jobs = parse_jobs("INFR_SHADER_BUILD_JOBS")
+        .or_else(|| parse_jobs("CARGO_BUILD_JOBS"))
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+        .min(4)
+        .min(shader_jobs.len().max(1));
+    // A future duplicate destination must retain the old last-writer-wins serial semantics.
+    let jobs = if has_duplicate_destinations { 1 } else { jobs };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((src, args)) = shader_jobs.get(index) else {
+                    break;
+                };
+                let status = Command::new("glslc")
+                    .args(args)
+                    .status()
+                    .expect("failed to run glslc — install shaderc (provides glslc)");
+                assert!(status.success(), "glslc failed for {src}");
+            });
+        }
+    });
     // Shader-set fingerprint for the on-disk vkPipelineCache (see src/pcache.rs): FNV-1a over
     // every compiled SPIR-V blob in the (stable) build-list order. Any shader edit, new variant,
     // or glslc/define change flips it, and the persisted cache file is discarded wholesale —
