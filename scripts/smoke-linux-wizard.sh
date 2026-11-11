@@ -44,5 +44,21 @@ if [ "$(uname -s)" = Linux ]; then
     ! find "$tmp/extracted" -name '*.py' -print -quit | grep -q .
     bash "$tmp/extracted/Start-INFR-Wizard-Linux.sh" --dry-run --mode serve --model model.gguf --profile aggressive > "$tmp/extracted-command"
     grep -q device.auto_profile=aggressive "$tmp/extracted-command"
+    # Exercise the other architecture with fixture scripts. A package from the other architecture
+    # must be rejected on this host, then accepted when the host architecture is simulated.
+    host_platform=$(linux_platform)
+    case $host_platform in
+        Linux-x86_64) other_platform=Linux-aarch64; other_machine=aarch64 ;;
+        Linux-aarch64) other_platform=Linux-x86_64; other_machine=x86_64 ;;
+        *) exit 1 ;;
+    esac
+    "$python" "$root/scripts/linux_release.py" package --root "$root" --binary "$tmp/package/infr" --output "$tmp/other-dist" --version 0.10.0 --platform "$other_platform" > "$tmp/other-archive-path"
+    if extract_package "$(< "$tmp/other-archive-path")" "$tmp/wrong-arch" 0.10.0; then
+        printf 'Wrong-architecture package was accepted\n' >&2; exit 1
+    fi
+    (
+        uname() { case ${1-} in -s) printf Linux ;; -m) printf '%s' "$other_machine" ;; *) return 1 ;; esac; }
+        extract_package "$(< "$tmp/other-archive-path")" "$tmp/other-extracted" 0.10.0
+    )
 fi
 printf 'smoke-linux-wizard: all checks passed\n'

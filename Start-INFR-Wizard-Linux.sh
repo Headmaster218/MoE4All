@@ -2302,6 +2302,14 @@ build_command() {
 }
 
 version_valid() { [[ $1 =~ ^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ ]]; }
+linux_platform() {
+    [[ $(uname -s) == Linux ]] || return 1
+    case $(uname -m) in
+        x86_64|amd64) printf '%s' Linux-x86_64 ;;
+        aarch64|arm64) printf '%s' Linux-aarch64 ;;
+        *) return 1 ;;
+    esac
+}
 installed_version_valid() {
     local core=${1%%[-+]*} suffix pattern='^(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
     version_valid "$core" || return 1
@@ -2337,11 +2345,12 @@ safe_target() {
     REPLY=$current
 }
 validate_package() {
-    local base=$1 version=$2 index=0 name size hash file expected path actual
+    local base=$1 version=$2 index=0 name size hash file expected path actual platform_name
+    platform_name=$(linux_platform) || return 1
     local -A seen=()
     FILES=()
     json_load "$base/install-manifest.json" || return 1
-    [[ ${J['["schema_version"]']-} == 1 && ${J['["updater_protocol"]']-} == 1 && ${J['["product"]']-} == '"moe4all-engine"' && ${J['["platform"]']-} == '"Linux-x86_64"' && ${J['["version"]']-} == "\"$version\"" ]] || return 1
+    [[ ${J['["schema_version"]']-} == 1 && ${J['["updater_protocol"]']-} == 1 && ${J['["product"]']-} == '"moe4all-engine"' && ${J['["platform"]']-} == "\"$platform_name\"" && ${J['["version"]']-} == "\"$version\"" ]] || return 1
     while true; do
         path="[\"files\",$index,\"path\"]"; [[ -v 'J[$path]' ]] || break
         json_get "$path" || return 1; name=$REPLY
@@ -2366,7 +2375,9 @@ validate_package() {
     [[ $actual == "$expected" && -z $(find "$base" ! -type f ! -type d -print -quit) ]]
 }
 extract_package() {
-    local archive=$1 destination=$2 version=$3 prefix="MoE4All-Linux-x86_64-v$3" names verbose name relative count=0
+    local archive=$1 destination=$2 version=$3 prefix names verbose name relative count=0 platform_name
+    platform_name=$(linux_platform) || return 1
+    prefix="MoE4All-$platform_name-v$version"
     local -A seen=()
     names=$(tar --quoting-style=escape -tzf "$archive") || return 1
     verbose=$(tar --quoting-style=escape -tvzf "$archive") || return 1
@@ -2393,11 +2404,12 @@ engine_running() {
     return 1
 }
 apply_update() (
-    local root=$1 stage=$2 version=$3 old_version name target backup success=false actual
+    local root=$1 stage=$2 version=$3 old_version name target backup success=false actual platform_name
+    platform_name=$(linux_platform) || exit 1
     local -a installed=() files
     [[ ! -e $root/.git && -f $root/install-manifest.json && ! -L $root/install-manifest.json ]] || { fail 'Only an extracted managed package can be updated.'; exit 1; }
     json_load "$root/install-manifest.json" || exit 1
-    [[ ${J['["product"]']-} == '"moe4all-engine"' && ${J['["platform"]']-} == '"Linux-x86_64"' && ${J['["updater_protocol"]']-} == 1 ]] || exit 1
+    [[ ${J['["product"]']-} == '"moe4all-engine"' && ${J['["platform"]']-} == "\"$platform_name\"" && ${J['["updater_protocol"]']-} == 1 ]] || exit 1
     json_get '["version"]' || exit 1; old_version=$REPLY
     version_newer "$version" "$old_version" || { fail 'Refusing a downgrade or same-version replacement.'; exit 1; }
     validate_package "$stage" "$version" || { fail 'Invalid staged package; no files changed.'; exit 1; }
@@ -2440,14 +2452,15 @@ apply_update() (
 fetch_url() {
     local url=$1 output=$2 maximum=$3 seconds=${4-600} progress=${5-false}
     local -a curl_args=(-fL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time "$seconds" --max-filesize "$maximum" -H 'Accept: application/vnd.github+json' -H 'User-Agent: MoE4All-Linux-Wizard' -o "$output")
-    [[ $url == https://api.github.com/repos/Headmaster218/MoE4All/releases\?per_page=100 || $url =~ ^https://github\.com/Headmaster218/MoE4All/releases/download/release-[0-9]+\.[0-9]+\.[0-9]+/MoE4All-Linux-x86_64-v[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(\.sha256)?$ ]] || return 1
+    [[ $url == https://api.github.com/repos/Headmaster218/MoE4All/releases\?per_page=100 || $url =~ ^https://github\.com/Headmaster218/MoE4All/releases/download/release-[0-9]+\.[0-9]+\.[0-9]+/MoE4All-Linux-(x86_64|aarch64)-v[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(\.sha256)?$ ]] || return 1
     if [[ $progress == true && -t 2 ]]; then curl_args+=(--show-error --progress-bar)
     else curl_args+=(-sS); fi
     curl "${curl_args[@]}" "$url" || return 1
     [[ $(wc -c < "$output") -le $maximum ]]
 }
 select_release() {
-    local i=0 j tag version name url path archive checksum
+    local i=0 j tag version name url path archive checksum platform_name
+    platform_name=$(linux_platform) || return 1
     RELEASE_VERSION=''; RELEASE_ARCHIVE=''; RELEASE_CHECKSUM=''; RELEASE_NOTES=''; RELEASE_URL=''
     while true; do
         path="[$i,\"tag_name\"]"; [[ -v 'J[$path]' ]] || break
@@ -2455,7 +2468,7 @@ select_release() {
         if [[ ${J["[$i,\"draft\"]"]-} == false && ${J["[$i,\"prerelease\"]"]-} == false && $tag == release-* ]]; then
             version=${tag#release-}
             if version_valid "$version" && { [[ -z $RELEASE_VERSION ]] || version_newer "$version" "$RELEASE_VERSION"; }; then
-                RELEASE_VERSION=$version; archive=''; checksum=''; j=0; name="MoE4All-Linux-x86_64-v$version.tar.gz"
+                RELEASE_VERSION=$version; archive=''; checksum=''; j=0; name="MoE4All-$platform_name-v$version.tar.gz"
                 while true; do
                     path="[$i,\"assets\",$j,\"name\"]"; [[ -v 'J[$path]' ]] || break
                     json_get "$path" || return 1; path=$REPLY
@@ -2473,9 +2486,10 @@ select_release() {
     [[ -n $RELEASE_VERSION ]]
 }
 download_update() (
-    local root=$1 relaunch=${2-true} version=$RELEASE_VERSION temp name="MoE4All-Linux-x86_64-v$RELEASE_VERSION.tar.gz" hash filename extra actual
+    local root=$1 relaunch=${2-true} version=$RELEASE_VERSION temp name hash filename extra actual platform_name
+    platform_name=$(linux_platform) || { fail 'Unsupported Linux architecture.'; exit 1; }
+    name="MoE4All-$platform_name-v$RELEASE_VERSION.tar.gz"
     [[ $relaunch == true || $relaunch == false ]] || { fail 'Invalid updater relaunch mode.'; exit 1; }
-    [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || { fail 'Updating supports Linux x86_64 only.'; exit 1; }
     need flock || exit 1; need tar || exit 1; need sha256sum || exit 1
     [[ ! -L $root/.moe4all-update.lock ]] || { fail 'Refusing a symlinked update lock.'; exit 1; }
     exec 9>"$root/.moe4all-update.lock"; flock -n 9 || { fail 'Another update is in progress.'; exit 1; }

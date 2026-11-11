@@ -42,6 +42,25 @@ reject version_newer 1.1.0 1.1.0
 reject version_newer 1.1.0 1.1.0+build.7
 reject version_newer 1.1.0 1.1.0+build-with-hyphen
 reject version_newer 1.1.0-beta.2 1.1.0-beta.1
+cat > "$tmp/platform-releases.json" <<'JSON'
+[{"tag_name":"release-1.2.3","draft":false,"prerelease":false,"assets":[{"name":"MoE4All-Linux-x86_64-v1.2.3.tar.gz","browser_download_url":"https://example.invalid/x86"},{"name":"MoE4All-Linux-x86_64-v1.2.3.tar.gz.sha256","browser_download_url":"https://example.invalid/x86.sha256"},{"name":"MoE4All-Linux-aarch64-v1.2.3.tar.gz","browser_download_url":"https://example.invalid/arm"},{"name":"MoE4All-Linux-aarch64-v1.2.3.tar.gz.sha256","browser_download_url":"https://example.invalid/arm.sha256"}]}]
+JSON
+(
+    uname() { case ${1-} in -s) printf Linux ;; -m) printf aarch64 ;; *) return 1 ;; esac; }
+    [[ $(linux_platform) == Linux-aarch64 ]]
+    json_load "$tmp/platform-releases.json"; select_release
+    [[ $RELEASE_ARCHIVE == https://example.invalid/arm && $RELEASE_CHECKSUM == https://example.invalid/arm.sha256 ]]
+); pass
+(
+    uname() { case ${1-} in -s) printf Linux ;; -m) printf x86_64 ;; *) return 1 ;; esac; }
+    [[ $(linux_platform) == Linux-x86_64 ]]
+    json_load "$tmp/platform-releases.json"; select_release
+    [[ $RELEASE_ARCHIVE == https://example.invalid/x86 && $RELEASE_CHECKSUM == https://example.invalid/x86.sha256 ]]
+); pass
+(
+    uname() { case ${1-} in -s) printf Linux ;; -m) printf riscv64 ;; *) return 1 ;; esac; }
+    ! linux_platform
+); pass
 for file in image-codecs/libheif.so.1 image-codecs/libde265.so.0 image-codecs/libdav1d.so.7 image-codecs/SOURCES.txt; do
     managed "$file"; pass
 done
@@ -313,7 +332,8 @@ printf GGUF > "$ROOT/bad.gguf"; reject reasoning_efforts "$ROOT/bad.gguf"
 
 # The release fixture contains only runtime products, not developer Python files.
 make_package() {
-    local base=$1 version=$2 launcher=${3-} name hash size sep=''
+    local base=$1 version=$2 launcher=${3-} name hash size sep='' test_platform
+    test_platform=$(linux_platform)
     mkdir -p "$base/documentation"
     printf '#!/usr/bin/env bash\nprintf "infr %s\\n"\n' "$version" > "$base/infr"
     if [[ -n $launcher ]]; then cp "$launcher" "$base/Start-INFR-Wizard-Linux.sh"
@@ -321,7 +341,7 @@ make_package() {
     printf 'test guide\n' > "$base/documentation/README.md"
     chmod +x "$base/infr" "$base/Start-INFR-Wizard-Linux.sh"
     {
-        printf '{"schema_version":1,"updater_protocol":1,"product":"moe4all-engine","platform":"Linux-x86_64","version":"%s","files":[' "$version"
+        printf '{"schema_version":1,"updater_protocol":1,"product":"moe4all-engine","platform":"%s","version":"%s","files":[' "$test_platform" "$version"
         for name in infr Start-INFR-Wizard-Linux.sh documentation/README.md; do
             hash=$(sha256sum "$base/$name"); hash=${hash%% *}; size=$(wc -c < "$base/$name")
             printf '%s{"path":"%s","size":%s,"sha256":"%s"}' "$sep" "$name" "$size" "$hash"; sep=,
@@ -332,10 +352,15 @@ make_package() {
 make_package "$tmp/installed" 0.10.0
 make_package "$tmp/stage" 1.0.0
 validate_package "$tmp/stage" 1.0.0; pass
+(
+    current=$(linux_platform)
+    uname() { case ${1-} in -s) printf Linux ;; -m) if [[ $current == Linux-x86_64 ]]; then printf aarch64; else printf x86_64; fi ;; *) return 1 ;; esac; }
+    ! validate_package "$tmp/stage" 1.0.0
+); pass
 reject validate_package "$tmp/stage" 0.12.0
 touch "$tmp/stage/unlisted"; reject validate_package "$tmp/stage" 1.0.0; rm "$tmp/stage/unlisted"
 cp "$tmp/stage/infr" "$tmp/original-infr"; printf corrupt > "$tmp/stage/infr"; reject validate_package "$tmp/stage" 1.0.0; cp "$tmp/original-infr" "$tmp/stage/infr"
-prefix=MoE4All-Linux-x86_64-v1.0.0
+prefix="MoE4All-$(linux_platform)-v1.0.0"
 cp -r "$tmp/stage" "$tmp/$prefix"; tar -czf "$tmp/valid.tar.gz" -C "$tmp" "$prefix"
 extract_package "$tmp/valid.tar.gz" "$tmp/extracted" 1.0.0; pass
 printf private > "$tmp/installed/infr.toml"; mkdir "$tmp/installed/kv-sessions"; printf cache > "$tmp/installed/kv-sessions/private.infrkv"
@@ -507,7 +532,8 @@ output=$(PATH="$tmp/no-language-runtime:$PATH" bash "$ROOT/Start-INFR-Wizard-Lin
 printf '[{"tag_name":"release-0.9.0","draft":false,"prerelease":false,"assets":[]},{"tag_name":"release-0.10.0","draft":false,"prerelease":false,"assets":[]},{"tag_name":"release-1.0.0","draft":false,"prerelease":true,"assets":[]},{"tag_name":"agent-9.0.0","draft":false,"prerelease":false,"assets":[]}]' > "$tmp/releases.json"
 json_load "$tmp/releases.json"; select_release; [[ $RELEASE_VERSION == 0.10.0 && -z $RELEASE_ARCHIVE ]]; pass
 
-printf '[{"tag_name":"release-1.0.0","draft":false,"prerelease":false,"assets":[{"name":"MoE4All-Linux-x86_64-v1.0.0.tar.gz","browser_download_url":"https://github.com/Headmaster218/MoE4All/releases/download/release-1.0.0/MoE4All-Linux-x86_64-v1.0.0.tar.gz"},{"name":"MoE4All-Linux-x86_64-v1.0.0.tar.gz.sha256","browser_download_url":"https://github.com/Headmaster218/MoE4All/releases/download/release-1.0.0/MoE4All-Linux-x86_64-v1.0.0.tar.gz.sha256"}]}]' > "$tmp/update-check.json"
+test_platform=$(linux_platform)
+printf '[{"tag_name":"release-1.0.0","draft":false,"prerelease":false,"assets":[{"name":"MoE4All-%s-v1.0.0.tar.gz","browser_download_url":"https://github.com/Headmaster218/MoE4All/releases/download/release-1.0.0/MoE4All-%s-v1.0.0.tar.gz"},{"name":"MoE4All-%s-v1.0.0.tar.gz.sha256","browser_download_url":"https://github.com/Headmaster218/MoE4All/releases/download/release-1.0.0/MoE4All-%s-v1.0.0.tar.gz.sha256"}]}]' "$test_platform" "$test_platform" "$test_platform" "$test_platform" > "$tmp/update-check.json"
 (
     touch "$ROOT/install-manifest.json"; INTERACTIVE=true; HEADLESS=false
     fetch_url() { cp "$tmp/update-check.json" "$2"; }

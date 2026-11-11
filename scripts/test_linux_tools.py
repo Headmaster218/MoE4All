@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import contextlib
 import io
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,10 @@ import unittest
 from unittest import mock
 
 import linux_release as release
+
+codec_spec = importlib.util.spec_from_file_location("build_image_codecs", Path(__file__).with_name("build-image-codecs.py"))
+codecs = importlib.util.module_from_spec(codec_spec)
+codec_spec.loader.exec_module(codecs)
 
 
 class PackageTests(unittest.TestCase):
@@ -50,6 +55,45 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(archive.with_name(archive.name + ".sha256").read_text().split()[0], release.sha256(archive))
         if os.name != "nt":
             self.assertTrue(os.access(stage / "infr", os.X_OK))
+
+    def test_arm_package_and_reject_cross_architecture_elf(self):
+        # Minimal ELF64 little-endian headers are sufficient to exercise package architecture
+        # checks; they are fixtures, not executable binaries.
+        binary = self.source / "infr"
+        def elf(machine):
+            return b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little")
+        binary.write_bytes(elf(183))
+        with mock.patch.object(release, "PLATFORM", "Linux-aarch64"):
+            archive, stage = self.stage("0.10.0")
+            self.assertEqual(archive.name, "MoE4All-Linux-aarch64-v0.10.0.tar.gz")
+            self.assertEqual(release.validate_package(stage, "0.10.0")["platform"], "Linux-aarch64")
+            binary.write_bytes(elf(62))
+            with self.assertRaisesRegex(ValueError, "ELF architecture"):
+                release.package(self.source, binary, self.output, "0.10.1")
+        with mock.patch.object(release, "PLATFORM", "Linux-x86_64"):
+            with self.assertRaises(ValueError):
+                release.validate_package(stage, "0.10.0")
+            binary.write_bytes(elf(183))
+            with self.assertRaisesRegex(ValueError, "ELF architecture"):
+                release.package(self.source, binary, self.output, "0.10.2")
+
+    def test_codec_architecture_flags_preserve_portable_baselines(self):
+        self.assertEqual(codecs.linux_arch_flags("aarch64"), [])
+        self.assertEqual(codecs.linux_arch_flags("arm64"), [])
+        self.assertIn("-DCMAKE_C_FLAGS=-march=x86-64", codecs.linux_arch_flags("x86_64"))
+        with self.assertRaises(ValueError):
+            codecs.linux_arch_flags("riscv64")
+
+    def test_arm_package_rejects_x86_codec(self):
+        codec_dir = self.root / "image-codecs"
+        codec_dir.mkdir()
+        for name in release.CODEC_FILES:
+            (codec_dir / name).write_bytes(b"fixture")
+        (codec_dir / "libheif.so.1").write_bytes(b"\x7fELF\x02\x01" + bytes(12) + (62).to_bytes(2, "little"))
+        (self.root / "image-codec-sources.tar.gz").write_bytes(b"fixture")
+        with mock.patch.object(release, "PLATFORM", "Linux-aarch64"):
+            with self.assertRaisesRegex(ValueError, "ELF architecture"):
+                release.package(self.source, self.source / "infr", self.output, "0.10.0", codec_dir)
 
     def test_rejects_corrupt_manifest_unlisted_file_and_wrong_version(self):
         _, stage = self.stage("0.10.0")
@@ -129,7 +173,8 @@ class PackageTests(unittest.TestCase):
             output.write_bytes(("0" * 64 + "  " + name + "\n").encode() if url == "checksum-url" else b"corrupt archive")
 
         lock = types.SimpleNamespace(flock=lambda *args: None, LOCK_EX=1, LOCK_NB=2)
-        with mock.patch.object(release.platform, "system", return_value="Linux"), mock.patch.object(release.platform, "machine", return_value="x86_64"), mock.patch.dict("sys.modules", {"fcntl": lock}), mock.patch.object(release, "fetch", side_effect=fetch_fixture), mock.patch.object(release, "apply_update") as apply:
+        machine = "aarch64" if release.PLATFORM == "Linux-aarch64" else "x86_64"
+        with mock.patch.object(release.platform, "system", return_value="Linux"), mock.patch.object(release.platform, "machine", return_value=machine), mock.patch.dict("sys.modules", {"fcntl": lock}), mock.patch.object(release, "fetch", side_effect=fetch_fixture), mock.patch.object(release, "apply_update") as apply:
             with self.assertRaisesRegex(ValueError, "checksum mismatch"):
                 release.download_update(installed, chosen)
             apply.assert_not_called()
@@ -191,6 +236,17 @@ class PackageTests(unittest.TestCase):
         releases = [{"tag_name": tag, "prerelease": pre, "assets": []} for tag, pre in [("release-0.9.0", False), ("release-0.10.0", False), ("agent-99.0.0", False), ("release-1.0.0", True)]]
         self.assertEqual(release.select_release(releases)["version"], "0.10.0")
         self.assertIsNone(release.select_release(releases)["archive"])
+
+    def test_release_selection_uses_only_matching_architecture(self):
+        releases = [{"tag_name": "release-1.2.3", "prerelease": False, "assets": [
+            {"name": "MoE4All-Linux-" + arch + "-v1.2.3.tar.gz" + suffix,
+             "browser_download_url": "https://example.invalid/" + arch + suffix}
+            for arch in ("x86_64", "aarch64") for suffix in ("", ".sha256")]}]
+        for arch in ("x86_64", "aarch64"):
+            with mock.patch.object(release, "PLATFORM", "Linux-" + arch):
+                chosen = release.select_release(releases)
+                self.assertEqual(chosen["archive"], "https://example.invalid/" + arch)
+                self.assertEqual(chosen["checksum"], "https://example.invalid/" + arch + ".sha256")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,84 @@
+name: Linux ARM64 Experimental
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-arm64-experimental-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Build and smoke-test Linux ARM64 (glibc 2.35)
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - uses: ./.github/actions/setup-build-cache
+        with:
+          shared-key: linux-experimental-arm64-glibc235
+          cache-on-failure: true
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build build-essential python3 meson nasm pkg-config
+      - name: Cache shaderc
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/shaderc-2026.3
+          key: shaderc-linux-arm64-ubuntu2204-v2026.3
+      - name: Build shaderc
+        run: |
+          bash scripts/install-shaderc-linux.sh "$RUNNER_TEMP/shaderc-2026.3"
+          echo "$RUNNER_TEMP/shaderc-2026.3/bin" >> "$GITHUB_PATH"
+      - name: Test the launcher and updater
+        run: bash scripts/smoke-linux-wizard.sh
+      - name: Build bundled image codecs
+        run: python3 scripts/build-image-codecs.py --work "$RUNNER_TEMP/image-codec-build"
+      - name: Verify image codecs
+        env:
+          INFR_IMAGE_CODEC_DIR: ${{ github.workspace }}/target/image-codecs
+          INFR_IMAGE_CODEC_FIXTURES: ${{ runner.temp }}/image-codec-build/sources/libheif
+        run: |
+          cargo test --locked -p infr-vision --lib
+          cargo test --locked -p infr-vision bundled_codecs -- --ignored
+      - name: Build ARM64 engine
+        run: |
+          test "$(uname -m)" = aarch64
+          cargo build --release --locked -p infr-cli --features tts
+          readelf -h target/release/infr | grep -E 'Machine:[[:space:]]+AArch64'
+          target/release/infr --version
+          ldd target/release/infr | tee "$RUNNER_TEMP/infr-ldd.txt"
+          ! grep -q 'not found' "$RUNNER_TEMP/infr-ldd.txt"
+      - name: Package and smoke-test relocated archive
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "infr-cli"))')
+          python3 scripts/linux_release.py package --version "$version" --codecs target/image-codecs
+          mkdir -p "$RUNNER_TEMP/arm64-smoke"
+          tar -xzf "dist/MoE4All-Linux-aarch64-v$version.tar.gz" -C "$RUNNER_TEMP/arm64-smoke"
+          package="$RUNNER_TEMP/arm64-smoke/MoE4All-Linux-aarch64-v$version"
+          "$package/infr" --version | grep -F "$version"
+          "$package/infr" --help
+          for library in "$package"/image-codecs/*.so.*; do
+            ldd "$library" | tee "$RUNNER_TEMP/codec-ldd.txt"
+            ! grep -q 'not found' "$RUNNER_TEMP/codec-ldd.txt"
+          done
+          XDG_CONFIG_HOME="$RUNNER_TEMP/arm64-smoke/config" bash "$package/Start-INFR-Wizard-Linux.sh" --dry-run --mode serve --model '/tmp/model with spaces.gguf' --profile aggressive
+      - name: Upload experimental artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: MoE4All-Linux-aarch64-experimental
+          path: |
+            dist/MoE4All-Linux-aarch64-*.tar.gz
+            dist/MoE4All-Linux-aarch64-*.tar.gz.sha256
+            dist/image-codec-sources.tar.gz
+          if-no-files-found: error
+          retention-days: 14

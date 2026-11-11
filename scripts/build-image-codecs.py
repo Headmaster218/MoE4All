@@ -4,6 +4,7 @@ import argparse
 import io
 import json
 import os
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,6 +20,15 @@ PINS = {
 def run(*args):
     print("+", " ".join(map(str, args)), flush=True)
     subprocess.run(list(map(str, args)), check=True, stderr=subprocess.STDOUT)
+
+
+def linux_arch_flags(machine):
+    if machine.lower() in ("x86_64", "amd64"):
+        return ["-DCMAKE_C_FLAGS=-march=x86-64", "-DCMAKE_CXX_FLAGS=-march=x86-64"]
+    if machine.lower() in ("aarch64", "arm64"):
+        # Use the compiler's portable ARM64 baseline rather than the builder's CPU.
+        return []
+    raise ValueError("Unsupported Linux codec build architecture: " + machine)
 
 
 def build(work, output, avif, jobs, source_root=None):
@@ -52,8 +62,8 @@ def build(work, output, avif, jobs, source_root=None):
         common += ["-DCMAKE_C_COMPILER=cl.exe", "-DCMAKE_CXX_COMPILER=cl.exe",
                    "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW", "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"]
     else:
-        common += ["-DCMAKE_INSTALL_RPATH=$ORIGIN", "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON",
-                   "-DCMAKE_C_FLAGS=-march=x86-64", "-DCMAKE_CXX_FLAGS=-march=x86-64"]
+        common += ["-DCMAKE_INSTALL_RPATH=$ORIGIN", "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON"]
+        common += linux_arch_flags(platform.machine())
     for name in components:
         directory = work / ("build-" + name)
         prefix = prefixes[name]

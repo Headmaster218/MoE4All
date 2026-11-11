@@ -16,7 +16,9 @@ import urllib.request
 from release_ci import validate_version
 
 API = "https://api.github.com/repos/Headmaster218/MoE4All/releases?per_page=100"
-PLATFORM = "Linux-x86_64"
+LINUX_PLATFORMS = {"x86_64": "Linux-x86_64", "amd64": "Linux-x86_64",
+                   "aarch64": "Linux-aarch64", "arm64": "Linux-aarch64"}
+PLATFORM = LINUX_PLATFORMS.get(platform.machine().lower())
 ROOT_FILES = {
     "infr", "Start-INFR-Wizard-Linux.sh", "README.md", "README_EN.md", "CHANGELOG.md",
     "infr.example.toml", "LICENSE", "LICENSE-MIT", "NOTICE",
@@ -39,6 +41,8 @@ def version_key(version):
 
 def package_name(version):
     validate_version(version)
+    if PLATFORM not in LINUX_PLATFORMS.values():
+        raise ValueError("Unsupported Linux architecture")
     return "MoE4All-{}-v{}".format(PLATFORM, version)
 
 
@@ -89,6 +93,16 @@ def safe_target(root, name):
     return target
 
 
+def validate_elf_architecture(binary):
+    # Test fixtures use shell stubs. Real ELF binaries must match their package label.
+    with binary.open("rb") as stream:
+        header = stream.read(20)
+    if header.startswith(b"\x7fELF"):
+        expected_machine = {"Linux-x86_64": 62, "Linux-aarch64": 183}[PLATFORM]
+        if len(header) < 20 or header[4:6] != b"\x02\x01" or int.from_bytes(header[18:20], "little") != expected_machine:
+            raise ValueError("ELF architecture does not match package platform: " + PLATFORM)
+
+
 def validate_package(root, version):
     manifest = json.loads((root / "install-manifest.json").read_text(encoding="utf-8"))
     if (manifest.get("schema_version"), manifest.get("updater_protocol"), manifest.get("product"),
@@ -109,6 +123,10 @@ def validate_package(root, version):
             raise ValueError("Package integrity check failed: " + name)
     if not ({"infr", "Start-INFR-Wizard-Linux.sh"} | SCRIPT_FILES).issubset(names):
         raise ValueError("Package is missing runtime files")
+    validate_elf_architecture(root / "infr")
+    for name in names:
+        if name.startswith("image-codecs/") and ".so." in name:
+            validate_elf_architecture(root / name)
     actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
     if actual != names | {"install-manifest.json"}:
         raise ValueError("Unexpected unlisted package files")
@@ -119,6 +137,7 @@ def package(root, binary, output, version, codecs=None):
     name = package_name(version)
     if not binary.is_file():
         raise ValueError("Release binary not found: " + str(binary))
+    validate_elf_architecture(binary)
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".linux-package-", dir=output) as temporary:
         stage = Path(temporary) / name
@@ -139,6 +158,8 @@ def package(root, binary, output, version, codecs=None):
                 source = codecs / codec_name
                 if not source.is_file():
                     raise ValueError("Missing codec bundle file: " + codec_name)
+                if ".so." in codec_name:
+                    validate_elf_architecture(source)
                 target = stage / "image-codecs" / codec_name
                 target.parent.mkdir(exist_ok=True)
                 shutil.copyfile(source, target)
@@ -314,8 +335,8 @@ def fetch(url, output, maximum):
 
 
 def download_update(root, release):
-    if platform.system() != "Linux" or platform.machine().lower() not in ("x86_64", "amd64"):
-        raise ValueError("This package updater supports Linux x86_64 only")
+    if platform.system() != "Linux" or LINUX_PLATFORMS.get(platform.machine().lower()) != PLATFORM:
+        raise ValueError("This package updater requires a matching Linux architecture")
     # Serialize updater instances without leaving a stale lock after crashes.
     import fcntl
     with (root / ".moe4all-update.lock").open("a") as lock:
@@ -340,6 +361,7 @@ def download_update(root, release):
 
 
 def main():
+    global PLATFORM
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     pack = sub.add_parser("package")
@@ -348,7 +370,11 @@ def main():
     pack.add_argument("--output", type=Path, default=Path("dist"))
     pack.add_argument("--version", required=True)
     pack.add_argument("--codecs", type=Path)
+    pack.add_argument("--platform", choices=sorted(set(LINUX_PLATFORMS.values())),
+                      help="target package architecture (defaults to the host architecture)")
     options = parser.parse_args()
+    if options.platform:
+        PLATFORM = options.platform
     root = options.root.resolve()
     binary = options.binary if options.binary.is_absolute() else root / options.binary
     output = options.output if options.output.is_absolute() else root / options.output
