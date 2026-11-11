@@ -2,13 +2,13 @@
 kind: development-guide
 status: current
 scope: build-from-source
-last_verified: 2026-10-10
-verification: local-launcher-and-package-tests; Linux-release-CI-pending
+last_verified: 2026-11-11
+verification: launcher-and-package-fixtures; ARM64-cross-build-and-QEMU-CPU; ARM64-GPU-and-release-CI-pending
 ---
 
 # 从源码构建
 
-Linux x86_64 的发包 CI 已加入；首次完整 CI 与 GPU 验收尚待执行。源码构建与运行见
+Linux x86_64 与 ARM64 的原生构建、测试和发包 CI 均已接入；ARM64 实机 GPU 验收尚待执行。源码构建与运行见
 [在 Linux 上构建并运行](../guide/linux-build-and-run.md)。
 
 ## 前置条件
@@ -50,7 +50,8 @@ cargo build --release --locked -p infr-cli
 
 ### 为什么 CI 钉 `ubuntu-26.04`
 
-`.github/workflows/ci.yml` 的 fmt / clippy / test / build 作业都跑 `ubuntu-26.04`，
+`.github/workflows/ci.yml` 的 fmt 作业跑 `ubuntu-26.04`；clippy / test / build 和 CPU golden
+使用 `ubuntu-26.04` 与 `ubuntu-26.04-arm` 的原生矩阵，
 原因就是上面那条 shaderc 版本要求：24.04 的 2023.8 编不过 dp4a shader，26.04 的
 版本满足下限。这不是为了追新，而是被 shader 编译器卡住的结果。
 
@@ -72,21 +73,22 @@ cargo build --release --locked -p infr-cli
 RUSTFLAGS="-C target-cpu=x86-64" cargo build --release --locked -p infr-cli
 ```
 
-`.github/workflows/release-linux.yml` 在 Ubuntu 22.04 构建，目标为 Linux x86_64、
-glibc 2.35+，独立构建 shaderc 2026.3 并显式使用通用 CPU 基线。不适用于 Alpine/musl、
-ARM64 或旧于该 glibc 的系统。AVX2 + FMA3 的 CPU-miss 内核仍由运行时检测后启用。
-首次 CI 实际执行前，以上是构建目标而非已通过的跨发行版验收。
+`.github/workflows/release-linux.yml` 在 Ubuntu 22.04 的 x86_64、aarch64 原生 runner 上构建，
+目标为 glibc 2.35+，独立构建 shaderc 2026.3。x86_64 显式使用通用 CPU 基线，ARM64
+使用目标默认值，不混入 x86 参数或本机 CPU 特化。不适用于 Alpine/musl、32 位 ARM
+或旧于该 glibc 的系统。AVX2 + FMA3 的 CPU-miss 内核仍仅在支持的 x86 CPU 上运行时启用。
+ARM64 的 QEMU CPU 验证不代表真实 GPU 或各 Linux 发行版均已验收。
 
 构建后打包（版本必须与 `infr --version` 相同）：
 
 ```sh
 python3 scripts/build-image-codecs.py
-python3 scripts/linux_release.py package --version 0.10.0 --codecs target/image-codecs
+python3 scripts/linux_release.py package --version 1.4.0 --codecs target/image-codecs
 ```
 
-产物为 `dist/MoE4All-Linux-x86_64-v0.10.0.tar.gz` 及 `.sha256`；只打包引擎、
+产物为 `dist/MoE4All-Linux-<x86_64 或 aarch64>-v1.4.0.tar.gz` 及 `.sha256`，自动按构建机架构选择；只打包引擎、
 单个 SH 向导（含更新）、HEIC/AVIF 解码动态库、公开文档与许可证，不包含 Python、`infr.toml`、保存设置、模型和 KV 缓存。
-解码库构建还需要 CMake、Ninja、Git；AVIF 需要 Meson、NASM。这些仅为开发/CI 依赖，
+解码库构建还需要 CMake、Ninja、Git；AVIF 需要 Meson，x86 汇编还需要 NASM。这些仅为开发/CI 依赖，
 最终用户不需要安装 Python 或系统 HEIC/AVIF 库。Windows 在 x64 MSVC 开发环境运行相同
 `scripts/build-image-codecs.py` 后使用 `scripts/package-windows.ps1` 打包；可用 `--heic-only`
 生成不含 AVIF 的解码库。对应源码包 `image-codec-sources.tar.gz` 作为独立发布附件提供。

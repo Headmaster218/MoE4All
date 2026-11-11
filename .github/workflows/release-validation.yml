@@ -4,18 +4,26 @@ on:
   push:
     branches:
       - perf/expert-mtp-optimization
+      - perf/portable-kernels
       - release/1.0.0-maintenance
       - 'hotfix/**'
     paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - '.github/actions/setup-build-cache/**'
       - '.github/workflows/release-*.yml'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/ci.yml'
       - 'scripts/build-image-codecs.py'
       - 'scripts/install-shaderc-linux.sh'
       - 'scripts/package-windows.ps1'
       - 'scripts/linux_release.py'
       - 'scripts/macos_release.py'
       - 'scripts/release_ci.py'
-      - 'scripts/test_release_ci.py'
+      - 'scripts/benchmark-hardware.*'
+      - 'scripts/test*'
+      - 'scripts/Test-*'
+      - 'scripts/*.test.*'
       - 'scripts/smoke-*'
       - 'scripts/infr-wizard.ps1'
       - 'scripts/infr-dashboard*.ps1'
@@ -26,6 +34,8 @@ on:
       - 'Start-INFR-Wizard-Linux.sh'
       - 'Start-INFR-Wizard-macOS.sh'
       - 'crates/infr-vision/**'
+      - 'crates/infr-cli/src/benchmark_hardware.rs'
+      - 'crates/infr-cli/src/main.rs'
   workflow_dispatch: {}
 
 permissions:
@@ -41,7 +51,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
-      - run: python3 -m unittest discover -s scripts -p 'test_release_ci.py' -v
+      - run: python3 -m unittest discover -s scripts -p 'test_release_*.py' -v
 
   windows:
     needs: metadata-tests

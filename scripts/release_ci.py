@@ -16,6 +16,7 @@ SCHEMA_VERSION = 1
 PLATFORMS = {
     "windows-x86_64": "MoE4All-Windows-x86_64-v{version}.zip",
     "linux-x86_64": "MoE4All-Linux-x86_64-v{version}.tar.gz",
+    "linux-aarch64": "MoE4All-Linux-aarch64-v{version}.tar.gz",
     "macos-arm64": "MoE4All-macOS-arm64-v{version}.tar.gz",
 }
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?")

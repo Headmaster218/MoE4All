@@ -16,7 +16,7 @@ fn long_prefill_ncfa_and_fallback_match_cpu_samples() {
         .ok()
         .map(|value| value.parse::<usize>().unwrap())
         .unwrap_or(64);
-    assert!(hd > 0 && hd <= 128 && hd % 4 == 0);
+    assert!(hd > 0 && hd <= 128 && hd.is_multiple_of(4));
     let stress = std::env::var_os("MOE4ALL_ATTN_STRESS").is_some();
     let input = |n: usize, salt: usize| -> Vec<u8> {
         (0..n)

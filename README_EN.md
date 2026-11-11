@@ -47,6 +47,7 @@ Open the [latest release](https://github.com/Headmaster218/MoE4All/releases/late
 | --- | --- | --- |
 | **Windows x86_64** | `MoE4All-Windows-x86_64-v*.zip` | Double-click **`MoE4All Engine.exe`**; the classic terminal launcher `Start-INFR-Wizard.cmd` is also included |
 | **Linux x86_64** | `MoE4All-Linux-x86_64-v*.tar.gz` | `bash Start-INFR-Wizard-Linux.sh` |
+| **Linux ARM64** | `MoE4All-Linux-aarch64-v*.tar.gz`, experimental | `bash Start-INFR-Wizard-Linux.sh`; requires a compatible Vulkan GPU and driver |
 | **Apple Silicon** | `MoE4All-macOS-arm64-v*.tar.gz`, experimental | `zsh Start-INFR-Wizard-macOS.sh` |
 
 ### 2. Open the launcher and start the engine

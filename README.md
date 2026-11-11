@@ -47,6 +47,7 @@ MoE4All 是一个轻量的本地推理引擎。显存、内存与 SSD 三级协�
 | --- | --- | --- |
 | **Windows x86_64** | `MoE4All-Windows-x86_64-v*.zip` | 双击 **`MoE4All Engine.exe`**；经典命令行入口 `Start-INFR-Wizard.cmd` 也保留 |
 | **Linux x86_64** | `MoE4All-Linux-x86_64-v*.tar.gz` | `bash Start-INFR-Wizard-Linux.sh` |
+| **Linux ARM64** | `MoE4All-Linux-aarch64-v*.tar.gz`，实验版 | `bash Start-INFR-Wizard-Linux.sh`；需兼容的 Vulkan GPU 与驱动 |
 | **Apple Silicon** | `MoE4All-macOS-arm64-v*.tar.gz`，实验版 | `zsh Start-INFR-Wizard-macOS.sh` |
 
 ### 2. 打开向导，启动引擎

@@ -47,16 +47,20 @@ class ReleaseCiTests(unittest.TestCase):
         )
         return directory, manifest
 
-    def test_prepare_accepts_exact_three_platform_build(self):
-        self.make_platform("windows-x86_64", with_sources=True)
-        self.make_platform("linux-x86_64")
-        self.make_platform("macos-arm64")
+    def make_release(self):
+        return {
+            platform: self.make_platform(platform, with_sources=platform == "windows-x86_64")
+            for platform in release_ci.PLATFORMS
+        }
+
+    def test_prepare_accepts_exact_four_platform_build(self):
+        platforms = self.make_release()
         output = self.output
         files = release_ci.prepare_promotion(self.root, output, COMMIT, VERSION, REPOSITORY)
-        self.assertEqual(9, len(files))
+        self.assertEqual(11, len(files))
         combined = json.loads((output / "release-build-manifest.json").read_text())
         self.assertEqual(COMMIT, combined["commit"])
-        self.assertEqual(3, len(combined["platforms"]))
+        self.assertEqual(set(release_ci.PLATFORMS), {p["platform"] for p in combined["platforms"]})
         self.assertNotIn(b"\r\n", (output / "SHA256SUMS").read_bytes())
         published_names = [entry["name"] for entry in combined["published_files"]]
         self.assertEqual(sorted(published_names), published_names)
@@ -65,20 +69,21 @@ class ReleaseCiTests(unittest.TestCase):
             for line in (output / "SHA256SUMS").read_text(encoding="ascii").splitlines()
         ]
         self.assertEqual(sorted(checksum_names), checksum_names)
+        for platform, (directory, _) in platforms.items():
+            archive = release_ci.expected_archive(platform, VERSION)
+            self.assertIn(archive, published_names)
+            self.assertIn(archive, checksum_names)
+            self.assertEqual((directory / archive).read_bytes(), (output / archive).read_bytes())
 
     def test_prepare_rejects_wrong_commit(self):
-        self.make_platform("windows-x86_64", with_sources=True)
-        self.make_platform("linux-x86_64")
-        self.make_platform("macos-arm64")
+        self.make_release()
         with self.assertRaisesRegex(ValueError, "identity mismatch"):
             release_ci.prepare_promotion(
                 self.root, self.output, "2" * 40, VERSION, REPOSITORY
             )
 
     def test_prepare_rejects_wrong_repository(self):
-        self.make_platform("windows-x86_64", with_sources=True)
-        self.make_platform("linux-x86_64")
-        self.make_platform("macos-arm64")
+        self.make_release()
         with self.assertRaisesRegex(ValueError, "identity mismatch"):
             release_ci.prepare_promotion(
                 self.root, self.output, COMMIT, VERSION, "someone-else/MoE4All"
@@ -103,9 +108,93 @@ class ReleaseCiTests(unittest.TestCase):
     def test_prepare_requires_all_platforms(self):
         self.make_platform("windows-x86_64", with_sources=True)
         self.make_platform("linux-x86_64")
-        with self.assertRaisesRegex(ValueError, "Incomplete release artifacts"):
+        self.make_platform("macos-arm64")
+        with self.assertRaisesRegex(ValueError, "missing=\\['linux-aarch64'\\]"):
             release_ci.prepare_promotion(
                 self.root, self.output, COMMIT, VERSION, REPOSITORY
+            )
+
+    def test_prepare_rejects_arm_manifest_from_another_build(self):
+        platforms = self.make_release()
+        _, path = platforms["linux-aarch64"]
+        original = json.loads(path.read_text())
+        for field, value in (("commit", "2" * 40), ("repository", "other/repo"),
+                             ("version", "1.0.1"), ("platform", "linux-x86_64")):
+            with self.subTest(field=field):
+                manifest = dict(original, **{field: value})
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    release_ci.prepare_promotion(
+                        self.root, self.output, COMMIT, VERSION, REPOSITORY
+                    )
+
+    def test_prepare_rejects_tampered_arm_archive_checksum_or_sources(self):
+        platforms = self.make_release()
+        directory, _ = platforms["linux-aarch64"]
+        # Linux's corresponding source is verified even though publication
+        # deliberately keeps the existing Windows-source selection rule.
+        sources = directory / "image-codec-sources.tar.gz"
+        sources.write_bytes(b"ARM corresponding source")
+        archive = directory / release_ci.expected_archive("linux-aarch64", VERSION)
+        checksum = archive.with_name(archive.name + ".sha256")
+        release_ci.write_manifest(
+            "linux-aarch64", VERSION, COMMIT, REPOSITORY,
+            directory / "release-manifest-linux-aarch64.json",
+            [archive, checksum, sources], [],
+        )
+        for path in (archive, checksum, sources):
+            with self.subTest(asset=path.name):
+                original = path.read_bytes()
+                path.write_bytes(b"tampered")
+                with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                    release_ci.prepare_promotion(
+                        self.root, self.output, COMMIT, VERSION, REPOSITORY
+                    )
+                path.write_bytes(original)
+
+    def test_prepare_rejects_arm_checksum_that_matches_manifest_but_not_archive(self):
+        platforms = self.make_release()
+        directory, manifest = platforms["linux-aarch64"]
+        archive = directory / release_ci.expected_archive("linux-aarch64", VERSION)
+        checksum = archive.with_name(archive.name + ".sha256")
+        checksum.write_text("0" * 64 + "  " + archive.name + "\n", encoding="ascii")
+        release_ci.write_manifest(
+            "linux-aarch64", VERSION, COMMIT, REPOSITORY, manifest, [archive, checksum], []
+        )
+        with self.assertRaisesRegex(ValueError, "Published checksum does not match"):
+            release_ci.prepare_promotion(self.root, self.output, COMMIT, VERSION, REPOSITORY)
+
+    def test_prepare_still_requires_windows_corresponding_sources(self):
+        for platform in release_ci.PLATFORMS:
+            self.make_platform(platform, with_sources=platform == "linux-aarch64")
+        with self.assertRaisesRegex(ValueError, "Windows artifact is missing corresponding codec sources"):
+            release_ci.prepare_promotion(self.root, self.output, COMMIT, VERSION, REPOSITORY)
+
+    def test_prepare_preserves_windows_source_selection_with_distinct_arm_sources(self):
+        platforms = self.make_release()
+        directory, manifest = platforms["linux-aarch64"]
+        sources = directory / "image-codec-sources.tar.gz"
+        sources.write_bytes(b"distinct ARM corresponding source")
+        archive = directory / release_ci.expected_archive("linux-aarch64", VERSION)
+        release_ci.write_manifest(
+            "linux-aarch64", VERSION, COMMIT, REPOSITORY, manifest,
+            [archive, archive.with_name(archive.name + ".sha256"), sources], [],
+        )
+        release_ci.prepare_promotion(self.root, self.output, COMMIT, VERSION, REPOSITORY)
+        self.assertEqual(
+            (platforms["windows-x86_64"][0] / sources.name).read_bytes(),
+            (self.output / sources.name).read_bytes(),
+        )
+
+    def test_prepare_rejects_duplicate_arm_artifacts(self):
+        self.make_release()
+        duplicate = self.root / "duplicate"
+        duplicate.mkdir()
+        self.root = duplicate
+        self.make_platform("linux-aarch64")
+        with self.assertRaisesRegex(ValueError, "Duplicate platform artifact"):
+            release_ci.prepare_promotion(
+                duplicate.parent, self.output, COMMIT, VERSION, REPOSITORY
             )
 
     def test_workspace_version(self):

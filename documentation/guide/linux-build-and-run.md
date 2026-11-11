@@ -2,14 +2,14 @@
 kind: guide
 status: current
 scope: linux-build
-last_verified: 2026-10-10
-verification: launcher-and-package-fixtures; Linux-GPU-and-release-CI-pending
+last_verified: 2026-11-11
+verification: launcher-and-package-fixtures; ARM64-cross-build-and-QEMU-CPU; ARM64-GPU-and-release-CI-pending
 ---
 
 # 在 Linux 上构建并运行
 
-Linux x86_64 发行包暂作为**实验性版本**，与同版本 Windows 包一起由 `release-*` 标签构建。
-首次完整构建与 GPU 验收仍待执行；社区试用请反馈系统、驱动及具体启动参数。
+Linux x86_64 与新增的 ARM64 发行包均为**实验性版本**，由同一 `release-*` 发布流程生成。
+ARM64 的本地交叉构建和 QEMU CPU 推理已验证；真实 ARM GPU 和 Orin 驱动仍需实机验收。
 构建工具链见 [从源码构建](../development/building-from-source.md)，本页说明启动和更新。
 
 ## 发行包
@@ -17,14 +17,18 @@ Linux x86_64 发行包暂作为**实验性版本**，与同版本 Windows 包一
 发布页出现 Linux 资产后，下载同版本 `.tar.gz` 与 `.tar.gz.sha256`，放在同一目录：
 
 ```sh
-sha256sum -c MoE4All-Linux-x86_64-v0.10.0.tar.gz.sha256
-tar -xzf MoE4All-Linux-x86_64-v0.10.0.tar.gz
-cd MoE4All-Linux-x86_64-v0.10.0
+version=1.4.0
+arch=$(uname -m) # x86_64 或 aarch64，下载与本机匹配的包
+sha256sum -c "MoE4All-Linux-$arch-v$version.tar.gz.sha256"
+tar -xzf "MoE4All-Linux-$arch-v$version.tar.gz"
+cd "MoE4All-Linux-$arch-v$version"
 bash ./Start-INFR-Wizard-Linux.sh
 ```
 
-版本号按实际下载包替换。发行包目标是 x86_64、glibc 2.35+（Ubuntu 22.04 或更新的
-兼容系统），不包含 GPU 驱动，也不适用于 Alpine/musl 或 ARM64。
+版本号按实际下载包替换。发行包目标为 x86_64 或 aarch64、glibc 2.35+（Ubuntu 22.04 或更新的
+兼容系统），不包含 GPU 驱动，也不适用于 Alpine/musl、32 位 ARM 或旧 glibc 系统。
+JetPack 6 的 Ubuntu 22.04 满足系统 ABI 基线；JetPack 5 的 Ubuntu 20.04 不能直接使用此包。
+GPU 仍须满足引擎的 Vulkan 能力要求，ARM64 CPU 架构相同不代表所有 ARM GPU 均受支持。
 需要 Bash 4.3+、系统自带的 awk/coreutils/findutils 和可用的 Vulkan loader/GPU 驱动；
 更新使用 curl、GNU tar/gzip 与 flock（util-linux），没有 Python、jq 或 pip 依赖。
 发行包用户不需要 Rust、C++ 编译器或 glslc。Ubuntu 可安装 `libvulkan1`，
@@ -73,7 +77,7 @@ CPU-miss 核数默认 `max(1, 可用物理核心数 - 2)`；Linux 当前仅设�
 存在多个候选时必须指定具体文件，不会默选其中一个。
 
 向导会在启动前打印最终命令并要求确认。选择记录在
-`${XDG_CONFIG_HOME:-~/.config}/infr/wizard-state.json`，首次兼容导入旧 `wizard.conf`，
+包目录下的 `gui-data/wizard-state.json`，兼容读取旧用户配置目录，
 旧文件不修改。缺少的新字段采用默认值，未知字段忽略；配置只作为数据读取，绝不执行。
 JSON 解析器直接内嵌在 SH 中。命令行参数优先于记忆值；
 `--no-mtp`、`--no-mmproj`、`--no-embedding` 用于清除已记住的可选项。
@@ -97,9 +101,9 @@ JSON 解析器直接内嵌在 SH 中。命令行参数优先于记忆值；
 
 ## 更新
 
-正常启动只检查新版并打印链接，不下载或替换文件；源码目录不会被更新器替换。
-正式包存在兼容 Linux 资产及其校验文件时，需显式运行 `--update`，
-再交互确认更新，**默认不更新**；`--yes` 不会自动同意更新。
+正常启动会检查新版，并提供更新、下次更新或三天后提醒；源码目录不会被更新器替换。
+正式包存在匹配本机架构的 Linux 资产及校验文件时，可交互确认更新；
+也可显式运行 `--update`。`--yes` 不会自动同意更新。
 只检查更新并退出可运行：
 
 ```sh
@@ -116,9 +120,10 @@ bash ./Start-INFR-Wizard-Linux.sh --update
 网络检查失败继续离线启动。更新只接受稳定 `release-*` 标签，不混入 Agent 或预发布版本。
 更新会校验 SHA-256、包内文件清单和平台，拒绝路径穿越、符号链接与特殊文件；
 只替换发行包管理的文件，保留模型、`infr.toml`、保存设置和 `kv-sessions/`。
-检测到引擎仍运行时拒绝替换。替换/新引擎版本检查失败会回滚；成功后需重新运行向导。
+检测到引擎仍运行时拒绝替换。替换/新引擎版本检查失败会回滚。
+更新会自动选择本机 x86_64 或 aarch64 包，拒绝另一架构的包；成功后自动重新打开新版向导。
 回滚覆盖更新进程内的失败，不承诺断电或进程被强杀后的事务恢复。
-首次 CI 发包、真实 Linux 更新和 GPU 推理尚未验收，当前本地验证为脚本与包夹具测试。
+ARM64 的更新流程已做模拟夹具验证，真实设备升级与 GPU 推理尚待验收。
 
 ## 直接用 CLI
 

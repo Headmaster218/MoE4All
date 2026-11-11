@@ -164,7 +164,7 @@ fetch_url() {
     printf '[{"tag_name":"release-%s","draft":false,"prerelease":false,"body":"Short release notes\\nSecond line","assets":[{"name":"MoE4All-%s-v%s.tar.gz","browser_download_url":"https://example.invalid/package"},{"name":"MoE4All-%s-v%s.tar.gz.sha256","browser_download_url":"https://example.invalid/checksum"}]}]' \
         "$test_release" "$package_platform" "$test_release" "$package_platform" "$test_release" > "$2"
 }
-case $platform in linux) package_platform=Linux-x86_64 ;; macos) package_platform=macOS-arm64 ;; esac
+case $platform in linux) package_platform=$(linux_platform) ;; macos) package_platform=macOS-arm64 ;; esac
 download_update() { printf '%s\n' "${2-true}" >> "$ROOT/updates"; [[ ${updater_ok-true} == true ]]; }
 open_submission_url() { printf '%s\n' "$1" >> "$ROOT/opened"; return 1; }
 yes() { printf 'yes\n' >> "$ROOT/confirmed"; REPLY=true; }

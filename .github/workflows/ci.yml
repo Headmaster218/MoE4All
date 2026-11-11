@@ -18,7 +18,9 @@ env:
 # Mostly Linux: infr is a Vulkan-first engine. `glslc` (shaderc) compiles the
 # compute shaders at build time, and the dp4a shaders need a recent glslc
 # (GL_EXT_integer_dot_product) — Ubuntu 24.04 ships shaderc 2023.8 which is too
-# old, so we pin ubuntu-26.04 (shaderc 2025+). The GPU integration tests are
+# old, so we pin ubuntu-26.04 / ubuntu-26.04-arm (shaderc 2025+).
+# Linux build, lint and CPU tests run natively on both x86_64 and aarch64.
+# The GPU integration tests are
 # #[ignore]'d (they need a real Vulkan device); CI builds + runs the CPU suite.
 # ash loads Vulkan at runtime via dlopen, so no libvulkan is needed to build.
 # The `test-macos` job additionally builds on Apple Silicon and runs the
@@ -87,10 +89,24 @@ jobs:
       - run: cargo fmt --all -- --check
 
   clippy:
-    name: cargo clippy
+    name: cargo clippy (${{ matrix.arch }})
     needs: classify
     if: needs.classify.outputs.submission_only != 'true'
-    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+            cache-key: workspace-v1
+            rustflags: '-C target-cpu=x86-64'
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+            cache-key: linux-aarch64
+            rustflags: ''
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v7
       - name: Install glslc (shaderc)
@@ -100,16 +116,31 @@ jobs:
           cache: false
       - uses: ./.github/actions/setup-build-cache
         with:
+          shared-key: ${{ matrix.cache-key }}
           cache-write: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - if: always()
         run: sccache --show-stats
 
   test:
-    name: cargo test
+    name: cargo test (${{ matrix.arch }})
     needs: classify
     if: needs.classify.outputs.submission_only != 'true'
-    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+            cache-key: workspace-v1
+            rustflags: '-C target-cpu=x86-64'
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+            cache-key: linux-aarch64
+            rustflags: ''
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v7
       - name: Linux wizard smoke
@@ -129,7 +160,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: bash scripts/test-submission-launchers.sh "$GITHUB_WORKSPACE"
       - name: Release promotion metadata tests
-        run: python3 -m unittest discover -s scripts -p 'test_release_ci.py' -v
+        run: python3 -m unittest discover -s scripts -p 'test_release_*.py' -v
       - name: Portable speech setup helper tests
         run: python3 -m unittest discover -s scripts -p 'test_convert_melotts_chinese.py' -v
       - name: Submission protocol and PR classification tests
@@ -150,6 +181,7 @@ jobs:
           cache: false
       - uses: ./.github/actions/setup-build-cache
         with:
+          shared-key: ${{ matrix.cache-key }}
           cache-write: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       - uses: taiki-e/install-action@v2
         with:
@@ -221,10 +253,24 @@ jobs:
   # runner vs the dev box). gemma3/qwen3 are short + stable enough to reproduce
   # bit-for-bit; with the model absent, cpu_golden_qwen35 self-skips (need_model!).
   cpu-goldens:
-    name: cargo test (CPU goldens, real models)
+    name: cargo test (CPU goldens, real models, ${{ matrix.arch }})
     needs: classify
     if: needs.classify.outputs.submission_only != 'true'
-    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+            cache-key: workspace-v1
+            rustflags: '-C target-cpu=x86-64'
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+            cache-key: linux-aarch64
+            rustflags: ''
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v7
       - name: Install glslc (shaderc)
@@ -234,6 +280,7 @@ jobs:
           cache: false
       - uses: ./.github/actions/setup-build-cache
         with:
+          shared-key: ${{ matrix.cache-key }}
           cache-write: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       # Cache the downloaded GGUFs across runs. The key encodes the exact model
       # set + quant, so it only re-downloads when that list changes (bump the
@@ -256,10 +303,24 @@ jobs:
         run: sccache --show-stats
 
   build:
-    name: cargo build --release
+    name: cargo build --release (${{ matrix.arch }})
     needs: classify
     if: needs.classify.outputs.submission_only != 'true'
-    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+            cache-key: workspace-v1
+            rustflags: '-C target-cpu=x86-64'
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+            cache-key: linux-aarch64
+            rustflags: ''
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v7
       - name: Install glslc (shaderc)
@@ -269,6 +330,7 @@ jobs:
           cache: false
       - uses: ./.github/actions/setup-build-cache
         with:
+          shared-key: ${{ matrix.cache-key }}
           cache-write: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       - run: cargo build --release --workspace --locked
       - if: always()

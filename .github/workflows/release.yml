@@ -45,6 +45,7 @@ jobs:
             const required = new Set([
               `MoE4All-Windows-x86_64-v${process.env.VERSION}`,
               `MoE4All-Linux-x86_64-v${process.env.VERSION}`,
+              `MoE4All-Linux-aarch64-v${process.env.VERSION}`,
               `MoE4All-macOS-arm64-v${process.env.VERSION}`,
             ]);
             const response = await github.rest.actions.listWorkflowRuns({
@@ -180,7 +181,7 @@ jobs:
           if ! grep -Fq '<!-- moe4all-linux-experimental -->' "$RUNNER_TEMP/release-notes.md"; then
             printf '\n%s\n%s\n' \
               '<!-- moe4all-linux-experimental -->' \
-              'Linux x86_64 is experimental: requires glibc 2.35+, Bash 4.3+, standard Linux utilities and a Vulkan GPU driver; no Python or jq is needed to launch. GPU inference and upgrading across real systems need community validation. / Linux 包为实验性版本，请反馈驱动、推理及更新兼容性问题。' \
+              'Linux x86_64 and aarch64 (ARM64) are experimental: require glibc 2.35+, Bash 4.3+, standard Linux utilities and a Vulkan GPU driver; no Python or jq is needed to launch. GPU inference and upgrading across real systems need community validation. / Linux x86_64 与 ARM64 包为实验性版本，请反馈驱动、推理及更新兼容性问题。' \
               >> "$RUNNER_TEMP/release-notes.md"
           fi
           if ! grep -Fq '<!-- moe4all-macos-experimental -->' "$RUNNER_TEMP/release-notes.md"; then
