@@ -7,6 +7,16 @@ use infr_core::{config::Config, DType};
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn quant_q8_four_matches_scalar_including_partial_workgroups() {
+    check_quant_q8_four(false);
+}
+
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn quant_q8_gather_four_matches_scalar_including_duplicate_rows() {
+    check_quant_q8_four(true);
+}
+
+fn check_quant_q8_four(gather: bool) {
     let mut config = Config::default();
     config.device.dev = std::env::var("INFR_DEV").ok();
     let be = VulkanBackend::new_with(Arc::new(config)).unwrap();
@@ -16,14 +26,35 @@ fn quant_q8_four_matches_scalar_including_partial_workgroups() {
         eprintln!("skip: device does not support 128-invocation workgroups");
         return;
     }
-    let old = be.kernel_sg("test_quant_q8_one", crate::gemm::quant_q8_spv(), 4, 12, 32);
-    let new = be.kernel_sg(
-        "test_quant_q8_four",
-        crate::gemm::quant_q8_four_spv(),
-        4,
-        12,
-        32,
-    );
+    let (old, new) = if gather {
+        (
+            be.kernel_sg(
+                "test_quant_q8_gather_one",
+                crate::gemm::quant_q8_gather_spv(),
+                5,
+                12,
+                32,
+            ),
+            be.kernel_sg(
+                "test_quant_q8_gather_four",
+                crate::gemm::quant_q8_gather_four_spv(),
+                5,
+                12,
+                32,
+            ),
+        )
+    } else {
+        (
+            be.kernel_sg("test_quant_q8_one", crate::gemm::quant_q8_spv(), 4, 12, 32),
+            be.kernel_sg(
+                "test_quant_q8_four",
+                crate::gemm::quant_q8_four_spv(),
+                4,
+                12,
+                32,
+            ),
+        )
+    };
     for (m, k) in [(1usize, 32usize), (3, 96), (33, 4096), (128, 1536)] {
         for seed in [1usize, 7, 23] {
             let input: Vec<f32> = (0..m * k)
@@ -39,15 +70,22 @@ fn quant_q8_four_matches_scalar_including_partial_workgroups() {
             let blocks = m * k / 32;
             let a = be.alloc(m * k * 4, BufferUsage::Activations).unwrap();
             be.upload(a.as_ref(), bytemuck::cast_slice(&input)).unwrap();
+            let ids: Vec<u32> = (0..m).map(|i| ((i / 2 * 7) % m) as u32).collect();
+            let indices = be.alloc(m * 4, BufferUsage::Activations).unwrap();
+            be.upload(indices.as_ref(), bytemuck::cast_slice(&ids))
+                .unwrap();
             let q = be.alloc(m * k + 64, BufferUsage::Activations).unwrap();
             let d = be.alloc(blocks * 2 + 64, BufferUsage::Activations).unwrap();
             let s = be.alloc(blocks * 2 + 64, BufferUsage::Activations).unwrap();
-            let buffers = [
-                Recorder::vkb(a.as_ref()),
+            let mut buffers = vec![Recorder::vkb(a.as_ref())];
+            if gather {
+                buffers.push(Recorder::vkb(indices.as_ref()));
+            }
+            buffers.extend([
                 Recorder::vkb(q.as_ref()),
                 Recorder::vkb(d.as_ref()),
                 Recorder::vkb(s.as_ref()),
-            ];
+            ]);
             let push = [m as u32, k as u32, 32];
             let run = |kernel, groups| {
                 for (buffer, size) in [
@@ -86,7 +124,7 @@ fn quant_q8_four_matches_scalar_including_partial_workgroups() {
             assert_eq!(
                 expected,
                 run(new, blocks.div_ceil(4) as u32),
-                "m={m} k={k} seed={seed}"
+                "m={m} k={k} seed={seed} gather={gather}"
             );
         }
     }

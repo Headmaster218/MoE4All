@@ -15193,13 +15193,21 @@ impl<'a> Recorder<'a> {
         n_slots: usize,
         k_dim: usize,
     ) {
-        let kq = self.be.kernel_sg(
-            "quant_q8_gather",
-            crate::gemm::quant_q8_gather_spv(),
-            5,
-            12,
-            32,
+        let blocks = n_slots * (k_dim / 32);
+        let four = crate::gemm::quant_q8_use_four(
+            blocks,
+            self.be.shared.max_compute_workgroup_invocations,
+            self.be.shared.max_compute_workgroup_size_x,
         );
+        let (name, spv) = if four {
+            (
+                "quant_q8_gather_four",
+                crate::gemm::quant_q8_gather_four_spv(),
+            )
+        } else {
+            ("quant_q8_gather", crate::gemm::quant_q8_gather_spv())
+        };
+        let kq = self.be.kernel_sg(name, spv, 5, 12, 32);
         let mut p = [0u8; 12];
         p[0..4].copy_from_slice(&(n_slots as u32).to_ne_bytes());
         p[4..8].copy_from_slice(&(k_dim as u32).to_ne_bytes());
@@ -15215,7 +15223,7 @@ impl<'a> Recorder<'a> {
             ],
             3,
             &p,
-            (n_slots * (k_dim / 32)) as u32,
+            (if four { blocks.div_ceil(4) } else { blocks }) as u32,
         );
     }
 

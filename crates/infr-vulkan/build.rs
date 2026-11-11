@@ -3983,6 +3983,11 @@ fn main() {
             &["-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
         ),
         ("quant_q8", "quant_q8_gather", &["-DGATHER"]),
+        (
+            "quant_q8",
+            "quant_q8_gather_four",
+            &["-DGATHER", "-DFOUR_BLOCKS"],
+        ),
         ("moe_scatter_reduce", "moe_scatter_reduce", &[]),
         ("moe_topk", "moe_topk", &[]),
         ("moe_topk", "moe_topk_sg", &["-DSUBGROUP_REDUCE"]),

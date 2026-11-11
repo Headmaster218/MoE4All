@@ -3832,6 +3832,12 @@ pub(crate) fn quant_q8_gather_spv() -> &'static [u32] {
     S.get_or_init(|| spv_words(BYTES))
 }
 
+pub(crate) fn quant_q8_gather_four_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quant_q8_gather_four.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn moe_scatter_reduce_spv() -> &'static [u32] {
     const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_scatter_reduce.spv"));
