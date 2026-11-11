@@ -1376,6 +1376,12 @@ fn main() {
         // Expand a Q8_0 KV prefix → f16 scratch so the f16 flash/non-FA prefill kernels can run.
         ("dequant_q8_f16", "dequant_q8_f16", &[]),
         ("dequant_q8_f16", "dequant_q8_f16_seg", &["-DKV_SEGMENTED"]),
+        ("dequant_q8_f16", "dequant_q8_f16_packed4", &["-DPACKED4"]),
+        (
+            "dequant_q8_f16",
+            "dequant_q8_f16_seg_packed4",
+            &["-DKV_SEGMENTED", "-DPACKED4"],
+        ),
         (
             "store_q8",
             "store_q8_f16_dyn",

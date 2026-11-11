@@ -5239,6 +5239,8 @@ pub(crate) fn attn_partial_ml_kernel(
 }
 dyn_spv!(dequant_q8_f16_spv, "dequant_q8_f16");
 dyn_spv!(dequant_q8_f16_seg_spv, "dequant_q8_f16_seg");
+dyn_spv!(dequant_q8_f16_packed4_spv, "dequant_q8_f16_packed4");
+dyn_spv!(dequant_q8_f16_seg_packed4_spv, "dequant_q8_f16_seg_packed4");
 /// SPIR-V for the SELF-CHUNKING record-once split-K decode partial (adaptive chunk from the live
 /// kv_len; workgroups past the live range early-exit with a zero-weight header).
 #[cfg_attr(infr_profile, infr_prof::instrument)]

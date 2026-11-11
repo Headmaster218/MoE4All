@@ -4,6 +4,123 @@ use super::*;
 use infr_core::backend::BufferUsage;
 use infr_core::{config::Config, DType};
 
+#[test]
+#[ignore = "requires a Vulkan GPU with buffer device address support"]
+fn q8_dequant_packed_matches_scalar_for_flat_and_segmented_kv() {
+    let mut config = Config::default();
+    config.device.dev = std::env::var("INFR_DEV").ok();
+    let be = VulkanBackend::new_with(Arc::new(config)).unwrap();
+    let make_data = |cap: usize, salt: usize| {
+        let mut data = vec![0u8; cap + cap / 32 * 2];
+        for (i, v) in data[..cap].iter_mut().enumerate() {
+            *v = (i.wrapping_mul(37).wrapping_add(salt) & 255) as u8;
+        }
+        for (i, s) in data[cap..].chunks_exact_mut(2).enumerate() {
+            let scale = match i % 7 {
+                0 => 0.0,
+                1 => 0.000_001,
+                2 => -0.25,
+                _ => ((i % 100) as f32 + 1.0) / 64.0,
+            };
+            s.copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+        }
+        data
+    };
+    for n in [32usize, 32_768, 32_771, 524_288] {
+        let cap = n.next_multiple_of(64);
+        let data = make_data(cap, 0);
+        let src = be.alloc(data.len(), BufferUsage::KvCache).unwrap();
+        be.upload(src.as_ref(), &data).unwrap();
+        let out = be.alloc(n * 2 + 64, BufferUsage::Activations).unwrap();
+        be.upload(out.as_ref(), &vec![0xa5; n * 2 + 64]).unwrap();
+        let addr = src.device_addr().unwrap();
+        let push = [n as u32, cap as u32, addr as u32, (addr >> 32) as u32];
+        let scalar = be.kernel(
+            "test_q8_dequant_scalar",
+            crate::gemm::dequant_q8_f16_spv(),
+            2,
+            16,
+        );
+        let rec = be.recorder().unwrap();
+        rec.dispatch3(
+            scalar,
+            &[Recorder::vkb(src.as_ref()), Recorder::vkb(out.as_ref())],
+            1,
+            bytemuck::cast_slice(&push),
+            (n as u32).div_ceil(64),
+            1,
+            1,
+        );
+        rec.finish().unwrap();
+        let mut expected = vec![0u8; n * 2 + 64];
+        be.download(out.as_ref(), &mut expected).unwrap();
+        be.upload(out.as_ref(), &vec![0xa5; n * 2 + 64]).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.dequant_q8_f16(src.as_ref(), out.as_ref(), n, cap);
+        rec.finish().unwrap();
+        let mut actual = vec![0u8; n * 2 + 64];
+        be.download(out.as_ref(), &mut actual).unwrap();
+        assert!(actual[n * 2..].iter().all(|x| *x == 0xa5));
+        assert_eq!(
+            expected.iter().zip(&actual).filter(|(a, b)| a != b).count(),
+            0,
+            "flat n={n}"
+        );
+    }
+    let shift = 12u32;
+    let cap = 1usize << shift;
+    let segments: Vec<_> = (0..3)
+        .map(|i| {
+            let data = make_data(cap, i * 17);
+            let b = be.alloc(data.len(), BufferUsage::KvCache).unwrap();
+            be.upload(b.as_ref(), &data).unwrap();
+            b
+        })
+        .collect();
+    let addresses: Vec<u64> = segments.iter().map(|s| s.device_addr().unwrap()).collect();
+    let table = be
+        .alloc(addresses.len() * 8, BufferUsage::Activations)
+        .unwrap();
+    be.upload(table.as_ref(), bytemuck::cast_slice(&addresses))
+        .unwrap();
+    for n in [cap * 2 + 128, cap * 2 + 131] {
+        let out = be.alloc(n * 2 + 64, BufferUsage::Activations).unwrap();
+        be.upload(out.as_ref(), &vec![0xa5; n * 2 + 64]).unwrap();
+        let push = [n as u32, shift, 0u32, 0u32];
+        let scalar = be.kernel(
+            "test_q8_dequant_segmented_scalar",
+            crate::gemm::dequant_q8_f16_seg_spv(),
+            2,
+            16,
+        );
+        let rec = be.recorder().unwrap();
+        rec.dispatch3(
+            scalar,
+            &[Recorder::vkb(table.as_ref()), Recorder::vkb(out.as_ref())],
+            1,
+            bytemuck::cast_slice(&push),
+            (n as u32).div_ceil(64),
+            1,
+            1,
+        );
+        rec.finish().unwrap();
+        let mut expected = vec![0u8; n * 2 + 64];
+        be.download(out.as_ref(), &mut expected).unwrap();
+        be.upload(out.as_ref(), &vec![0xa5; n * 2 + 64]).unwrap();
+        let rec = be.recorder().unwrap();
+        rec.dequant_q8_f16_segmented(table.as_ref(), out.as_ref(), n, shift);
+        rec.finish().unwrap();
+        let mut actual = vec![0u8; n * 2 + 64];
+        be.download(out.as_ref(), &mut actual).unwrap();
+        assert!(actual[n * 2..].iter().all(|x| *x == 0xa5));
+        assert_eq!(
+            expected.iter().zip(&actual).filter(|(a, b)| a != b).count(),
+            0,
+            "segmented n={n}"
+        );
+    }
+}
+
 fn shader(env_name: &str) -> Vec<u32> {
     let path = std::env::var_os(env_name).expect("supply an explicit SPIR-V path");
     let bytes = std::fs::read(path).expect("read SPIR-V");

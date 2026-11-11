@@ -8491,9 +8491,20 @@ impl<'a> Recorder<'a> {
         let src_addr = src.device_addr().expect(
             "dequant_q8_f16: KV cache src must have a device address (BufferUsage::KvCache)",
         );
-        let k = self
-            .be
-            .kernel("dequant_q8_f16", crate::gemm::dequant_q8_f16_spv(), 2, 16);
+        let dst_info = Self::vkb(dst);
+        let packed = n > 0
+            && n.is_multiple_of(4)
+            && cap.is_multiple_of(32)
+            && dst_info.offset.is_multiple_of(4);
+        let (name, shader) = if packed {
+            (
+                "dequant_q8_f16_packed4",
+                crate::gemm::dequant_q8_f16_packed4_spv(),
+            )
+        } else {
+            ("dequant_q8_f16", crate::gemm::dequant_q8_f16_spv())
+        };
+        let k = self.be.kernel(name, shader, 2, 16);
         let mut push = [0u8; 16];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(cap as u32).to_ne_bytes());
@@ -8501,10 +8512,10 @@ impl<'a> Recorder<'a> {
         push[12..16].copy_from_slice(&((src_addr >> 32) as u32).to_ne_bytes());
         self.dispatch(
             k,
-            &[Self::vkb(src), Self::vkb(dst)],
+            &[Self::vkb(src), dst_info],
             1,
             &push,
-            (n as u32).div_ceil(64),
+            (n as u32).div_ceil(if packed { 256 } else { 64 }),
         );
     }
 
@@ -8517,21 +8528,30 @@ impl<'a> Recorder<'a> {
         n: usize,
         segment_shift: u32,
     ) {
-        let k = self.be.kernel(
-            "dequant_q8_f16_seg",
-            crate::gemm::dequant_q8_f16_seg_spv(),
-            2,
-            16,
-        );
+        let dst_info = Self::vkb(dst);
+        // A four-code group must stay inside one independently allocated Q8 segment.
+        let packed = n > 0
+            && n.is_multiple_of(4)
+            && (5..32).contains(&segment_shift)
+            && dst_info.offset.is_multiple_of(4);
+        let (name, shader) = if packed {
+            (
+                "dequant_q8_f16_seg_packed4",
+                crate::gemm::dequant_q8_f16_seg_packed4_spv(),
+            )
+        } else {
+            ("dequant_q8_f16_seg", crate::gemm::dequant_q8_f16_seg_spv())
+        };
+        let k = self.be.kernel(name, shader, 2, 16);
         let mut push = [0u8; 16];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&segment_shift.to_ne_bytes());
         self.dispatch(
             k,
-            &[Self::vkb(src), Self::vkb(dst)],
+            &[Self::vkb(src), dst_info],
             1,
             &push,
-            (n as u32).div_ceil(64),
+            (n as u32).div_ceil(if packed { 256 } else { 64 }),
         );
     }
 
