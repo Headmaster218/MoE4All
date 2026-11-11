@@ -96,7 +96,8 @@ void main() {
     // Ring row capacity (attn_partial's RROW): position j lives at cache row j % rcap. Identity
     // on a full-context cache (every live j < kv_len <= rcap).
     uint rcap = (pc.cap > 0u) ? pc.cap / (pc.nkv * hd) : 0u;
-#define RROW(j) ((rcap > 0u) ? ((j) % rcap) : (j))
+// Live keys are strictly below kv_len. Until the cache wraps, the row mapping is the identity.
+#define RROW(j) ((rcap > 0u && pc.kv_len > rcap) ? ((j) % rcap) : (j))
 
     for (uint i = li; i < BM * hd; i += THREADS) { Os[i] = 0.0; }
     if (li < BM) {
