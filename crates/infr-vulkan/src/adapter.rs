@@ -1459,9 +1459,24 @@ fn q8_replay_has_1024_score_slab(name: Option<&str>) -> bool {
     )
 }
 
+fn q8_i8_gqa2_replay_capable(
+    enabled: bool,
+    group: usize,
+    shared_bytes: u32,
+    max_invocations: u32,
+    max_size_x: u32,
+) -> bool {
+    enabled
+        && group >= 2
+        && group.is_multiple_of(2)
+        && shared_bytes >= 16_384
+        && max_invocations >= 256
+        && max_size_x >= 256
+}
+
 #[cfg(test)]
 mod q8_replay_score_slab_tests {
-    use super::q8_replay_has_1024_score_slab;
+    use super::{q8_i8_gqa2_replay_capable, q8_replay_has_1024_score_slab};
 
     #[test]
     fn only_1024_entry_kernels_allow_1024_chunks() {
@@ -1474,12 +1489,25 @@ mod q8_replay_score_slab_tests {
         }
         for name in [
             "attn_decode_hd128_q8_dynac",
+            "attn_decode_hd256_q8_i8_gqa2_c512_dynac",
             "attn_decode_hd256_q8_i8_c512_dynac",
             "unknown",
         ] {
             assert!(!q8_replay_has_1024_score_slab(Some(name)));
         }
         assert!(!q8_replay_has_1024_score_slab(None));
+    }
+
+    #[test]
+    fn i8_gqa2_replay_requires_even_groups_and_device_resources() {
+        assert!(q8_i8_gqa2_replay_capable(true, 2, 16_384, 256, 256));
+        assert!(q8_i8_gqa2_replay_capable(true, 8, 32_768, 256, 256));
+        assert!(!q8_i8_gqa2_replay_capable(false, 2, 16_384, 256, 256));
+        assert!(!q8_i8_gqa2_replay_capable(true, 1, 16_384, 256, 256));
+        assert!(!q8_i8_gqa2_replay_capable(true, 3, 16_384, 256, 256));
+        assert!(!q8_i8_gqa2_replay_capable(true, 2, 16_383, 256, 256));
+        assert!(!q8_i8_gqa2_replay_capable(true, 2, 16_384, 255, 256));
+        assert!(!q8_i8_gqa2_replay_capable(true, 2, 16_384, 256, 255));
     }
 }
 
@@ -7176,7 +7204,13 @@ fn lower_op(
                             be_.cfg().kernels.vulkan.q8_qk_f16,
                             be_.cfg().kernels.vulkan.q8_pv_f16,
                             be_.cfg().kernels.vulkan.q8_decode_replay_chunk1024,
-                            false,
+                            q8_i8_gqa2_replay_capable(
+                                be_.cfg().kernels.vulkan.q8_decode_gqa2,
+                                group,
+                                be_.max_shared_memory_bytes(),
+                                be_.shared.max_compute_workgroup_invocations,
+                                be_.shared.max_compute_workgroup_size_x,
+                            ),
                             kv_q8
                                 && be_.cfg().kernels.vulkan.q8_decode_gqa4
                                 && be_.prefers_q8_decode_gqa4_replay()
@@ -7186,9 +7220,17 @@ fn lower_op(
                     })
                     .flatten();
                     let work_heads = match fast_q8.map(|(name, _)| name) {
+                        Some("attn_decode_hd256_q8_i8_gqa2_c512_dynac") => nh / 2,
                         Some("attn_decode_hd256_q8_gqa4_dynac") => nh / 4,
                         _ => nh,
                     };
+                    let i8_gqa2 = matches!(
+                        fast_q8.map(|(name, _)| name),
+                        Some("attn_decode_hd256_q8_i8_gqa2_c512_dynac")
+                    );
+                    if i8_gqa2 {
+                        tracing::debug!(nh, nkv, chunk, "selected INT8 Q8 GQA2 replay");
+                    }
                     let max_chunk = if q8_replay_has_1024_score_slab(fast_q8.map(|(name, _)| name))
                         && be_.cfg().kernels.vulkan.q8_decode_replay_chunk1024
                     {
@@ -7243,6 +7285,27 @@ fn lower_op(
                     // across replay, so their addresses are stable in the baked push. Bit-identical to
                     // the bound dispatch (kept dual-arm: attn_partial's .comp also serves prefill).
                     match (kb.device_addr(), vb.device_addr()) {
+                        (Some(ka), Some(va)) if i8_gqa2 => rec.attention_kv_split_dynac_at_gqa2(
+                            r(*q)?,
+                            kb,
+                            vb,
+                            ka,
+                            va,
+                            r(*dst)?,
+                            ctx.pm.as_ref(),
+                            ctx.pl.as_ref(),
+                            ctx.pacc.as_ref(),
+                            *params,
+                            ctx.args.as_ref(),
+                            nh,
+                            nkv,
+                            hd,
+                            chunk,
+                            n_chunks,
+                            pscale,
+                            window,
+                            cap,
+                        ),
                         (Some(ka), Some(va)) => rec.attention_kv_split_dynac_at(
                             r(*q)?,
                             kb,

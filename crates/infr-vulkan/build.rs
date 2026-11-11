@@ -334,6 +334,21 @@ fn main() {
         ),
         (
             "attn_decode",
+            "attn_decode_hd256_q8_i8_gqa2_c512_dynac",
+            &[
+                "-DDHD4=64",
+                "-DKVQ8",
+                "-DKVQ8_D8",
+                "-DLS256",
+                "-DQK_I8",
+                "-DPV_F16",
+                "-DGQA2",
+                "-DUSE_PARAMS",
+                "-DSELF_CHUNK",
+            ],
+        ),
+        (
+            "attn_decode",
             "attn_decode_hd256_q8_gqa2",
             &[
                 "-DDHD4=64",

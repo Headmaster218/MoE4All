@@ -119,8 +119,11 @@ layout(binding = 5) buffer PACC { float pacc[]; };           // [nh, n_chunks, h
 // the slab takes the workgroup's LDS from 4.75 KiB to 2.75 KiB, which is what stops LDS from capping
 // occupancy below the 16 waves/SIMD the 96-VGPR footprint allows.
 #if defined(GQA2) || defined(GQA4)
-#if DHD4 != 64 || !defined(KVQ8_D8) || !defined(LS256) || !defined(QK_F16) || !defined(PV_F16)
-#error "GQA fusion requires the hd256 Q8 D8 LS256 QK/PV-f16 specialization"
+#if DHD4 != 64 || !defined(KVQ8_D8) || !defined(LS256) || !defined(PV_F16) || (!defined(QK_F16) && !(defined(GQA2) && defined(QK_I8)))
+#error "GQA fusion requires hd256 Q8 D8 LS256, f16 V and a supported QK path"
+#endif
+#if defined(GQA2) && defined(QK_I8) && defined(KV_SEGMENTED)
+#error "INT8 GQA2 currently requires flat Q8 KV"
 #endif
 #ifdef GQA4
 shared float sc_quad[4][1024];
@@ -525,14 +528,30 @@ void main() {
     uint kl = lane >> 3u;
     uint h0 = h;
     uint h1 = h + 1u;
+#ifdef QK_I8
+    int qreg0[8]; int qreg1[8]; float qscale0[8]; float qscale1[8];
+#else
     f16vec4 qreg0[8];
     f16vec4 qreg1[8];
+#endif
     uint qbase0 = h0 * 64u;
     uint qbase1 = h1 * 64u;
     for (uint i = 0u; i < 8u; ++i) {
         uint d = dl + 8u * i;
+#ifdef QK_I8
+        vec4 q0 = vec4(q4[qbase0 + d]); vec4 q1 = vec4(q4[qbase1 + d]);
+        float am0 = subgroupClusteredMax(max(max(abs(q0.x),abs(q0.y)),max(abs(q0.z),abs(q0.w))),8u);
+        float am1 = subgroupClusteredMax(max(max(abs(q1.x),abs(q1.y)),max(abs(q1.z),abs(q1.w))),8u);
+        float inv0 = am0 > 0.0 ? 127.0/am0 : 0.0; float inv1 = am1 > 0.0 ? 127.0/am1 : 0.0;
+        uvec4 u0 = uvec4(clamp(ivec4(round(q0*inv0)),ivec4(-127),ivec4(127))) & uvec4(0xffu);
+        uvec4 u1 = uvec4(clamp(ivec4(round(q1*inv1)),ivec4(-127),ivec4(127))) & uvec4(0xffu);
+        qreg0[i] = int(u0.x | (u0.y<<8u) | (u0.z<<16u) | (u0.w<<24u));
+        qreg1[i] = int(u1.x | (u1.y<<8u) | (u1.z<<16u) | (u1.w<<24u));
+        qscale0[i] = am0/127.0; qscale1[i] = am1/127.0;
+#else
         qreg0[i] = q4[qbase0 + d];
         qreg1[i] = q4[qbase1 + d];
+#endif
     }
 
     float lmax0 = -3.0e38;
@@ -544,15 +563,29 @@ void main() {
         uint key = jb + kl;
         bool ok = key < j1;
         uint rb = RROW(ok ? key : j0) * kb + kh;
+#ifdef QK_I8
+        int a[8];
+        for (uint i = 0u; i < 8u; ++i) { a[i] = int(kv_word(k_addr, rb + 8u * i)); }
+#else
         f16vec4 a[8];
         for (uint i = 0u; i < 8u; ++i) {
             a[i] = kread4h(rb + 8u * i);
         }
+#endif
         float part0 = 0.0;
         float part1 = 0.0;
         for (uint i = 0u; i < 8u; ++i) {
+#ifdef QK_I8
+            uint bi = (rb + 8u * i) >> 3u;
+            float kd = unpackHalf2x16(kv_word(k_addr, (pc.cap >> 2u) + (bi >> 1u)))[bi & 1u];
+            int ip0 = dotPacked4x8AccSatEXT(qreg0[i], a[i], 0);
+            int ip1 = dotPacked4x8AccSatEXT(qreg1[i], a[i], 0);
+            part0 += float(ip0) * qscale0[i] * kd;
+            part1 += float(ip1) * qscale1[i] * kd;
+#else
             part0 += float(dot(qreg0[i], a[i]));
             part1 += float(dot(qreg1[i], a[i]));
+#endif
         }
         float d0 = subgroupClusteredAdd(part0, 8u) * scale;
         float d1 = subgroupClusteredAdd(part1, 8u) * scale;

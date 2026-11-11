@@ -10303,7 +10303,7 @@ impl<'a> Recorder<'a> {
     ) {
         self.attention_kv_split_dynac_impl(
             q, kc, vc, o, pm, pl, pacc, params, args, nh, nkv, hd, chunk, n_chunks, scale, window,
-            q8, fuse_gqa4, cap, None,
+            q8, fuse_gqa4, false, cap, None,
         );
     }
 
@@ -10356,6 +10356,57 @@ impl<'a> Recorder<'a> {
             window,
             q8,
             fuse_gqa4,
+            false,
+            cap,
+            Some((k_addr, v_addr)),
+        );
+    }
+
+    /// Flat Q8 INT8 replay with an indirect grid sized for two query heads per workgroup.
+    /// Kept separate so existing callers cannot accidentally pair the old grid with a new kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_kv_split_dynac_at_gqa2(
+        &self,
+        q: &dyn Buffer,
+        kc: &dyn Buffer,
+        vc: &dyn Buffer,
+        k_addr: u64,
+        v_addr: u64,
+        o: &dyn Buffer,
+        pm: &dyn Buffer,
+        pl: &dyn Buffer,
+        pacc: &dyn Buffer,
+        params: &dyn Buffer,
+        args: &dyn Buffer,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        chunk: usize,
+        n_chunks: usize,
+        scale: f32,
+        window: usize,
+        cap: usize,
+    ) {
+        self.attention_kv_split_dynac_impl(
+            q,
+            kc,
+            vc,
+            o,
+            pm,
+            pl,
+            pacc,
+            params,
+            args,
+            nh,
+            nkv,
+            hd,
+            chunk,
+            n_chunks,
+            scale,
+            window,
+            true,
+            false,
+            true,
             cap,
             Some((k_addr, v_addr)),
         );
@@ -10384,6 +10435,8 @@ impl<'a> Recorder<'a> {
         q8: bool,
         // The caller's indirect grid uses nh/4 work heads and is compatible with GQA4 fusion.
         fuse_gqa4: bool,
+        // The caller's indirect grid uses nh/2 work heads and is compatible with INT8 GQA2.
+        fuse_gqa2_i8: bool,
         // Planar Q8 scales region base = total cache elements (`cap`). Unused when `q8` is false.
         cap: usize,
         // #74 slice 2: Some((k_addr, v_addr)) selects the `-DKV_BDA` twins; None keeps bound SSBOs.
@@ -10450,7 +10503,7 @@ impl<'a> Recorder<'a> {
                     self.vk().q8_qk_f16,
                     self.vk().q8_pv_f16,
                     self.vk().q8_decode_replay_chunk1024,
-                    false,
+                    fuse_gqa2_i8,
                     fuse_gqa4
                         && self.vk().q8_decode_gqa4
                         && self.be.prefers_q8_decode_gqa4_replay()
@@ -10470,6 +10523,10 @@ impl<'a> Recorder<'a> {
             None
         };
         let (p1name, p1spv) = fast.unwrap_or((p1name, p1spv));
+        assert!(
+            !fuse_gqa2_i8 || p1name == "attn_decode_hd256_q8_i8_gqa2_c512_dynac",
+            "INT8 GQA2 replay requires its matching kernel and indirect grid"
+        );
         // attn_partial.comp's `layout(push_constant) uniform PC {...}` block is declared
         // UNCONDITIONALLY (11 x 4-byte members = 44 bytes) — `pos`/`rows` (offsets 36..44) are
         // dead code under `-DUSE_PARAMS` (never read in the compiled SPIR-V for this variant, see

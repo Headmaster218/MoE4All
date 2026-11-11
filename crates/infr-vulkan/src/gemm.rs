@@ -5051,6 +5051,10 @@ dyn_spv!(
     attn_decode_hd256_q8_i8_c512_dynac_spv,
     "attn_decode_hd256_q8_i8_c512_dynac"
 );
+dyn_spv!(
+    attn_decode_hd256_q8_i8_gqa2_c512_dynac_spv,
+    "attn_decode_hd256_q8_i8_gqa2_c512_dynac"
+);
 dyn_spv!(attn_decode_hd256_q8_gqa2_spv, "attn_decode_hd256_q8_gqa2");
 dyn_spv!(attn_decode_hd256_q8_gqa4_spv, "attn_decode_hd256_q8_gqa4");
 dyn_spv!(
@@ -5145,6 +5149,10 @@ pub(crate) fn attn_decode_q8_kernel(
             "attn_decode_hd128_q8_dynac",
             attn_decode_hd128_q8_dynac_spv(),
         )),
+        (256, false, true) if d8 && ls256 && qk_i8 && pv_f16 && !chunk1024 && gqa2 => Some((
+            "attn_decode_hd256_q8_i8_gqa2_c512_dynac",
+            attn_decode_hd256_q8_i8_gqa2_c512_dynac_spv(),
+        )),
         (256, false, true) if d8 && ls256 && qk_i8 && pv_f16 && chunk1024 => Some((
             "attn_decode_hd256_q8_i8_dynac",
             attn_decode_hd256_q8_i8_dynac_spv(),
@@ -5190,6 +5198,45 @@ pub(crate) fn attn_decode_q8_kernel(
         }
         (256, false, false) => Some(("attn_decode_hd256_q8_d32", attn_decode_hd256_q8_d32_spv())),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod q8_i8_gqa2_replay_selection_tests {
+    use super::attn_decode_q8_kernel;
+
+    #[test]
+    fn selects_only_supported_i8_gqa2_replay_shape() {
+        let select = |hd, swa, dynac, i8, chunk1024, gqa2| {
+            attn_decode_q8_kernel(
+                hd, swa, dynac, true, true, true, i8, true, true, chunk1024, gqa2, true,
+            )
+            .map(|(name, _)| name)
+        };
+        assert_eq!(
+            select(256, false, true, true, false, true),
+            Some("attn_decode_hd256_q8_i8_gqa2_c512_dynac")
+        );
+        assert_eq!(
+            select(256, false, true, true, false, false),
+            Some("attn_decode_hd256_q8_i8_c512_dynac")
+        );
+        assert_eq!(
+            select(256, false, true, true, true, true),
+            Some("attn_decode_hd256_q8_i8_dynac")
+        );
+        assert_ne!(
+            select(256, false, true, false, false, true),
+            Some("attn_decode_hd256_q8_i8_gqa2_c512_dynac")
+        );
+        assert_ne!(
+            select(256, true, true, true, false, true),
+            Some("attn_decode_hd256_q8_i8_gqa2_c512_dynac")
+        );
+        assert_ne!(
+            select(128, false, true, true, false, true),
+            Some("attn_decode_hd256_q8_i8_gqa2_c512_dynac")
+        );
     }
 }
 // PROBE (B7 slice 1): LDS-staged K-tile decode pass 1 — one whole 128-dim dot per THREAD out of

@@ -5,6 +5,226 @@ use infr_core::backend::BufferUsage;
 use infr_core::{config::Config, DType};
 
 #[test]
+#[ignore = "requires a Vulkan GPU with int8 dot and 256-thread workgroups"]
+fn q8_i8_gqa2_replay_matches_one_head_partials() {
+    let mut config = Config::default();
+    config.device.dev = std::env::var("INFR_DEV").ok();
+    let be = VulkanBackend::new_with(Arc::new(config)).unwrap();
+    if !be.caps().i8_dot
+        || be.max_shared_memory_bytes() < 16_384
+        || be.shared.max_compute_workgroup_invocations < 256
+        || be.shared.max_compute_workgroup_size_x < 256
+    {
+        eprintln!("skip: device cannot execute the INT8 GQA2 specialization");
+        return;
+    }
+    let old = be.kernel_sg(
+        "test_q8_i8_one_head_replay",
+        crate::gemm::attn_decode_hd256_q8_i8_c512_dynac_spv(),
+        7,
+        60,
+        32,
+    );
+    let new = be.kernel_sg(
+        "test_q8_i8_gqa2_replay",
+        crate::gemm::attn_decode_hd256_q8_i8_gqa2_c512_dynac_spv(),
+        7,
+        60,
+        32,
+    );
+    for (nh, nkv, cap_rows, depths) in [
+        (
+            16usize,
+            2usize,
+            32768usize,
+            vec![1usize, 127, 2048, 6145, 32767],
+        ),
+        (8, 4, 8192, vec![65, 4097, 8191]),
+    ] {
+        let hd = 256usize;
+        let cap = cap_rows * nkv * hd;
+        let n_chunks = cap_rows.div_ceil(64);
+        let q = be.alloc(nh * hd * 2, BufferUsage::Activations).unwrap();
+        let k = be.alloc(cap + cap / 16, BufferUsage::KvCache).unwrap();
+        let v = be.alloc(cap + cap / 16, BufferUsage::KvCache).unwrap();
+        let params = be.alloc(8, BufferUsage::Activations).unwrap();
+        let args = be.alloc(16, BufferUsage::Activations).unwrap();
+        let out = be.alloc(nh * hd * 4, BufferUsage::Activations).unwrap();
+        let pm = be
+            .alloc(nh * n_chunks * 4, BufferUsage::Activations)
+            .unwrap();
+        let pl = be
+            .alloc(nh * n_chunks * 4, BufferUsage::Activations)
+            .unwrap();
+        let pacc = be
+            .alloc(nh * n_chunks * hd * 4, BufferUsage::Activations)
+            .unwrap();
+        let q_data: Vec<u8> = (0..nh * hd)
+            .flat_map(|i| {
+                let x = if (i / 32).is_multiple_of(7) {
+                    0.0
+                } else {
+                    ((i * 37 % 1001) as f32 - 500.0) / 251.0
+                };
+                half::f16::from_f32(x).to_bits().to_le_bytes()
+            })
+            .collect();
+        be.upload(q.as_ref(), &q_data).unwrap();
+        let make_kv = |salt: usize| {
+            let mut data = vec![0u8; cap + cap / 16];
+            for (i, byte) in data[..cap].iter_mut().enumerate() {
+                *byte = (i.wrapping_mul(17).wrapping_add(salt) % 255) as u8;
+            }
+            for (i, scale) in data[cap..].chunks_exact_mut(2).enumerate() {
+                scale.copy_from_slice(&(0x2000u16 + ((i * 13 + salt) % 1024) as u16).to_le_bytes());
+            }
+            data
+        };
+        be.upload(k.as_ref(), &make_kv(3)).unwrap();
+        be.upload(v.as_ref(), &make_kv(19)).unwrap();
+        let ka = k.device_addr().unwrap();
+        let va = v.device_addr().unwrap();
+        let buffers = [
+            Recorder::vkb(q.as_ref()),
+            Recorder::vkb(k.as_ref()),
+            Recorder::vkb(v.as_ref()),
+            Recorder::vkb(params.as_ref()),
+            Recorder::vkb(pm.as_ref()),
+            Recorder::vkb(pl.as_ref()),
+            Recorder::vkb(pacc.as_ref()),
+        ];
+        for depth in depths {
+            be.upload(
+                params.as_ref(),
+                bytemuck::cast_slice(&[(depth - 1) as u32, depth as u32]),
+            )
+            .unwrap();
+            let live_chunk = (depth / 32).clamp(64, 512);
+            let live_chunks = depth.div_ceil(live_chunk);
+            let push = [
+                0,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                64,
+                n_chunks as u32,
+                0,
+                0,
+                cap as u32,
+                0,
+                0,
+                ka as u32,
+                (ka >> 32) as u32,
+                va as u32,
+                (va >> 32) as u32,
+            ];
+            let run = |kernel, heads: usize| {
+                for b in [pm.as_ref(), pl.as_ref(), pacc.as_ref()] {
+                    be.upload(b, &vec![0; b.len_bytes()]).unwrap();
+                }
+                let rec = be.recorder().unwrap();
+                rec.dispatch3(
+                    kernel,
+                    &buffers,
+                    3,
+                    bytemuck::cast_slice(&push),
+                    (heads * live_chunks) as u32,
+                    1,
+                    1,
+                );
+                rec.finish().unwrap();
+                [pm.as_ref(), pl.as_ref(), pacc.as_ref()]
+                    .into_iter()
+                    .map(|b| {
+                        let mut data = vec![0; b.len_bytes()];
+                        be.download(b, &mut data).unwrap();
+                        data
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let expected = run(old, nh);
+            let actual = run(new, nh / 2);
+            for (i, (a, b)) in expected.iter().zip(&actual).enumerate() {
+                assert!(
+                    a == b,
+                    "partial buffer {i}, nh={nh} nkv={nkv} depth={depth}"
+                );
+            }
+            if be.prefers_q8_qk_i8() {
+                let run_full = |paired: bool| {
+                    be.upload(out.as_ref(), &vec![0xa5; nh * hd * 4]).unwrap();
+                    let rec = be.recorder().unwrap();
+                    rec.attn_live_prologue(
+                        params.as_ref(),
+                        args.as_ref(),
+                        if paired { nh / 2 } else { nh },
+                        64,
+                        512,
+                        0,
+                    );
+                    if paired {
+                        rec.attention_kv_split_dynac_at_gqa2(
+                            q.as_ref(),
+                            k.as_ref(),
+                            v.as_ref(),
+                            ka,
+                            va,
+                            out.as_ref(),
+                            pm.as_ref(),
+                            pl.as_ref(),
+                            pacc.as_ref(),
+                            params.as_ref(),
+                            args.as_ref(),
+                            nh,
+                            nkv,
+                            hd,
+                            64,
+                            n_chunks,
+                            0.0,
+                            0,
+                            cap,
+                        );
+                    } else {
+                        rec.attention_kv_split_dynac_at(
+                            q.as_ref(),
+                            k.as_ref(),
+                            v.as_ref(),
+                            ka,
+                            va,
+                            out.as_ref(),
+                            pm.as_ref(),
+                            pl.as_ref(),
+                            pacc.as_ref(),
+                            params.as_ref(),
+                            args.as_ref(),
+                            nh,
+                            nkv,
+                            hd,
+                            64,
+                            n_chunks,
+                            0.0,
+                            0,
+                            true,
+                            false,
+                            cap,
+                        );
+                    }
+                    rec.finish().unwrap();
+                    let mut data = vec![0u8; nh * hd * 4];
+                    be.download(out.as_ref(), &mut data).unwrap();
+                    data
+                };
+                let expected = run_full(false);
+                assert!(
+                    expected == run_full(true),
+                    "combined output, nh={nh} nkv={nkv} depth={depth}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires a Vulkan GPU"]
 fn quant_q8_four_matches_scalar_including_partial_workgroups() {
     check_quant_q8_four(false);
