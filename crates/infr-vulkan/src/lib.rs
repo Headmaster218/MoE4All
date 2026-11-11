@@ -4618,7 +4618,9 @@ impl VulkanBackend {
         }
 
         // ── build extension name list (only available ones) ────────────────────
-        let mut ext_ptrs: Vec<*const i8> = Vec::new();
+        // C `char` is signed on some targets (such as x86_64 Linux and Windows) and
+        // unsigned on others (such as AArch64 Linux). Match Vulkan's C ABI on both.
+        let mut ext_ptrs: Vec<*const std::ffi::c_char> = Vec::new();
         #[cfg(test)]
         if enable_indirect_copy {
             ext_ptrs.push(crate::indirect_copy::EXTENSION_NAME.as_ptr());

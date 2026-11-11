@@ -1220,6 +1220,12 @@ fn run_engine_command(
             total_process_ram_budget_bytes = frozen.budget_bytes,
             "automatic RAM budget frozen at process startup; applying explicit total-process budget semantics"
         );
+        if frozen.budget_bytes == 0 {
+            tracing::warn!(
+                auto_profile = %frozen.profile,
+                "automatic RAM budget is zero; host expert caching is disabled, and unified-memory GPUs may be unable to allocate. Choose the conservative profile or set a suitable explicit RAM budget"
+            );
+        }
     }
     let cfg = Arc::new(cfg);
     install_shutdown_file_watcher(cfg.serve.shutdown_file.as_deref())?;
