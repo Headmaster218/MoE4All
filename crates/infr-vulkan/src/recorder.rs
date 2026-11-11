@@ -63,6 +63,9 @@ mod swiglu_quant_contract;
 mod kquant_decode_contract;
 
 #[cfg(test)]
+#[path = "lossless_followup_ab_tests.rs"]
+mod lossless_followup_ab_tests;
+#[cfg(test)]
 #[path = "pair_verify_contract.rs"]
 mod pair_verify_contract;
 #[cfg(test)]

@@ -12,6 +12,11 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
 
+// Reuse the raw header within each K256 block; arithmetic is unchanged.
+#ifndef Q4K_HEADER_REUSE
+#define Q4K_HEADER_REUSE 1
+#endif
+
 #ifndef BM_TILE
 #define BM_TILE 64u
 #endif
@@ -98,6 +103,29 @@ uvec2 k4(uint i, uint sb) {
     return uvec2(sc, mn);
 }
 
+#if Q4K_HEADER_REUSE
+uvec4 q4k_header(uint bd) {
+    // bd is a multiple of 144, so these four words cover exactly the 16-byte raw header.
+    // The arena's existing 4-byte alignment is sufficient; do not require a 16-byte BDA base.
+    uint wi = bd >> 2u;
+#if defined(PAGED) || defined(STREAMED)
+    return arena_word4(wi);
+#else
+    return uvec4(nw[wi], nw[wi + 1u], nw[wi + 2u], nw[wi + 3u]);
+#endif
+}
+
+uvec2 k4_header(uint i, uvec4 header) {
+    uint shift = (i & 3u) * 8u;
+    uint sc = (header.y >> shift) & 0xFFu;
+    uint mn = (header.z >> shift) & 0xFFu;
+    if (i < 4u) { return uvec2(sc & 63u, mn & 63u); }
+    uint sm = (header.w >> shift) & 0xFFu;
+    return uvec2((sm & 0xFu) | ((sc >> 6u) << 4u),
+                 (sm >> 4u) | ((mn >> 6u) << 4u));
+}
+#endif
+
 void main() {
 #ifdef STREAMED
     w_addr = arena_base(pc.arena_lo, pc.arena_hi); // resident tensor base byte address; NO LUT/slot multiply
@@ -158,6 +186,14 @@ void main() {
     const bool live = true;
 #endif
 
+#if Q4K_HEADER_REUSE
+    // Private cache for the coefficient-staging invocation, independent of the live-row mask.
+    // Current BM=32/64 tiles assign at most one cc to each invocation; li >= BN never reads it.
+    // Key by the actual byte block, not blk/8: wbase and column starts may be partway into K256.
+    uvec4 cached_header = uvec4(0u);
+    uint cached_bd = 0xFFFFFFFFu; // impossible for a 16-byte-aligned header address
+#endif
+
     for (uint blk = 0u; blk < nblk; blk++) {
         // stage activations: BM rows × WPB packed words (rows ≥ m read garbage, output ignored)
         for (uint idx = li; idx < BM * WPB; idx += THREADS) {
@@ -170,9 +206,20 @@ void main() {
             uint gelem = wbase + (wgCol + cc) * pc.k + blk * BLK;
             uint bd = (gelem / 256u) * 144u;
             uint sub = (gelem / 32u) & 7u;
+#if Q4K_HEADER_REUSE
+            if (bd != cached_bd) {
+                cached_header = q4k_header(bd);
+                cached_bd = bd;
+            }
+            // Decode this K32's own scale/min; only the raw bits survive across K32 steps.
+            uvec2 km = k4_header(sub, cached_header);
+            Bdl[cc] = f16tof32(cached_header.x) * float(km.x);
+            Bmm[cc] = f16tof32(cached_header.x >> 16u) * float(km.y);
+#else
             uvec2 km = k4(sub, bd + 4u);
             Bdl[cc] = f16tof32(ru16(bd)) * float(km.x);
             Bmm[cc] = f16tof32(ru16(bd + 2u)) * float(km.y);
+#endif
         }
         // stage weights: BN cols × WPB words, q4 nibbles → packed int8
         for (uint idx = li; idx < BN * WPB; idx += THREADS) {
