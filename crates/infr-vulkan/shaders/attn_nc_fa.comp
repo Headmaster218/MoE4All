@@ -76,7 +76,11 @@ layout(binding = 1) readonly buffer KB { f16vec4 k4[]; }; // [rcap, nkv, hd] (ri
 layout(binding = 2) readonly buffer VB { f16vec4 v4[]; }; // [rcap, nkv, hd]
 layout(binding = 3) writeonly buffer OB { float o[]; };   // [q_len, nh, hd]
 
+#ifdef Q_FULL_REUSE
+shared float Qs[BM * (HD_MAX + 1u)]; // full query tile, reused across KV blocks
+#else
 shared float Qs[BM * SK];      // BK-dim chunk of the query tile
+#endif
 shared float KVs[BN * SK];     // BK-dim chunk of the K block, then 32-dim chunks of V
 shared float Ss[BM * SCORE_STRIDE]; // raw scores, then probabilities
 shared float Os[BM * HD_MAX];  // O accumulator (rescaled online)
@@ -119,11 +123,25 @@ void main() {
                        : 0u;
     uint kvend = min(pc.kv_len, pc.pos + qr0 + BM);
 
+#ifdef Q_FULL_REUSE
+    for (uint idx = li; idx < BM * (HD_MAX / 4u); idx += THREADS) {
+        uint r = idx / (HD_MAX / 4u);
+        uint c4 = idx % (HD_MAX / 4u);
+        uint gr = qr0 + r;
+        vec4 qv = (gr < pc.q_len && c4 * 4u < hd)
+                      ? vec4(q4[(gr * pc.nh + h) * hd4 + c4])
+                      : vec4(0.0);
+        uint b = r * (HD_MAX + 1u) + c4 * 4u;
+        Qs[b] = qv.x; Qs[b + 1u] = qv.y; Qs[b + 2u] = qv.z; Qs[b + 3u] = qv.w;
+    }
+    barrier();
+#endif
     for (uint b0 = lo_tile; b0 < kvend; b0 += BN) {
         // ── S = Q·Kᵀ over BK-dim chunks (native_gemm_fma's staging pattern) ──
         float accs[E];
         [[unroll]] for (uint e = 0u; e < E; e++) accs[e] = 0.0;
         for (uint k0 = 0u; k0 < hd; k0 += BK) {
+#ifndef Q_FULL_REUSE
             // stage Qs: BM rows × BK dims as vec4s (one per thread for BM=32; rows >= q_len and
             // dims >= hd stage zeros — q is sized q_len rows, NOT tile-padded)
             for (uint idx = li; idx < BM * (BK / 4u); idx += THREADS) {
@@ -140,6 +158,7 @@ void main() {
                 Qs[b + 2u] = qv.z;
                 Qs[b + 3u] = qv.w;
             }
+#endif
             // stage KVs: BN keys × BK dims (positions >= kv_len stage zeros; ring rows via RROW)
             for (uint idx = li; idx < BN * (BK / 4u); idx += THREADS) {
                 uint j = idx / (BK / 4u);
@@ -157,7 +176,11 @@ void main() {
             }
             barrier();
             for (uint kk = 0u; kk < BK; kk++) {
+#ifdef Q_FULL_REUSE
+                float av = Qs[tr * (HD_MAX + 1u) + k0 + kk];
+#else
                 float av = Qs[tr * SK + kk];
+#endif
                 [[unroll]] for (uint e = 0u; e < E; e++) {
                     accs[e] += av * KVs[(tj0 * E + e) * SK + kk];
                 }

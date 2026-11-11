@@ -11,7 +11,12 @@ use std::sync::Arc;
 #[test]
 #[ignore = "requires a Vulkan GPU with 256-thread workgroups and 32KiB shared memory"]
 fn long_prefill_ncfa_and_fallback_match_cpu_samples() {
-    let (rows, nh, nkv, hd) = (3101usize, 15usize, 5usize, 64usize);
+    let (rows, nh, nkv) = (3101usize, 15usize, 5usize);
+    let hd = std::env::var("MOE4ALL_ATTN_HD")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap())
+        .unwrap_or(64);
+    assert!(hd > 0 && hd <= 128 && hd % 4 == 0);
     let stress = std::env::var_os("MOE4ALL_ATTN_STRESS").is_some();
     let input = |n: usize, salt: usize| -> Vec<u8> {
         (0..n)

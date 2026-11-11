@@ -1481,7 +1481,7 @@ pub(crate) fn attn_nc_fa_variant(
 
 #[cfg(test)]
 mod nc_fa_resource_tests {
-    use super::attn_nc_fa_variant;
+    use super::{attn_nc_fa_variant, attn_nc_fa_wants_qreuse};
 
     #[test]
     fn selects_only_tiles_that_fit_device_limits() {
@@ -1499,6 +1499,21 @@ mod nc_fa_resource_tests {
         assert_eq!(attn_nc_fa_variant(0, 65_536, 256, 256), None);
         assert_eq!(attn_nc_fa_variant(513, 65_536, 256, 256), None);
     }
+
+    #[test]
+    fn query_reuse_respects_exact_shared_limit_and_tile() {
+        assert!(!attn_nc_fa_wants_qreuse(128, 29_247, true));
+        assert!(attn_nc_fa_wants_qreuse(128, 29_248, true));
+        assert!(attn_nc_fa_wants_qreuse(64, 32_768, true));
+        assert!(!attn_nc_fa_wants_qreuse(0, 32_768, true));
+        assert!(!attn_nc_fa_wants_qreuse(129, 65_536, true));
+        assert!(!attn_nc_fa_wants_qreuse(128, 65_536, false));
+    }
+}
+
+/// BM16, HD_MAX=128, score padded: base 23,104 bytes, plus 16*(129-33)*4 for Q.
+fn attn_nc_fa_wants_qreuse(hd: usize, shared_bytes: u32, low_shared: bool) -> bool {
+    low_shared && hd > 0 && hd <= 128 && shared_bytes >= 29_248
 }
 
 #[cfg_attr(infr_profile, infr_prof::instrument)]
@@ -1516,7 +1531,9 @@ pub(crate) fn attn_nc_fa_spv(
         }};
     }
     let (bm, low_shared) = attn_nc_fa_variant(hd, shared_bytes, max_invocations, max_size_x)?;
-    Some(if low_shared && hd <= 128 {
+    Some(if attn_nc_fa_wants_qreuse(hd, shared_bytes, low_shared) {
+        spv!("attn_nc_fa_hd128_bm16_qreuse", 16)
+    } else if low_shared && hd <= 128 {
         spv!("attn_nc_fa_hd128_bm16", 16)
     } else if low_shared {
         spv!("attn_nc_fa_hd256_bm16", 16)

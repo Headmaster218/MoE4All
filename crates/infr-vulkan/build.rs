@@ -3468,6 +3468,11 @@ fn main() {
         ),
         (
             "attn_nc_fa",
+            "attn_nc_fa_hd128_bm16_qreuse",
+            &["-DLOW_SHARED_BM16", "-DPAD_SCORE", "-DQ_FULL_REUSE"],
+        ),
+        (
+            "attn_nc_fa",
             "attn_nc_fa_hd256_bm16",
             &["-DHD_MAX=256", "-DLOW_SHARED_BM16", "-DPAD_SCORE"],
         ),
