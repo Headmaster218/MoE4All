@@ -15250,12 +15250,21 @@ impl<'a> Recorder<'a> {
         n_slots: usize,
         k_dim: usize,
     ) {
-        let blocks = n_slots * (k_dim / 32);
+        let blocks = n_slots
+            .checked_mul(k_dim / 32)
+            .expect("quantization size overflow");
         let four = crate::gemm::quant_q8_use_four(
             blocks,
             self.be.shared.max_compute_workgroup_invocations,
             self.be.shared.max_compute_workgroup_size_x,
         );
+        let (gx, gy) = crate::quant_dispatch::quant_dispatch_grid(
+            n_slots,
+            k_dim,
+            if four { 4 } else { 1 },
+            self.be.shared.max_compute_workgroup_count,
+        )
+        .expect("gather quantization exceeds Vulkan grid or u32 indexing limits");
         let (name, spv) = if four {
             (
                 "quant_q8_gather_four",
@@ -15269,7 +15278,7 @@ impl<'a> Recorder<'a> {
         p[0..4].copy_from_slice(&(n_slots as u32).to_ne_bytes());
         p[4..8].copy_from_slice(&(k_dim as u32).to_ne_bytes());
         p[8..12].copy_from_slice(&32u32.to_ne_bytes());
-        self.dispatch(
+        self.dispatch3(
             kq,
             &[
                 Self::vkb(a),
@@ -15280,7 +15289,9 @@ impl<'a> Recorder<'a> {
             ],
             3,
             &p,
-            (if four { blocks.div_ceil(4) } else { blocks }) as u32,
+            gx,
+            gy,
+            1,
         );
     }
 
@@ -16142,12 +16153,19 @@ impl<'a> Recorder<'a> {
         m: usize,
         k: usize,
     ) {
-        let blocks = m * (k / 32);
+        let blocks = m.checked_mul(k / 32).expect("quantization size overflow");
         let four = crate::gemm::quant_q8_use_four(
             blocks,
             self.be.shared.max_compute_workgroup_invocations,
             self.be.shared.max_compute_workgroup_size_x,
         );
+        let (gx, gy) = crate::quant_dispatch::quant_dispatch_grid(
+            m,
+            k,
+            if four { 4 } else { 1 },
+            self.be.shared.max_compute_workgroup_count,
+        )
+        .expect("activation quantization exceeds Vulkan grid or u32 indexing limits");
         let (name, spv) = if four {
             ("quant_q8_four", crate::gemm::quant_q8_four_spv())
         } else {
@@ -16158,7 +16176,7 @@ impl<'a> Recorder<'a> {
         p[0..4].copy_from_slice(&(m as u32).to_ne_bytes());
         p[4..8].copy_from_slice(&(k as u32).to_ne_bytes());
         p[8..12].copy_from_slice(&32u32.to_ne_bytes());
-        self.dispatch(
+        self.dispatch3(
             kq,
             &[
                 Self::vkb(a),
@@ -16168,7 +16186,9 @@ impl<'a> Recorder<'a> {
             ],
             3,
             &p,
-            (if four { blocks.div_ceil(4) } else { blocks }) as u32,
+            gx,
+            gy,
+            1,
         );
     }
 

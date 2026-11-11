@@ -40,14 +40,17 @@ layout(binding = DBI) writeonly buffer DBuf { float16_t dact[]; }; // [m, nblk]
 layout(binding = SBI) writeonly buffer SBuf { float16_t sact[]; }; // [m, nblk]
 
 void main() {
+    // Uniform before any access/collective; the host validates the same u32 index domain.
+    if (pc.blk != 32u || pc.k == 0u || pc.m == 0u || (pc.k % 32u) != 0u || pc.m > 0xffffffffu / pc.k) return;
     uint nblk = pc.k / pc.blk;
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
 #ifdef FOUR_BLOCKS
-    uint gid = gl_WorkGroupID.x * 4u + gl_SubgroupID;
-    // Uniform within a subgroup, so the remaining subgroup reductions are safe.
-    if (gid >= pc.m * nblk) return;
+    uint gid = group * 4u + gl_SubgroupID;
 #else
-    uint gid = gl_WorkGroupID.x;       // 0 .. m*nblk-1
+    uint gid = group;
 #endif
+    // Padding is uniform within each independent subgroup, including FOUR_BLOCKS tails.
+    if (gid >= pc.m * nblk) return;
     uint row = gid / nblk;
     uint blk = gid % nblk;
 #ifdef FOUR_BLOCKS

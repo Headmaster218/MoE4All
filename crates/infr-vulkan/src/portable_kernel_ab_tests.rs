@@ -307,7 +307,7 @@ fn check_quant_q8_four(gather: bool) {
                 Recorder::vkb(s.as_ref()),
             ]);
             let push = [m as u32, k as u32, 32];
-            let run = |kernel, groups| {
+            let run = |kernel, (gx, gy)| {
                 for (buffer, size) in [
                     (q.as_ref(), m * k),
                     (d.as_ref(), blocks * 2),
@@ -316,15 +316,7 @@ fn check_quant_q8_four(gather: bool) {
                     be.upload(buffer, &vec![0xa5; size + 64]).unwrap();
                 }
                 let rec = be.recorder().unwrap();
-                rec.dispatch3(
-                    kernel,
-                    &buffers,
-                    3,
-                    bytemuck::cast_slice(&push),
-                    groups,
-                    1,
-                    1,
-                );
+                rec.dispatch3(kernel, &buffers, 3, bytemuck::cast_slice(&push), gx, gy, 1);
                 rec.finish().unwrap();
                 [
                     (q.as_ref(), m * k),
@@ -340,12 +332,22 @@ fn check_quant_q8_four(gather: bool) {
                 })
                 .collect::<Vec<_>>()
             };
-            let expected = run(old, blocks as u32);
+            let expected = run(old, (blocks as u32, 1));
             assert_eq!(
                 expected,
-                run(new, blocks.div_ceil(4) as u32),
+                run(new, (blocks.div_ceil(4) as u32, 1)),
                 "m={m} k={k} seed={seed} gather={gather}"
             );
+            for (kernel, per_group) in [(old, 1), (new, 4)] {
+                let grid =
+                    crate::quant_dispatch::quant_dispatch_grid(m, k, per_group, [7, 65535, 1])
+                        .unwrap();
+                assert_eq!(
+                    expected,
+                    run(kernel, grid),
+                    "2D padded grid m={m} k={k} per_group={per_group} gather={gather}"
+                );
+            }
         }
     }
 }

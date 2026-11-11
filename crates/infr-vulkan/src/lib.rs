@@ -28,6 +28,7 @@ pub mod p2p;
 pub mod pager;
 mod pcache;
 pub mod pipeline;
+mod quant_dispatch;
 mod recorder;
 mod timeline;
 pub mod tp;
@@ -785,6 +786,7 @@ struct VulkanShared {
     caps: Capabilities,
     max_compute_workgroup_invocations: u32,
     max_compute_workgroup_size_x: u32,
+    max_compute_workgroup_count: [u32; 3],
     /// Subgroup operations actually available to compute shaders; empty means scalar fallback.
     compute_subgroup_operations: vk::SubgroupFeatureFlags,
     /// Architecture bucket retained for narrow Vulkan kernel-policy decisions that must not leak
@@ -5381,6 +5383,7 @@ impl VulkanBackend {
                 caps,
                 max_compute_workgroup_invocations: props.limits.max_compute_work_group_invocations,
                 max_compute_workgroup_size_x: props.limits.max_compute_work_group_size[0],
+                max_compute_workgroup_count: props.limits.max_compute_work_group_count,
                 compute_subgroup_operations,
                 device_arch,
                 largest_device_local_heap_only: uses_largest_device_local_heap_only(
