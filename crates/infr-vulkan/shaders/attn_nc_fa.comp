@@ -46,6 +46,14 @@
 #define BM 32u
 #endif
 
+// Next-K32 raw-half prefetch in the existing hd128 full-Q-reuse tier.
+#ifndef K_RAW_PREFETCH
+#define K_RAW_PREFETCH 1
+#endif
+#if K_RAW_PREFETCH && defined(Q_FULL_REUSE) && HD_MAX <= 128
+#define K_RAW_PREFETCH_ACTIVE
+#endif
+
 const uint BN = 64u; // kv positions per block
 #ifdef PAD_SCORE
 const uint SCORE_STRIDE = BN + 1u;
@@ -72,7 +80,11 @@ layout(push_constant) uniform PC {
     uint cap; // total cache ELEMENTS (ring row mapping); matches attn_partial's push
 } pc;
 layout(binding = 0) readonly buffer QB { f16vec4 q4[]; }; // [q_len, nh, hd]
+#ifdef K_RAW_PREFETCH_ACTIVE
+layout(binding = 1) readonly buffer KB { uvec2 k_raw[]; }; // same 8-byte F16 vec4, original bits
+#else
 layout(binding = 1) readonly buffer KB { f16vec4 k4[]; }; // [rcap, nkv, hd] (ring rows)
+#endif
 layout(binding = 2) readonly buffer VB { f16vec4 v4[]; }; // [rcap, nkv, hd]
 layout(binding = 3) writeonly buffer OB { float o[]; };   // [q_len, nh, hd]
 
@@ -147,6 +159,20 @@ void main() {
 #else
         [[unroll]] for (uint e = 0u; e < E; e++) accs[e] = 0.0;
 #endif
+#ifdef K_RAW_PREFETCH_ACTIVE
+        // BN * (BK / 4) == 2 * THREADS: each invocation stages two vec4s,
+        // including the half of the workgroup not computing the paired-row QK.
+        // Prime K32=0 anew for every KV block; keep only raw half bits in registers.
+        uint prefetch_kpos0 = b0 + li / (BK / 4u);
+        uint prefetch_kpos1 = prefetch_kpos0 + THREADS / (BK / 4u);
+        uint prefetch_d = (li % (BK / 4u)) * 4u;
+        uvec2 next1_k_raw0 = (prefetch_kpos0 < pc.kv_len && prefetch_d < hd)
+                                ? k_raw[(RROW(prefetch_kpos0) * pc.nkv + kvh) * hd4 + (prefetch_d >> 2u)]
+                                : uvec2(0u);
+        uvec2 next1_k_raw1 = (prefetch_kpos1 < pc.kv_len && prefetch_d < hd)
+                                ? k_raw[(RROW(prefetch_kpos1) * pc.nkv + kvh) * hd4 + (prefetch_d >> 2u)]
+                                : uvec2(0u);
+#endif
         for (uint k0 = 0u; k0 < hd; k0 += BK) {
 #ifndef Q_FULL_REUSE
             // stage Qs: BM rows × BK dims as vec4s (one per thread for BM=32; rows >= q_len and
@@ -170,11 +196,16 @@ void main() {
             for (uint idx = li; idx < BN * (BK / 4u); idx += THREADS) {
                 uint j = idx / (BK / 4u);
                 uint c4 = idx % (BK / 4u);
+#ifdef K_RAW_PREFETCH_ACTIVE
+                uvec2 raw = (idx < THREADS) ? next1_k_raw0 : next1_k_raw1;
+                vec4 kv = vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+#else
                 uint kpos = b0 + j;
                 uint d = k0 + c4 * 4u;
                 vec4 kv = (kpos < pc.kv_len && d < hd)
                               ? vec4(k4[(RROW(kpos) * pc.nkv + kvh) * hd4 + (d >> 2u)])
                               : vec4(0.0);
+#endif
                 uint b = j * SK + c4 * 4u;
                 KVs[b] = kv.x;
                 KVs[b + 1u] = kv.y;
@@ -182,6 +213,18 @@ void main() {
                 KVs[b + 3u] = kv.w;
             }
             barrier();
+#ifdef K_RAW_PREFETCH_ACTIVE
+            // The current K32 is now in the same shared bank. Issue next K32
+            // before QK, but do not overwrite shared until its read barrier below.
+            // The guard also suppresses final-chunk and partial-HD tail reads.
+            uint next_d = k0 + BK + prefetch_d;
+            next1_k_raw0 = (prefetch_kpos0 < pc.kv_len && next_d < hd)
+                              ? k_raw[(RROW(prefetch_kpos0) * pc.nkv + kvh) * hd4 + (next_d >> 2u)]
+                              : uvec2(0u);
+            next1_k_raw1 = (prefetch_kpos1 < pc.kv_len && next_d < hd)
+                              ? k_raw[(RROW(prefetch_kpos1) * pc.nkv + kvh) * hd4 + (next_d >> 2u)]
+                              : uvec2(0u);
+#endif
 #ifdef Q_FULL_REUSE
             if (li < THREADS / 2u) {
                 uint qtr = (li / TPR) * 2u;
