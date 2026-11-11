@@ -96,8 +96,8 @@ class HardwareTests(unittest.TestCase):
             self.assertNotIn(forbidden, result.stdout)
         return value
 
-    def collect_fixture(self, gpu_name="Fixture GPU", bdf="", model=None, extra="", vendor="", device=""):
-        bindings = {"os": "Linux", "backend": "vulkan", "proc_root": str(self.proc), "sys_root": str(self.sys), "pci_ids": str(self.ids), "model_path": str(self.model if model is None else model), "gpu_name": gpu_name, "pci_address": bdf, "gpu_vendor_id": vendor, "gpu_device_id": device, "vulkan_index": "0"}
+    def collect_fixture(self, gpu_name="Fixture GPU", bdf="", model=None, extra="", vendor="", device="", integrated=False):
+        bindings = {"os": "Linux", "backend": "vulkan", "proc_root": str(self.proc), "sys_root": str(self.sys), "pci_ids": str(self.ids), "model_path": str(self.model if model is None else model), "gpu_name": gpu_name, "pci_address": bdf, "gpu_vendor_id": vendor, "gpu_device_id": device, "vulkan_index": "0", "gpu_integrated": "true" if integrated else "false"}
         setup = "\n".join(f"{key}={shlex.quote(value)}" for key, value in bindings.items())
         native_stat = f'''\nstat() {{
     case "$1:$2" in
@@ -154,6 +154,40 @@ class HardwareTests(unittest.TestCase):
         self.assertEqual(value["hardware"]["gpu"]["pci_address"], "0000:02:00.0")
         self.assertEqual(value["collection"]["probes"]["gpu.selection"]["status"], "ok")
 
+    def test_arm_soc_cpu_and_integrated_gpu_without_pci(self):
+        (self.proc / "cpuinfo").write_text("processor : 0\nCPU implementer : 0x41\nCPU architecture : 8\nCPU part : 0xd42\nprocessor : 1\n")
+        value = self.collect_fixture(gpu_name="SoC Fixture GPU", vendor="10de", device="1234", integrated=True, model="")
+        self.assertEqual(value["hardware"]["cpu"]["name"], "ARM implementer 0x41 part 0xd42")
+        self.assertEqual(value["hardware"]["cpu"]["logical_threads"], 2)
+        gpu = value["hardware"]["gpu"]
+        self.assertEqual(gpu["name"], "SoC Fixture GPU")
+        self.assertTrue(gpu["integrated"])
+        self.assertIsNone(gpu["pci_address"])
+        self.assertNotIn("pcie_width", gpu)
+        self.assertEqual(value["collection"]["probes"]["gpu.pcie"]["reason"], "pci_identity_unavailable")
+        # Missing PCI identity on a discrete GPU still cannot be called an integrated GPU.
+        value = self.collect_fixture(gpu_name="SoC Fixture GPU", vendor="10de", model="")
+        self.assertIsNone(value["hardware"]["gpu"])
+
+    def test_integrated_pci_gpu_still_uses_matched_pci_path(self):
+        value = self.collect_fixture(bdf="01:00.0", integrated=True, model="")
+        self.assertEqual(value["hardware"]["gpu"]["pci_address"], "0000:01:00.0")
+        self.assertEqual(value["collection"]["probes"]["gpu.pcie"]["status"], "ok")
+
+    def test_emmc_storage_does_not_become_a_pcie_ssd(self):
+        target = self.sys / "devices/platform/mmc_host/mmcblk0"
+        (target / "device").mkdir(parents=True)
+        (target / "queue").mkdir()
+        (target / "device/name").write_text("Fixture eMMC\n")
+        (target / "device/type").write_text("MMC\n")
+        (target / "queue/rotational").write_text("0\n")
+        (target / "size").write_text("2048000\n")
+        value = self.collect_fixture(extra="readlink() { printf '%s\\n' " + shlex.quote(str(target)) + "; }")
+        storage = value["hardware"]["model_storage"]
+        self.assertEqual(storage["model"], "Fixture eMMC")
+        self.assertEqual(storage["bus_type"], "eMMC")
+        self.assertEqual(storage["media_type"], "Flash")
+
     def test_exact_name_and_missing_link_property(self):
         value = self.collect_fixture("fixture gpu", model="")
         self.assertIsNone(value["hardware"]["gpu"])
@@ -179,7 +213,7 @@ class HardwareTests(unittest.TestCase):
         self.model.write_bytes(b"small")
         value = self.collect_fixture()
         self.assertEqual(value["collection"]["probes"]["model_storage.sequential"]["status"], "not_applicable")
-        for args in (["--model"], ["--unknown"], ["--pci-address"], ["--gpu-vendor-id", "not-hex"]):
+        for args in (["--model"], ["--unknown"], ["--pci-address"], ["--gpu-vendor-id", "not-hex"], ["--gpu-integrated", "maybe"]):
             value = self.run_script(SOURCE, args)
             self.assertEqual(value["collection"]["probes"]["arguments"]["status"], "failed")
 

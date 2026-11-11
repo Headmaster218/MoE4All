@@ -4590,6 +4590,8 @@ fn cmd_bench_suite(
             vendor_id: device.vendor_id,
             device_id: device.device_id,
             vulkan_index: device.index,
+            #[cfg(not(windows))]
+            integrated: device.integrated,
         }),
     );
     anyhow::ensure!(
@@ -4963,6 +4965,8 @@ fn cmd_bench(
                 vendor_id: gpu.vendor_id,
                 device_id: gpu.device_id,
                 vulkan_index: gpu.index,
+                #[cfg(not(windows))]
+                integrated: gpu.integrated,
             }),
     );
     let gpu = selected_gpu.as_ref().map_or_else(

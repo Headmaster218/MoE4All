@@ -34,6 +34,15 @@ def module(name):
 
 
 class SubmissionTests(unittest.TestCase):
+    def test_linux_arm64_metadata_roundtrips_without_protocol_changes(self):
+        payload = copy.deepcopy(VECTORS["benchmark"])
+        payload["hardware"].update({"os": "linux", "architecture": "aarch64"})
+        payload["hardware"]["cpu"] = {"name": "ARM implementer 0x41 part 0xd42", "implementer": "0x41", "part": "0xd42"}
+        payload["hardware"]["gpu"].update({"name": "SoC Fixture GPU", "integrated": True, "unified_memory": True, "pci_address": None})
+        payload["hardware"]["model_storage"] = {"bus_type": "eMMC", "media_type": "Flash"}
+        validate_payload("benchmark", payload)
+        self.assertEqual(decode_text(encode("benchmark", payload)).payload, payload)
+
     def test_shared_one_line_vectors(self):
         for case in VECTORS["one_line"]:
             with self.subTest(case=case["name"]):

@@ -18,6 +18,8 @@ pub struct GpuIdentity<'a> {
     pub vendor_id: u32,
     pub device_id: u32,
     pub vulkan_index: usize,
+    #[cfg(not(windows))]
+    pub integrated: bool,
 }
 
 fn failure(status: &str) -> Value {
@@ -143,6 +145,14 @@ pub fn collect(model: &Path, backend: &str, gpu: Option<GpuIdentity<'_>>) -> Val
             .args(["--gpu-vendor-id", vendor_id.as_deref().unwrap_or("")])
             .args(["--gpu-device-id", device_id.as_deref().unwrap_or("")])
             .args(["--vulkan-index", vulkan_index.as_deref().unwrap_or("")]);
+        command.args([
+            "--gpu-integrated",
+            if gpu.is_some_and(|gpu| gpu.integrated) {
+                "true"
+            } else {
+                "false"
+            },
+        ]);
         (
             command,
             include_bytes!("../../../scripts/benchmark-hardware.sh").as_slice(),

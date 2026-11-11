@@ -124,7 +124,13 @@ linux_pcie_path() {
 linux_memory() {
     cpu_name=$(awk -F ': *' '/^(model name|Hardware|Processor)[[:space:]]*:/ {print $2;exit}' "$proc_root/cpuinfo" 2>/dev/null)
     cpu_threads=$(awk '/^processor[[:space:]]*:/ {n++} END {if(n)print n}' "$proc_root/cpuinfo" 2>/dev/null)
-    cpu="{\"name\":$(json_string "$cpu_name"),\"logical_threads\":$(number "$cpu_threads") }"
+    cpu_implementer=$(awk -F ': *' '/^CPU implementer[[:space:]]*:/ {print $2;exit}' "$proc_root/cpuinfo" 2>/dev/null)
+    cpu_part=$(awk -F ': *' '/^CPU part[[:space:]]*:/ {print $2;exit}' "$proc_root/cpuinfo" 2>/dev/null)
+    cpu_arch=$(awk -F ': *' '/^CPU architecture[[:space:]]*:/ {print $2;exit}' "$proc_root/cpuinfo" 2>/dev/null)
+    if [ -z "$cpu_name" ] && [ -n "$cpu_implementer$cpu_part" ]; then
+        cpu_name="ARM implementer $cpu_implementer part $cpu_part"
+    fi
+    cpu="{\"name\":$(json_string "$cpu_name"),\"logical_threads\":$(number "$cpu_threads"),\"implementer\":$(json_string "$cpu_implementer"),\"part\":$(json_string "$cpu_part"),\"architecture\":$(json_string "$cpu_arch") }"
     if [ -n "$cpu_name" ] || [ -n "$cpu_threads" ]; then probe cpu ok native_processor procfs
     elif [ -e "$proc_root/cpuinfo" ] && [ ! -r "$proc_root/cpuinfo" ]; then probe cpu permission_denied unreadable procfs
     else probe cpu unsupported cpuinfo_unavailable procfs; fi
@@ -211,6 +217,16 @@ linux_gpu() {
         gpu_count=$((gpu_count+1)); gpu_directory=$pci_dir; matched_name=$native_name
     done
     if [ "$gpu_count" -ne 1 ]; then
+        # A platform/SoC GPU need not have a PCI device. Preserve the identity chosen by the
+        # engine without inventing a PCIe link or confusing another device's PCI record with it.
+        if [ "$gpu_count" -eq 0 ] && [ -z "$wanted_bdf" ] && [ "${gpu_integrated-false}" = true ] && [ -n "$gpu_name" ]; then
+            gpu="{\"name\":$(json_string "$gpu_name"),\"integrated\":true,\"vulkan_index\":$(number "$vulkan_index"),\"pci_address\":null}"
+            probe gpu.selection ok engine_supplied_integrated_identity vulkan_selection
+            probe gpu.pcie unsupported pci_identity_unavailable vulkan_selection
+            probe gpu.pcie_path unsupported pci_identity_unavailable vulkan_selection
+            probe gpu.pcie_slot unsupported pci_identity_unavailable vulkan_selection
+            return
+        fi
         if [ "$gpu_count" -gt 1 ]; then probe gpu.selection failed ambiguous_selected_gpu sysfs_pci
         elif [ -z "$wanted_bdf" ] && [ "$named_devices" -eq 0 ]; then probe gpu.selection unsupported native_gpu_names_unavailable sysfs_pci
         else probe gpu.selection failed selected_gpu_not_found sysfs_pci; fi
@@ -339,7 +355,15 @@ model_storage() {
                    disk_size=$(awk -v n="$disk_sectors" 'BEGIN{if(n~/^[0-9]+$/)printf "%.0f",n*512;else printf "null"}')
                    read_native "$disk_dir/queue/rotational"; media_status=$native_status
                    case $native_value in 0) media_type=SSD ;; 1) media_type=HDD ;; *) media_type=unknown ;; esac
-                   case $disk_dir in */nvme*) bus_type=NVMe ;; */usb*) bus_type=USB ;; */ata*) bus_type=SATA ;; *) bus_type=unknown ;; esac
+                   case $disk_dir in
+                       */nvme*) bus_type=NVMe ;; */usb*) bus_type=USB ;; */ata*) bus_type=SATA ;;
+                       */mmcblk*)
+                           read_native "$disk_dir/device/type"
+                           case $native_value in MMC) bus_type=eMMC; media_status=ok ;; SD) bus_type=SD; media_status=ok ;; *) bus_type=MMC ;; esac
+                           media_type=Flash
+                           if [ -z "$disk_model" ]; then read_native "$disk_dir/device/name"; disk_model=$native_value; metadata_status=$native_status; fi ;;
+                       *) bus_type=unknown ;;
+                   esac
                    storage_metadata="\"model\":$(json_string "$disk_model"),\"size_bytes\":$disk_size,\"media_type\":$(json_string "$media_type"),\"bus_type\":$(json_string "$bus_type"),"
                fi ;;
         esac
@@ -391,12 +415,12 @@ model_storage() {
 }
 
 main() {
-    model_path=; backend=; gpu_name=; pci_address=; gpu_vendor_id=; gpu_device_id=; vulkan_index=
+    model_path=; backend=; gpu_name=; pci_address=; gpu_vendor_id=; gpu_device_id=; vulkan_index=; gpu_integrated=false
     diagnostics=; diagnostic_separator=
     invalid_arguments=0
     while [ "$#" -gt 0 ]; do
         case $1 in
-            --model|--backend|--gpu-name|--pci-address|--gpu-vendor-id|--gpu-device-id|--vulkan-index)
+            --model|--backend|--gpu-name|--pci-address|--gpu-vendor-id|--gpu-device-id|--vulkan-index|--gpu-integrated)
                 if [ "$#" -lt 2 ]; then invalid_arguments=1; break; fi
                 case $1 in
                     --model) model_path=$2 ;; --backend) backend=$(printf '%s' "$2" | tr 'A-Z' 'a-z') ;;
@@ -404,6 +428,7 @@ main() {
                     --gpu-vendor-id) gpu_vendor_id=$(printf '%s' "$2" | tr 'A-F' 'a-f') ;;
                     --gpu-device-id) gpu_device_id=$(printf '%s' "$2" | tr 'A-F' 'a-f') ;;
                     --vulkan-index) vulkan_index=$2 ;;
+                    --gpu-integrated) gpu_integrated=$2 ;;
                 esac
                 shift 2 ;;
             *) invalid_arguments=1; break ;;
@@ -412,6 +437,7 @@ main() {
     case $gpu_vendor_id in '' ) ;; *[!0-9a-f]*) invalid_arguments=1 ;; esac
     case $gpu_device_id in '' ) ;; *[!0-9a-f]*) invalid_arguments=1 ;; esac
     case $vulkan_index in '' ) ;; *[!0-9]*) invalid_arguments=1 ;; esac
+    case $gpu_integrated in true|false) ;; *) invalid_arguments=1 ;; esac
     cpu=null; ram=null; gpu=null; storage=null
     if [ "$invalid_arguments" -eq 1 ]; then probe arguments failed invalid_arguments collector
     else
