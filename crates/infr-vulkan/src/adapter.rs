@@ -51,6 +51,9 @@ mod qsa_workspace;
 #[path = "adapter_resident_ahead_tests.rs"]
 mod resident_ahead_tests;
 #[cfg(test)]
+#[path = "adapter_row1_quant_memo_tests.rs"]
+mod row1_quant_memo_tests;
+#[cfg(test)]
 pub(crate) use resident_ahead_tests::promotion_isolation_tests::note as promotion_isolation_note;
 #[cfg(test)]
 #[path = "adapter_owned_role_pipeline_tests.rs"]
@@ -1394,6 +1397,53 @@ const MROW16_BAND: usize = 1;
 /// site is `mmv_decode && mmv`.
 fn mmv_decode_enabled(vk: &infr_core::config::VulkanCfg) -> bool {
     vk.mmv_decode && vk.mmv
+}
+
+/// The next adjacent Linear may reuse a quantized input only if this Linear cannot overwrite it.
+/// External/imported aliases with distinct buffer handles are deliberately treated as unknown.
+fn mmv_input_survives_output(input: &dyn Buffer, output: &dyn Buffer) -> bool {
+    let (Ok(a), Ok(b)) = (crate::as_vk_buf(input), crate::as_vk_buf(output)) else {
+        return false;
+    };
+    if a.buffer == b.buffer {
+        let Some(a_end) = a.sub_offset.checked_add(a.size) else {
+            return false;
+        };
+        let Some(b_end) = b.sub_offset.checked_add(b.size) else {
+            return false;
+        };
+        return a_end <= b.sub_offset || b_end <= a.sub_offset;
+    }
+    let owned = |backing: &crate::Backing| {
+        matches!(
+            backing,
+            crate::Backing::Pooled(_)
+                | crate::Backing::Vram { .. }
+                | crate::Backing::Device { .. }
+                | crate::Backing::BdaSub(_)
+                | crate::Backing::UnifiedSub(_)
+        )
+    };
+    owned(&a.backing) && owned(&b.backing)
+}
+
+#[cfg(test)]
+static MMV_ROW1_REUSE_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static MMV_ROW1_REUSE_DISABLED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn mmv_row1_needs_quant(prev: Option<(TensorId, usize, usize)>, x: TensorId, k: usize) -> bool {
+    #[cfg(test)]
+    if MMV_ROW1_REUSE_DISABLED.load(Ordering::Relaxed) {
+        return true;
+    }
+    let needed = prev != Some((x, 1, k));
+    #[cfg(test)]
+    if !needed {
+        MMV_ROW1_REUSE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    needed
 }
 
 /// Only these replay shaders were compiled with the 1024-entry score slab. A specialized
@@ -3804,14 +3854,9 @@ fn lower_op(
     // holds one entry; gemma's SWA/global alternation (and gemma4-12b's hd 256/512) holds a few.
     dyn_args: &mut Vec<DynAttnCtx>,
     pool: &mut ScratchPool,
-    // Multi-row mmv quantized-activation memo: `Some((x, m, in_f))` when the pooled `mmvr_*`
-    // scratch already holds `quant_q8(x)` for that shape. Consecutive same-x Linears (fused-QKV
-    // offset GEMVs, gate+up) then skip the requant — which not only drops ~40% of the quant
-    // dispatches but, more importantly, removes the WAR hazard (quant rewrites qa → barrier
-    // against the previous mmv's read) that would otherwise serialize the sibling GEMVs.
-    // `take()`n at the top of every call: ONLY the mmv-mrow branch restores it, so any other op
-    // in between (which may rewrite `x` — e.g. next layer's RmsNorm into the same scratch id)
-    // invalidates the memo by construction.
+    // The previous adjacent MMV holds `quant_q8(x)` in the row-1 `mmv_*` or multi-row `mmvr_*`
+    // scratch, keyed by tensor, row count and width. Each op takes the memo; an unrelated op does
+    // not restore it. Row-1 also requires the output not to overwrite the input before restoring.
     mmv_memo: &mut Option<(TensorId, usize, usize)>,
     // Dense layer streaming (see `pager::DensePagerSession`): `Some(arena_addr)` when this op is an
     // `Op::Linear` whose weight is a streamed block — `arena_addr` is the resident slot's arena base
@@ -4215,14 +4260,19 @@ fn lower_op(
                         let qa = pooled(pool, be_, "mmv_qa", in_f)?;
                         let dact = pooled(pool, be_, "mmv_dact", nblk * 2)?;
                         let sact = pooled(pool, be_, "mmv_sact", nblk * 2)?;
-                        rec.quant_q8(
-                            xb,
-                            pool[&qa].as_ref(),
-                            pool[&dact].as_ref(),
-                            pool[&sact].as_ref(),
-                            1,
-                            in_f,
-                        );
+                        if mmv_row1_needs_quant(memo_prev, *x, in_f) {
+                            rec.quant_q8(
+                                xb,
+                                pool[&qa].as_ref(),
+                                pool[&dact].as_ref(),
+                                pool[&sact].as_ref(),
+                                1,
+                                in_f,
+                            );
+                        }
+                        if mmv_input_survives_output(xb, yf) {
+                            *mmv_memo = Some((*x, 1, in_f));
+                        }
                         if unified_mmv_row1(be_.caps()) {
                             // Decode (m=1) dispatches the SAME kernel/reduction as the m>=3 verify
                             // tier (`linear_mmv_mrow`, rows=1) — see `unified_mmv_row1`'s doc. This
@@ -4266,14 +4316,19 @@ fn lower_op(
                         let qa = pooled(pool, be_, "mmv_qa", in_f)?;
                         let dact = pooled(pool, be_, "mmv_dact", nblk * 2)?;
                         let sact = pooled(pool, be_, "mmv_sact", nblk * 2)?;
-                        rec.quant_q8(
-                            xb,
-                            pool[&qa].as_ref(),
-                            pool[&dact].as_ref(),
-                            pool[&sact].as_ref(),
-                            1,
-                            in_f,
-                        );
+                        if mmv_row1_needs_quant(memo_prev, *x, in_f) {
+                            rec.quant_q8(
+                                xb,
+                                pool[&qa].as_ref(),
+                                pool[&dact].as_ref(),
+                                pool[&sact].as_ref(),
+                                1,
+                                in_f,
+                            );
+                        }
+                        if mmv_input_survives_output(xb, yf) {
+                            *mmv_memo = Some((*x, 1, in_f));
+                        }
                         rec.linear_add_mmv(
                             dt,
                             w,
@@ -4806,14 +4861,19 @@ fn lower_op(
                     let qa = pooled(pool, be_, "mmv_qa", in_f)?;
                     let dact = pooled(pool, be_, "mmv_dact", nblk * 2)?;
                     let sact = pooled(pool, be_, "mmv_sact", nblk * 2)?;
-                    rec.quant_q8(
-                        xb,
-                        pool[&qa].as_ref(),
-                        pool[&dact].as_ref(),
-                        pool[&sact].as_ref(),
-                        1,
-                        in_f,
-                    );
+                    if mmv_row1_needs_quant(memo_prev, *x, in_f) {
+                        rec.quant_q8(
+                            xb,
+                            pool[&qa].as_ref(),
+                            pool[&dact].as_ref(),
+                            pool[&sact].as_ref(),
+                            1,
+                            in_f,
+                        );
+                    }
+                    if mmv_input_survives_output(xb, y) {
+                        *mmv_memo = Some((*x, 1, in_f));
+                    }
                     if unified_mmv_row1(be_.caps()) {
                         // Same kernel/reduction as the m>=3 verify tier, dispatched at rows=1 — see
                         // the fused-add branch above and `unified_mmv_row1`'s doc.
@@ -4862,14 +4922,19 @@ fn lower_op(
                     let qa = pooled(pool, be_, "mmv_qa", in_f)?;
                     let dact = pooled(pool, be_, "mmv_dact", nblk * 2)?;
                     let sact = pooled(pool, be_, "mmv_sact", nblk * 2)?;
-                    rec.quant_q8(
-                        xb,
-                        pool[&qa].as_ref(),
-                        pool[&dact].as_ref(),
-                        pool[&sact].as_ref(),
-                        1,
-                        in_f,
-                    );
+                    if mmv_row1_needs_quant(memo_prev, *x, in_f) {
+                        rec.quant_q8(
+                            xb,
+                            pool[&qa].as_ref(),
+                            pool[&dact].as_ref(),
+                            pool[&sact].as_ref(),
+                            1,
+                            in_f,
+                        );
+                    }
+                    if mmv_input_survives_output(xb, y) {
+                        *mmv_memo = Some((*x, 1, in_f));
+                    }
                     rec.linear_mmv(
                         dt,
                         w,
