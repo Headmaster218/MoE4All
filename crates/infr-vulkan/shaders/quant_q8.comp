@@ -11,7 +11,12 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
+#ifdef FOUR_BLOCKS
+// The host pins a 32-wide subgroup: four independent blocks per workgroup.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#else
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 layout(push_constant) uniform PC { uint m; uint k; uint blk; } pc;
 // Binding order mirrors the recorder's hazard convention (inputs first, outputs last), so the
@@ -36,10 +41,20 @@ layout(binding = SBI) writeonly buffer SBuf { float16_t sact[]; }; // [m, nblk]
 
 void main() {
     uint nblk = pc.k / pc.blk;
+#ifdef FOUR_BLOCKS
+    uint gid = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    // Uniform within a subgroup, so the remaining subgroup reductions are safe.
+    if (gid >= pc.m * nblk) return;
+#else
     uint gid = gl_WorkGroupID.x;       // 0 .. m*nblk-1
+#endif
     uint row = gid / nblk;
     uint blk = gid % nblk;
+#ifdef FOUR_BLOCKS
+    uint t = gl_SubgroupInvocationID;
+#else
     uint t = gl_LocalInvocationID.x;   // 0 .. blk-1
+#endif
     uint idx = row * pc.k + blk * pc.blk + t;
 
 #ifdef GATHER

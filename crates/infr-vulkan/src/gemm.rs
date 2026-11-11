@@ -2470,6 +2470,30 @@ fn gemm_warp_spv() -> &'static [u32] {
 pub(crate) fn quant_q8_spv() -> &'static [u32] {
     QUANT_Q8_SPV.get_or_init(|| spv_words(QUANT_Q8_SPV_BYTES))
 }
+
+pub(crate) fn quant_q8_four_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quant_q8_four.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
+/// Small dispatches do not amortize four subgroups; respect device workgroup limits.
+pub(crate) fn quant_q8_use_four(blocks: usize, max_invocations: u32, max_size_x: u32) -> bool {
+    blocks >= 4096 && max_invocations >= 128 && max_size_x >= 128
+}
+
+#[cfg(test)]
+mod quant_q8_four_tests {
+    use super::quant_q8_use_four;
+
+    #[test]
+    fn four_blocks_requires_work_and_device_capacity() {
+        assert!(!quant_q8_use_four(4095, 256, 256));
+        assert!(quant_q8_use_four(4096, 128, 128));
+        assert!(!quant_q8_use_four(4096, 127, 256));
+        assert!(!quant_q8_use_four(4096, 256, 127));
+    }
+}
 /// `-DSTREAMED` twin SPIR-V of `gemm_proj` (the coopmat f16 projection GEMM, weight read through a
 /// typed 64-bit buffer_reference — see the shader's STREAMED doc). Parity-test entry.
 #[cfg_attr(infr_profile, infr_prof::instrument)]

@@ -5,6 +5,94 @@ use infr_core::backend::BufferUsage;
 use infr_core::{config::Config, DType};
 
 #[test]
+#[ignore = "requires a Vulkan GPU"]
+fn quant_q8_four_matches_scalar_including_partial_workgroups() {
+    let mut config = Config::default();
+    config.device.dev = std::env::var("INFR_DEV").ok();
+    let be = VulkanBackend::new_with(Arc::new(config)).unwrap();
+    if be.shared.max_compute_workgroup_invocations < 128
+        || be.shared.max_compute_workgroup_size_x < 128
+    {
+        eprintln!("skip: device does not support 128-invocation workgroups");
+        return;
+    }
+    let old = be.kernel_sg("test_quant_q8_one", crate::gemm::quant_q8_spv(), 4, 12, 32);
+    let new = be.kernel_sg(
+        "test_quant_q8_four",
+        crate::gemm::quant_q8_four_spv(),
+        4,
+        12,
+        32,
+    );
+    for (m, k) in [(1usize, 32usize), (3, 96), (33, 4096), (128, 1536)] {
+        for seed in [1usize, 7, 23] {
+            let input: Vec<f32> = (0..m * k)
+                .map(|i| {
+                    if (i / 32 + seed).is_multiple_of(13) {
+                        0.0
+                    } else {
+                        (((i.wrapping_mul(37).wrapping_add(seed * 19)) % 1001) as f32 - 500.0)
+                            / 73.0
+                    }
+                })
+                .collect();
+            let blocks = m * k / 32;
+            let a = be.alloc(m * k * 4, BufferUsage::Activations).unwrap();
+            be.upload(a.as_ref(), bytemuck::cast_slice(&input)).unwrap();
+            let q = be.alloc(m * k + 64, BufferUsage::Activations).unwrap();
+            let d = be.alloc(blocks * 2 + 64, BufferUsage::Activations).unwrap();
+            let s = be.alloc(blocks * 2 + 64, BufferUsage::Activations).unwrap();
+            let buffers = [
+                Recorder::vkb(a.as_ref()),
+                Recorder::vkb(q.as_ref()),
+                Recorder::vkb(d.as_ref()),
+                Recorder::vkb(s.as_ref()),
+            ];
+            let push = [m as u32, k as u32, 32];
+            let run = |kernel, groups| {
+                for (buffer, size) in [
+                    (q.as_ref(), m * k),
+                    (d.as_ref(), blocks * 2),
+                    (s.as_ref(), blocks * 2),
+                ] {
+                    be.upload(buffer, &vec![0xa5; size + 64]).unwrap();
+                }
+                let rec = be.recorder().unwrap();
+                rec.dispatch3(
+                    kernel,
+                    &buffers,
+                    3,
+                    bytemuck::cast_slice(&push),
+                    groups,
+                    1,
+                    1,
+                );
+                rec.finish().unwrap();
+                [
+                    (q.as_ref(), m * k),
+                    (d.as_ref(), blocks * 2),
+                    (s.as_ref(), blocks * 2),
+                ]
+                .into_iter()
+                .map(|(buffer, size)| {
+                    let mut bytes = vec![0; size + 64];
+                    be.download(buffer, &mut bytes).unwrap();
+                    assert!(bytes[size..].iter().all(|&v| v == 0xa5));
+                    bytes
+                })
+                .collect::<Vec<_>>()
+            };
+            let expected = run(old, blocks as u32);
+            assert_eq!(
+                expected,
+                run(new, blocks.div_ceil(4) as u32),
+                "m={m} k={k} seed={seed}"
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires a Vulkan GPU with buffer device address support"]
 fn q8_dequant_packed_matches_scalar_for_flat_and_segmented_kv() {
     let mut config = Config::default();
