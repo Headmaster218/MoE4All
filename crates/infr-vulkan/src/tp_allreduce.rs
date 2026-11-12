@@ -494,16 +494,16 @@ impl AllReduce {
         for r in 0..w {
             let mut b = Bindings::new();
             b.bind(self.sub_tid, bufs[r].as_ref());
-            // scratch_tids are ordered by peer index skipping self; bind them to this rank's peers
-            // in the SAME (ascending peer) order so every rank sums the same addends deterministically.
-            let mut k = 0usize;
+            // Every rank starts from producer zero, including when that producer is local.
+            // The accumulator is separate so publishing into `sub` cannot overwrite an unread
+            // local addend on ranks other than zero.
             for p in 0..w {
                 if p == r {
-                    continue;
+                    b.bind(self.scratch_tids[p], bufs[r].as_ref());
+                } else {
+                    let sc = self.scratch[r][p].as_ref().expect("scratch");
+                    b.bind(self.scratch_tids[p], sc.as_ref());
                 }
-                let sc = self.scratch[r][p].as_ref().expect("scratch");
-                b.bind(self.scratch_tids[k], sc.as_ref());
-                k += 1;
             }
             ranks[r].execute(self.reduce_plans[r].as_ref(), &b)?;
             ranks[r].sync()?;
@@ -512,20 +512,39 @@ impl AllReduce {
     }
 }
 
-/// Build the reduce graph: `sub` (own partial, `[elems]` f32, in/out) plus `world-1` scratch inputs,
-/// chained `sub = sub + scratch_k`. The Adds are sequential (each reads the running `sub`), which is
-/// a deterministic fixed-order sum.
+/// Sum producers in canonical rank order. A separate accumulator protects a local addend which
+/// aliases the output on nonzero ranks; only the final Add writes the shared output.
 fn build_reduce_graph(elems: usize, world: usize) -> (Graph, TensorId, Vec<TensorId>) {
     let mut g = Graph::new();
     let sub = g.input(TensorDesc::new(vec![elems], DType::F32));
-    let scratch_tids: Vec<TensorId> = (0..world.saturating_sub(1))
+    let scratch_tids: Vec<TensorId> = (0..world)
         .map(|_| g.input(TensorDesc::new(vec![elems], DType::F32)))
         .collect();
-    for &s in &scratch_tids {
+    if world == 0 {
+        return (g, sub, scratch_tids);
+    }
+    let accumulator = g.internal(TensorDesc::new(vec![elems], DType::F32));
+    g.push(Op::Copy {
+        src: scratch_tids[0],
+        src_off: 0,
+        dst: accumulator,
+        dst_off: 0,
+        n: elems as u32,
+    });
+    for (rank, &s) in scratch_tids.iter().enumerate().skip(1) {
         g.push(Op::Add {
-            a: sub,
+            a: accumulator,
             b: s,
+            dst: if rank + 1 == world { sub } else { accumulator },
+            n: elems as u32,
+        });
+    }
+    if world == 1 {
+        g.push(Op::Copy {
+            src: accumulator,
+            src_off: 0,
             dst: sub,
+            dst_off: 0,
             n: elems as u32,
         });
     }
@@ -535,6 +554,38 @@ fn build_reduce_graph(elems: usize, world: usize) -> (Graph, TensorId, Vec<Tenso
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_rank_order_preserves_unread_local_addend() {
+        // These operands expose reassociation, rather than hiding it behind small integers.
+        let partials = [1e20f32, -1e20f32, 3.0];
+        let (graph, output, inputs) = build_reduce_graph(1, partials.len());
+        for rank in 0..partials.len() {
+            let mut memory = vec![0f32; graph.tensors.len()];
+            let mut address = (0..graph.tensors.len()).collect::<Vec<_>>();
+            for (producer, input) in inputs.iter().enumerate() {
+                address[input.0 as usize] = if producer == rank {
+                    output.0 as usize
+                } else {
+                    input.0 as usize
+                };
+                memory[address[input.0 as usize]] = partials[producer];
+            }
+            for op in &graph.ops {
+                match *op {
+                    Op::Copy { src, dst, .. } => {
+                        memory[address[dst.0 as usize]] = memory[address[src.0 as usize]];
+                    }
+                    Op::Add { a, b, dst, .. } => {
+                        memory[address[dst.0 as usize]] =
+                            memory[address[a.0 as usize]] + memory[address[b.0 as usize]];
+                    }
+                    _ => panic!("unexpected reduce op"),
+                }
+            }
+            assert_eq!(memory[output.0 as usize], 3.0, "rank {rank}");
+        }
+    }
 
     #[test]
     fn dtype_bytes_scalar_floats() {
