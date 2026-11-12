@@ -241,6 +241,89 @@ struct WeightSpec {
     desc: TensorDesc,
 }
 
+/// Conservative phase admission for the CPU Vec/repack path. This records demand and checks
+/// current host/process headroom; it is deliberately not a cross-module hard allocator quota.
+struct CpuAdmission {
+    cfg: Arc<infr_core::config::Config>,
+    load_peak_bytes: u64,
+}
+
+impl CpuAdmission {
+    fn new(cfg: Arc<infr_core::config::Config>, specs: &[WeightSpec], packed: u64) -> Result<Self> {
+        let elements = specs
+            .iter()
+            .try_fold(0u64, |sum, spec| sum.checked_add(spec.desc.numel() as u64))
+            .context("CPU embedding weight estimate overflow")?;
+        // Source mapping + owned weights + f32 decode/repack working copies, and bounded-worker
+        // stacks. Quantized source size alone misses most of the possible CPU loading peak.
+        let load_peak_bytes = elements
+            .checked_mul(16)
+            .and_then(|bytes| bytes.checked_add(packed.checked_mul(2)?))
+            .and_then(|bytes| {
+                bytes.checked_add((cfg.placement.embedding_threads as u64).checked_mul(2 << 20)?)
+            })
+            .and_then(|bytes| bytes.checked_add(64 << 20))
+            .context("CPU embedding loading peak estimate overflow")?;
+        tracing::info!(module = "embedding", memory_domain = "host-ram", threads = cfg.placement.embedding_threads,
+            packed_weight_bytes = packed, estimated_load_peak_bytes = load_peak_bytes,
+            "CPU embedding demand registered; live admission is conservative, not an allocator hard limit");
+        Ok(Self {
+            cfg,
+            load_peak_bytes,
+        })
+    }
+
+    fn check(&self, additional: u64, phase: &str) -> Result<()> {
+        use infr_core::hostmem;
+        let headroom = cpu_memory_headroom(
+            self.cfg.device.ram_budget,
+            hostmem::available_bytes(),
+            hostmem::commit_available_bytes(),
+            hostmem::total_bytes(),
+            hostmem::process_resident_bytes(),
+        )?;
+        anyhow::ensure!(additional <= headroom,
+            "CPU embedding {phase} admission rejected: conservative additional demand {additional} bytes exceeds live host/process headroom {headroom} bytes; reduce input/model size or increase the explicit RAM budget");
+        tracing::debug!(
+            phase,
+            estimated_additional_bytes = additional,
+            headroom_bytes = headroom,
+            "CPU embedding host-memory phase admitted"
+        );
+        Ok(())
+    }
+}
+
+fn cpu_memory_headroom(
+    limit: Option<infr_core::SizeSpec>,
+    available: Option<u64>,
+    commit: Option<u64>,
+    total: Option<u64>,
+    resident: Option<u64>,
+) -> Result<u64> {
+    let available =
+        available.context("CPU embedding admission requires a live available-RAM probe")?;
+    let mut headroom = available;
+    if let Some(commit) = commit {
+        headroom = headroom.min(commit);
+    }
+    if let Some(limit) = limit {
+        let total = if matches!(limit, infr_core::SizeSpec::Percent(_)) {
+            total.context("CPU embedding percentage RAM budget requires a total-RAM probe")?
+        } else {
+            0
+        };
+        let resident = resident
+            .context("CPU embedding RAM budget requires a process-resident-memory probe")?;
+        // Zero retains the existing host-cache-off meaning; it is not zero process RAM.
+        let budget = limit.resolve(total);
+        if budget > 0 || matches!(limit, infr_core::SizeSpec::FrozenAutomaticBytes(_)) {
+            headroom = headroom.min(budget.saturating_sub(resident));
+        }
+    }
+    Ok(headroom)
+}
+
 #[derive(Clone, Copy)]
 struct NomicLayerWeights {
     qkv: usize,
@@ -468,6 +551,7 @@ impl Drop for IdleWeightReaper {
 
 /// Embedding inference executed directly by INFR's CPU or Vulkan graph backend.
 pub struct NativeEmbeddingEngine {
+    cpu_admission: Option<CpuAdmission>,
     model_path: PathBuf,
     cfg: NativeConfig,
     tokenizer: NativeTokenizer,
@@ -517,13 +601,17 @@ impl NativeEmbeddingEngine {
     }
 
     pub fn load_cpu(path: &Path, engine_cfg: Arc<infr_core::config::Config>) -> Result<Self> {
+        let threads = engine_cfg.placement.embedding_threads;
+        let backend = infr_cpu::CpuBackend::new_with_thread_limit(Arc::clone(&engine_cfg), threads)
+            .map_err(|error| anyhow!("initialize bounded CPU embedding backend: {error}"))?;
         Self::load(
             path,
-            Box::new(infr_cpu::CpuBackend::new_with(engine_cfg)),
+            Box::new(backend),
             MemoryTier::Ram,
             false,
             Duration::ZERO,
             None,
+            Some(engine_cfg),
         )
     }
 
@@ -536,6 +624,7 @@ impl NativeEmbeddingEngine {
             MemoryTier::Vram,
             false,
             Duration::ZERO,
+            None,
             None,
         )
     }
@@ -555,6 +644,7 @@ impl NativeEmbeddingEngine {
             true,
             idle_timeout,
             unified_pool,
+            None,
         )
     }
 
@@ -565,6 +655,7 @@ impl NativeEmbeddingEngine {
         dynamic_weights: bool,
         idle_timeout: Duration,
         unified_pool: Option<Arc<infr_vulkan::unified::UnifiedVramPool>>,
+        cpu_cfg: Option<Arc<infr_core::config::Config>>,
     ) -> Result<Self> {
         if !path.is_file() {
             bail!("embedding model does not exist: {}", path.display());
@@ -573,6 +664,12 @@ impl NativeEmbeddingEngine {
         let cfg = NativeConfig::from_gguf(&gguf)?;
         let tokenizer = NativeTokenizer::from_gguf(&gguf, &cfg)?;
         let (specs, layout, weight_bytes) = build_weight_catalog(&gguf, &cfg)?;
+        let cpu_admission = cpu_cfg
+            .map(|cfg| CpuAdmission::new(cfg, &specs, weight_bytes))
+            .transpose()?;
+        if let Some(admission) = &cpu_admission {
+            admission.check(admission.load_peak_bytes, "load/repack")?;
+        }
         let weights = if dynamic_weights {
             None
         } else {
@@ -642,6 +739,7 @@ impl NativeEmbeddingEngine {
             None
         };
         Ok(Self {
+            cpu_admission,
             model_path: path.to_owned(),
             cfg,
             tokenizer,
@@ -722,6 +820,27 @@ impl NativeEmbeddingEngine {
     }
 
     fn build_plan(&self, rows: usize) -> Result<NativePlan> {
+        if let Some(admission) = &self.cpu_admission {
+            let (hidden, ffn, heads) = match &self.cfg {
+                NativeConfig::Nomic(cfg) => (cfg.hidden, cfg.ffn, cfg.heads),
+                NativeConfig::Qwen3(cfg) => (cfg.hidden.max(cfg.q_width), cfg.ffn, cfg.heads),
+            };
+            // Check before allocating bound buffers or compiling a new shape. Include a dense
+            // attention-score upper estimate even though CPU attention normally streams rows.
+            let row_bytes = (hidden as u64)
+                .saturating_mul(128)
+                .saturating_add((ffn as u64).saturating_mul(48));
+            let runtime = (rows as u64).saturating_mul(row_bytes).saturating_add(
+                (rows as u64)
+                    .saturating_mul(rows as u64)
+                    .saturating_mul(heads as u64)
+                    .saturating_mul(4),
+            );
+            admission.check(
+                runtime.saturating_add(admission.load_peak_bytes),
+                "plan/load",
+            )?;
+        }
         match (&self.cfg, &self.layout) {
             (NativeConfig::Nomic(cfg), WeightLayout::Nomic(layout)) => {
                 self.build_nomic_plan(rows, cfg, layout)
@@ -1210,6 +1329,24 @@ impl NativeEmbeddingEngine {
         ids: &[u32],
         weights: &[Box<dyn Buffer>],
     ) -> Result<Vec<f32>> {
+        if let Some(admission) = &self.cpu_admission {
+            // The reference executor provisions f32 values directly in Vecs. Include temporary
+            // copies, bound input/output buffers and deferred dequant/repack, not just GGUF bytes.
+            let graph = plan
+                .plan
+                .as_any()
+                .downcast_ref::<infr_core::backend::GraphPlan>()
+                .context("CPU embedding memory admission requires a graph plan")?;
+            let working = infr_core::exec::provisions(&graph.graph)
+                .filter(|(_, _, p)| *p != infr_core::exec::Provision::Skip)
+                .try_fold(0u64, |sum, (_, decl, _)| {
+                    sum.checked_add(decl.desc.numel() as u64)
+                })
+                .context("CPU embedding workspace estimate overflow")?
+                .checked_mul(16)
+                .context("CPU embedding workspace estimate overflow")?;
+            admission.check(working.saturating_add(admission.load_peak_bytes), "execute")?;
+        }
         self.backend
             .upload(plan.ids_buffer.as_ref(), bytemuck::cast_slice(ids))
             .map_err(|error| anyhow!("upload embedding token ids: {error}"))?;
@@ -1520,6 +1657,63 @@ fn load_weight_buffers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_embedding_admission_counts_shared_process_ram_once_and_fails_closed() {
+        use infr_core::SizeSpec;
+        assert_eq!(
+            cpu_memory_headroom(Some(SizeSpec::Bytes(100)), Some(500), None, None, Some(70))
+                .unwrap(),
+            30
+        );
+        assert_eq!(
+            cpu_memory_headroom(Some(SizeSpec::Bytes(100)), Some(500), None, None, Some(120))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            cpu_memory_headroom(
+                Some(SizeSpec::FrozenAutomaticBytes(0)),
+                Some(500),
+                None,
+                None,
+                Some(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            cpu_memory_headroom(Some(SizeSpec::Bytes(0)), Some(500), None, None, Some(70)).unwrap(),
+            500
+        );
+        assert_eq!(
+            cpu_memory_headroom(
+                Some(SizeSpec::Percent(0.5)),
+                Some(500),
+                Some(10),
+                Some(200),
+                Some(70)
+            )
+            .unwrap(),
+            10
+        );
+        assert!(cpu_memory_headroom(None, None, Some(1000), None, None).is_err());
+        assert!(
+            cpu_memory_headroom(Some(SizeSpec::Percent(0.5)), Some(500), None, None, Some(1))
+                .is_err()
+        );
+        assert!(
+            cpu_memory_headroom(Some(SizeSpec::Bytes(100)), Some(500), None, None, None).is_err()
+        );
+        // A tiny configured process ceiling must reject before a model payload is allocated.
+        let mut cfg = infr_core::config::Config::default();
+        cfg.device.ram_budget = Some(SizeSpec::Bytes(1));
+        let admission = CpuAdmission {
+            cfg: Arc::new(cfg),
+            load_peak_bytes: 2,
+        };
+        assert!(admission.check(2, "fixture").is_err());
+    }
 
     #[test]
     fn standalone_uma_does_not_reserve_absent_llm_cache_or_change_explicit_caps() {

@@ -20,6 +20,7 @@ use infr_gguf::{Gguf, TensorBytes};
 const MIB_F64: f64 = (1u64 << 20) as f64;
 const GIB_F64: f64 = (1u64 << 30) as f64;
 
+mod layer_scope;
 pub mod model;
 mod ple;
 mod runner;
@@ -34,7 +35,7 @@ mod weights;
 
 pub(crate) use runner::{
     generate_dense_backend, generate_dense_backend_mtp_prime, MtpPrefillHiddenSink,
-    PreparedParallelPrompt,
+    PreparedParallelPrompt, StagePeer, StageSession,
 };
 pub(crate) use sc::DenoiseReq;
 pub use sc::{DenoiseOutcome, EbReduced};
@@ -829,6 +830,7 @@ impl TurnCheckpoint {
 
 /// One expanded image span consumed by the text-model prefill. Its rows replace the ordinary
 /// token-embedding rows for the corresponding `<|image_pad|>` run.
+#[derive(Debug)]
 pub struct ImageSpanEmbeds {
     pub start: usize,
     pub n_tokens: usize,
@@ -838,6 +840,7 @@ pub struct ImageSpanEmbeds {
 
 /// Qwen multimodal RoPE data for one request. Text-only callers pass `None` and retain the
 /// original graph and cache behavior.
+#[derive(Debug)]
 pub struct MropePlan {
     /// Row-major `(T, H, W, E)` positions for every expanded prompt token.
     pub prompt_pos4: Vec<i32>,
@@ -1718,7 +1721,7 @@ fn first_successful_moe_ubatch<T, E>(
 /// A DISCRETE device (and a CPU/Metal run, where no Vulkan backend was constructed and
 /// `device_class()` is `None`) uses the profile default.
 fn default_ubatch_rows(_profile: infr_core::config::AutoProfile) -> usize {
-    match infr_vulkan::device_class() {
+    match with_placement_pins(|pins| pins.device_class).or_else(infr_vulkan::device_class) {
         Some(d) if d.integrated => infr_core::integrated_ubatch_rows(d.compute_units),
         _ => 4096,
     }
@@ -1782,14 +1785,60 @@ pub(crate) struct PlacementPins {
     /// Number of independently stateful conversation slots owned by this engine. Weights and
     /// execution workspace are shared; KV, recurrent state and rolling checkpoints are not.
     slots: std::sync::atomic::AtomicUsize,
+    device_class: Option<infr_vulkan::DeviceClass>,
 }
 
 impl PlacementPins {
+    pub(crate) fn for_device_slots(slots: usize, device_class: infr_vulkan::DeviceClass) -> Self {
+        Self {
+            device_class: Some(device_class),
+            ..Self::for_slots(slots)
+        }
+    }
     pub(crate) fn for_slots(slots: usize) -> Self {
         Self {
             slots: std::sync::atomic::AtomicUsize::new(slots.max(1)),
             ..Self::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod stage_device_scope_tests {
+    use super::*;
+
+    #[test]
+    fn nested_stage_scopes_keep_device_defaults_independent() {
+        let integrated = std::sync::Arc::new(PlacementPins::for_device_slots(
+            2,
+            infr_vulkan::DeviceClass {
+                integrated: true,
+                compute_units: 8,
+            },
+        ));
+        let discrete = std::sync::Arc::new(PlacementPins::for_device_slots(
+            2,
+            infr_vulkan::DeviceClass {
+                integrated: false,
+                compute_units: 96,
+            },
+        ));
+        let _outer = PlacementScope::enter(integrated);
+        assert_eq!(
+            default_ubatch_rows(infr_core::config::AutoProfile::Aggressive),
+            infr_core::integrated_ubatch_rows(8)
+        );
+        {
+            let _inner = PlacementScope::enter(discrete);
+            assert_eq!(
+                default_ubatch_rows(infr_core::config::AutoProfile::Aggressive),
+                4096
+            );
+        }
+        assert_eq!(
+            default_ubatch_rows(infr_core::config::AutoProfile::Conservative),
+            infr_core::integrated_ubatch_rows(8)
+        );
     }
 }
 
@@ -3813,6 +3862,19 @@ pub(crate) fn vulkan_moe_binder<'a>(
     first_load: bool,
     want_ctx: usize,
 ) -> AResult<(Box<BindWeight<'a>>, Option<Box<FinishFixedAllocations<'a>>>)> {
+    vulkan_moe_binder_scoped(vk, g, cfg, ec, first_load, want_ctx, None)
+}
+
+/// The ordinary placement/pager, restricted to one device's contiguous layer ownership.
+pub(crate) fn vulkan_moe_binder_scoped<'a>(
+    vk: &'a infr_vulkan::VulkanBackend,
+    g: &'a Gguf,
+    cfg: &'a Config,
+    ec: &EngineConfig,
+    first_load: bool,
+    want_ctx: usize,
+    scope: Option<layer_scope::LayerScope>,
+) -> AResult<(Box<BindWeight<'a>>, Option<Box<FinishFixedAllocations<'a>>>)> {
     // ── MoE expert placement ─────────────────────────────────────────────────────────────────
     // The pager (`infr_vulkan::pager`) is the ONLY MoE offload mechanism — the legacy
     // host-visible (HostWeights/GTT) split and its INFR_NCMOE knob are gone. Tiers, in
@@ -3864,7 +3926,7 @@ pub(crate) fn vulkan_moe_binder<'a>(
         // full dense native set plus F16/F32 for float banks), so
         // `infr_vulkan::linear::moe_expert_dtype_ok` is true for all of them; the invariant is
         // pinned by `moe_expert_floor_covers_dense_set` in infr-vulkan's linear.rs tests.
-        let weight_plan = vulkan_weight_plan(vk, g, cfg, ec)?;
+        let weight_plan = vulkan_weight_plan_scoped(vk, g, cfg, ec, scope.as_ref())?;
         let fp = weight_plan.footprint;
         // These are clean GGUF mapping pages used only as the source of fixed GPU uploads. The
         // bounded Expert arena is populated after those uploads finish, so they are load-time
@@ -3882,10 +3944,15 @@ pub(crate) fn vulkan_moe_binder<'a>(
         let ring = kv_ring_wanted(cfg, ec);
         let k_fmt = vulkan_kv_fmt_for_budget(cfg, ec, ec.kv.type_k);
         let v_fmt = vulkan_kv_fmt_for_budget(cfg, ec, ec.kv.type_v);
-        let dynamic_layout = segmented_kv_wanted(cfg, ec, ring, k_fmt, v_fmt).then(|| {
+        let mut dynamic_layout = segmented_kv_wanted(cfg, ec, ring, k_fmt, v_fmt).then(|| {
             segmented_kv::SegmentedKvLayout::for_qwen(cfg, want_ctx, k_fmt, v_fmt)
                 .expect("Qwen hybrid models have segmented KV geometry")
         });
+        if let (Some(layout), Some(scope)) = (&mut dynamic_layout, &scope) {
+            layout
+                .planes
+                .retain(|plane| scope.layers.contains(&plane.layer));
+        }
         let dynamic_kv_reserve_per_slot = dynamic_layout
             .as_ref()
             .map(|layout| layout.committed_bytes(want_ctx))
@@ -3918,8 +3985,18 @@ pub(crate) fn vulkan_moe_binder<'a>(
                     .map(|spec| spec.segment_bytes as u64)
                     .unwrap_or(0),
             );
-        let kv_bytes_at =
-            |ubatch| kv_state_reserve_bytes(cfg, ec, want_ctx, ring, ubatch, k_fmt, v_fmt);
+        let kv_bytes_at = |ubatch| {
+            if let Some(scope) = &scope {
+                let logical = scope.kv_bytes(cfg, want_ctx, ring, ubatch, k_fmt, v_fmt);
+                dynamic_layout.as_ref().map_or(logical, |layout| {
+                    logical
+                        .saturating_sub(layout.logical_bytes())
+                        .saturating_add(layout.committed_bytes(want_ctx))
+                })
+            } else {
+                kv_state_reserve_bytes(cfg, ec, want_ctx, ring, ubatch, k_fmt, v_fmt)
+            }
+        };
         let initial_ubatch = ubatch_rows(ec);
         let mut selected_ubatch = initial_ubatch;
         let kv_bytes = total_slot_state_bytes(kv_bytes_at(selected_ubatch));
@@ -4110,7 +4187,9 @@ pub(crate) fn vulkan_moe_binder<'a>(
         let mut pool_blocks: Vec<(Role, usize, usize)> = Vec::new();
         let mut host_banks: Vec<(usize, Role, usize)> = Vec::new();
         for t in g.tensors() {
-            let Some(layer) = exps_layer(&t.name).filter(|&l| l < n_paged) else {
+            let Some(layer) = exps_layer(&t.name).filter(|&l| {
+                l < n_paged && scope.as_ref().is_none_or(|scope| scope.layers.contains(&l))
+            }) else {
                 continue; // not a paged layer's `_exps` tensor
             };
             let Some(role) = moe_role_of(&t.name) else {
@@ -4286,6 +4365,7 @@ pub(crate) fn vulkan_moe_binder<'a>(
             // established all-layer target.
             let prefill_target_lanes = moe_prefill_target_lanes(cfg, n_paged);
             let pending = pending_moe_registrations.clone();
+            let allow_process_trim = scope.is_none();
             finish_fixed_allocations = Some(Box::new(move || {
                 // Staging is part of the load, not the steady-state layout. Free it before the
                 // live budget query so its ring cannot reduce the expert filler permanently.
@@ -4697,9 +4777,12 @@ pub(crate) fn vulkan_moe_binder<'a>(
                         host_bytes as f64 / GIB_F64,
                     ),
                 }
-                // UMA uploads release only their source mappings; a process-wide trim could
-                // also evict GPU-resident shared RAM and undo the placement just completed.
-                if !vk.capabilities().unified_memory && reclaimable_fixed_host_source_bytes > 0 {
+                // UMA and layer stages release only their source mappings. A process-wide trim
+                // would evict UMA state or the host expert cache of an earlier device stage.
+                if allow_process_trim
+                    && !vk.capabilities().unified_memory
+                    && reclaimable_fixed_host_source_bytes > 0
+                {
                     let resident_before_trim = infr_core::hostmem::process_resident_bytes();
                     if infr_core::hostmem::trim_reclaimable_working_set() {
                         let resident_after_trim = infr_core::hostmem::process_resident_bytes();
@@ -4861,7 +4944,9 @@ pub(crate) fn vulkan_moe_binder<'a>(
         // Candidate groups in LAYER ORDER — the cyclic-sweep schedule key. Key = names[0] (what
         // `bind_weight` receives for the group).
         let mut groups: Vec<Vec<String>> = Vec::new();
-        for l in 0..cfg.n_layer {
+        for l in
+            (0..cfg.n_layer).filter(|l| scope.as_ref().is_none_or(|scope| scope.layers.contains(l)))
+        {
             let p = |s: &str| format!("blk.{l}.{s}");
             if !cfg.permute_qk_neox {
                 if fuse_qkv {
@@ -4911,7 +4996,7 @@ pub(crate) fn vulkan_moe_binder<'a>(
                 Some((comps, dt, raw, numel))
             })
             .collect();
-        let weight_plan = vulkan_weight_plan(vk, g, cfg, ec)?;
+        let weight_plan = vulkan_weight_plan_scoped(vk, g, cfg, ec, scope.as_ref())?;
         let vram = vk.vram();
         let room = vk.alloc_room();
         // The per-side KV formats a chunk/format candidate prices: `q8` = BOTH sides Q8_0 (34
@@ -5250,7 +5335,18 @@ pub(crate) fn vulkan_moe_binder<'a>(
 
     let pending_moe_registrations_for_bind = pending_moe_registrations.clone();
     let streamed_names: std::collections::HashSet<String> = dense_plan.keys().cloned().collect();
+    let bind_scope = scope.clone();
     let mut bind: Box<BindWeight<'a>> = Box::new(BindWeight::new(move |name, tb, dt, numel| {
+        if bind_scope
+            .as_ref()
+            .is_some_and(|scope| !scope.owns_weight(name))
+        {
+            return Ok((
+                vk.alloc_uninit(4, BufferUsage::Weights)
+                    .map_err(|error| anyhow!("{error}"))?,
+                dt,
+            ));
+        }
         // Raw upload for EVERY dtype — the file's bytes go straight to VRAM (u32-padded) and the
         // kernel reads/dequants the native dtype in-shader. F16 → f16 coopmat GEMM / f16 GEMV;
         // F32 stays native (rmsnorm/qk_norm_rope read f32); bf16 → in-shader expand (bf16 is the
@@ -5427,7 +5523,15 @@ pub(crate) fn vulkan_moe_binder<'a>(
         Ok((buf, dt))
     }));
     bind.prepare = Some(Box::new(move |weights| {
-        let sizes = vulkan_fixed_allocation_sizes(weights, &streamed_names, n_paged)?;
+        let mut sizes = vulkan_fixed_allocation_sizes(weights, &streamed_names, n_paged)?;
+        for (weight, size) in weights.iter().zip(&mut sizes) {
+            if scope
+                .as_ref()
+                .is_some_and(|scope| !scope.owns_weight(&weight.name))
+            {
+                *size = 4;
+            }
+        }
         vk.begin_weight_allocation_batch(&sizes)
             .map_err(|e| anyhow!("{e}"))
     }));
@@ -6512,7 +6616,22 @@ pub(super) fn vulkan_weight_plan(
     cfg: &Config,
     ec: &EngineConfig,
 ) -> AResult<VulkanWeightPlan> {
-    let plan = runner::cold_weight_plan(g, cfg, &vk.capabilities(), ec)?;
+    vulkan_weight_plan_scoped(vk, g, cfg, ec, None)
+}
+
+fn vulkan_weight_plan_scoped(
+    vk: &infr_vulkan::VulkanBackend,
+    g: &Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+    scope: Option<&layer_scope::LayerScope>,
+) -> AResult<VulkanWeightPlan> {
+    let mut plan = runner::cold_weight_plan(g, cfg, &vk.capabilities(), ec)?;
+    for weight in &mut plan.specs {
+        if scope.is_some_and(|scope| !scope.owns_weight(&weight.name)) {
+            weight.bytes = 4;
+        }
+    }
     let resident = vulkan_fixed_allocation_sizes(&plan.specs, &Default::default(), 0)?;
     let fixed = vulkan_fixed_allocation_sizes(&plan.specs, &Default::default(), cfg.n_layer)?;
     // A monolithic expert bank can exceed the resident addressing/block limit while its paged

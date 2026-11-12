@@ -1,0 +1,803 @@
+use std::io::Write;
+use std::sync::OnceLock;
+
+use super::*;
+use infr_cpu::CpuBackend;
+
+#[test]
+fn stage_budget_prices_only_owned_kv_and_checkpoint_layers() {
+    for recurrent in [false, true] {
+        let (_file, c) = fixture(recurrent, false);
+        for ctx in [128, 32769] {
+            for dtype in [DType::F16, DType::Q8_0] {
+                let total = crate::seam::kv_bytes_estimate_fmt(&c, ctx, false, 256, dtype, dtype);
+                let stages = [0..1, 1..2]
+                    .into_iter()
+                    .map(|layers| {
+                        crate::seam::layer_scope::LayerScope {
+                            layers,
+                            total_layers: 2,
+                        }
+                        .kv_bytes(&c, ctx, false, 256, dtype, dtype)
+                    })
+                    .sum::<u64>();
+                assert_eq!(
+                    stages, total,
+                    "recurrent={recurrent}, ctx={ctx}, dtype={dtype:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn stage_single_frontier_and_recurrent_state_match_cpu() -> AResult<()> {
+    check_stage_batches(None, &[1])
+}
+
+#[test]
+#[ignore = "requires MOE4ALL_TEST_PIPELINE_DEVICE; independent-row execution is a Vulkan contract"]
+fn stage_batches_keep_one_to_eight_independent_frontiers_and_recurrent_states() -> AResult<()> {
+    check_stage_batches(
+        Some(std::env::var("MOE4ALL_TEST_PIPELINE_DEVICE")?.parse()?),
+        &[1, 2, 4, 8],
+    )
+}
+
+fn check_stage_batches(device: Option<usize>, lane_counts: &[usize]) -> AResult<()> {
+    for (qwen35, flashnext) in [(false, false), (true, false), (false, true)] {
+        if let Ok(model) = std::env::var("MOE4ALL_TEST_STAGE_MODEL") {
+            if (model == "dense" && (qwen35 || flashnext))
+                || (model == "qwen35" && !qwen35)
+                || (model == "flash" && !flashnext)
+            {
+                continue;
+            }
+        }
+        let (file, c) = fixture_width(qwen35, flashnext, if device.is_some() { 128 } else { 32 });
+        let g = Gguf::open(file.path())?;
+        let embedding = OnceLock::new();
+        let mut ec = EngineConfig::default();
+        ec.kv.dynamic = false;
+        ec.kv.type_k = Some(DType::F16);
+        ec.kv.type_v = Some(DType::F16);
+        ec.sampling.temp = 0.;
+        ec.sampling.seed = Some(1);
+        ec.sampling.ignore_eos = true;
+        ec.kernels.vulkan.no_replay =
+            std::env::var("MOE4ALL_TEST_STAGE_STATIC").is_ok_and(|v| v == "1");
+        for &lanes in lane_counts {
+            let backends: Vec<Box<dyn Backend>> = (0..2)
+                .map(|_| -> AResult<Box<dyn Backend>> {
+                    Ok(match device {
+                        Some(index) => {
+                            let backend = infr_vulkan::VulkanBackend::new_on_with(
+                                index,
+                                std::sync::Arc::new(ec.clone()),
+                            )?;
+                            if std::env::var("MOE4ALL_TEST_STAGE_UNIFIED").is_ok_and(|v| v == "1") {
+                                backend.init_unified_vram(128 * 1024 * 1024)?;
+                            }
+                            Box::new(backend)
+                        }
+                        None => Box::new(CpuBackend::new()),
+                    })
+                })
+                .collect::<AResult<_>>()?;
+            let mut slots = (0..2)
+                .map(|_| {
+                    (0..lanes)
+                        .map(|_| StageSession::new(&ec))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            let prompts = (0..lanes)
+                .map(|lane| {
+                    (0..3 + lane % 6)
+                        .map(|i| ((i * 7 + lane * 3 + 2) % c.vocab) as u32)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            let mut histories = Vec::new();
+            let mut expected = Vec::new();
+            let mut expected_logits = Vec::new();
+            for (lane, prompt) in prompts.iter().enumerate() {
+                // Compare the split against a whole-model forward on the SAME backend. CPU
+                // and native GPU GDN kernels may legitimately choose different near-tie tokens.
+                let reference_be: Box<dyn Backend> = match device {
+                    Some(index) => Box::new(infr_vulkan::VulkanBackend::new_on_with(
+                        index,
+                        std::sync::Arc::new(ec.clone()),
+                    )?),
+                    None => Box::new(CpuBackend::new()),
+                };
+                let reference_bind = BindWeight::new(|_name, bytes, dtype, _numel| {
+                    let bytes = bytes.materialize();
+                    let buffer = reference_be.alloc(bytes.len().max(4), BufferUsage::Weights)?;
+                    reference_be.upload(buffer.as_ref(), &bytes)?;
+                    Ok((buffer, dtype))
+                });
+                // Match stage chunk boundaries: ordinary generation prefills N-1 then one,
+                // while the stage path prefills N rows. GDN chunk arithmetic differs numerically.
+                let mut reference_session = StageSession::new(&ec);
+                let mut reference_history = prompt.clone();
+                let mut reference = Vec::new();
+                let mut logits = Vec::new();
+                for step in 0..8 {
+                    let start = if step == 0 {
+                        0
+                    } else {
+                        reference_history.len() - 1
+                    };
+                    let rows = reference_history.len() - start;
+                    let output = generate_dense_backend_stage(
+                        reference_be.as_ref(),
+                        &reference_bind,
+                        None,
+                        &g,
+                        &c,
+                        &ec,
+                        TokenEmbd::new(&embedding, &g),
+                        None,
+                        &reference_history,
+                        None,
+                        None,
+                        &mut reference_session,
+                        64,
+                        0..2,
+                        start,
+                        rows,
+                        true,
+                        &mut [],
+                        &mut Vec::new(),
+                        None,
+                        None,
+                    )?;
+                    let StagePayload::Token(token) = output else {
+                        panic!("whole-model reference produced no token")
+                    };
+                    reference.push(token);
+                    reference_history.push(token);
+                    let mut values = vec![0f32; c.vocab];
+                    reference_be.download(
+                        reference_session.io.as_ref().unwrap().logits.as_ref(),
+                        bytemuck::cast_slice_mut(&mut values),
+                    )?;
+                    logits.push(values);
+                }
+                expected_logits.push(logits);
+                let mut frame = None;
+                for stage in 0..2 {
+                    let backend = backends[stage].as_ref();
+                    let bind = BindWeight::new(|_name, bytes, dtype, _numel| {
+                        let bytes = bytes.materialize();
+                        let buffer = backend.alloc(bytes.len().max(4), BufferUsage::Weights)?;
+                        backend.upload(buffer.as_ref(), &bytes)?;
+                        Ok((buffer, dtype))
+                    });
+                    let result = generate_dense_backend_stage(
+                        backend,
+                        &bind,
+                        None,
+                        &g,
+                        &c,
+                        &ec,
+                        TokenEmbd::new(&embedding, &g),
+                        None,
+                        prompt,
+                        frame.take(),
+                        None,
+                        &mut slots[stage][lane],
+                        64,
+                        stage..stage + 1,
+                        0,
+                        prompt.len(),
+                        true,
+                        &mut [],
+                        &mut Vec::new(),
+                        None,
+                        None,
+                    )?;
+                    match result {
+                        StagePayload::Activations(value) => frame = Some(value),
+                        StagePayload::Token(token) => assert_eq!(token, reference[0],
+                            "prefill qwen35={qwen35}, flash={flashnext}, lanes={lanes}, lane={lane}"),
+                        _ => panic!("unexpected prompt payload"),
+                    }
+                }
+                let mut history = prompt.clone();
+                history.push(reference[0]);
+                histories.push(std::sync::Arc::new(history));
+                expected.push(reference);
+            }
+            for step in 1..8 {
+                let mut next_tokens = vec![0; lanes];
+                let mut inputs = (0..lanes)
+                    .map(|_| None)
+                    .collect::<Vec<Option<ActivationFrame>>>();
+                for stage in 0..2 {
+                    let (primary, peer_slots) = slots[stage].split_at_mut(1);
+                    let mut peers = peer_slots
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(i, slot)| StagePeer {
+                            state: slot.state.take().unwrap(),
+                            history: histories[i + 1].clone(),
+                            input: inputs[i + 1].take(),
+                            sampler: std::mem::replace(
+                                &mut slot.sampler,
+                                StageSession::new(&ec).sampler,
+                            ),
+                            reasoning: slot.reasoning.take(),
+                            multimodal: None,
+                            mrope_cache: None,
+                        })
+                        .collect::<Vec<_>>();
+                    let backend = backends[stage].as_ref();
+                    let bind = BindWeight::new(|_name, bytes, dtype, _numel| {
+                        let bytes = bytes.materialize();
+                        let buffer = backend.alloc(bytes.len().max(4), BufferUsage::Weights)?;
+                        backend.upload(buffer.as_ref(), &bytes)?;
+                        Ok((buffer, dtype))
+                    });
+                    let mut outputs = Vec::new();
+                    let output = generate_dense_backend_stage(
+                        backend,
+                        &bind,
+                        None,
+                        &g,
+                        &c,
+                        &ec,
+                        TokenEmbd::new(&embedding, &g),
+                        None,
+                        &histories[0],
+                        inputs[0].take(),
+                        None,
+                        &mut primary[0],
+                        64,
+                        stage..stage + 1,
+                        histories[0].len() - 1,
+                        1,
+                        true,
+                        &mut peers,
+                        &mut outputs,
+                        None,
+                        None,
+                    )?;
+                    for (slot, peer) in peer_slots.iter_mut().zip(peers) {
+                        slot.state = Some(peer.state);
+                        slot.sampler = peer.sampler;
+                        slot.reasoning = peer.reasoning;
+                    }
+                    let mut stage_logits = vec![0f32; if stage == 1 { lanes * c.vocab } else { 0 }];
+                    if stage == 1 {
+                        backend.download(
+                            primary[0].io.as_ref().unwrap().logits.as_ref(),
+                            bytemuck::cast_slice_mut(&mut stage_logits),
+                        )?;
+                    }
+                    for (lane, output) in std::iter::once(output).chain(outputs).enumerate() {
+                        match output {
+                            StagePayload::Activations(frame) => inputs[lane] = Some(frame),
+                            StagePayload::Token(token) => {
+                                if token != expected[lane][step] {
+                                    let want = &expected_logits[lane][step];
+                                    let got = &stage_logits[lane * c.vocab..(lane + 1) * c.vocab];
+                                    let top = |values: &[f32]| {
+                                        let mut order =
+                                            values.iter().copied().enumerate().collect::<Vec<_>>();
+                                        order.sort_by(|a, b| b.1.total_cmp(&a.1));
+                                        order.truncate(4);
+                                        order
+                                    };
+                                    let max_error = got
+                                        .iter()
+                                        .zip(want)
+                                        .map(|(a, b)| (a - b).abs())
+                                        .fold(0f32, f32::max);
+                                    eprintln!(
+                                        "logits mismatch max_abs={max_error} split={:?} whole={:?}",
+                                        top(&got),
+                                        top(&want)
+                                    );
+                                }
+                                assert_eq!(token, expected[lane][step],
+                                "qwen35={qwen35}, flash={flashnext}, lanes={lanes}, lane={lane}, step={step}");
+                                next_tokens[lane] = token;
+                            }
+                            _ => panic!("unexpected decode payload"),
+                        }
+                        assert_eq!(
+                            slots[stage][lane].state.as_ref().unwrap().cached,
+                            *histories[lane]
+                        );
+                    }
+                }
+                for (history, token) in histories.iter_mut().zip(next_tokens) {
+                    std::sync::Arc::make_mut(history).push(token);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Real runner parity without a GPU or downloaded model: a small, nontrivial F32 transformer.
+fn fixture(qwen35: bool, flashnext: bool) -> (tempfile::NamedTempFile, Config) {
+    fixture_width(qwen35, flashnext, 32)
+}
+
+fn fixture_width(qwen35: bool, flashnext: bool, ne: usize) -> (tempfile::NamedTempFile, Config) {
+    let nff = ne * 2;
+    let hc = ne * 4;
+    let c = Config {
+        n_layer: 2,
+        n_head: 1,
+        n_kv: 1,
+        n_embd: ne,
+        n_ff: nff,
+        n_layer_kv_from_start: 2,
+        head_dim: ne,
+        rope_dim: ne,
+        rope_theta: 10000.,
+        rms_eps: 1e-5,
+        vocab: 64,
+        n_ctx_train: 64,
+        eos: 63,
+        qwen35,
+        qwen4exp: flashnext,
+        recurrent_layers: if flashnext { vec![true, false] } else { vec![] },
+        hc_mult: 4,
+        hc_low_rank: 8,
+        compress_ratios: if flashnext { vec![0, 4] } else { vec![] },
+        indexer_n_head: 1,
+        indexer_head_size: 128,
+        indexer_top_k: 4,
+        ple_conv_kernel: 2,
+        ple_ngram_size: 2,
+        ple_heads_per_ngram: 1,
+        ple_head_dim: ne,
+        ple_layers: if flashnext { vec![false, true] } else { vec![] },
+        ple_layer_multipliers: vec![31, 37],
+        ple_head_offsets: vec![0],
+        ple_head_vocab_sizes: vec![64],
+        ple_eos: 63,
+        qk_norm: qwen35 || flashnext,
+        attn_out_gate: qwen35 || flashnext,
+        full_attn_interval: 2,
+        ssm_d_conv: 4,
+        ssm_d_state: ne,
+        ssm_d_inner: ne,
+        ssm_n_group: 1,
+        ssm_dt_rank: 1,
+        moe: (qwen35 || flashnext).then_some(crate::MoeConfig {
+            n_expert: 4,
+            n_used: 2,
+            n_ff_exp: nff,
+            scale: 1.,
+            gating: infr_core::graph::MoeGating::Softmax,
+            norm_w: true,
+            weight_before: false,
+            n_expert_groups: 0,
+            n_expert_groups_used: 0,
+        }),
+        shexp_ff: if qwen35 || flashnext { ne } else { 0 },
+        shexp_gated: qwen35,
+        ..Default::default()
+    };
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let mut seed = 17u32;
+    let mut add = |name: String, dims: Vec<usize>, norm: bool| {
+        let values = (0..dims.iter().product::<usize>())
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if norm {
+                    1.0
+                } else {
+                    ((seed >> 16) as f32 / 65536. - 0.5) * 0.2
+                }
+            })
+            .collect();
+        tensors.push((name, dims, values));
+    };
+    add("token_embd.weight".into(), vec![ne, 64], false);
+    if flashnext {
+        add("per_layer_token_embd.weight".into(), vec![ne, 64], false);
+        for (name, dims, norm) in [
+            ("output_hc_norm.weight", vec![hc], true),
+            ("output_hc_down.weight", vec![hc, 8], false),
+            ("output_hc_up.weight", vec![8, hc], false),
+        ] {
+            add(name.into(), dims, norm);
+        }
+    } else {
+        add("output_norm.weight".into(), vec![ne], true);
+    }
+    for layer in 0..2 {
+        if flashnext {
+            if layer == 1 {
+                for (name, dims, norm) in [
+                    ("ple_key", vec![ne, hc], false),
+                    ("ple_value", vec![ne, ne], false),
+                    ("ple_norm_key", vec![hc], true),
+                    ("ple_norm_query", vec![hc], true),
+                    ("ple_norm_conv", vec![hc], true),
+                    ("ple_conv1d", vec![2, hc], false),
+                ] {
+                    add(format!("blk.{layer}.{name}.weight"), dims, norm);
+                }
+            }
+            for block in ["attn", "ffn"] {
+                for (name, dims, norm) in [
+                    ("norm", vec![hc], true),
+                    ("down", vec![hc, 8], false),
+                    ("up", vec![8, hc], false),
+                    ("inject", vec![hc, 4], false),
+                ] {
+                    add(format!("blk.{layer}.hc_{block}_{name}.weight"), dims, norm);
+                }
+            }
+        } else {
+            for name in [
+                "attn_norm",
+                if qwen35 {
+                    "post_attention_norm"
+                } else {
+                    "ffn_norm"
+                },
+            ] {
+                add(format!("blk.{layer}.{name}.weight"), vec![ne], true);
+            }
+        }
+        if (flashnext || qwen35) && layer == 0 {
+            for (name, dims, norm) in [
+                ("attn_qkv.weight", vec![ne, ne * 3], false),
+                ("attn_gate.weight", vec![ne, ne], false),
+                ("ssm_conv1d.weight", vec![4, ne * 3], false),
+                ("ssm_alpha.weight", vec![ne, 1], false),
+                ("ssm_beta.weight", vec![ne, 1], false),
+                ("ssm_a", vec![1], true),
+                ("ssm_dt.bias", vec![1], false),
+                ("ssm_norm.weight", vec![ne], true),
+                ("ssm_out.weight", vec![ne, ne], false),
+            ] {
+                add(format!("blk.{layer}.{name}"), dims, norm);
+            }
+        } else {
+            for name in ["attn_q", "attn_k", "attn_v", "attn_output"] {
+                let width = if (qwen35 || flashnext) && name == "attn_q" {
+                    ne * 2
+                } else {
+                    ne
+                };
+                add(format!("blk.{layer}.{name}.weight"), vec![ne, width], false);
+            }
+            if qwen35 || flashnext {
+                for name in ["attn_q_norm", "attn_k_norm"] {
+                    add(format!("blk.{layer}.{name}.weight"), vec![ne], true);
+                }
+            }
+            if flashnext {
+                for name in ["k_norm", "q_norm"] {
+                    add(
+                        format!("blk.{layer}.indexer.{name}.weight"),
+                        vec![128],
+                        true,
+                    );
+                }
+                for name in ["k_proj", "q_proj"] {
+                    add(
+                        format!("blk.{layer}.indexer.{name}.weight"),
+                        vec![ne, 128],
+                        false,
+                    );
+                }
+            }
+        }
+        if qwen35 || flashnext {
+            add(
+                format!("blk.{layer}.ffn_gate_inp.weight"),
+                vec![ne, 4],
+                false,
+            );
+            for name in ["ffn_gate_exps", "ffn_up_exps"] {
+                add(
+                    format!("blk.{layer}.{name}.weight"),
+                    vec![ne, nff, 4],
+                    false,
+                );
+            }
+            add(
+                format!("blk.{layer}.ffn_down_exps.weight"),
+                vec![nff, ne, 4],
+                false,
+            );
+            if qwen35 {
+                add(
+                    format!("blk.{layer}.ffn_gate_inp_shexp.weight"),
+                    vec![ne, 1],
+                    false,
+                );
+            }
+            for name in ["ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"] {
+                add(format!("blk.{layer}.{name}.weight"), vec![ne, ne], false);
+            }
+        } else {
+            for name in ["ffn_gate", "ffn_up"] {
+                add(format!("blk.{layer}.{name}.weight"), vec![ne, nff], false);
+            }
+            add(format!("blk.{layer}.ffn_down.weight"), vec![nff, ne], false);
+        }
+    }
+    let stored = tensors
+        .into_iter()
+        .map(|(name, dims, values)| {
+            let quantized = name.contains("_exps.weight");
+            let data = if quantized {
+                values
+                    .chunks_exact(32)
+                    .flat_map(|block| {
+                        let max = block.iter().map(|x| x.abs()).fold(0f32, f32::max);
+                        let scale = half::f16::from_f32(max / 127.);
+                        let mut data = scale.to_bits().to_le_bytes().to_vec();
+                        data.extend(block.iter().map(|x| {
+                            if max == 0. {
+                                0
+                            } else {
+                                (x / scale.to_f32()).round().clamp(-127., 127.) as i8 as u8
+                            }
+                        }));
+                        data
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                bytemuck::cast_slice(&values).to_vec()
+            };
+            (name, dims, if quantized { 8u32 } else { 0 }, data)
+        })
+        .collect::<Vec<_>>();
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&(stored.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    let mut offset = 0u64;
+    for (name, dims, dtype, data) in &stored {
+        bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &dim in dims {
+            bytes.extend_from_slice(&(dim as u64).to_le_bytes());
+        }
+        bytes.extend_from_slice(&dtype.to_le_bytes());
+        bytes.extend_from_slice(&offset.to_le_bytes());
+        offset += data.len().next_multiple_of(32) as u64;
+    }
+    bytes.resize(bytes.len().next_multiple_of(32), 0);
+    for (_, _, _, data) in stored {
+        bytes.extend_from_slice(&data);
+        bytes.resize(bytes.len().next_multiple_of(32), 0);
+    }
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&bytes).unwrap();
+    (file, c)
+}
+
+#[test]
+fn actual_runner_split_and_chunked_prefill_match_unsplit_cpu() -> AResult<()> {
+    check_runner(false, false)
+}
+
+#[test]
+fn actual_recurrent_runner_split_and_chunked_prefill_match_unsplit_cpu() -> AResult<()> {
+    check_runner(true, false)
+}
+
+#[test]
+fn actual_hc_qsa_boundary_and_recurrent_slots_match_unsplit_cpu() -> AResult<()> {
+    check_runner(false, true)
+}
+
+fn check_runner(qwen35: bool, flashnext: bool) -> AResult<()> {
+    let (file, c) = fixture(qwen35, flashnext);
+    let g = Gguf::open(file.path())?;
+    let embedding = OnceLock::new();
+    let prompt = vec![2, 7, 11, 19, 23, 31, 37];
+    for (fmt, temperature) in [DType::F32, DType::F16, DType::Q8_0]
+        .into_iter()
+        .flat_map(|fmt| {
+            [0.0, 0.8]
+                .into_iter()
+                .map(move |temperature| (fmt, temperature))
+        })
+    {
+        if flashnext && fmt == DType::F32 {
+            continue;
+        }
+        let mut ec = EngineConfig::default();
+        ec.kv.dynamic = false;
+        ec.kv.type_k = Some(fmt);
+        ec.kv.type_v = Some(fmt);
+        ec.sampling.seed = Some(1);
+        ec.sampling.temp = temperature;
+        ec.sampling.ignore_eos = true;
+        let baseline = CpuBackend::new();
+        let bind = crate::seam::cpu_upload_bind(&baseline);
+        let (reference, _) = generate_dense_backend(
+            &baseline,
+            &*bind,
+            &g,
+            &c,
+            &ec,
+            TokenEmbd::new(&embedding, &g),
+            None,
+            &prompt,
+            4,
+            |_| {},
+            &mut None,
+            64,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        for chunk in [1, 2, 4, 16] {
+            let backends = [CpuBackend::new(), CpuBackend::new()];
+            let mut sessions = [StageSession::new(&ec), StageSession::new(&ec)];
+            let mut history = prompt.clone();
+            let mut start = 0;
+            let mut actual = Vec::new();
+            loop {
+                let end = if start < prompt.len() {
+                    (start + chunk).min(prompt.len())
+                } else {
+                    start + 1
+                };
+                let sample = end >= prompt.len();
+                let mut frame = None;
+                for stage in 0..2 {
+                    let upload = crate::seam::cpu_upload_bind(&backends[stage]);
+                    let bind: Box<BindWeight<'_>> =
+                        Box::new(BindWeight::new(|name, bytes, dtype, numel| {
+                            let layer = name
+                                .strip_prefix("blk.")
+                                .and_then(|s| s.split('.').next())
+                                .and_then(|s| s.parse::<usize>().ok());
+                            if layer.is_some_and(|layer| layer != stage)
+                                || (name.starts_with("output") && stage != 1)
+                            {
+                                Ok((
+                                    backends[stage]
+                                        .alloc(4, BufferUsage::Weights)
+                                        .map_err(|e| anyhow!("{e}"))?,
+                                    dtype,
+                                ))
+                            } else {
+                                upload(name, bytes, dtype, numel)
+                            }
+                        }));
+                    let result = generate_dense_backend_stage(
+                        &backends[stage],
+                        &*bind,
+                        None,
+                        &g,
+                        &c,
+                        &ec,
+                        TokenEmbd::new(&embedding, &g),
+                        None,
+                        &history[..end],
+                        frame.take(),
+                        None,
+                        &mut sessions[stage],
+                        64,
+                        stage..stage + 1,
+                        start,
+                        end - start,
+                        sample,
+                        &mut [],
+                        &mut Vec::new(),
+                        None,
+                        None,
+                    )?;
+                    match result {
+                        StagePayload::Activations(value) => frame = Some(value),
+                        StagePayload::Token(token) => {
+                            actual.push(token);
+                            history.push(token);
+                        }
+                        StagePayload::Prefilled => {}
+                    }
+                }
+                if actual.len() == 4 {
+                    break;
+                }
+                start = end;
+            }
+            assert_eq!(
+                actual, reference,
+                "KV={fmt:?}, chunk={chunk}, temp={temperature}"
+            );
+            let mut changed = history.clone();
+            changed[0] = 1;
+            let start = changed.len() - 1;
+            let bind = crate::seam::cpu_upload_bind(&backends[0]);
+            let error = generate_dense_backend_stage(
+                &backends[0],
+                &*bind,
+                None,
+                &g,
+                &c,
+                &ec,
+                TokenEmbd::new(&embedding, &g),
+                None,
+                &changed,
+                None,
+                None,
+                &mut sessions[0],
+                64,
+                0..1,
+                start,
+                1,
+                true,
+                &mut [],
+                &mut Vec::new(),
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("history changed"));
+            assert_eq!(sessions[0].state.as_ref().unwrap().kbufs[1].len_bytes(), 4);
+            assert_eq!(sessions[1].state.as_ref().unwrap().kbufs[0].len_bytes(), 4);
+            let mut fork = sessions[0].fork(&backends[0], &c, &ec)?;
+            assert!(std::sync::Arc::ptr_eq(
+                &fork.state.as_ref().unwrap().weights,
+                &sessions[0].state.as_ref().unwrap().weights
+            ));
+            assert!(fork.state.as_ref().unwrap().cached.is_empty());
+            assert_eq!(fork.state.as_ref().unwrap().kbufs[1].len_bytes(), 4);
+            fork.reset(&backends[0], &c, 0..1, &ec)?;
+            for stage in 0..2 {
+                sessions[stage].reset(&backends[stage], &c, stage..stage + 1, &ec)?;
+            }
+            let mut frame = None;
+            for stage in 0..2 {
+                let bind = crate::seam::cpu_upload_bind(&backends[stage]);
+                match generate_dense_backend_stage(
+                    &backends[stage],
+                    &*bind,
+                    None,
+                    &g,
+                    &c,
+                    &ec,
+                    TokenEmbd::new(&embedding, &g),
+                    None,
+                    &prompt,
+                    frame.take(),
+                    None,
+                    &mut sessions[stage],
+                    64,
+                    stage..stage + 1,
+                    0,
+                    prompt.len(),
+                    true,
+                    &mut [],
+                    &mut Vec::new(),
+                    None,
+                    None,
+                )? {
+                    StagePayload::Activations(value) => frame = Some(value),
+                    StagePayload::Token(token) => {
+                        assert_eq!(token, reference[0], "reused stage slot")
+                    }
+                    StagePayload::Prefilled => panic!("expected a sample after slot reset"),
+                }
+            }
+        }
+    }
+    Ok(())
+}

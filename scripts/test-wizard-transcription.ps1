@@ -9,9 +9,9 @@ $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'infr-wizard.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
 # Import functions only: never evaluate the wizard entry point, probes or launcher.
-$names = @('Get-SavedValue', 'Get-RecommendedModelCatalog', 'Show-RecommendedModelDownloads', 'ConvertTo-FullPath',
+$names = @('Get-SavedValue', 'Get-RecommendedModelCatalog', 'Show-RecommendedModelDownloads', 'Format-DownloadBytes', 'ConvertTo-FullPath',
     'Read-TextValue', 'Read-IntegerValue', 'Read-YesNo', 'Select-TranscriptionModelPath', 'Get-TranscriptionSettings',
-    'Read-TranscriptionSettings', 'Add-TranscriptionArguments', 'Add-SetArgument', 'Format-PowerShellArgument')
+    'Read-TranscriptionSettings', 'Add-TranscriptionArguments', 'Add-SpeechArguments', 'Add-SetArgument', 'Format-PowerShellArgument')
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
     if ($fn.Name -in $names) { . ([scriptblock]::Create($fn.Extent.Text)) }
 }
@@ -92,6 +92,7 @@ $mac = [IO.File]::ReadAllText((Join-Path $repoRoot 'Start-INFR-Wizard-macOS.sh')
 foreach ($name in @('configure_api_modules', 'configure_embedding', 'configure_transcription', 'add_transcription_arguments', 'show_transcription_api')) {
     $linuxFunction = Get-ShellFunction $linux $name
     $macFunction = (Get-ShellFunction $mac $name).Replace('${REPLY:l}', '${REPLY,,}')
+    $macFunction = $macFunction.Replace('${S[embedding_device]:l}', '${S[embedding_device],,}')
     $macFunction = [regex]::Replace($macFunction, '(?m)^(\s*)ask_integer(?=\s)', '${1}integer')
     Check ($linuxFunction -ceq $macFunction) ("Shell shared behavior parity: $name")
 }
@@ -99,7 +100,7 @@ foreach ($name in @('configure_api_modules', 'configure_embedding', 'configure_t
 # Match the complete Chinese/English literal, not just its English half. Pin counts to
 # avoid silently losing coverage when strings move out of the expected functions.
 foreach ($contract in @(
-    @{ Function = 'Read-ServerModules'; Count = 4 }
+    @{ Function = 'Read-ServerModules'; Count = 5 }
     @{ Function = 'Read-TranscriptionSettings'; Count = 6 }
 )) {
     $functionName = $contract.Function
@@ -112,7 +113,7 @@ foreach ($contract in @(
         Check ($mac.Contains($literal.Value)) ("macOS bilingual parity: $($literal.Value)")
     }
 }
-foreach ($phrase in @('The Embedding model and backend load on the first request;', 'LLM and Embedding share the selected device;')) {
+foreach ($phrase in @('The Embedding model and backend load on the first request;', 'The main device runs chat;')) {
     $literals = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.StringConstantExpressionAst] -and $n.Value.Contains($phrase) }, $true))
     Check ($literals.Count -eq 1) ("Public module explanation exists once: $phrase")
     Check ($linux.Contains($literals[0].Value) -and $mac.Contains($literals[0].Value)) ("Three-platform module explanation parity: $phrase")
@@ -121,7 +122,7 @@ foreach ($phrase in @('The Embedding model and backend load on the first request
 # Verify the defaults in their actual declarations, including old-state LLM compatibility.
 $expectedDefaults = [ordered]@{
     server_llm_enabled = $true; server_embedding = $false; server_transcription = $false
-    embedding_model = ''; embedding_idle_timeout = '300'; transcription_model = ''
+    embedding_model = ''; embedding_idle_timeout = '300'; embedding_device = 'inherit'; transcription_model = ''
     transcription_threads = '4'; transcription_idle_timeout = '300'
 }
 $shells = [ordered]@{ Linux = $linux; macOS = $mac }

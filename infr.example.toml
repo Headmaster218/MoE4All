@@ -20,6 +20,18 @@
 
 # ── device ───────────────────────────────────────────────────────────────────
 
+[placement]
+# Independent module selection: inherit shares the chat adapter's arena; cpu uses a bounded
+# worker pool; vulkan:N pins a physical enumeration index (inspect `infr devices`).
+embedding = "inherit"
+embedding_threads = 2
+# Optional name assertion protects against stale indices; it does not identify a unique adapter.
+# embedding_device_name = "AMD Radeon R7 430"
+# Independent embedding-GPU ceiling; omit for automatic sizing. Same-device clients share the
+# LLM arena budget and reject a separate ceiling.
+# embedding_vram_budget = "1536MiB"
+# embedding_vram_reserve = "64MiB"
+
 [device]
 # Device for the forward: "Vulkan0"/"Vulkan1"/…, "metal", "cpu".
 # Same grammar as `--dev` / INFR_DEV. Default: unset = first discrete Vulkan GPU.
@@ -217,12 +229,14 @@ gpu_embed = true
 # need >= 2 devices, expert_parallel >= 1; too few is a HARD error.
 # Default for all three: unset = single device.
 # pipeline = [0, 1]
+# pipeline_layers = "24,16"  # optional contiguous counts; empty = equal split
 # tensor_parallel = [0, 1]
 # expert_parallel = [0]
 
-# Transport. true = GPU-to-GPU P2P, false = stage through host RAM (the
-# INFR_*_HOST env keys, inverted).
+# Layer-stage Decode transport: prefer shared imported RAM with GPU copies; unsupported
+# pairs fall back to host buffers. This does not promise remote-VRAM P2P. false forces host.
 pipeline_p2p = true
+# TP/EP retain their independent transport choices (INFR_*_HOST env keys, inverted).
 tp_p2p = true
 ep_p2p = true
 

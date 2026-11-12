@@ -83,7 +83,7 @@ fn multimodal_key(images: &[MultimodalEmbedding]) -> MultimodalKey {
     hash.finalize().into()
 }
 
-fn expand_multimodal_prompt(
+pub(crate) fn expand_multimodal_prompt(
     tokens: &[u32],
     image_pad_id: u32,
     images: Vec<MultimodalEmbedding>,

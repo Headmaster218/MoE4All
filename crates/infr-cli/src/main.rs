@@ -2,7 +2,7 @@
 //! See docs/plan.md "Product surface".
 
 use clap::{Parser, Subcommand};
-use infr_core::config::{Config, ConfigOverrides, PartialConfig};
+use infr_core::config::{Config, ConfigOverrides, ExecutionTarget, PartialConfig};
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -210,7 +210,7 @@ enum Backend {
 /// ([`resolve_backend`]/[`selected_backend`]) is a pure, unit-testable function of its inputs rather
 /// than a scatter of ad-hoc `std::env::var` reads with drifting precedence.
 ///
-/// `device.dev` is the SINGLE device-selection knob (`INFR_DEV`, or `[device] dev` in the config
+/// `device.dev` selects the main backend (`INFR_DEV`, or `[device] dev` in the config
 /// file, same grammar as `--dev`); since S1 it reaches this struct through the resolved [`Config`]
 /// rather than through a direct `std::env::var`. The old `INFR_METAL=1`/`INFR_CPU=1` flags were
 /// removed cleanly (no aliases) — use `INFR_DEV=metal`/`cpu`.
@@ -273,6 +273,111 @@ fn resolve_backend(dev: Option<&str>, env: BackendEnv) -> anyhow::Result<Backend
 /// `None` arg is right, but a garbage `INFR_DEV`/`[device] dev` DOES surface here.
 fn selected_backend(cfg: &Config) -> anyhow::Result<Backend> {
     resolve_backend(None, BackendEnv::from_cfg(cfg))
+}
+
+/// Resolve module placement into an immutable backend-local config. Process RAM is shared;
+/// an independent Vulkan target owns its own VRAM ceiling and never changes process env.
+fn embedding_config(cfg: &Arc<Config>) -> Arc<Config> {
+    if cfg.placement.embedding == ExecutionTarget::Inherit {
+        return Arc::clone(cfg);
+    }
+    let mut module = (**cfg).clone();
+    module.device.dev = Some(match cfg.placement.embedding {
+        ExecutionTarget::Cpu => "cpu".into(),
+        ExecutionTarget::Vulkan(index) => format!("Vulkan{index}"),
+        ExecutionTarget::Inherit => unreachable!(),
+    });
+    module.device.vram_budget = cfg.placement.embedding_vram_budget;
+    module.device.vram_reserve = cfg.placement.embedding_vram_reserve;
+    Arc::new(module)
+}
+
+fn same_physical_adapter(
+    a: &infr_vulkan::DeviceInfo,
+    b: &infr_vulkan::DeviceInfo,
+) -> anyhow::Result<bool> {
+    if a.index == b.index {
+        return Ok(true);
+    }
+    if let (Some(a), Some(b)) = (a.device_uuid, b.device_uuid) {
+        return Ok(a == b);
+    }
+    if let (Some(a), Some(b)) = (&a.pci_address, &b.pci_address) {
+        return Ok(a == b);
+    }
+    anyhow::bail!("cannot establish whether Vulkan{} and Vulkan{} share physical memory; select inherit or use adapters exposing a device UUID/PCI address", a.index, b.index)
+}
+
+fn shares_selected_vulkan_adapter(
+    devices: &[infr_vulkan::DeviceInfo],
+    index: usize,
+) -> anyhow::Result<bool> {
+    let main = devices
+        .iter()
+        .find(|device| device.is_default_pick)
+        .context("chat Vulkan adapter could not be resolved")?;
+    let embedding = devices
+        .iter()
+        .find(|device| device.index == index)
+        .with_context(|| format!("embedding Vulkan adapter index {index} does not exist"))?;
+    same_physical_adapter(main, embedding)
+}
+
+/// Only native embedding on the chat adapter depends on the LLM unified arena. Explicit
+/// aliases of the same physical GPU must reuse it, even if ICD enumeration indices differ.
+fn embedding_shares_chat_vulkan(cfg: &Config, runner: Option<&Path>) -> anyhow::Result<bool> {
+    if runner.or(cfg.serve.embedding_runner.as_deref()).is_some()
+        || !matches!(selected_backend(cfg)?, Backend::Vulkan(_))
+    {
+        return Ok(false);
+    }
+    match cfg.placement.embedding {
+        ExecutionTarget::Inherit => Ok(true),
+        ExecutionTarget::Cpu => Ok(false),
+        ExecutionTarget::Vulkan(index) => {
+            let devices = infr_vulkan::VulkanBackend::enumerate_devices(cfg)?;
+            shares_selected_vulkan_adapter(&devices, index)
+        }
+    }
+}
+
+fn validate_embedding_target(cfg: &Config) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cfg.placement.embedding_threads > 0,
+        "placement.embedding_threads must be positive"
+    );
+    if let Backend::Vulkan(_) = selected_backend(cfg)? {
+        // Resolve a pinned adapter before reporting startup success; lazy allocation still waits
+        // for the first request. A saved name guards index changes and is not a unique identity.
+        let devices = infr_vulkan::VulkanBackend::enumerate_devices(cfg)?;
+        let device = devices
+            .iter()
+            .find(|device| device.is_default_pick)
+            .context("embedding Vulkan adapter could not be resolved")?;
+        if let Some(expected) = cfg.placement.embedding_device_name.as_deref() {
+            anyhow::ensure!(
+                device.name == expected,
+                "embedding adapter name changed: Vulkan{} is {:?}, expected {:?}",
+                device.index,
+                device.name,
+                expected
+            );
+        }
+        tracing::info!(module = "embedding", device_index = device.index, device_name = %device.name,
+            device_uuid = ?device.device_uuid, pci_address = ?device.pci_address,
+            "module execution domain resolved");
+    } else {
+        anyhow::ensure!(
+            cfg.placement.embedding_device_name.is_none(),
+            "placement.embedding_device_name requires a Vulkan embedding target"
+        );
+        tracing::info!(
+            module = "embedding",
+            threads = cfg.placement.embedding_threads,
+            "module execution domain resolved: shared host RAM, independent CPU workers"
+        );
+    }
+    Ok(())
 }
 
 /// The `device.dev` spelling for a parsed [`Backend`] — the inverse of [`parse_dev_spec`], and the
@@ -544,6 +649,10 @@ enum Cmd {
         /// Optional GGUF embedding model hosted natively at /v1/embeddings.
         #[arg(long, value_name = "MODEL")]
         embedding_model: Option<String>,
+        /// Embedding target: inherit (shared chat device), cpu, or vulkan:N. Run `devices` to
+        /// inspect physical adapter indices. Separate GPUs own independent memory and queues.
+        #[arg(long, value_name = "TARGET", requires = "embedding_model")]
+        embedding_device: Option<ExecutionTarget>,
         /// Seconds an idle native embedding model remains in RAM/VRAM. Its first request loads
         /// weights from GGUF/SSD; later requests reuse them until this deadline. 0 keeps them
         /// resident until server shutdown. Applies to native CPU and Vulkan embedding backends.
@@ -596,6 +705,9 @@ enum Cmd {
     /// Start a native embedding-only OpenAI-compatible HTTP API (GGUF, CPU or Vulkan).
     ServeEmbedding {
         model: String,
+        /// Embedding target: inherit, cpu, or vulkan:N (see `devices`).
+        #[arg(long, value_name = "TARGET")]
+        embedding_device: Option<ExecutionTarget>,
         /// Seconds before idle native embedding weights unload; 0 keeps them resident.
         #[arg(long, value_name = "SECONDS", default_value_t = 300)]
         embedding_idle_timeout: u64,
@@ -1559,6 +1671,17 @@ fn cli_flag_layer(cmd: &Cmd) -> anyhow::Result<PartialConfig> {
         | Cmd::Multi { .. }
         | Cmd::Compare { .. } => {}
     }
+    match cmd {
+        Cmd::Serve {
+            embedding_device, ..
+        }
+        | Cmd::ServeEmbedding {
+            embedding_device, ..
+        } => {
+            layer.placement.embedding = *embedding_device;
+        }
+        _ => {}
+    }
     Ok(layer)
 }
 
@@ -2367,9 +2490,8 @@ fn cmd_run(
 
     // Multi-GPU PIPELINE (layer-split): `INFR_PIPELINE=Vulkan0,Vulkan1` splits ONE model's layers
     // across the listed devices (weights + KV per-layer resident on their device, the residual
-    // handed across the boundary). One-shot (a single message), dense models only — a capacity
-    // path (run a model too big for one device), byte-identical to single-device. Unset ⇒ the
-    // normal persistent-session chat below (byte-for-byte unchanged).
+    // handed across the boundary). This one-shot frontend and multi-slot serve use the same
+    // per-device stage runner for dense and supported hybrid/MoE models.
     if let Some(devices) = infr_llama::seam::pipeline_devices(cfg).map(<[usize]>::to_vec) {
         let Some(msg) = message else {
             anyhow::bail!(
@@ -2378,13 +2500,17 @@ fn cmd_run(
             );
         };
         if is_dg || !matches!(selected_backend(cfg)?, Backend::Vulkan(_)) {
-            anyhow::bail!("INFR_PIPELINE is a Vulkan dense path — not compatible with INFR_DEV=cpu / INFR_DEV=metal / diffusion-gemma");
+            anyhow::bail!("INFR_PIPELINE requires Vulkan and an autoregressive model");
         }
         let cfg = apply_model_sampling_defaults(cfg, specified, &gguf);
-        let loaded = infr_llama::SeamModel::load_with(&gguf, tok.as_deref(), cfg)?;
+        let loaded = Arc::new(infr_llama::SeamModel::load_with(
+            &gguf,
+            tok.as_deref(),
+            cfg,
+        )?);
         let rendered = loaded.render_chat(msg)?;
         diagnostics::mark_runtime();
-        let out = loaded.generate_dense_vulkan_pipeline(&devices, &rendered, max_new)?;
+        let out = loaded.generate_stage_pipeline(devices, &rendered, max_new)?;
         // print-ok: program OUTPUT — the one-shot generated text, the point of the command.
         println!("{out}");
         return Ok(());
@@ -2955,6 +3081,101 @@ struct ParallelGenerator {
     renderer: infr_llama::chat::OaiRenderer,
     watch: infr_llama::WeightWatch,
     default_presence_penalty: f32,
+}
+
+struct PipelineGenerator {
+    engine: infr_llama::pipeline::PipelineEngine,
+    vision: Option<Arc<infr_vision::NativeVisionEngine>>,
+    renderer: infr_llama::chat::OaiRenderer,
+    watch: infr_llama::WeightWatch,
+    default_presence_penalty: f32,
+}
+
+impl GenBackend for PipelineGenerator {
+    fn renderer(&self) -> &infr_llama::chat::OaiRenderer {
+        &self.renderer
+    }
+    fn weights(&self) -> &infr_llama::WeightWatch {
+        &self.watch
+    }
+    fn default_presence_penalty(&self) -> f32 {
+        self.default_presence_penalty
+    }
+    fn request_ctx(
+        &self,
+        sampling: infr_llama::sampling::RequestSampling,
+    ) -> infr_llama::sampling::RequestCtx {
+        infr_llama::sampling::RequestCtx::new(sampling)
+    }
+    fn generate(
+        &self,
+        prompt: &str,
+        _prefixes: infr_llama::seam::TurnCheckpointPrefixes<'_>,
+        max_new: usize,
+        constraint: Option<&mut infr_llama::grammar::Constraint>,
+        request: &infr_llama::sampling::RequestCtx,
+        on_piece: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<infr_llama::GenStats> {
+        anyhow::ensure!(
+            constraint.is_none(),
+            "multi-device stages do not yet support constrained grammar decoding"
+        );
+        self.engine.generate(prompt, max_new, request, on_piece)
+    }
+    fn generate_multimodal(
+        &self,
+        prompt: &str,
+        _prefixes: infr_llama::seam::TurnCheckpointPrefixes<'_>,
+        images: &[String],
+        max_new: usize,
+        request: &infr_llama::sampling::RequestCtx,
+        on_piece: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<infr_llama::GenStats> {
+        let vision = self
+            .vision
+            .as_ref()
+            .context("multi-device server was not started with --mmproj")?;
+        let image_bytes = images
+            .iter()
+            .map(|image| infr_vision::decode_image_input(image))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let images = vision
+            .encode_images(&image_bytes)?
+            .into_iter()
+            .map(|image| infr_llama::parallel::MultimodalEmbedding {
+                values: image.values,
+                grid_nx: image.grid_nx,
+                grid_ny: image.grid_ny,
+                fingerprint: image.fingerprint,
+            })
+            .collect();
+        self.engine
+            .generate_multimodal(prompt, images, max_new, request, on_piece)
+    }
+}
+
+impl infr_server::ChatGenerator for PipelineGenerator {
+    fn chat(
+        &self,
+        messages: &[infr_engine::ChatMessage],
+        tools: Option<&serde_json::Value>,
+        tool_choice: Option<&str>,
+        params: &infr_server::GenParams,
+        cancel: &Arc<std::sync::atomic::AtomicBool>,
+        progress: Option<infr_core::GenerationProgressCallback>,
+        on_delta: &mut dyn FnMut(infr_engine::Delta),
+    ) -> anyhow::Result<infr_server::ChatOutcome> {
+        run_chat(
+            self,
+            messages,
+            tools,
+            tool_choice,
+            params,
+            cancel,
+            progress,
+            on_delta,
+        )
+    }
 }
 
 struct EmbeddingGeneratorAdapter {
@@ -4484,6 +4705,8 @@ fn cmd_bench_suite(
     ngl: usize,
     cfg: &Arc<Config>,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(cfg.multi.pipeline.is_none(),
+        "multi-device benchmark reporting is not wired yet; use multi-device serve to validate performance");
     if cfg.spec.mtp {
         // print-ok: the suite contract is ordinary Decode, independent of saved chat settings.
         println!("Automatic benchmark suites disable MTP for this run.");
@@ -4912,6 +5135,8 @@ fn cmd_bench(
     json: bool,
     cfg: &Arc<Config>,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(cfg.multi.pipeline.is_none(),
+        "multi-device benchmark reporting is not wired yet; use multi-device serve to validate performance");
     // `--dev`/`-u`/`-t` reached the engine before the model loads: `--dev` through this `cfg`
     // (which `VulkanBackend::new_with` reads its device pick off since S5a), `-u` through
     // INFR_UBATCH, `-t` through RAYON_NUM_THREADS. So `--dev metal`/`--dev cpu` route here exactly
@@ -7078,12 +7303,21 @@ fn cmd_serve(
     // (`infr_core::parse_size`, which is also what the `INFR_CTX` env layer parses).
     let is_dg = infr_llama::diffusion::is_diffusion_gemma(&gguf);
     let is_vulkan = !is_dg && matches!(selected_backend(cfg)?, Backend::Vulkan(_));
-    // Keep the established one-slot text-only MTP path unchanged. Auxiliary Vulkan services need
-    // ParallelSeam's shared unified arena, so even one MTP slot uses the scheduler when vision or
-    // embedding is enabled.
+    let shared_embedding = cfg.multi.pipeline.is_none()
+        && is_vulkan
+        && embedding_model.is_some()
+        && embedding_shares_chat_vulkan(cfg, embedding_runner)?;
+    if embedding_model.is_some() && cfg.multi.pipeline.is_none() {
+        validate_embedding_target(&embedding_config(cfg))?;
+        anyhow::ensure!(!shared_embedding || (cfg.placement.embedding_vram_budget.is_none()
+            && cfg.placement.embedding_vram_reserve.is_none()),
+            "same-device embedding shares the LLM VRAM budget; omit placement.embedding_vram_budget and placement.embedding_vram_reserve");
+    }
+    // Vision and same-physical-device native embedding need ParallelSeam's unified arena.
+    // Independent modules do not depend on that arena and retain serialized MTP.
     let vulkan_mtp = is_vulkan && cfg.spec.mtp && cfg.spec.draft.is_some();
     let serialized_vulkan_mtp =
-        vulkan_mtp && parallel == 1 && mmproj.is_none() && embedding_model.is_none();
+        serialized_mtp_eligible(vulkan_mtp, parallel, mmproj.is_some(), shared_embedding);
     if vulkan_mtp && parallel > 2 {
         anyhow::bail!("Qwen3.8 concurrent MTP currently supports at most two slots");
     }
@@ -7098,10 +7332,165 @@ fn cmd_serve(
 
     let cfg = &apply_model_sampling_defaults(cfg, specified, &gguf);
     preflight_chat_template_controls(&gguf, tok.as_deref(), cfg)?;
+    if let Some(devices) = cfg.multi.pipeline.clone() {
+        anyhow::ensure!(is_vulkan, "multi-device stages require Vulkan LLM devices");
+        anyhow::ensure!(
+            !cfg.spec.mtp,
+            "MTP is not enabled for multi-device stages yet"
+        );
+        anyhow::ensure!(!devices.is_empty(), "empty multi-device placement");
+        let mut stage_cfg = (**cfg).clone();
+        stage_cfg.device.dev = Some(format!("Vulkan{}", devices[0]));
+        let stage_cfg = Arc::new(stage_cfg);
+        if embedding_model.is_some() {
+            validate_embedding_target(&embedding_config(&stage_cfg))?;
+        }
+        let available = infr_vulkan::VulkanBackend::enumerate_devices(&stage_cfg)?;
+        for (rank, &index) in devices.iter().enumerate() {
+            let device = available
+                .iter()
+                .find(|device| device.index == index)
+                .with_context(|| format!("Vulkan{index} is not available"))?;
+            for &prior in &devices[..rank] {
+                let other = available
+                    .iter()
+                    .find(|device| device.index == prior)
+                    .unwrap();
+                anyhow::ensure!(
+                    !same_physical_adapter(device, other)?,
+                    "Vulkan{index} and Vulkan{prior} refer to the same physical GPU"
+                );
+            }
+        }
+        let target = |target: ExecutionTarget| -> anyhow::Result<Option<usize>> {
+            match target {
+                ExecutionTarget::Cpu => Ok(None),
+                ExecutionTarget::Inherit => Ok(Some(devices[0])),
+                ExecutionTarget::Vulkan(index) => {
+                    let requested = available
+                        .iter()
+                        .find(|device| device.index == index)
+                        .with_context(|| format!("module Vulkan{index} is not available"))?;
+                    for &stage in &devices {
+                        let candidate = available
+                            .iter()
+                            .find(|device| device.index == stage)
+                            .unwrap();
+                        if same_physical_adapter(candidate, requested)? {
+                            return Ok(Some(stage));
+                        }
+                    }
+                    Ok(Some(index))
+                }
+            }
+        };
+        let embedding_device = if embedding_model.is_some()
+            && embedding_runner.is_none()
+            && stage_cfg.serve.embedding_runner.is_none()
+        {
+            target(stage_cfg.placement.embedding)?
+        } else {
+            None
+        };
+        let vision_device = if mmproj.is_some() {
+            Some(
+                target(stage_cfg.placement.vision)?
+                    .context("native vision currently requires a Vulkan device")?,
+            )
+        } else {
+            None
+        };
+        let loaded = Arc::new(infr_llama::SeamModel::load_with(
+            &gguf,
+            tok.as_deref(),
+            stage_cfg.clone(),
+        )?);
+        let max_ctx = stage_cfg
+            .device
+            .ctx
+            .map(|spec| spec.resolve(loaded.config().n_ctx_train as u64) as usize)
+            .unwrap_or_else(|| loaded.config().n_ctx_train.min(32 * 1024));
+        let placement = infr_llama::pipeline::PipelinePlacement::from_counts_text(
+            devices,
+            &stage_cfg.multi.pipeline_layers,
+            loaded.config().n_layer,
+        )?;
+        let (engine, mut modules) = infr_llama::pipeline::PipelineEngine::with_modules(
+            loaded,
+            placement,
+            parallel,
+            max_ctx,
+            embedding_device,
+            vision_device,
+        )?;
+        let vision = if let Some(path) = mmproj {
+            let backend = if let Some(backend) = modules.vision.take() {
+                backend
+            } else {
+                let index = vision_device.context("missing vision device")?;
+                let backend = infr_vulkan::VulkanBackend::new_on_with(index, stage_cfg.clone())
+                    .map_err(|e| anyhow::anyhow!("vision device: {e}"))?;
+                backend
+                    .init_unified_vram_from_available(256 * 1024 * 1024)
+                    .map_err(|e| anyhow::anyhow!("vision arena: {e}"))?;
+                backend
+                    .fork_vision_client()
+                    .map_err(|e| anyhow::anyhow!("vision client: {e}"))?
+            };
+            let vision = infr_vision::NativeVisionEngine::load_vulkan_with_backend(path, backend)?;
+            anyhow::ensure!(
+                vision.config().projection_dim == engine.model().config().n_embd,
+                "vision projection width differs from the LLM"
+            );
+            Some(Arc::new(vision))
+        } else {
+            None
+        };
+        let embedding = if let Some(model) = embedding_model {
+            if let Some(backend) = modules.embedding.take() {
+                anyhow::ensure!(stage_cfg.placement.embedding_vram_budget.is_none()
+                    && stage_cfg.placement.embedding_vram_reserve.is_none(),
+                    "Embedding on a layer-stage GPU shares its VRAM budget; omit independent embedding limits");
+                Some(load_native_embedding_generator_on(
+                    model,
+                    &stage_cfg,
+                    backend,
+                    embedding_idle_timeout,
+                )?)
+            } else {
+                Some(load_embedding_generator(
+                    model,
+                    embedding_runner,
+                    1,
+                    embedding_idle_timeout,
+                    &stage_cfg,
+                )?)
+            }
+        } else {
+            None
+        };
+        let generator = Arc::new(PipelineGenerator {
+            engine,
+            vision,
+            renderer: infr_llama::chat::OaiRenderer::open(&gguf, stage_cfg.clone())?,
+            watch: infr_llama::WeightWatch::open(&gguf)?,
+            default_presence_penalty: model_default_presence_penalty(&gguf),
+        });
+        let mut state =
+            infr_server::AppState::new(generator, model_id, parallel, stage_cfg.clone());
+        if let Some((id, embedding)) = embedding {
+            state = state.with_embedding(embedding, id, 1);
+        }
+        let state = speech.attach(transcription.attach(state, audio), &stage_cfg)?;
+        diagnostics::mark_runtime();
+        println!("infr serve: multi-device layer stages on http://{sockaddr} ({parallel} slots x {max_ctx} ctx)");
+        return tokio::runtime::Runtime::new()?.block_on(infr_server::serve_state(state, sockaddr));
+    }
+
     // The Vulkan path must warm the LLM first: that creates the unified expert arena from which
     // the native Embedding client borrows. Other backends and the llama.cpp compatibility runner
     // retain their established independent loading path.
-    let embedding = if is_vulkan {
+    let embedding = if shared_embedding {
         None
     } else {
         embedding_model
@@ -7124,7 +7513,29 @@ fn cmd_serve(
         let engine = infr_llama::parallel::ParallelSeam::new(loaded, parallel, want_ctx)?;
         let vision = mmproj
             .map(|path| {
-                let backend = engine.fork_vision_backend()?;
+                let backend = match cfg.placement.vision {
+                    ExecutionTarget::Inherit => engine.fork_vision_backend()?,
+                    ExecutionTarget::Cpu => {
+                        anyhow::bail!("native vision currently requires a Vulkan device")
+                    }
+                    ExecutionTarget::Vulkan(index) => {
+                        let devices = infr_vulkan::VulkanBackend::enumerate_devices(cfg)?;
+                        if shares_selected_vulkan_adapter(&devices, index)? {
+                            engine.fork_vision_backend()?
+                        } else {
+                            let backend =
+                                infr_vulkan::VulkanBackend::new_on_with(index, cfg.clone())
+                                    .map_err(|e| anyhow::anyhow!("vision device: {e}"))?;
+                            let room = backend.alloc_room().saturating_sub(256 * 1024 * 1024);
+                            backend
+                                .init_unified_vram(usize::try_from(room)?)
+                                .map_err(|e| anyhow::anyhow!("vision arena: {e}"))?;
+                            backend
+                                .fork_vision_client()
+                                .map_err(|e| anyhow::anyhow!("vision client: {e}"))?
+                        }
+                    }
+                };
                 let vision =
                     infr_vision::NativeVisionEngine::load_vulkan_with_backend(path, backend)?;
                 let llm_dim = engine.model().config().n_embd;
@@ -7138,24 +7549,16 @@ fn cmd_serve(
                 Ok(Arc::new(vision))
             })
             .transpose()?;
-        let embedding = embedding_model
-            .map(|model| {
-                let compatibility_runner =
-                    embedding_runner.or(cfg.serve.embedding_runner.as_deref());
-                if compatibility_runner.is_some() {
-                    load_embedding_generator(
-                        model,
-                        embedding_runner,
-                        1,
-                        embedding_idle_timeout,
-                        cfg,
-                    )
-                } else {
+        let embedding = if shared_embedding {
+            embedding_model
+                .map(|model| {
                     let backend = engine.fork_embedding_backend()?;
                     load_native_embedding_generator_on(model, cfg, backend, embedding_idle_timeout)
-                }
-            })
-            .transpose()?;
+                })
+                .transpose()?
+        } else {
+            embedding
+        };
         if embedding.is_some() {
             if let Some(stats) = engine.unified_vram_stats() {
                 use infr_vulkan::unified::UnifiedVramClass;
@@ -7265,6 +7668,15 @@ fn validate_serve_modules(
     Ok(())
 }
 
+fn serialized_mtp_eligible(
+    mtp: bool,
+    parallel: usize,
+    vision: bool,
+    shared_embedding: bool,
+) -> bool {
+    mtp && parallel == 1 && !vision && !shared_embedding
+}
+
 fn load_embedding_generator(
     model: &str,
     runner: Option<&Path>,
@@ -7272,6 +7684,8 @@ fn load_embedding_generator(
     idle_timeout_secs: u64,
     cfg: &Arc<Config>,
 ) -> anyhow::Result<(String, Arc<dyn infr_server::EmbeddingGenerator>)> {
+    let cfg = &embedding_config(cfg);
+    validate_embedding_target(cfg)?;
     let (gguf, _) = resolve(model, cfg)?;
     let model_id = gguf
         .file_stem()
@@ -7549,6 +7963,93 @@ mod module_composition_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn module_placement_uses_physical_uuid_and_rejects_unresolved_domains() {
+        let main = infr_vulkan::DeviceInfo {
+            index: 1,
+            device_uuid: Some([1; 16]),
+            name: "same model name".into(),
+            vendor_id: 0x1002,
+            device_id: 1,
+            pci_address: None,
+            device_type: "discrete",
+            integrated: false,
+            vram_bytes: 24 << 30,
+            vram_total_bytes: 24 << 30,
+            vram_available_bytes: 24 << 30,
+            vram_live: false,
+            is_default_pick: true,
+            external_memory: false,
+            external_memory_fd: false,
+            external_memory_dma_buf: false,
+            flash_attention_hd256: false,
+        };
+        let mut alias = main.clone();
+        alias.index = 3;
+        alias.is_default_pick = false;
+        let mut other = alias.clone();
+        other.index = 0;
+        other.device_uuid = Some([2; 16]);
+        let devices = [main.clone(), alias, other];
+        assert!(super::shares_selected_vulkan_adapter(&devices, 3).unwrap());
+        assert!(!super::shares_selected_vulkan_adapter(&devices, 0).unwrap());
+        assert!(super::shares_selected_vulkan_adapter(&devices, 99).is_err());
+        let mut unknown = main.clone();
+        unknown.index = 2;
+        unknown.device_uuid = None;
+        assert!(super::same_physical_adapter(&main, &unknown).is_err());
+        let mut a = unknown.clone();
+        a.pci_address = Some("0000:03:00.0".into());
+        unknown.pci_address = a.pci_address.clone();
+        unknown.index = 4;
+        assert!(super::same_physical_adapter(&a, &unknown).unwrap());
+    }
+    #[test]
+    fn explicit_embedding_target_overrides_inherit_and_keeps_chat_config() {
+        let cli = super::Cli::try_parse_from([
+            "infr",
+            "serve",
+            "chat.gguf",
+            "--embedding-model",
+            "embed.gguf",
+            "--embedding-device",
+            "vulkan:0",
+            "--dev",
+            "Vulkan1",
+        ])
+        .unwrap();
+        let flags = super::cli_flag_layer(cli.cmd.as_ref().unwrap()).unwrap();
+        let cfg = std::sync::Arc::new(infr_core::config::Config::load_from_layers(&[flags]));
+        let module = super::embedding_config(&cfg);
+        assert_eq!(cfg.device.dev.as_deref(), Some("Vulkan1"));
+        assert_eq!(module.device.dev.as_deref(), Some("Vulkan0"));
+        assert_eq!(cfg.placement.embedding, super::ExecutionTarget::Vulkan(0));
+        assert!(super::Cli::try_parse_from([
+            "infr",
+            "serve",
+            "chat.gguf",
+            "--embedding-device",
+            "cpu"
+        ])
+        .is_err());
+        assert!(super::Cli::try_parse_from([
+            "infr",
+            "serve-embedding",
+            "embed.gguf",
+            "--embedding-device",
+            "bogus"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn mtp_serial_path_depends_on_actual_shared_gpu_clients() {
+        assert!(super::serialized_mtp_eligible(true, 1, false, false));
+        assert!(!super::serialized_mtp_eligible(true, 1, false, true));
+        assert!(!super::serialized_mtp_eligible(true, 1, true, false));
+        assert!(!super::serialized_mtp_eligible(true, 2, false, false));
+        assert!(!super::serialized_mtp_eligible(false, 1, false, false));
+    }
     use super::*;
     use infr_llama::arch::*;
 
@@ -8355,6 +8856,7 @@ mod tests {
             vendor_id: 0x1002,
             device_id: 0x744c,
             pci_address: Some("0000:07:00.0".to_string()),
+            device_uuid: None,
             device_type: "discrete",
             integrated: false,
             vram_bytes: 25_753_026_560,

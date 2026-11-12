@@ -21,6 +21,8 @@ pub use kv::MoeConfig;
 pub mod grammar;
 /// N-slot concurrent generation (`infr serve --parallel N`) — see [`parallel::ParallelSeam`].
 pub mod parallel;
+/// Layer-stage multi-GPU coordinator and explicit activation transport.
+pub mod pipeline;
 pub mod sampling;
 mod session_cache;
 mod speculative_lookup;

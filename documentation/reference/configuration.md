@@ -30,6 +30,43 @@ infr 只有一个配置值：启动时从四个层级解析一次，然后显式
 
 ## 配置文件
 
+### 按模块选择执行设备
+
+`serve --embedding-device inherit|cpu|vulkan:N` 为 Embedding 单独选择设备；`serve-embedding`
+也接受此选项。默认 `inherit` 保留原有行为。`--dev` 仍是主设备，`infr devices` 列出索引。
+例如一个进程、一个 API 端口中让 LLM 使用 Vulkan1，Embedding 使用 Vulkan0：
+
+```text
+infr serve chat.gguf --dev Vulkan1 --embedding-model embed.gguf --embedding-device vulkan:0
+```
+
+对应 TOML 为 `[placement] embedding = "vulkan:0"`，环境变量为 `INFR_EMBEDDING_DEVICE`。
+`placement.embedding_device_name`（`INFR_EMBEDDING_DEVICE_NAME`）可额外核对索引对应的名称；
+名称不能作为唯一设备身份。同 UUID 的重复 ICD 索引按同一物理卡处理，并复用主卡共享池。
+没有 UUID/PCI 信息且无法判断是否同卡时，显式双卡组合会明确失败。
+
+`placement.embedding_threads`（`INFR_EMBEDDING_THREADS`，默认 2）限制原生 CPU Embedding
+独立工作线程。`placement.embedding_vram_budget` 和 `placement.embedding_vram_reserve` 只适用于独立 Embedding GPU，省略时自动规划，
+不继承 LLM 的显存额度；同卡使用主池额度，拒绝设置第二份额度。系统 RAM 仍由整个进程共用。
+CPU 路径在加载和执行前登记保守的加载、解量化/重排与工作区峰值，并检查实时物理内存、
+Windows commit 和已配置的进程 RAM 目标；探测不可用或空间不足时拒绝该阶段。
+这属于阶段准入估算，尚未形成覆盖所有模块的统一 RAM 硬分配器。
+
+`kernels.vulkan.subgroup_portable = true`（`INFR_SUBGROUP_PORTABLE=1`）强制使用可移植的
+workgroup-memory kernel 路径供兼容性验收；默认关闭，`=0` 明确关闭。此开关不会增加设备能力。
+
+Vulkan 后端的硬性底线是 loader 和设备均支持 Vulkan 1.2、`bufferDeviceAddress`、
+`storageBuffer16BitAccess`，以及每工作组至少 256 次调用、X 维至少 256、共享内存至少 1 KiB。
+各管线还会按实际 shader 检查线程维度、共享内存及所需特性；满足入场底线不代表满足所有算子。
+`shaderFloat16`、`shaderInt16` 算术能力可缺省，16-bit 存储能力仍然必需。
+
+调度按能力保留可用的固定或原生 subgroup32 快路径；对于 subgroup16/64/128 等无法运行相应
+快路径的设备，相关算子改用共享内存归约及标量算术回退，不依赖强制 subgroup32。
+本轮真机验证覆盖 R7 430 原生 subgroup64、无 Float16/Int16 算术的算子和 Embedding 路径，
+并验证了 RX 7900 XTX 执行 LLM、R7 430 执行 Embedding 的同服组合。
+subgroup16/128 及 Intel、NVIDIA、mobile 的本轮覆盖限于 CPU 合成测试或静态检查，尚未真机验收；
+此兼容路径不构成任意 Vulkan 设备运行所有模型的保证。
+
 ### 查找
 
 **第一个存在的**文件生效。不会跨文件合并。
@@ -64,6 +101,7 @@ gemm_warp = false    # NOT `no_gemm_warp` — INFR_NO_GEMM_WARP's field, inverte
 
 [multi]
 pipeline = [0, 1]    # or ["Vulkan0", "Vulkan1"]
+pipeline_layers = "24,16"  # optional: contiguous layer counts, sum must equal model layers
 
 [serve]
 max_tokens_cap = 8192
@@ -200,7 +238,7 @@ infr run "$M" "hi" --set kv.type_k=q8_0 --set kv.type_v=q8_0
 
 **`[spec]`** — MTP / 推测式解码：`mtp`、`k`、`decode_chain`、`draft`（草稿模型路径）以及 GPU 侧采样步骤（`gpu_argmax`、`gpu_sample`、`gpu_embed` 等）。MTP 当前已搁置；参见 README。
 
-**`[multi]`** — 多 GPU 切分：`pipeline`、`tensor_parallel`（两者均需要 ≥ 2 个设备）和 `expert_parallel`（≥ 1）；设备过少是硬错误。三个 `*_p2p` 标志选择 GPU 到 GPU 的传输（默认 `true`），而非经由主机 RAM 暂存。
+**`[multi]`** — 多 GPU 切分：`pipeline`、`tensor_parallel`（两者均需要 ≥ 2 个设备）和 `expert_parallel`（≥ 1）；设备过少是硬错误。`pipeline_layers` 指定按设备顺序连续分配的层数，留空均分。`pipeline_p2p=true` 优先使用启动时准备的共享 RAM 导入缓冲，由两端 GPU 复制，仍有完成同步，并非跨卡显存直接访问；设备不支持时回退主机缓冲。设为 `false` 强制主机缓冲。TP/EP 的传输选项独立。多设备服务及模块放置见 [多设备运行时](../architecture/services/multidevice-runtime.md)。
 
 **`[prof]`** — 每个键均为 `INFR_PROF_*`，且都可通过三种方式设置（环境变量、`--set prof.<name>=…` 或文件中的 `[prof]` 节）：
 

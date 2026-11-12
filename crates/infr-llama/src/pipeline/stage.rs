@@ -1,0 +1,762 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
+
+use super::{
+    HostActivationRing, Sequence, SessionId, StageExecutor, StagePayload, StageResult, StageRole,
+    StageSpec, StageTask, WorkKind,
+};
+use crate::seam::model::SeamModel;
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveSession {
+    id: SessionId,
+    next_sequence: Sequence,
+    next_position: usize,
+}
+
+fn validate_stage_order(
+    active: Option<ActiveSession>,
+    max_ctx: usize,
+    stage: usize,
+    task: &StageTask,
+    position: usize,
+    token: u32,
+) -> Result<()> {
+    if position
+        .checked_add(task.work.rows())
+        .is_none_or(|end| end >= max_ctx)
+    {
+        return Err(anyhow!(
+            "session {} position {position} exceeds stage KV capacity {max_ctx}",
+            task.session.0
+        ));
+    }
+    if task.token_history.len() != position + task.work.rows() {
+        return Err(anyhow!(
+            "session {} decode at {position} carries {} history tokens, expected {}",
+            task.session.0,
+            task.token_history.len(),
+            position + task.work.rows()
+        ));
+    }
+    if task.token_history[position] != token {
+        return Err(anyhow!(
+            "session {} frontier token {} does not match work token {token}",
+            task.session.0,
+            task.token_history[position]
+        ));
+    }
+    match active {
+        Some(active)
+            if active.id == task.session
+                && active.next_sequence == task.sequence
+                && active.next_position == position =>
+        {
+            Ok(())
+        }
+        Some(active) if active.id != task.session => Err(anyhow!(
+            "stage {stage} is serving session {}; release it before admitting session {}",
+            active.id.0,
+            task.session.0
+        )),
+        Some(active) => Err(anyhow!(
+            "session {} stage order mismatch: got sequence {} at position {position}, \
+             expected sequence {} at position {}",
+            task.session.0,
+            task.sequence.0,
+            active.next_sequence.0,
+            active.next_position
+        )),
+        None if task.sequence == Sequence(0) && position == 0 => Ok(()),
+        None => Err(anyhow!(
+            "new session {} must start at sequence 0, position 0",
+            task.session.0
+        )),
+    }
+}
+
+/// One long-lived Vulkan endpoint for one contiguous model-layer span.
+///
+/// Supports ordered Prefill chunks and independent conversations. This device owns only its span;
+/// the ordinary GPU-owned expert pager remains responsible when those weights cannot all reside.
+pub struct VulkanStageRunner {
+    model: Arc<SeamModel>,
+    backend: infr_vulkan::VulkanBackend,
+    spec: StageSpec,
+    max_ctx: usize,
+    runtime: HashMap<SessionId, crate::seam::StageSession>,
+    active: HashMap<SessionId, ActiveSession>,
+    idle: Vec<crate::seam::StageSession>,
+    max_sessions: usize,
+    batch_rows: usize,
+    outbound: Option<HostActivationRing>,
+    pins: Arc<crate::seam::PlacementPins>,
+    transport: super::DeviceStageTransport,
+}
+
+impl VulkanStageRunner {
+    pub(crate) fn new(
+        model: Arc<SeamModel>,
+        backend: infr_vulkan::VulkanBackend,
+        spec: StageSpec,
+        max_ctx: usize,
+        max_sessions: usize,
+        batch_rows: usize,
+    ) -> Self {
+        let caps = infr_core::backend::Backend::capabilities(&backend);
+        let pins = Arc::new(crate::seam::PlacementPins::for_device_slots(
+            max_sessions,
+            infr_vulkan::DeviceClass {
+                integrated: caps.integrated,
+                compute_units: caps.compute_units,
+            },
+        ));
+        Self {
+            model,
+            backend,
+            spec,
+            max_ctx,
+            runtime: HashMap::new(),
+            active: HashMap::new(),
+            idle: Vec::new(),
+            max_sessions,
+            batch_rows,
+            outbound: None,
+            pins,
+            transport: Default::default(),
+        }
+    }
+
+    pub fn with_outbound_host_ring(mut self, ring: HostActivationRing) -> Result<Self> {
+        if matches!(self.spec.role(), StageRole::Last | StageRole::Only) {
+            return Err(anyhow!(
+                "final stage {} has no outbound activation boundary",
+                self.spec.id.0
+            ));
+        }
+        self.outbound = Some(ring);
+        Ok(self)
+    }
+
+    pub(crate) fn connect(&mut self, next: &mut Self) -> Result<()> {
+        if !self.model.engine_cfg().multi.pipeline_p2p {
+            return Ok(());
+        }
+        let c = self.model.config();
+        let capacity = c
+            .n_embd
+            .checked_mul(4)
+            .and_then(|n| n.checked_mul(1 + if c.qwen4exp { c.hc_mult } else { 0 }))
+            .ok_or_else(|| anyhow!("activation link capacity overflow"))?;
+        match infr_vulkan::activation_link::shared_activation_link(
+            &self.backend,
+            &next.backend,
+            capacity,
+            self.max_sessions,
+        ) {
+            Ok((sender, receiver)) => {
+                tracing::info!(from=%self.device_name(), to=%next.device_name(), host_bytes=sender.host_bytes(),
+                    "Decode activation transport: shared RAM, GPU copy, host completion witnesses");
+                self.transport.outbound = Some(sender);
+                next.transport.inbound = Some(receiver);
+                Ok(())
+            }
+            Err(infr_core::error::Error::Unsupported(reason)) => {
+                tracing::info!(%reason, "Decode activation transport: persistent host-buffer fallback");
+                Ok(())
+            }
+            Err(error) => Err(anyhow!("initialize activation link: {error}")),
+        }
+    }
+
+    pub fn device_name(&self) -> String {
+        use infr_core::backend::Backend;
+        self.backend.capabilities().name
+    }
+
+    pub(crate) fn device_index(&self) -> usize {
+        self.backend.device_index()
+    }
+
+    /// Allocate this device's weights, slots and pager before serving requests. Kernel choices
+    /// are warmed with bounded work; the synthetic state is reset before entering the idle pool.
+    pub(crate) fn warmup(&mut self) -> Result<usize> {
+        let _placement = crate::seam::PlacementScope::enter(self.pins.clone());
+        let rows = crate::seam::ubatch_rows(self.model.engine_cfg())
+            .min(256)
+            .min(if self.batch_rows == 1 { 1 } else { usize::MAX })
+            .min(self.max_ctx.saturating_sub(2).max(1));
+        let session = SessionId(u64::MAX);
+        let tokens = Arc::new(vec![0u32; rows]);
+        let c = self.model.config().clone();
+        let input = if self.spec.layers.start == 0 {
+            None
+        } else {
+            Some(super::ActivationFrame::new(
+                rows,
+                c.n_embd,
+                vec![0.; rows * c.n_embd],
+                c.qwen4exp.then(|| vec![0.; rows * c.hc_mult * c.n_embd]),
+            )?)
+        };
+        self.execute(StageTask {
+            session,
+            sequence: Sequence(0),
+            sampling: None,
+            multimodal: None,
+            work: WorkKind::Prefill {
+                start: 0,
+                tokens: Arc::from(tokens.as_slice()),
+                sample: false,
+            },
+            token_history: tokens,
+            input,
+        })?;
+        if rows + 1 < self.max_ctx {
+            let history = Arc::new(vec![0u32; rows + 1]);
+            let c = self.model.config();
+            let input = if self.spec.layers.start == 0 {
+                None
+            } else {
+                Some(super::ActivationFrame::new(
+                    1,
+                    c.n_embd,
+                    vec![0.; c.n_embd],
+                    c.qwen4exp.then(|| vec![0.; c.hc_mult * c.n_embd]),
+                )?)
+            };
+            self.execute(StageTask {
+                session,
+                sequence: Sequence(1),
+                sampling: None,
+                multimodal: None,
+                work: WorkKind::Decode {
+                    position: rows,
+                    token: 0,
+                },
+                token_history: history,
+                input,
+            })?;
+        }
+        self.release_session(session)?;
+        while self.idle.len() < self.max_sessions {
+            let template = self
+                .idle
+                .first()
+                .ok_or_else(|| anyhow!("warmup produced no stage state"))?;
+            self.idle.push(template.fork(
+                &self.backend,
+                self.model.config(),
+                self.model.engine_cfg(),
+            )?);
+        }
+        // Warm the independent-row kernel family before accepting requests. These are cached
+        // pipelines, not a hardware probe or per-token autotuner. All synthetic state is reset.
+        let lanes = self.max_sessions.min(self.batch_rows);
+        if lanes > 1 && rows + 1 < self.max_ctx {
+            for lane in 0..lanes {
+                let history = Arc::new(vec![0u32; rows]);
+                let input = (self.spec.layers.start != 0)
+                    .then(|| {
+                        super::ActivationFrame::new(
+                            rows,
+                            c.n_embd,
+                            vec![0.; rows * c.n_embd],
+                            c.qwen4exp.then(|| vec![0.; rows * c.hc_mult * c.n_embd]),
+                        )
+                    })
+                    .transpose()?;
+                self.execute(StageTask {
+                    session: SessionId(u64::MAX - lane as u64),
+                    sequence: Sequence(0),
+                    sampling: None,
+                    multimodal: None,
+                    work: WorkKind::Prefill {
+                        start: 0,
+                        tokens: Arc::from(history.as_slice()),
+                        sample: false,
+                    },
+                    token_history: history,
+                    input,
+                })?;
+            }
+            let tasks = (0..lanes)
+                .map(|lane| {
+                    let history = Arc::new(vec![0u32; rows + 1]);
+                    let input = (self.spec.layers.start != 0)
+                        .then(|| {
+                            super::ActivationFrame::new(
+                                1,
+                                c.n_embd,
+                                vec![0.; c.n_embd],
+                                c.qwen4exp.then(|| vec![0.; c.hc_mult * c.n_embd]),
+                            )
+                        })
+                        .transpose()?;
+                    Ok(StageTask {
+                        session: SessionId(u64::MAX - lane as u64),
+                        sequence: Sequence(1),
+                        sampling: None,
+                        multimodal: None,
+                        work: WorkKind::Decode {
+                            position: rows,
+                            token: 0,
+                        },
+                        token_history: history,
+                        input,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for result in self.execute_batch(tasks) {
+                result?;
+            }
+            for lane in 0..lanes {
+                self.release_session(SessionId(u64::MAX - lane as u64))?;
+            }
+        }
+        let rows = crate::seam::ubatch_rows(self.model.engine_cfg()).min(if self.batch_rows == 1 {
+            1
+        } else {
+            usize::MAX
+        });
+        tracing::info!(device=%self.device_name(), first_layer=self.spec.layers.start,
+            end_layer=self.spec.layers.end, rows, slots=self.max_sessions, "multi-GPU stage initialized");
+        Ok(rows)
+    }
+
+    pub(crate) fn module_backend(&self, vision: bool) -> Result<infr_vulkan::VulkanBackend> {
+        // Fully resident stages do not create an expert arena. After every slot's fixed state is
+        // resident, the measured remainder can back LLM scratch and whole auxiliary modules.
+        if self.backend.unified_vram().is_none() {
+            self.backend
+                .init_unified_vram_from_available(crate::seam::POST_KV_DEVICE_RESERVE)
+                .map_err(|e| anyhow!("initialize stage module arena: {e}"))?;
+        }
+        if vision {
+            self.backend.fork_vision_client()
+        } else {
+            self.backend.fork_embedding_client()
+        }
+        .map_err(|e| anyhow!("derive stage module backend: {e}"))
+    }
+
+    pub(crate) fn unified_memory(&self) -> bool {
+        use infr_core::backend::Backend;
+        self.backend.capabilities().unified_memory
+    }
+
+    fn validate_order(&self, task: &StageTask, position: usize, token: u32) -> Result<()> {
+        validate_stage_order(
+            self.active.get(&task.session).copied(),
+            self.max_ctx,
+            self.spec.id.0,
+            task,
+            position,
+            token,
+        )
+    }
+
+    fn commit_order(
+        &mut self,
+        session: SessionId,
+        sequence: Sequence,
+        position: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let next_sequence = sequence
+            .0
+            .checked_add(1)
+            .map(Sequence)
+            .ok_or_else(|| anyhow!("session {} sequence overflow", session.0))?;
+        let next_position = position
+            .checked_add(rows)
+            .ok_or_else(|| anyhow!("session {} position overflow", session.0))?;
+        self.active.insert(
+            session,
+            ActiveSession {
+                id: session,
+                next_sequence,
+                next_position,
+            },
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::pipeline::{StageId, StageTask};
+
+    fn decode_task(session: u64, sequence: u64, tokens: &[u32]) -> StageTask {
+        let position = tokens.len() - 1;
+        StageTask {
+            session: SessionId(session),
+            sequence: Sequence(sequence),
+            work: WorkKind::Decode {
+                position,
+                token: tokens[position],
+            },
+            sampling: None,
+            multimodal: None,
+            token_history: tokens.to_vec().into(),
+            input: None,
+        }
+    }
+
+    #[test]
+    fn resident_stage_order_is_append_only() {
+        let first = decode_task(7, 0, &[11]);
+        validate_stage_order(None, 8, 0, &first, 0, 11).unwrap();
+
+        let active = Some(ActiveSession {
+            id: SessionId(7),
+            next_sequence: Sequence(1),
+            next_position: 1,
+        });
+        let second = decode_task(7, 1, &[11, 12]);
+        validate_stage_order(active, 8, 0, &second, 1, 12).unwrap();
+        assert!(validate_stage_order(active, 8, 0, &first, 0, 11).is_err());
+        assert!(validate_stage_order(active, 8, 0, &decode_task(8, 0, &[9]), 0, 9).is_err());
+    }
+
+    #[test]
+    fn stage_order_advances_by_prefill_rows_and_checks_the_reserved_frontier() {
+        let task = StageTask {
+            session: SessionId(7),
+            sequence: Sequence(0),
+            work: WorkKind::Prefill {
+                start: 0,
+                tokens: Arc::from([11, 12, 13]),
+                sample: false,
+            },
+            sampling: None,
+            multimodal: None,
+            token_history: Arc::new(vec![11, 12, 13]),
+            input: None,
+        };
+        validate_stage_order(None, 8, 0, &task, 0, 11).unwrap();
+        let active = Some(ActiveSession {
+            id: SessionId(7),
+            next_sequence: Sequence(1),
+            next_position: 3,
+        });
+        let decode = decode_task(7, 1, &[11, 12, 13, 14]);
+        validate_stage_order(active, 8, 0, &decode, 3, 14).unwrap();
+        assert!(validate_stage_order(active, 4, 0, &decode, 3, 14).is_err());
+    }
+
+    /// Optional hardware oracle. Set `MOE4ALL_TEST_PIPELINE_DEVICE` explicitly and point
+    /// `MOE4ALL_TEST_PIPELINE_MODEL` at a small, fully resident GGUF
+    /// and run this ignored test to compare the new one-stage path with ordinary Vulkan greedy
+    /// generation. Large paged models are intentionally unsuitable for this resident-stage test.
+    #[test]
+    #[ignore = "requires Vulkan, MOE4ALL_TEST_PIPELINE_MODEL and MOE4ALL_TEST_PIPELINE_DEVICE"]
+    fn full_span_matches_normal_vulkan_greedy() -> Result<()> {
+        let path = std::env::var_os("MOE4ALL_TEST_PIPELINE_MODEL")
+            .ok_or_else(|| anyhow!("set MOE4ALL_TEST_PIPELINE_MODEL to a small GGUF"))?;
+        let device = std::env::var("MOE4ALL_TEST_PIPELINE_DEVICE")
+            .map_err(|_| {
+                anyhow!("set MOE4ALL_TEST_PIPELINE_DEVICE to the intended physical GPU index")
+            })?
+            .parse::<usize>()?;
+        let mut ec = crate::EngineConfig::default();
+        ec.device.dev = Some(format!("Vulkan{device}"));
+        ec.sampling.temp = 0.;
+        ec.sampling.ignore_eos = true;
+        let model = Arc::new(SeamModel::load_with(Path::new(&path), None, Arc::new(ec))?);
+        let prompt = model.encode("The next integer after one is")?;
+        let expected = model.generate_vulkan_ids(&prompt, 1, |_| {})?;
+        let expected = *expected
+            .first()
+            .ok_or_else(|| anyhow!("reference generation returned no token"))?;
+
+        let spec = StageSpec::new(0, 0..model.config().n_layer, model.config().n_layer)?;
+        let mut stage = model.vulkan_pipeline_stage(device, spec, prompt.len() + 2)?;
+        let mut actual = None;
+        for position in 0..prompt.len() {
+            let result = stage.execute(StageTask {
+                session: SessionId(1),
+                sequence: Sequence(position as u64),
+                work: WorkKind::Prefill {
+                    start: position,
+                    tokens: Arc::from(&prompt[position..=position]),
+                    sample: position + 1 == prompt.len(),
+                },
+                sampling: None,
+                multimodal: None,
+                token_history: prompt[..=position].to_vec().into(),
+                input: None,
+            })?;
+            if let StagePayload::Token(token) = result.payload {
+                actual = Some(token);
+            }
+        }
+        assert_eq!(actual, Some(expected));
+        assert_eq!(stage.spec().id, StageId(0));
+        Ok(())
+    }
+}
+
+impl StageExecutor for VulkanStageRunner {
+    fn max_batch_rows(&self) -> usize {
+        self.batch_rows
+    }
+    fn spec(&self) -> &StageSpec {
+        &self.spec
+    }
+
+    fn execute(&mut self, task: StageTask) -> Result<StageResult> {
+        let _placement = crate::seam::PlacementScope::enter(self.pins.clone());
+        task.validate_for(&self.spec)?;
+        let (position, token) = match &task.work {
+            WorkKind::Decode { position, token } => (*position, *token),
+            WorkKind::Prefill { start, tokens, .. } => (*start, tokens[0]),
+        };
+        self.validate_order(&task, position, token)?;
+        let c = self.model.config();
+        let rows = task.work.rows();
+        anyhow::ensure!(
+            rows <= crate::seam::ubatch_rows(self.model.engine_cfg()),
+            "stage work exceeds configured ubatch"
+        );
+        let sample = task.work.samples();
+        if let Some(input) = &task.input {
+            anyhow::ensure!(input.hidden() == c.n_embd, "stage hidden width mismatch");
+            let wide = if c.qwen4exp {
+                Some(rows * c.hc_mult * c.n_embd)
+            } else {
+                None
+            };
+            anyhow::ensure!(input.wide_len() == wide, "stage HC sideband shape mismatch");
+        }
+        if !self.runtime.contains_key(&task.session) {
+            anyhow::ensure!(
+                self.runtime.len() < self.max_sessions,
+                "stage session limit reached"
+            );
+            let runtime = if let Some(runtime) = self.idle.pop() {
+                runtime
+            } else if let Some(template) = self.runtime.values().find(|s| s.state.is_some()) {
+                template.fork(&self.backend, c, self.model.engine_cfg())?
+            } else {
+                crate::seam::StageSession::new(self.model.engine_cfg())
+            };
+            self.runtime.insert(task.session, runtime);
+        }
+
+        if task.sequence == Sequence(0) {
+            if let Some(sampling) = &task.sampling {
+                self.runtime.get_mut(&task.session).unwrap().sampler =
+                    crate::sampling::ParallelSampler::new(
+                        &crate::sampling::RequestCtx::new((**sampling).clone()),
+                        &self.model.engine_cfg().sampling,
+                    );
+            }
+        }
+        let payload = self.model.execute_vulkan_pipeline_stage(
+            &self.backend,
+            &self.spec,
+            self.runtime.get_mut(&task.session).unwrap(),
+            &task.token_history,
+            task.input,
+            self.outbound.as_ref(),
+            self.max_ctx,
+            position,
+            rows,
+            sample,
+            &mut [],
+            &mut Vec::new(),
+            task.multimodal.as_deref(),
+            &self.transport,
+        )?;
+        self.idle.extend(
+            self.runtime
+                .get_mut(&task.session)
+                .unwrap()
+                .take_preallocated(self.model.engine_cfg()),
+        );
+        match (self.spec.role(), &payload) {
+            (StageRole::Last | StageRole::Only, StagePayload::Token(_)) => {}
+            (StageRole::Last | StageRole::Only, StagePayload::Prefilled) if !sample => {}
+            (StageRole::First | StageRole::Middle, StagePayload::Activations(_)) => {}
+            (role, payload) => {
+                return Err(anyhow!(
+                    "stage {} role {role:?} returned incompatible payload {payload:?}",
+                    self.spec.id.0
+                ));
+            }
+        }
+        self.commit_order(task.session, task.sequence, position, rows)?;
+        Ok(StageResult {
+            session: task.session,
+            sequence: task.sequence,
+            stage: self.spec.id,
+            payload,
+        })
+    }
+
+    fn release_session(&mut self, session: SessionId) -> Result<()> {
+        self.active.remove(&session);
+        if let Some(mut runtime) = self.runtime.remove(&session) {
+            runtime.reset(
+                &self.backend,
+                self.model.config(),
+                self.spec.layers.clone(),
+                self.model.engine_cfg(),
+            )?;
+            self.idle.push(runtime);
+        }
+        Ok(())
+    }
+
+    fn execute_batch(&mut self, tasks: Vec<StageTask>) -> Vec<Result<StageResult>> {
+        let _placement = crate::seam::PlacementScope::enter(self.pins.clone());
+        if tasks.len() <= 1
+            || tasks
+                .iter()
+                .any(|task| !matches!(task.work, WorkKind::Decode { .. }))
+        {
+            return tasks.into_iter().map(|task| self.execute(task)).collect();
+        }
+        let original_order = tasks.iter().map(|task| task.session).collect::<Vec<_>>();
+        // Keep lane/transport order. A plain primary in a mixed cohort carries a linear history
+        // table; visual peers bind their own tables without moving a request to another row.
+        let count = tasks.len();
+        let identities = tasks
+            .iter()
+            .map(|task| (task.session, task.sequence, task.work.start()))
+            .collect::<Vec<_>>();
+        let validate = || -> Result<()> {
+            anyhow::ensure!(count <= 8, "stage batch exceeds eight lanes");
+            let mut sessions = std::collections::HashSet::new();
+            for task in &tasks {
+                task.validate_for(&self.spec)?;
+                anyhow::ensure!(
+                    sessions.insert(task.session),
+                    "duplicate session in stage batch"
+                );
+                let position = task.work.start();
+                self.validate_order(task, position, task.token_history[position])?;
+                anyhow::ensure!(
+                    self.runtime
+                        .get(&task.session)
+                        .is_some_and(|runtime| runtime.state.is_some()),
+                    "stage batch requires completed per-session Prefill"
+                );
+                if let Some(input) = &task.input {
+                    anyhow::ensure!(
+                        input.hidden() == self.model.config().n_embd,
+                        "stage hidden width mismatch"
+                    );
+                    let wide = self
+                        .model
+                        .config()
+                        .qwen4exp
+                        .then_some(self.model.config().hc_mult * input.hidden());
+                    anyhow::ensure!(input.wide_len() == wide, "stage HC sideband shape mismatch");
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = validate() {
+            let message = error.to_string();
+            return (0..count).map(|_| Err(anyhow!("{message}"))).collect();
+        }
+        if tasks.iter().any(|task| task.multimodal.is_some()) {
+            for task in &tasks {
+                if let Err(error) = self
+                    .runtime
+                    .get_mut(&task.session)
+                    .unwrap()
+                    .prepare_mrope_table(&self.backend, task.multimodal.as_deref(), self.max_ctx)
+                {
+                    let message = error.to_string();
+                    return (0..count).map(|_| Err(anyhow!("{message}"))).collect();
+                }
+            }
+        }
+        let mut tasks = tasks.into_iter();
+        let primary = tasks.next().unwrap();
+        let mut runtime = self.runtime.remove(&primary.session).unwrap();
+        let mut peer_runtimes = Vec::with_capacity(count - 1);
+        let mut peers = Vec::with_capacity(count - 1);
+        for task in tasks {
+            let mut slot = self.runtime.remove(&task.session).unwrap();
+            let fresh = crate::seam::StageSession::new(self.model.engine_cfg());
+            peers.push(crate::seam::StagePeer {
+                state: slot.state.take().unwrap(),
+                history: task.token_history,
+                input: task.input,
+                sampler: std::mem::replace(&mut slot.sampler, fresh.sampler),
+                reasoning: slot.reasoning.take(),
+                multimodal: task.multimodal,
+                mrope_cache: slot.mrope_cache.clone(),
+            });
+            peer_runtimes.push((task.session, slot));
+        }
+        let mut peer_outputs = Vec::new();
+        let output = self.model.execute_vulkan_pipeline_stage(
+            &self.backend,
+            &self.spec,
+            &mut runtime,
+            &primary.token_history,
+            primary.input,
+            None,
+            self.max_ctx,
+            primary.work.start(),
+            1,
+            true,
+            &mut peers,
+            &mut peer_outputs,
+            primary.multimodal.as_deref(),
+            &self.transport,
+        );
+        // Restore all owners on both success and error. A failed session is released/reset by the
+        // scheduler; never orphan state or let another conversation inherit a partial forward.
+        self.runtime.insert(primary.session, runtime);
+        for ((session, mut slot), peer) in peer_runtimes.into_iter().zip(peers) {
+            slot.state = Some(peer.state);
+            slot.sampler = peer.sampler;
+            slot.reasoning = peer.reasoning;
+            self.runtime.insert(session, slot);
+        }
+        match output {
+            Err(error) => {
+                let message = error.to_string();
+                (0..count).map(|_| Err(anyhow!("{message}"))).collect()
+            }
+            Ok(primary_output) => {
+                if peer_outputs.len() + 1 != count {
+                    return (0..count)
+                        .map(|_| Err(anyhow!("stage batch output count mismatch")))
+                        .collect();
+                }
+                let mut results = identities
+                    .into_iter()
+                    .zip(std::iter::once(primary_output).chain(peer_outputs))
+                    .map(|((session, sequence, position), payload)| {
+                        let result = self.commit_order(session, sequence, position, 1).map(|_| {
+                            StageResult {
+                                session,
+                                sequence,
+                                stage: self.spec.id,
+                                payload,
+                            }
+                        });
+                        (
+                            original_order.iter().position(|id| *id == session).unwrap(),
+                            result,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                results.sort_by_key(|(order, _)| *order);
+                results.into_iter().map(|(_, result)| result).collect()
+            }
+        }
+    }
+}

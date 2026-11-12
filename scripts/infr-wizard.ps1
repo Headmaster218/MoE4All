@@ -551,6 +551,16 @@ function Read-ComputeDevice {
     return Read-Choice -Label '运行设备 / Compute device' -DefaultValue ([string]$selected.Value) -Options $options
 }
 
+function Read-EmbeddingDevice {
+    param([string]$Default = 'inherit')
+    $options = @(
+        [pscustomobject]@{ Key = 'inherit'; Value = 'inherit'; Label = '继承主设备（同 GPU 共用显存池）/ Inherit main device (shared GPU pool)' }
+        [pscustomobject]@{ Key = 'cpu'; Value = 'cpu'; Label = 'CPU（独立有限线程，共用系统内存）/ CPU (bounded workers, shared host RAM)' }
+    )
+    $options += @(Get-VulkanDeviceOptions)
+    return Read-Choice -Label 'Embedding 执行设备 / Embedding execution device' -DefaultValue $Default -Options $options
+}
+
 function Read-ModelReasoningEfforts {
     param([Parameter(Mandatory = $true)][string]$ModelPath)
 
@@ -2632,7 +2642,7 @@ function Restore-DisabledLlmState {
     # Preserve exact saved values, including legacy settings normalized during initialization.
     $updatedKeys = @(
         'launch_mode', 'device', 'server_llm_enabled', 'server_addr', 'server_auth',
-        'server_embedding', 'embedding_model', 'embedding_idle_timeout', 'server_transcription',
+        'server_embedding', 'embedding_model', 'embedding_idle_timeout', 'embedding_device', 'server_transcription',
         'transcription_model', 'transcription_threads', 'transcription_idle_timeout', 'transcription_upload_dir',
         'server_speech', 'speech_model', 'speech_lexicon', 'speech_threads', 'speech_idle_timeout', 'speech_max_output_seconds',
         'benchmark_upload', 'benchmark_upload_has_github', 'benchmark_upload_gh_auth', 'benchmark_upload_fallback',
@@ -3684,6 +3694,11 @@ if ($null -ne $script:Saved) {
 }
 $setupMode = $setupModeDefault
 $device = [string](Get-SavedValue 'device' '')
+$multiDevice = [bool](Get-SavedValue 'multi_device' $false)
+$pipelineDevices = [string](Get-SavedValue 'pipeline_devices' 'Vulkan0,Vulkan1')
+$pipelineLayers = [string](Get-SavedValue 'pipeline_layers' '')
+$visionDevice = [string](Get-SavedValue 'vision_device' 'inherit')
+
 $context = [string](Get-SavedValue 'context' '')
 $ubatch = [string](Get-SavedValue 'ubatch' '')
 $threads = [string](Get-SavedValue 'threads' '')
@@ -3772,6 +3787,7 @@ $serverLlmEnabled = ([string](Get-SavedValue 'server_llm_enabled' $true) -ieq 't
 $serverEmbedding = ([string](Get-SavedValue 'server_embedding' $false) -ieq 'true')
 $embeddingModelPath = [string](Get-SavedValue 'embedding_model' '')
 $embeddingIdleTimeout = [string](Get-SavedValue 'embedding_idle_timeout' '300')
+$embeddingDevice = [string](Get-SavedValue 'embedding_device' 'inherit')
 $transcription = Get-TranscriptionSettings
 $speech = Get-SpeechSettings
 
@@ -3826,15 +3842,41 @@ if (-not $reuseSavedSettings) {
             Write-Host 'Embedding 模型与 Backend 在首次请求时加载，空闲超时后卸载整个实例。/ The Embedding model and backend load on the first request; the entire instance unloads after the idle timeout.' -ForegroundColor DarkGray
             $embeddingModelPath = Select-EmbeddingModelPath -Default $embeddingModelPath
             $embeddingIdleTimeout = Read-IntegerValue -Label 'Embedding 空闲释放秒数，0 为服务期间常驻 / Idle eviction seconds, 0 keeps resident' -Default $embeddingIdleTimeout -Minimum 0
+            $embeddingDevice = Read-EmbeddingDevice -Default $embeddingDevice
         }
         Read-TranscriptionSettings -Settings $transcription
         Read-SpeechSettings -Settings $speech
     }
-    if ($llmEnabled -or $serverEmbedding) {
+    if ($llmEnabled -or ($serverEmbedding -and $embeddingDevice -eq 'inherit')) {
         if ($launchMode -eq 'server') {
-            Write-Host 'LLM 和 Embedding 共用所选设备；语音转录固定使用 CPU。/ LLM and Embedding share the selected device; transcription always uses the CPU.' -ForegroundColor DarkGray
+            Write-Host '主设备用于 LLM；Embedding 可继承、指定另一 GPU 或 CPU。/ The main device runs chat; Embedding can inherit it or use another GPU or CPU.' -ForegroundColor DarkGray
         }
         $device = Read-ComputeDevice -Default $device
+    }
+    if ($llmEnabled -and $launchMode -eq 'server' -and -not $WindowWizard) {
+        $multiDevice = Read-YesNo -Label '使用多张 GPU 连续分层（开发版）？/ Split LLM layers across GPUs (development)?' -Default $multiDevice
+        if ($multiDevice) {
+            Write-Host '按计算顺序填写设备和层数，例如 Vulkan0,Vulkan1 与 24,16；支持不同型号。/ Enter devices and layer counts in execution order; different GPU models are supported.' -ForegroundColor DarkGray
+            do {
+                $pipelineDevices = Read-TextValue -Label '设备顺序 / Device order' -Default $pipelineDevices
+                $validDevices = $pipelineDevices -match '^\s*Vulkan[0-9]+\s*(,\s*Vulkan[0-9]+\s*)+$'
+                $deviceList = @($pipelineDevices -split ',' | ForEach-Object { $_.Trim() })
+                if ($validDevices) { $validDevices = @($deviceList | Select-Object -Unique).Count -eq $deviceList.Count }
+                if (-not $validDevices) { Write-Host '请填写至少两张不同的 Vulkan GPU。/ Enter at least two distinct Vulkan GPUs.' -ForegroundColor Yellow }
+            } until ($validDevices)
+            $pipelineDevices = $deviceList -join ','
+            $device = $deviceList[0]
+            do {
+                $pipelineLayers = Read-TextValue -Label '每张卡的连续层数（留空均分）/ Contiguous layers per GPU (blank for equal split)' -Default $pipelineLayers
+                $validLayers = [string]::IsNullOrWhiteSpace($pipelineLayers) -or ($pipelineLayers -match '^\s*[1-9][0-9]*\s*(,\s*[1-9][0-9]*\s*)+$' -and @($pipelineLayers -split ',').Count -eq $deviceList.Count)
+                if (-not $validLayers) { Write-Host '每张卡需要一个正整数层数。/ Enter one positive layer count for each GPU.' -ForegroundColor Yellow }
+            } until ($validLayers)
+            Write-Host '各卡独立选择 kernel；MTP、SSD 会话缓存暂不用于多设备。/ Kernels are selected per GPU; multi-device MTP and SSD session reuse are deferred.' -ForegroundColor DarkGray
+        }
+        if ($serverVision) {
+            $visionOptions = @([pscustomobject]@{ Key = 'inherit'; Value = 'inherit'; Label = '继承 LLM 第一张卡 / Inherit the first LLM GPU' }) + @(Get-VulkanDeviceOptions)
+            $visionDevice = Read-Choice -Label '视觉模块设备 / Vision module device' -DefaultValue $visionDevice -Options $visionOptions
+        }
     }
     if ($llmEnabled) {
         $setupMode = Read-Choice -Label '配置方式 / Configuration' -DefaultValue $setupModeDefault -Options @(
@@ -4096,6 +4138,10 @@ $nativeArgs = [System.Collections.Generic.List[string]]::new()
 $commandDevice = if ($llmEnabled -or $serverEmbedding) { $device } else { 'cpu' }
 if (-not [string]::IsNullOrWhiteSpace($commandDevice)) { [void]$nativeArgs.Add('--dev'); [void]$nativeArgs.Add($commandDevice) }
 if ($llmEnabled) {
+    if ($multiDevice -and $launchMode -eq 'server' -and -not $WindowWizard) {
+        Add-SetArgument $nativeArgs 'multi.pipeline' $pipelineDevices
+        if (-not [string]::IsNullOrWhiteSpace($pipelineLayers)) { Add-SetArgument $nativeArgs 'multi.pipeline_layers' $pipelineLayers }
+    }
     if ($setupMode -eq 'manual') {
         if (-not [string]::IsNullOrWhiteSpace($configPath)) { [void]$nativeArgs.Add('--config'); [void]$nativeArgs.Add($configPath) }
         if (-not [string]::IsNullOrWhiteSpace($ubatch)) { [void]$nativeArgs.Add('--ubatch'); [void]$nativeArgs.Add($ubatch) }
@@ -4219,7 +4265,7 @@ if ($launchMode -eq 'server') {
     [void]$nativeArgs.Add('--addr'); [void]$nativeArgs.Add($serverAddr)
     if ($llmEnabled) {
         [void]$nativeArgs.Add('--parallel'); [void]$nativeArgs.Add($serverParallel)
-        if ($serverSessionCache) {
+        if ($serverSessionCache -and -not ($multiDevice -and -not $WindowWizard)) {
             Add-SetArgument $nativeArgs 'kv.session_cache_dir' $sessionCacheDir
             Add-SetArgument $nativeArgs 'kv.session_idle_secs' $sessionIdleSecs
             Add-SetArgument $nativeArgs 'kv.session_cache_max' $sessionCacheMax
@@ -4230,11 +4276,13 @@ if ($launchMode -eq 'server') {
         }
         if ($serverVision) {
             [void]$nativeArgs.Add('--mmproj'); [void]$nativeArgs.Add($visionProjectorPath)
+            if (-not $WindowWizard) { Add-SetArgument $nativeArgs 'placement.vision' $visionDevice }
         }
     }
     if ($serverEmbedding) {
         [void]$nativeArgs.Add('--embedding-model'); [void]$nativeArgs.Add($embeddingModelPath)
         [void]$nativeArgs.Add('--embedding-idle-timeout'); [void]$nativeArgs.Add($embeddingIdleTimeout)
+        [void]$nativeArgs.Add('--embedding-device'); [void]$nativeArgs.Add($embeddingDevice)
     }
     Add-TranscriptionArguments -Arguments $nativeArgs -Settings $transcription
     Add-SpeechArguments -Arguments $nativeArgs -Settings $speech
@@ -4284,10 +4332,13 @@ $state = [ordered]@{
     server_session_cache = $serverSessionCache; session_cache_dir = $sessionCacheDir
     session_idle_secs = $sessionIdleSecs; session_cache_max = $sessionCacheMax
     session_cache_ttl_hours = $sessionCacheTtlHours
+    multi_device = $multiDevice; pipeline_devices = $pipelineDevices; pipeline_layers = $pipelineLayers
+    vision_device = $visionDevice
     server_vision = $serverVision; vision_projector = $visionProjectorPath
     server_llm_enabled = $serverLlmEnabled
     server_embedding = $serverEmbedding; embedding_model = $embeddingModelPath
     embedding_idle_timeout = $embeddingIdleTimeout
+    embedding_device = $embeddingDevice
     server_transcription = $transcription.Enabled; transcription_model = $transcription.Model
     transcription_threads = $transcription.Threads; transcription_idle_timeout = $transcription.IdleTimeout
     transcription_upload_dir = $transcription.UploadDir

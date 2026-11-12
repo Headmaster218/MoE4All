@@ -11,7 +11,14 @@ verified_commit: ed62393068679573afe94a1472454efe7eae0f15
 ## 共同资源边界
 
 Vision 和 Embedding 有独立模型逻辑，但在 Vulkan 模式下可从运行中的 LLM backend 派生 client，并使用同一个 unified
-VRAM pool。它们不能绕过资源管理器再建立一份不可见的 GPU 模型栈。
+VRAM pool。同一物理 GPU（包括相同 device UUID 的重复 ICD 索引）复用这个 pool。
+显式 `placement.embedding = "vulkan:N"` 也可把 Embedding 放到另一 GPU：该后端拥有独立
+device、allocator、执行锁和 lazy 生命周期，启动日志登记 UUID/PCI 执行域，不能借主卡的 arena。
+输出为 host vectors，因此不复制 LLM KV 或权重。CPU 模式使用独立有限线程池，RAM 为共享的
+进程资源；同 UMA 的物理 RAM 也不能作为两份容量相加。
+
+这里的显式放置不是自动迁移或通用张量跨设备调度器。`ResourceTracker` 仍是 policy-free
+资源记录，独立 CPU 路径的阶段峰值检查也不是覆盖所有模块的硬预算保证。
 
 ## 视觉
 
@@ -34,6 +41,11 @@ VRAM pool。它们不能绕过资源管理器再建立一份不可见的 GPU 模
 - 在 idle timeout 内复用；
 - 超时后释放权重并恢复 Expert filler；
 - 通过 `/v1/embeddings` 返回 normalized vectors 和 token usage。
+
+独立 GPU/CPU 服务空闲后卸载整个后端（含重排缓存）；同卡 client 保留共享池，只回收自身
+空闲权重和计划。Vision 默认使用主卡，也可通过 `placement.vision=VulkanN` 整体指定设备。
+单槽 MTP 只有 Vision 或同卡原生 Embedding 的共享池依赖
+才切换到 ParallelSeam；独立设备 Embedding 不增加这个依赖。
 
 ## 并发原则
 

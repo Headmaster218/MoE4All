@@ -536,16 +536,11 @@ impl QwenMtpVerifyBuffers {
 pub(super) struct SegmentedKvState {
     pub(super) enabled: bool,
     pub(super) committed_tokens: usize,
+    /// Global model-layer numbers owned by this device. None is the ordinary full model.
+    pub(super) layers: Option<std::ops::Range<usize>>,
 }
 
 impl SegmentedKvState {
-    pub(super) fn enabled() -> Self {
-        Self {
-            enabled: true,
-            committed_tokens: 0,
-        }
-    }
-
     /// Commit every per-token plane through `tokens`. The fast path is one comparison; allocation
     /// and address-table updates happen only when a call crosses a 32K-token boundary.
     pub(super) fn ensure_depth(
@@ -575,6 +570,11 @@ impl SegmentedKvState {
         let buffers: Vec<&dyn Buffer> = layout
             .planes
             .iter()
+            .filter(|plane| {
+                self.layers
+                    .as_ref()
+                    .is_none_or(|layers| layers.contains(&plane.layer))
+            })
             .map(|plane| -> AResult<&dyn Buffer> {
                 Ok(match plane.kind {
                     PlaneKind::K => kbufs[plane.layer].as_ref(),
@@ -613,6 +613,13 @@ impl SegmentedKvState {
             return Ok(());
         }
         for layer in 0..cfg.n_layer {
+            if self
+                .layers
+                .as_ref()
+                .is_some_and(|layers| !layers.contains(&layer))
+            {
+                continue;
+            }
             if !cfg.is_recurrent_layer(layer) {
                 be.clear_segmented_kv(kbufs[layer].as_ref())
                     .map_err(|e| anyhow!("clear segmented K cache at layer {layer}: {e}"))?;
@@ -1748,6 +1755,24 @@ impl SeamKv {
                 .expect("a segmented Qwen slot keeps its Qwen geometry when forked")
         });
         for l in 0..cfg.n_layer {
+            if self
+                .segmented_kv
+                .layers
+                .as_ref()
+                .is_some_and(|layers| !layers.contains(&l))
+            {
+                kbufs.push(
+                    be.alloc(4, BufferUsage::KvCache)
+                        .map_err(|e| anyhow!("{e}"))?,
+                );
+                vbufs.push(
+                    be.alloc(4, BufferUsage::KvCache)
+                        .map_err(|e| anyhow!("{e}"))?,
+                );
+                qsa_kbufs.push(None);
+                qsa_cbufs.push(None);
+                continue;
+            }
             let (k_bytes, v_bytes) = crate::seam::layer_state_bytes(
                 cfg,
                 l,
@@ -1894,9 +1919,16 @@ impl SeamKv {
             qsa_kbufs,
             qsa_cbufs,
             segmented_kv: if self.segmented_kv.enabled {
-                SegmentedKvState::enabled()
+                SegmentedKvState {
+                    enabled: true,
+                    layers: self.segmented_kv.layers.clone(),
+                    ..Default::default()
+                }
             } else {
-                SegmentedKvState::default()
+                SegmentedKvState {
+                    layers: self.segmented_kv.layers.clone(),
+                    ..Default::default()
+                }
             },
             k_fmt: self.k_fmt,
             v_fmt: self.v_fmt,

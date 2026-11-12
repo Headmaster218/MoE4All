@@ -1,0 +1,1158 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use anyhow::{anyhow, Result};
+
+use super::{
+    validate_stage_specs, Sequence, SessionId, StageExecutor, StagePayload, StageResult, StageSpec,
+    StageTask, WorkKind,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionStatus {
+    Running,
+    Finished,
+    Cancelled,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PipelineEvent {
+    Prefill {
+        session: SessionId,
+        completed: usize,
+        total: usize,
+    },
+    Token {
+        session: SessionId,
+        token: u32,
+        generated: usize,
+    },
+    Finished {
+        session: SessionId,
+        tokens: Vec<u32>,
+    },
+    Cancelled {
+        session: SessionId,
+    },
+    Failed {
+        session: SessionId,
+        message: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Flight {
+    stage: usize,
+    sequence: Sequence,
+    position: usize,
+    rows: usize,
+    prefill: bool,
+    sample: bool,
+}
+
+struct SessionState {
+    prompt: Vec<u32>,
+    history: Arc<Vec<u32>>,
+    generated: Vec<u32>,
+    max_new: usize,
+    eos: Vec<u32>,
+    next_sequence: Sequence,
+    next_position: usize,
+    flight: Option<Flight>,
+    cancel_requested: bool,
+    status: SessionStatus,
+    sampling: Option<Arc<crate::sampling::RequestSampling>>,
+    multimodal: Option<Arc<crate::seam::MropePlan>>,
+}
+
+enum WorkerCommand {
+    Execute(Vec<StageTask>),
+    Release(SessionId),
+}
+
+enum WorkerReply {
+    Executed {
+        stage: usize,
+        results: Vec<(SessionId, Result<StageResult>)>,
+    },
+    Released {
+        stage: usize,
+        session: SessionId,
+        result: Result<()>,
+    },
+}
+
+struct StageWorker {
+    tx: Option<SyncSender<WorkerCommand>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl StageWorker {
+    fn spawn(
+        stage: usize,
+        mut executor: Box<dyn StageExecutor>,
+        queue_depth: usize,
+        replies: mpsc::Sender<WorkerReply>,
+    ) -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(queue_depth);
+        let join = std::thread::Builder::new()
+            .name(format!("infr-stage-{stage}"))
+            .spawn(move || {
+                while let Ok(command) = rx.recv() {
+                    let reply = match command {
+                        WorkerCommand::Execute(tasks) => {
+                            let sessions =
+                                tasks.iter().map(|task| task.session).collect::<Vec<_>>();
+                            let count = sessions.len();
+                            let results =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    executor.execute_batch(tasks)
+                                }))
+                                .unwrap_or_else(|_| {
+                                    (0..count)
+                                        .map(|_| Err(anyhow!("stage {stage} worker panicked")))
+                                        .collect()
+                                });
+                            let results = if results.len() == count {
+                                results
+                            } else {
+                                (0..count)
+                                    .map(|_| {
+                                        Err(anyhow!("stage {stage} batch result count mismatch"))
+                                    })
+                                    .collect()
+                            };
+                            WorkerReply::Executed {
+                                stage,
+                                results: sessions.into_iter().zip(results).collect(),
+                            }
+                        }
+                        WorkerCommand::Release(session) => WorkerReply::Released {
+                            stage,
+                            session,
+                            result: std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                executor.release_session(session)
+                            }))
+                            .unwrap_or_else(|_| Err(anyhow!("stage {stage} release panicked"))),
+                        },
+                    };
+                    if replies.send(reply).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|error| anyhow!("spawn stage {stage} worker: {error}"))?;
+        Ok(Self {
+            tx: Some(tx),
+            join: Some(join),
+        })
+    }
+}
+
+/// Coordinator for independent requests flowing through fixed layer stages.
+///
+/// A session has at most one token anywhere in the pipeline. Different sessions may occupy
+/// different workers concurrently. Worker queues are bounded, so a slow successor naturally
+/// propagates backpressure without a lock in any model hot path.
+pub struct PipelineScheduler {
+    specs: Vec<StageSpec>,
+    workers: Vec<StageWorker>,
+    replies: Receiver<WorkerReply>,
+    sessions: HashMap<SessionId, SessionState>,
+    ready: VecDeque<SessionId>,
+    pending: Vec<VecDeque<StageTask>>,
+    pending_releases: Vec<VecDeque<SessionId>>,
+    releasing: HashMap<SessionId, usize>,
+    release_failures: HashMap<SessionId, String>,
+    events: VecDeque<PipelineEvent>,
+    submitted: usize,
+    max_sessions: usize,
+    prefill_chunk: usize,
+    prefill_owner: Option<SessionId>,
+    batch_rows: Vec<usize>,
+}
+
+impl PipelineScheduler {
+    pub fn new(executors: Vec<Box<dyn StageExecutor>>, queue_depth: usize) -> Result<Self> {
+        Self::with_limits(executors, queue_depth, 64, 1)
+    }
+
+    pub fn with_limits(
+        executors: Vec<Box<dyn StageExecutor>>,
+        queue_depth: usize,
+        max_sessions: usize,
+        prefill_chunk: usize,
+    ) -> Result<Self> {
+        if queue_depth == 0 {
+            return Err(anyhow!("pipeline worker queue depth must be positive"));
+        }
+        anyhow::ensure!(
+            max_sessions > 0 && prefill_chunk > 0,
+            "pipeline session and prefill limits must be positive"
+        );
+        let specs: Vec<_> = executors
+            .iter()
+            .map(|executor| executor.spec().clone())
+            .collect();
+        let total_layers = specs
+            .first()
+            .map(|spec| spec.total_layers)
+            .ok_or_else(|| anyhow!("pipeline scheduler needs at least one stage"))?;
+        validate_stage_specs(&specs, total_layers)?;
+
+        let batch_rows = executors
+            .iter()
+            .map(|stage| stage.max_batch_rows().clamp(1, 8))
+            .collect();
+        let (reply_tx, replies) = mpsc::channel();
+        let mut workers = Vec::with_capacity(executors.len());
+        for (stage, executor) in executors.into_iter().enumerate() {
+            workers.push(StageWorker::spawn(
+                stage,
+                executor,
+                queue_depth,
+                reply_tx.clone(),
+            )?);
+        }
+        Ok(Self {
+            pending: (0..workers.len()).map(|_| VecDeque::new()).collect(),
+            pending_releases: (0..workers.len()).map(|_| VecDeque::new()).collect(),
+            releasing: HashMap::new(),
+            release_failures: HashMap::new(),
+            specs,
+            workers,
+            replies,
+            sessions: HashMap::new(),
+            ready: VecDeque::new(),
+            events: VecDeque::new(),
+            submitted: 0,
+            max_sessions,
+            prefill_chunk,
+            prefill_owner: None,
+            batch_rows,
+        })
+    }
+
+    pub fn admit(
+        &mut self,
+        session: SessionId,
+        prompt: Vec<u32>,
+        max_new: usize,
+        eos: Vec<u32>,
+    ) -> Result<()> {
+        self.admit_sampled(session, prompt, max_new, eos, None)
+    }
+
+    pub fn admit_sampled(
+        &mut self,
+        session: SessionId,
+        prompt: Vec<u32>,
+        max_new: usize,
+        eos: Vec<u32>,
+        sampling: Option<Arc<crate::sampling::RequestSampling>>,
+    ) -> Result<()> {
+        self.admit_context(session, prompt, max_new, eos, sampling, None)
+    }
+
+    pub fn admit_context(
+        &mut self,
+        session: SessionId,
+        prompt: Vec<u32>,
+        max_new: usize,
+        eos: Vec<u32>,
+        sampling: Option<Arc<crate::sampling::RequestSampling>>,
+        multimodal: Option<Arc<crate::seam::MropePlan>>,
+    ) -> Result<()> {
+        if self.sessions.contains_key(&session) {
+            return Err(anyhow!("pipeline session {} already exists", session.0));
+        }
+        anyhow::ensure!(
+            self.sessions.len() < self.max_sessions,
+            "pipeline session limit {} reached; remove a completed session first",
+            self.max_sessions
+        );
+        let first = *prompt
+            .first()
+            .ok_or_else(|| anyhow!("pipeline session {} has an empty prompt", session.0))?;
+        let status = if max_new == 0 {
+            SessionStatus::Finished
+        } else {
+            SessionStatus::Running
+        };
+        self.sessions.insert(
+            session,
+            SessionState {
+                sampling,
+                multimodal,
+                prompt,
+                history: Arc::new(vec![first]),
+                generated: Vec::new(),
+                max_new,
+                eos,
+                next_sequence: Sequence(0),
+                next_position: 0,
+                flight: None,
+                cancel_requested: false,
+                status: status.clone(),
+            },
+        );
+        if status == SessionStatus::Running {
+            self.ready.push_back(session);
+        } else {
+            self.events.push_back(PipelineEvent::Finished {
+                session,
+                tokens: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn cancel(&mut self, session: SessionId) -> Result<()> {
+        let state = self
+            .sessions
+            .get_mut(&session)
+            .ok_or_else(|| anyhow!("unknown pipeline session {}", session.0))?;
+        if state.status != SessionStatus::Running {
+            return Ok(());
+        }
+        state.cancel_requested = true;
+        if state.flight.is_none() {
+            if self.prefill_owner == Some(session) {
+                self.prefill_owner = None;
+            }
+            state.status = SessionStatus::Cancelled;
+            self.events.push_back(PipelineEvent::Cancelled { session });
+        }
+        Ok(())
+    }
+
+    pub fn status(&self, session: SessionId) -> Option<&SessionStatus> {
+        self.sessions.get(&session).map(|state| &state.status)
+    }
+
+    pub fn generated(&self, session: SessionId) -> Option<&[u32]> {
+        self.sessions
+            .get(&session)
+            .map(|state| state.generated.as_slice())
+    }
+
+    pub fn drain_events(&mut self) -> impl Iterator<Item = PipelineEvent> + '_ {
+        self.events.drain(..)
+    }
+
+    fn enqueue_ready(&mut self) -> Result<()> {
+        if self.prefill_owner.is_none() {
+            if let Some(owner) = self
+                .ready
+                .iter()
+                .find(|session| {
+                    self.sessions.get(session).is_some_and(|state| {
+                        state.status == SessionStatus::Running
+                            && state.next_position < state.prompt.len()
+                    })
+                })
+                .copied()
+            {
+                // Drain complete Decode forwards before changing phase. A new prompt then runs
+                // to completion before another large Prefill or any Decode is admitted.
+                if self.sessions.values().any(|state| state.flight.is_some()) {
+                    return Ok(());
+                }
+                self.prefill_owner = Some(owner);
+            }
+        }
+        let ready = self.ready.len();
+        for _ in 0..ready {
+            let session = self.ready.pop_front().expect("bounded ready scan");
+            if self.prefill_owner.is_some_and(|owner| owner != session) {
+                self.ready.push_back(session);
+                continue;
+            }
+            let Some(state) = self.sessions.get_mut(&session) else {
+                continue;
+            };
+            if state.status != SessionStatus::Running || state.flight.is_some() {
+                continue;
+            }
+            if state.cancel_requested {
+                if self.prefill_owner == Some(session) {
+                    self.prefill_owner = None;
+                }
+                state.status = SessionStatus::Cancelled;
+                self.events.push_back(PipelineEvent::Cancelled { session });
+                continue;
+            }
+            let position = state.next_position;
+            let end = if position < state.prompt.len() {
+                position
+                    .saturating_add(self.prefill_chunk)
+                    .min(state.prompt.len())
+            } else {
+                position + 1
+            };
+            if state.history.len() < end {
+                let have = state.history.len();
+                Arc::make_mut(&mut state.history).extend_from_slice(&state.prompt[have..end]);
+            }
+            let token = *state.history.get(position).ok_or_else(|| {
+                anyhow!(
+                    "session {} has {} history tokens but needs position {position}",
+                    session.0,
+                    state.history.len()
+                )
+            })?;
+            let rows = end - position;
+            let work = if position < state.prompt.len() {
+                WorkKind::Prefill {
+                    start: position,
+                    tokens: Arc::from(&state.prompt[position..end]),
+                    sample: end == state.prompt.len(),
+                }
+            } else {
+                WorkKind::Decode { position, token }
+            };
+            let prefill = matches!(work, WorkKind::Prefill { .. });
+            let sample = work.samples();
+            let task = StageTask {
+                session,
+                sequence: state.next_sequence,
+                work,
+                sampling: state.sampling.clone(),
+                multimodal: state.multimodal.clone(),
+                token_history: Arc::clone(&state.history),
+                input: None,
+            };
+            state.flight = Some(Flight {
+                stage: 0,
+                sequence: state.next_sequence,
+                position,
+                rows,
+                prefill,
+                sample,
+            });
+            self.pending[0].push_back(task);
+        }
+        Ok(())
+    }
+
+    fn finish_cancelled(&mut self, session: SessionId) {
+        if self.prefill_owner == Some(session) {
+            self.prefill_owner = None;
+        }
+        if let Some(state) = self.sessions.get_mut(&session) {
+            if state.status == SessionStatus::Running {
+                state.flight = None;
+                state.status = SessionStatus::Cancelled;
+                self.events.push_back(PipelineEvent::Cancelled { session });
+            }
+        }
+    }
+
+    fn pump(&mut self) -> Result<()> {
+        self.enqueue_ready()?;
+        for stage in 0..self.pending.len() {
+            while let Some(session) = self.pending_releases[stage].pop_front() {
+                let tx = self.workers[stage]
+                    .tx
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("stage {stage} worker is closed"))?
+                    .clone();
+                match tx.try_send(WorkerCommand::Release(session)) {
+                    Ok(()) => self.submitted += 1,
+                    Err(TrySendError::Full(WorkerCommand::Release(session))) => {
+                        self.pending_releases[stage].push_front(session);
+                        break;
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        return Err(anyhow!("stage {stage} worker disconnected"))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            loop {
+                let Some(task) = self.pending[stage].pop_front() else {
+                    break;
+                };
+                if self
+                    .sessions
+                    .get(&task.session)
+                    .is_some_and(|state| state.cancel_requested)
+                {
+                    self.finish_cancelled(task.session);
+                    continue;
+                }
+                let tx = self.workers[stage]
+                    .tx
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("stage {stage} worker is closed"))?
+                    .clone();
+                let mut tasks = vec![task];
+                if matches!(tasks[0].work, WorkKind::Decode { .. }) {
+                    while tasks.len() < self.batch_rows[stage]
+                        && self.pending[stage]
+                            .front()
+                            .is_some_and(|task| matches!(task.work, WorkKind::Decode { .. }))
+                    {
+                        let next = self.pending[stage].pop_front().unwrap();
+                        if self
+                            .sessions
+                            .get(&next.session)
+                            .is_some_and(|state| state.cancel_requested)
+                        {
+                            self.finish_cancelled(next.session);
+                        } else {
+                            tasks.push(next);
+                        }
+                    }
+                }
+                match tx.try_send(WorkerCommand::Execute(tasks)) {
+                    Ok(()) => self.submitted += 1,
+                    Err(TrySendError::Full(WorkerCommand::Execute(tasks))) => {
+                        for task in tasks.into_iter().rev() {
+                            self.pending[stage].push_front(task);
+                        }
+                        break;
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        return Err(anyhow!("stage {stage} worker disconnected"));
+                    }
+                    Err(TrySendError::Full(WorkerCommand::Release(_))) => unreachable!(),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fail_session(&mut self, session: SessionId, message: String) {
+        if self.prefill_owner == Some(session) {
+            self.prefill_owner = None;
+        }
+        if let Some(state) = self.sessions.get_mut(&session) {
+            state.flight = None;
+            state.status = SessionStatus::Failed(message.clone());
+        }
+        self.events
+            .push_back(PipelineEvent::Failed { session, message });
+    }
+
+    fn process_result(&mut self, worker_stage: usize, result: StageResult) -> Result<()> {
+        if result.stage != self.specs[worker_stage].id {
+            return Err(anyhow!(
+                "worker {worker_stage} returned result for stage {}",
+                result.stage.0
+            ));
+        }
+        let session = result.session;
+        let state = self
+            .sessions
+            .get_mut(&session)
+            .ok_or_else(|| anyhow!("stage result names unknown session {}", session.0))?;
+        let flight = state
+            .flight
+            .ok_or_else(|| anyhow!("session {} has a result but no flight", session.0))?;
+        if flight.stage != worker_stage || flight.sequence != result.sequence {
+            return Err(anyhow!(
+                "session {} result order mismatch at worker {worker_stage}",
+                session.0
+            ));
+        }
+        if state.cancel_requested {
+            self.finish_cancelled(session);
+            return Ok(());
+        }
+
+        if worker_stage + 1 < self.workers.len() {
+            let input = match result.payload {
+                StagePayload::Activations(frame) => frame,
+                StagePayload::Token(token) => {
+                    return Err(anyhow!(
+                        "non-final stage {worker_stage} returned token {token}"
+                    ));
+                }
+                StagePayload::Prefilled => {
+                    return Err(anyhow!("non-final stage returned prompt completion"))
+                }
+            };
+            let next_stage = worker_stage + 1;
+            state.flight = Some(Flight {
+                stage: next_stage,
+                ..flight
+            });
+            self.pending[next_stage].push_back(StageTask {
+                session,
+                sequence: flight.sequence,
+                work: if flight.prefill {
+                    WorkKind::Prefill {
+                        start: flight.position,
+                        tokens: Arc::from(
+                            &state.history[flight.position..flight.position + flight.rows],
+                        ),
+                        sample: flight.sample,
+                    }
+                } else {
+                    WorkKind::Decode {
+                        position: flight.position,
+                        token: state.history[flight.position],
+                    }
+                },
+                sampling: state.sampling.clone(),
+                multimodal: state.multimodal.clone(),
+                token_history: Arc::clone(&state.history),
+                input: Some(input),
+            });
+            return Ok(());
+        }
+
+        let token = match result.payload {
+            StagePayload::Token(token) if flight.sample => Some(token),
+            StagePayload::Prefilled if !flight.sample => None,
+            StagePayload::Token(_) | StagePayload::Prefilled => {
+                return Err(anyhow!("final stage sampling mode differs from its work"));
+            }
+            StagePayload::Activations(_) => {
+                return Err(anyhow!("final stage returned an activation frame"));
+            }
+        };
+        state.flight = None;
+        state.next_position = flight
+            .position
+            .checked_add(flight.rows)
+            .ok_or_else(|| anyhow!("session {} position overflow", session.0))?;
+        state.next_sequence = flight
+            .sequence
+            .0
+            .checked_add(1)
+            .map(Sequence)
+            .ok_or_else(|| anyhow!("session {} sequence overflow", session.0))?;
+
+        if flight.prefill {
+            self.events.push_back(PipelineEvent::Prefill {
+                session,
+                completed: state.next_position,
+                total: state.prompt.len(),
+            });
+        }
+
+        if state.next_position < state.prompt.len() {
+            let next_prompt = state.prompt[state.next_position];
+            Arc::make_mut(&mut state.history).push(next_prompt);
+            self.ready.push_back(session);
+            return Ok(());
+        }
+
+        let token = token.ok_or_else(|| anyhow!("final prompt chunk must produce a token"))?;
+        if self.prefill_owner == Some(session) {
+            self.prefill_owner = None;
+        }
+        Arc::make_mut(&mut state.history).push(token);
+        state.generated.push(token);
+        self.events.push_back(PipelineEvent::Token {
+            session,
+            token,
+            generated: state.generated.len(),
+        });
+        if state.generated.len() >= state.max_new || state.eos.contains(&token) {
+            state.status = SessionStatus::Finished;
+            self.events.push_back(PipelineEvent::Finished {
+                session,
+                tokens: state.generated.clone(),
+            });
+        } else {
+            self.ready.push_back(session);
+        }
+        Ok(())
+    }
+
+    /// Advance one worker completion. Call between event draining/admission/cancellation.
+    /// Returns false when no work remains.
+    pub fn step(&mut self) -> Result<bool> {
+        if infr_core::shutdown::shutdown_requested() {
+            for state in self.sessions.values_mut() {
+                if state.status == SessionStatus::Running {
+                    state.cancel_requested = true;
+                }
+            }
+        }
+        self.pump()?;
+        if self.submitted == 0 {
+            let pending = !self.ready.is_empty()
+                || self.pending.iter().any(|queue| !queue.is_empty())
+                || self.pending_releases.iter().any(|queue| !queue.is_empty());
+            if pending {
+                return Err(anyhow!("pipeline has pending work but no live submission"));
+            }
+            return Ok(false);
+        }
+        match self
+            .replies
+            .recv()
+            .map_err(|_| anyhow!("all pipeline workers disconnected"))?
+        {
+            WorkerReply::Executed { stage, results } => {
+                self.submitted -= 1;
+                for (session, result) in results {
+                    match result {
+                        Ok(result) => {
+                            if result.session != session {
+                                self.fail_session(
+                                    session,
+                                    "stage returned a different session".into(),
+                                );
+                            } else if let Err(error) = self.process_result(stage, result) {
+                                self.fail_session(session, error.to_string());
+                            }
+                        }
+                        Err(error) => self.fail_session(session, error.to_string()),
+                    }
+                }
+            }
+            WorkerReply::Released {
+                stage,
+                session,
+                result,
+            } => {
+                self.submitted -= 1;
+                if let Err(error) = result {
+                    self.release_failures
+                        .entry(session)
+                        .or_insert_with(|| format!("stage {stage} release failed: {error}"));
+                }
+                let remaining = self
+                    .releasing
+                    .get_mut(&session)
+                    .ok_or_else(|| anyhow!("unexpected release reply"))?;
+                *remaining -= 1;
+                if *remaining == 0 {
+                    self.releasing.remove(&session);
+                    self.sessions.remove(&session);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn run_until_idle(&mut self) -> Result<()> {
+        while self.step()? {}
+        Ok(())
+    }
+
+    /// Release a terminal session while other conversations continue to advance.
+    pub fn remove_session(&mut self, session: SessionId) -> Result<()> {
+        let state = self
+            .sessions
+            .get(&session)
+            .ok_or_else(|| anyhow!("unknown pipeline session {}", session.0))?;
+        anyhow::ensure!(
+            state.status != SessionStatus::Running,
+            "cannot remove running session {}",
+            session.0
+        );
+        if !self.releasing.contains_key(&session) {
+            self.releasing.insert(session, self.workers.len());
+            for pending in &mut self.pending_releases {
+                pending.push_back(session);
+            }
+        }
+        while self.releasing.contains_key(&session) {
+            anyhow::ensure!(self.step()?, "session release made no progress");
+        }
+        if let Some(error) = self.release_failures.remove(&session) {
+            return Err(anyhow!(error));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PipelineScheduler {
+    fn drop(&mut self) {
+        // Release host-ring leases still waiting in the coordinator before joining workers. A
+        // producer may be blocked acquiring the next slot while one of these pending tasks owns
+        // the slot it needs.
+        for queue in &mut self.pending {
+            queue.clear();
+        }
+        for worker in &mut self.workers {
+            worker.tx.take();
+        }
+        // Replies can themselves own host-ring leases. Keep draining them while workers finish,
+        // otherwise a producer blocked on a full ring could wait for a reply-held slot while Drop
+        // waits for that producer's thread.
+        while self
+            .workers
+            .iter()
+            .any(|worker| worker.join.as_ref().is_some_and(|join| !join.is_finished()))
+        {
+            while self.replies.try_recv().is_ok() {}
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        while self.replies.try_recv().is_ok() {}
+        for worker in &mut self.workers {
+            if let Some(join) = worker.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::pipeline::{ActivationFrame, StageId, StageRole};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Call {
+        stage: usize,
+        session: u64,
+        sequence: u64,
+        position: usize,
+    }
+
+    struct RunningGuard(Arc<AtomicUsize>);
+
+    impl Drop for RunningGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct MockStage {
+        spec: StageSpec,
+        calls: Arc<Mutex<Vec<Call>>>,
+        releases: Arc<Mutex<Vec<(usize, u64)>>>,
+        running: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+    }
+
+    impl StageExecutor for MockStage {
+        fn spec(&self) -> &StageSpec {
+            &self.spec
+        }
+
+        fn execute(&mut self, task: StageTask) -> Result<StageResult> {
+            task.validate_for(&self.spec)?;
+            let position = task.work.start();
+            self.calls.lock().unwrap().push(Call {
+                stage: self.spec.id.0,
+                session: task.session.0,
+                sequence: task.sequence.0,
+                position,
+            });
+            let active = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            let _guard = RunningGuard(Arc::clone(&self.running));
+            std::thread::sleep(Duration::from_millis(4));
+
+            let input = match self.spec.role() {
+                StageRole::Only | StageRole::First => match &task.work {
+                    WorkKind::Decode { token, .. } => *token as f32,
+                    WorkKind::Prefill { tokens, .. } => *tokens.last().unwrap() as f32,
+                },
+                StageRole::Middle | StageRole::Last => task
+                    .input
+                    .as_ref()
+                    .expect("validated non-first input")
+                    .residual()[0],
+            };
+            let value = input + 1.0;
+            let payload = match self.spec.role() {
+                StageRole::Only | StageRole::Last => {
+                    if task.work.samples() {
+                        StagePayload::Token(value as u32)
+                    } else {
+                        StagePayload::Prefilled
+                    }
+                }
+                StageRole::First | StageRole::Middle => {
+                    StagePayload::Activations(ActivationFrame::new(1, 1, vec![value], None)?)
+                }
+            };
+            Ok(StageResult {
+                session: task.session,
+                sequence: task.sequence,
+                stage: self.spec.id,
+                payload,
+            })
+        }
+
+        fn release_session(&mut self, session: SessionId) -> Result<()> {
+            self.releases
+                .lock()
+                .unwrap()
+                .push((self.spec.id.0, session.0));
+            Ok(())
+        }
+    }
+
+    type MockParts = (
+        PipelineScheduler,
+        Arc<Mutex<Vec<Call>>>,
+        Arc<Mutex<Vec<(usize, u64)>>>,
+        Arc<AtomicUsize>,
+    );
+
+    fn scheduler(stage_count: usize) -> MockParts {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let releases = Arc::new(Mutex::new(Vec::new()));
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let executors = (0..stage_count)
+            .map(|stage| {
+                Box::new(MockStage {
+                    spec: StageSpec::new(stage, stage..stage + 1, stage_count).unwrap(),
+                    calls: Arc::clone(&calls),
+                    releases: Arc::clone(&releases),
+                    running: Arc::clone(&running),
+                    peak: Arc::clone(&peak),
+                }) as Box<dyn StageExecutor>
+            })
+            .collect();
+        (
+            PipelineScheduler::new(executors, 1).unwrap(),
+            calls,
+            releases,
+            peak,
+        )
+    }
+
+    #[test]
+    fn independent_sessions_fill_stages_without_reordering_themselves() {
+        let (mut scheduler, calls, releases, peak) = scheduler(3);
+        scheduler
+            .admit(SessionId(1), vec![10, 11], 2, Vec::new())
+            .unwrap();
+        scheduler
+            .admit(SessionId(2), vec![20, 21], 2, Vec::new())
+            .unwrap();
+        scheduler
+            .admit(SessionId(3), vec![30, 31], 2, Vec::new())
+            .unwrap();
+        scheduler.run_until_idle().unwrap();
+
+        assert_eq!(scheduler.generated(SessionId(1)), Some(&[14, 17][..]));
+        assert_eq!(scheduler.generated(SessionId(2)), Some(&[24, 27][..]));
+        assert_eq!(scheduler.generated(SessionId(3)), Some(&[34, 37][..]));
+        assert!(peak.load(Ordering::SeqCst) >= 2);
+
+        let calls = calls.lock().unwrap().clone();
+        for session in 1..=3 {
+            let route: Vec<(u64, usize, usize)> = calls
+                .iter()
+                .filter(|call| call.session == session)
+                .map(|call| (call.sequence, call.position, call.stage))
+                .collect();
+            assert_eq!(
+                route,
+                vec![
+                    (0, 0, 0),
+                    (0, 0, 1),
+                    (0, 0, 2),
+                    (1, 1, 0),
+                    (1, 1, 1),
+                    (1, 1, 2),
+                    (2, 2, 0),
+                    (2, 2, 1),
+                    (2, 2, 2),
+                ]
+            );
+        }
+
+        scheduler.remove_session(SessionId(1)).unwrap();
+        assert_eq!(releases.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn cancellation_before_dispatch_runs_no_stage() {
+        let (mut scheduler, calls, releases, _) = scheduler(2);
+        scheduler
+            .admit(SessionId(9), vec![5], 4, Vec::new())
+            .unwrap();
+        scheduler.cancel(SessionId(9)).unwrap();
+        scheduler.run_until_idle().unwrap();
+        assert_eq!(
+            scheduler.status(SessionId(9)),
+            Some(&SessionStatus::Cancelled)
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(
+            scheduler.drain_events().collect::<Vec<_>>(),
+            vec![PipelineEvent::Cancelled {
+                session: SessionId(9)
+            }]
+        );
+        scheduler.remove_session(SessionId(9)).unwrap();
+        let mut released = releases.lock().unwrap().clone();
+        released.sort_unstable();
+        assert_eq!(released, vec![(0, 9), (1, 9)]);
+    }
+
+    #[test]
+    fn final_stage_eos_stops_the_session() {
+        let (mut scheduler, _, _, _) = scheduler(1);
+        scheduler
+            .admit(SessionId(4), vec![40], 8, vec![41])
+            .unwrap();
+        scheduler.run_until_idle().unwrap();
+        assert_eq!(scheduler.generated(SessionId(4)), Some(&[41][..]));
+        assert_eq!(
+            scheduler.status(SessionId(4)),
+            Some(&SessionStatus::Finished)
+        );
+        assert!(scheduler
+            .drain_events()
+            .any(|event| matches!(event, PipelineEvent::Finished { .. })));
+    }
+
+    #[test]
+    fn completed_session_can_be_released_while_a_peer_is_running() {
+        let (mut scheduler, _, releases, _) = scheduler(2);
+        scheduler.admit(SessionId(1), vec![7], 1, vec![]).unwrap();
+        scheduler.admit(SessionId(2), vec![11], 12, vec![]).unwrap();
+        while scheduler.status(SessionId(1)) == Some(&SessionStatus::Running) {
+            assert!(scheduler.step().unwrap());
+        }
+        assert_eq!(
+            scheduler.status(SessionId(2)),
+            Some(&SessionStatus::Running)
+        );
+        scheduler.remove_session(SessionId(1)).unwrap();
+        assert!(scheduler.status(SessionId(1)).is_none());
+        assert_eq!(releases.lock().unwrap().len(), 2);
+        scheduler.run_until_idle().unwrap();
+        assert_eq!(scheduler.generated(SessionId(2)).unwrap().len(), 12);
+    }
+
+    #[test]
+    fn admission_is_bounded_and_cancelled_sessions_release_capacity() {
+        let (mut scheduler, _, _, _) = scheduler(1);
+        scheduler.max_sessions = 1;
+        scheduler.admit(SessionId(1), vec![5], 2, vec![]).unwrap();
+        assert!(scheduler.admit(SessionId(2), vec![5], 2, vec![]).is_err());
+        scheduler.cancel(SessionId(1)).unwrap();
+        scheduler.remove_session(SessionId(1)).unwrap();
+        scheduler.admit(SessionId(2), vec![5], 2, vec![]).unwrap();
+        scheduler.run_until_idle().unwrap();
+        assert_eq!(scheduler.generated(SessionId(2)).unwrap().len(), 2);
+    }
+
+    struct PanickingStage(StageSpec);
+
+    impl StageExecutor for PanickingStage {
+        fn spec(&self) -> &StageSpec {
+            &self.0
+        }
+        fn execute(&mut self, _: StageTask) -> Result<StageResult> {
+            panic!("synthetic stage failure")
+        }
+        fn release_session(&mut self, _: SessionId) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn worker_panic_becomes_a_session_error_and_can_be_released() {
+        let mut scheduler = PipelineScheduler::new(
+            vec![Box::new(PanickingStage(
+                StageSpec::new(0, 0..1, 1).unwrap(),
+            ))],
+            1,
+        )
+        .unwrap();
+        scheduler.admit(SessionId(1), vec![5], 2, vec![]).unwrap();
+        scheduler.run_until_idle().unwrap();
+        assert!(matches!(
+            scheduler.status(SessionId(1)),
+            Some(SessionStatus::Failed(_))
+        ));
+        scheduler.remove_session(SessionId(1)).unwrap();
+    }
+
+    struct FailingReleaseStage(StageSpec);
+
+    impl StageExecutor for FailingReleaseStage {
+        fn spec(&self) -> &StageSpec {
+            &self.0
+        }
+        fn execute(&mut self, _: StageTask) -> Result<StageResult> {
+            unreachable!("zero-generation session")
+        }
+        fn release_session(&mut self, _: SessionId) -> Result<()> {
+            panic!("synthetic release failure")
+        }
+    }
+
+    #[test]
+    fn failed_release_drains_all_workers_without_leaving_a_stuck_session() {
+        let stages = (0..2)
+            .map(|i| {
+                Box::new(FailingReleaseStage(StageSpec::new(i, i..i + 1, 2).unwrap()))
+                    as Box<dyn StageExecutor>
+            })
+            .collect();
+        let mut scheduler = PipelineScheduler::with_limits(stages, 1, 1, 1).unwrap();
+        scheduler.admit(SessionId(1), vec![5], 0, vec![]).unwrap();
+        assert!(scheduler
+            .remove_session(SessionId(1))
+            .unwrap_err()
+            .to_string()
+            .contains("release"));
+        assert!(scheduler.status(SessionId(1)).is_none());
+        assert!(!scheduler.step().unwrap());
+        scheduler.admit(SessionId(2), vec![5], 0, vec![]).unwrap();
+    }
+
+    #[test]
+    fn cancellation_between_stages_does_not_dispatch_the_next_stage() {
+        let (mut scheduler, calls, _, _) = scheduler(2);
+        scheduler.admit(SessionId(1), vec![5], 8, vec![]).unwrap();
+        assert!(scheduler.step().unwrap());
+        scheduler.cancel(SessionId(1)).unwrap();
+        scheduler.run_until_idle().unwrap();
+        assert_eq!(
+            scheduler.status(SessionId(1)),
+            Some(&SessionStatus::Cancelled)
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        scheduler.remove_session(SessionId(1)).unwrap();
+    }
+
+    #[test]
+    fn zero_generation_requires_no_stage_execution() {
+        let (mut scheduler, calls, _, _) = scheduler(2);
+        scheduler.admit(SessionId(1), vec![5], 0, vec![]).unwrap();
+        scheduler.run_until_idle().unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(
+            scheduler.status(SessionId(1)),
+            Some(&SessionStatus::Finished)
+        );
+    }
+
+    #[test]
+    fn stage_specs_must_form_one_contiguous_partition() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let releases = Arc::new(Mutex::new(Vec::new()));
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let make = |id, layers| {
+            Box::new(MockStage {
+                spec: StageSpec {
+                    id: StageId(id),
+                    layers,
+                    total_layers: 3,
+                },
+                calls: Arc::clone(&calls),
+                releases: Arc::clone(&releases),
+                running: Arc::clone(&running),
+                peak: Arc::clone(&peak),
+            }) as Box<dyn StageExecutor>
+        };
+        assert!(PipelineScheduler::new(vec![make(0, 0..1), make(1, 2..3)], 1).is_err());
+    }
+}

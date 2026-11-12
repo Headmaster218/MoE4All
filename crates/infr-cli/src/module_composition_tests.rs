@@ -203,6 +203,49 @@ fn chat_and_embedding_follow_one_device_flag_while_audio_stays_cpu() {
 }
 
 #[test]
+fn explicit_embedding_placement_composes_with_every_embedding_module_set() {
+    for modules in [2, 3, 6, 7] {
+        for target in ["inherit", "cpu", "vulkan:0"] {
+            let mut args = serve_args(modules);
+            args.extend(["--dev", "Vulkan1", "--embedding-device", target]);
+            let cmd = command(&args);
+            let cfg = Arc::new(Config::load_from_layers(&[cli_flag_layer(&cmd).unwrap()]));
+            let module = embedding_config(&cfg);
+            assert_eq!(cfg.device.dev.as_deref(), Some("Vulkan1"));
+            assert_eq!(
+                module.device.dev.as_deref(),
+                Some(match target {
+                    "inherit" => "Vulkan1",
+                    "cpu" => "cpu",
+                    _ => "Vulkan0",
+                })
+            );
+            assert_eq!(uses_llm(&cmd), modules & 1 != 0);
+            let Cmd::Serve { transcription, .. } = cmd else {
+                unreachable!()
+            };
+            assert_eq!(transcription.transcription_dev, "cpu");
+        }
+    }
+}
+
+#[test]
+fn independent_gpu_caps_and_shared_host_ram_stay_in_their_own_domains() {
+    let mut cfg = Config::default();
+    cfg.device.dev = Some("Vulkan1".into());
+    cfg.device.vram_budget = Some(SizeSpec::Bytes(23 << 30));
+    cfg.device.vram_reserve = Some(SizeSpec::Bytes(2 << 30));
+    cfg.device.ram_budget = Some(SizeSpec::Bytes(32 << 30));
+    cfg.placement.embedding = ExecutionTarget::Vulkan(0);
+    let original = Arc::new(cfg);
+    let independent = embedding_config(&original);
+    assert_eq!(independent.device.vram_budget, None);
+    assert_eq!(independent.device.vram_reserve, None);
+    assert_eq!(independent.device.ram_budget, original.device.ram_budget);
+    assert_eq!(original.device.vram_budget, Some(SizeSpec::Bytes(23 << 30)));
+}
+
+#[test]
 fn legacy_embedding_command_accepts_default_zero_and_custom_idle_deadlines() {
     for timeout in [None, Some("0"), Some("45")] {
         let mut args = vec!["infr", "serve-embedding", "embed.gguf", "--dev", "Vulkan1"];

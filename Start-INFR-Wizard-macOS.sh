@@ -579,7 +579,7 @@ defaults() {
         [configure_sampling]=false [temperature]='' [top_k]='' [top_p]='' [seed]=''
         [server_addr]=127.0.0.1:8080 [server_parallel]=1 [server_auth]=false [server_session_cache]=false
         [session_cache_dir]="$ROOT/kv-sessions" [session_idle_secs]=120 [session_cache_max]=5GiB [session_cache_ttl_hours]=24
-        [server_llm_enabled]=true [server_vision]=false [vision_projector]='' [server_embedding]=false [embedding_model]='' [embedding_idle_timeout]=300
+        [server_llm_enabled]=true [server_vision]=false [vision_projector]='' [server_embedding]=false [embedding_model]='' [embedding_idle_timeout]=300 [embedding_device]=inherit
         [server_transcription]=false [transcription_model]='' [transcription_threads]=4 [transcription_idle_timeout]=300 [transcription_upload_dir]="$CONFIG_DIR/audio-uploads"
         [server_speech]=false [speech_model]='' [speech_lexicon]='' [speech_threads]=4 [speech_idle_timeout]=300 [speech_max_output_seconds]=30
         [mtp_enabled]=false [mtp_model]='' [mtp_verify_tokens]=4 [cpu_miss_enabled]=false [cpu_miss_max]=1 [cpu_miss_cores]=''
@@ -1184,7 +1184,7 @@ model_path() {
 
 # Chat and benchmarks always use the LLM; API modules can run independently.
 llm_enabled() { [[ ${S[launch_mode]} != serve || ${S[server_llm_enabled]} == true ]]; }
-device_needed() { llm_enabled || [[ ${S[server_embedding]} == true ]]; }
+device_needed() { llm_enabled || [[ ${S[server_embedding]} == true && ${S[embedding_device]} == inherit ]]; }
 reset_legacy_mtp() {
     # Never migrate or clear settings belonging to a disabled LLM.
     if llm_enabled && [[ ! -v 'OVERRIDES[mtp_model]' ]]; then
@@ -1206,6 +1206,11 @@ configure_embedding() {
     printf '%s\n' 'Embedding 模型与 Backend 在首次请求时加载，空闲超时后卸载整个实例。/ The Embedding model and backend load on the first request; the entire instance unloads after the idle timeout.'
     model_path embedding embedding_model
     ask_integer embedding_idle_timeout 'Embedding 空闲释放秒数，0 为服务期间常驻 / Idle eviction seconds, 0 keeps resident'
+    while true; do
+        ask embedding_device 'Embedding 设备：inherit / cpu / VulkanN（devices 查看索引）/ Embedding target: inherit / cpu / VulkanN (see devices)'
+        [[ ${S[embedding_device]:l} =~ ^(inherit|cpu|vulkan:?[0-9]+)$ ]] && break
+        printf '%s\n' '请选择 inherit、cpu 或 VulkanN。Choose inherit, cpu, or VulkanN.'
+    done
 }
 configure_transcription() {
     [[ ${S[launch_mode]} == serve ]] || return 0
@@ -1926,7 +1931,7 @@ configure() {
     fi
     if [[ ${S[launch_mode]} == serve ]]; then configure_embedding; configure_transcription; configure_speech; fi
     if device_needed; then
-        [[ ${S[launch_mode]} != serve ]] || printf '%s\n' 'LLM 和 Embedding 共用所选设备；语音转录和合成固定使用 CPU。/ LLM and Embedding share the selected device; transcription and speech synthesis always use CPU.'
+        [[ ${S[launch_mode]} != serve ]] || printf '%s\n' '主设备用于 LLM；Embedding 可继承、指定另一 GPU 或 CPU。/ The main device runs chat; Embedding can inherit it or use another GPU or CPU.'
         choose_device
     fi
     if llm_enabled; then
@@ -2098,7 +2103,7 @@ build_command() {
                 for key in session_cache_dir session_idle_secs session_cache_max session_cache_ttl_hours; do setting "kv.$key" "${S[$key]}"; done
             else setting kv.session_cache_dir ''; fi
         fi
-        if [[ ${S[server_embedding]} == true ]]; then [[ -n ${S[embedding_model]} ]] || return 1; add_arg --embedding-model embedding_model; add_arg --embedding-idle-timeout embedding_idle_timeout; fi
+        if [[ ${S[server_embedding]} == true ]]; then [[ -n ${S[embedding_model]} ]] || return 1; add_arg --embedding-model embedding_model; add_arg --embedding-idle-timeout embedding_idle_timeout; add_arg --embedding-device embedding_device; fi
         add_transcription_arguments || return 1
         add_speech_arguments || return 1
     fi

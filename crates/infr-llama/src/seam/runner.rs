@@ -17,6 +17,7 @@ use super::{
     common_prefix_len, e2b_ipl_rows, kv_forces_static, BindWeight, ParallelSampledOutput,
     TurnCheckpoint, WBytes,
 };
+use crate::pipeline::{ActivationFrame, HostActivationRing, StagePayload};
 use crate::seam::TokenEmbd;
 use crate::{Config, EngineConfig, GenStats, PerLayerEmbd};
 use anyhow::{anyhow, Context, Result as AResult};
@@ -84,6 +85,9 @@ fn execute_parallel_token_forward(
     let staged_ple = has_ple && paged_decode_stages_enabled(be, mtp);
     execute_decode_stages(be, staged_ple, first, main, input_ready, next, next_stages)
 }
+
+#[cfg(test)]
+mod stage_tests;
 
 /// Immediate consumer for Qwen3.8 target hidden rows produced by ordinary Prefill. The buffer is
 /// borrowed only for this call, so implementations must finish any device work before returning.
@@ -930,7 +934,7 @@ fn bind_layer_io<'a>(
     vbufs: &'a [Box<dyn Buffer>],
     qsa_kbufs: &'a [Option<Box<dyn Buffer>>],
     qsa_cbufs: &'a [Option<Box<dyn Buffer>>],
-    mrope_history_buf: &'a Option<Box<dyn Buffer>>,
+    mrope_history_buf: &'a Option<std::sync::Arc<dyn Buffer>>,
     wbufs: &'a [Box<dyn Buffer>],
     qwen_wide_buf: &'a Option<Box<dyn Buffer>>,
     ple_embd_buf: &'a Option<Box<dyn Buffer>>,
@@ -1004,7 +1008,7 @@ fn bind_parallel_layer_io<'a>(
     vbufs: &'a [Box<dyn Buffer>],
     qsa_kbufs: &'a [Option<Box<dyn Buffer>>],
     qsa_cbufs: &'a [Option<Box<dyn Buffer>>],
-    mrope_history_buf: &'a Option<Box<dyn Buffer>>,
+    mrope_history_buf: &'a Option<std::sync::Arc<dyn Buffer>>,
     peer_mrope_history_bufs: Option<&'a [Box<dyn Buffer>]>,
     wbufs: &'a [Box<dyn Buffer>],
     primary_wide: &'a Option<Box<dyn Buffer>>,
@@ -1497,6 +1501,7 @@ impl GpuPenaltyBuffers {
 /// Segmented KV payload and LLM runtime buffers are attached only after the unified arena has been
 /// sized from the device's then-current free room.
 struct PendingSeamSlot {
+    layers: Option<std::ops::Range<usize>>,
     kbufs: Vec<Option<Box<dyn Buffer>>>,
     vbufs: Vec<Option<Box<dyn Buffer>>>,
     qsa_kbufs: Vec<Option<Box<dyn Buffer>>>,
@@ -1525,12 +1530,26 @@ fn allocate_pending_seam_slot(
     e2b: bool,
     gpu_ple: bool,
     checkpoint: bool,
+    layers: Option<&std::ops::Range<usize>>,
 ) -> AResult<PendingSeamSlot> {
     let mut kbufs = Vec::with_capacity(cfg.n_layer);
     let mut vbufs = Vec::with_capacity(cfg.n_layer);
     let mut qsa_kbufs = Vec::with_capacity(cfg.n_layer);
     let mut qsa_cbufs = Vec::with_capacity(cfg.n_layer);
     for layer in 0..cfg.n_layer {
+        if layers.is_some_and(|layers| !layers.contains(&layer)) {
+            kbufs.push(Some(
+                be.alloc(4, BufferUsage::KvCache)
+                    .map_err(|e| anyhow!("{e}"))?,
+            ));
+            vbufs.push(Some(
+                be.alloc(4, BufferUsage::KvCache)
+                    .map_err(|e| anyhow!("{e}"))?,
+            ));
+            qsa_kbufs.push(None);
+            qsa_cbufs.push(None);
+            continue;
+        }
         let (k_bytes, v_bytes) = super::layer_state_bytes(
             cfg,
             layer,
@@ -1595,7 +1614,9 @@ fn allocate_pending_seam_slot(
         });
     }
 
-    let ple_state_buf = if (0..cfg.n_layer).any(|l| cfg.is_ple_layer(l)) {
+    let ple_state_buf = if (0..cfg.n_layer)
+        .any(|l| cfg.is_ple_layer(l) && layers.is_none_or(|layers| layers.contains(&l)))
+    {
         let hist = (cfg.ple_conv_kernel - 1) * cfg.ple_ngram_size;
         Some(
             be.alloc(hist * cfg.hc_mult * cfg.n_embd * 4, BufferUsage::KvCache)
@@ -1653,7 +1674,9 @@ fn allocate_pending_seam_slot(
     let logits_buf = be
         .alloc(cfg.vocab * 4, BufferUsage::Readback)
         .map_err(|e| anyhow!("{e}"))?;
-    let ple_embd_buf = if (0..cfg.n_layer).any(|l| cfg.is_ple_layer(l)) {
+    let ple_embd_buf = if (0..cfg.n_layer)
+        .any(|l| cfg.is_ple_layer(l) && layers.is_none_or(|layers| layers.contains(&l)))
+    {
         let heads = (cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram;
         Some(
             be.alloc(heads * cfg.ple_head_dim * 4, BufferUsage::Staging)
@@ -1664,6 +1687,7 @@ fn allocate_pending_seam_slot(
     };
 
     Ok(PendingSeamSlot {
+        layers: layers.cloned(),
         kbufs,
         vbufs,
         qsa_kbufs,
@@ -1694,7 +1718,12 @@ fn finish_pending_seam_slot(
     kv_ring: bool,
 ) -> AResult<SeamKv> {
     if let Some(layout) = segmented_layout {
-        for layer in 0..cfg.n_layer {
+        for layer in (0..cfg.n_layer).filter(|layer| {
+            pending
+                .layers
+                .as_ref()
+                .is_none_or(|layers| layers.contains(layer))
+        }) {
             if pending.kbufs[layer].is_none() && layout.plane(layer, PlaneKind::K).is_some() {
                 pending.kbufs[layer] =
                     Some(alloc_segmented_plane(be, layout, layer, PlaneKind::K)?);
@@ -1745,10 +1774,10 @@ fn finish_pending_seam_slot(
         vbufs,
         qsa_kbufs: pending.qsa_kbufs,
         qsa_cbufs: pending.qsa_cbufs,
-        segmented_kv: if segmented_layout.is_some() {
-            SegmentedKvState::enabled()
-        } else {
-            SegmentedKvState::default()
+        segmented_kv: SegmentedKvState {
+            enabled: segmented_layout.is_some(),
+            committed_tokens: 0,
+            layers: pending.layers,
         },
         k_fmt,
         v_fmt,
@@ -1872,6 +1901,313 @@ struct ParallelMtpVerifyRequest<'a> {
     want_hidden: bool,
 }
 
+pub(crate) struct StageSession {
+    pub(crate) state: Option<SeamKv>,
+    io: Option<StageIo>,
+    pub(crate) sampler: crate::sampling::ParallelSampler,
+    pub(crate) reasoning: Option<crate::sampling::Qwen4ReasoningEosGuard>,
+    pub(crate) mrope_cache: Option<std::sync::Arc<StageMrope>>,
+}
+
+pub(crate) struct StageMrope {
+    identity: usize,
+    positions: std::sync::Arc<Vec<i32>>,
+    buffer: std::sync::Arc<dyn Buffer>,
+}
+
+struct StageIo {
+    rows: usize,
+    hidden: Box<dyn Buffer>,
+    positions: Box<dyn Buffer>,
+    positions4: Box<dyn Buffer>,
+    tokens: Box<dyn Buffer>,
+    wide: Option<Box<dyn Buffer>>,
+    ple: Option<Box<dyn Buffer>>,
+    id_out: Box<dyn Buffer>,
+    uniforms: Box<dyn Buffer>,
+    logits: Box<dyn Buffer>,
+    prepared: Option<StagePrepared>,
+    penalties: Option<StagePenalties>,
+}
+
+struct StagePenalties {
+    buffers: GpuPenaltyBuffers,
+    owners: Vec<usize>,
+    next_positions: Vec<usize>,
+}
+
+struct StagePrepared {
+    next_position: usize,
+    sample: bool,
+    argmax: bool,
+    stochastic: bool,
+    penalize: bool,
+    plan: Box<dyn Plan>,
+    handles: DecodeHandles,
+    first: Option<(Box<dyn Plan>, DecodeHandles)>,
+}
+
+fn handles_stage_ple(c: &Config, layers: std::ops::Range<usize>) -> bool {
+    c.qwen4exp && layers.into_iter().any(|l| c.is_ple_layer(l))
+}
+
+impl StageSession {
+    pub(crate) fn prepare_mrope(
+        &mut self,
+        be: &dyn Backend,
+        plan: Option<&crate::seam::MropePlan>,
+        max_ctx: usize,
+    ) -> AResult<()> {
+        let identity = plan.map_or(0, |plan| plan as *const _ as usize);
+        if self
+            .mrope_cache
+            .as_ref()
+            .is_some_and(|cache| cache.identity == identity)
+        {
+            return Ok(());
+        }
+        // Plain sessions allocate this table only when joining a multimodal batch.
+        if plan.is_none() && self.mrope_cache.is_none() {
+            return Ok(());
+        }
+        self.prepare_mrope_table(be, plan, max_ctx)
+    }
+
+    pub(crate) fn prepare_mrope_table(
+        &mut self,
+        be: &dyn Backend,
+        plan: Option<&crate::seam::MropePlan>,
+        max_ctx: usize,
+    ) -> AResult<()> {
+        let identity = plan.map_or(0, |plan| plan as *const _ as usize);
+        if self
+            .mrope_cache
+            .as_ref()
+            .is_some_and(|cache| cache.identity == identity)
+        {
+            return Ok(());
+        }
+        let positions = full_mrope_positions(plan, 0, max_ctx)?;
+        let buffer = be
+            .alloc_uninit(positions.len() * 4, BufferUsage::Staging)
+            .map_err(|e| anyhow!("stage MRoPE: {e}"))?;
+        be.upload(buffer.as_ref(), bytemuck::cast_slice(&positions))
+            .map_err(|e| anyhow!("stage MRoPE: {e}"))?;
+        self.mrope_cache = Some(std::sync::Arc::new(StageMrope {
+            identity,
+            positions: std::sync::Arc::new(positions),
+            buffer: std::sync::Arc::from(buffer),
+        }));
+        Ok(())
+    }
+    pub(crate) fn take_preallocated(&mut self, ec: &EngineConfig) -> Vec<Self> {
+        self.state
+            .as_mut()
+            .map(|state| std::mem::take(&mut state.preallocated_siblings))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|state| {
+                let mut slot = Self::new(ec);
+                slot.state = Some(state);
+                slot
+            })
+            .collect()
+    }
+
+    pub(crate) fn new(ec: &EngineConfig) -> Self {
+        Self {
+            state: None,
+            io: None,
+            reasoning: None,
+            mrope_cache: None,
+            sampler: crate::sampling::ParallelSampler::new(
+                &crate::sampling::RequestCtx::new(Default::default()),
+                &ec.sampling,
+            ),
+        }
+    }
+
+    pub(crate) fn fork(&self, be: &dyn Backend, c: &Config, ec: &EngineConfig) -> AResult<Self> {
+        let mut fork = Self::new(ec);
+        fork.state = Some(
+            self.state
+                .as_ref()
+                .ok_or_else(|| anyhow!("stage has no initialized weights"))?
+                .fork(be, c, ec)?,
+        );
+        Ok(fork)
+    }
+
+    pub(crate) fn reset(
+        &mut self,
+        be: &dyn Backend,
+        c: &Config,
+        layers: std::ops::Range<usize>,
+        ec: &EngineConfig,
+    ) -> AResult<()> {
+        // A replay advances its own position counter. A new request cannot inherit that tape.
+        if let Some(io) = self.io.as_mut() {
+            io.prepared.take();
+        }
+        if let Some(state) = self.state.as_mut() {
+            for l in layers.filter(|&l| c.is_recurrent_layer(l)) {
+                for buffer in [&state.kbufs[l], &state.vbufs[l]] {
+                    be.upload(buffer.as_ref(), &vec![0; buffer.len_bytes()])
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+            }
+            if let Some(buffer) = &state.ple_state_buf {
+                be.upload(buffer.as_ref(), &vec![0; buffer.len_bytes()])
+                    .map_err(|e| anyhow!("{e}"))?;
+            }
+            state.reset();
+        }
+        self.sampler = Self::new(ec).sampler;
+        self.reasoning = None;
+        self.mrope_cache = None;
+        Ok(())
+    }
+}
+
+struct StageForward<'a> {
+    first: usize,
+    end: usize,
+    start: usize,
+    rows: usize,
+    sample: bool,
+    input: Option<ActivationFrame>,
+    outbound: Option<&'a HostActivationRing>,
+    io: &'a mut Option<StageIo>,
+    sampler: &'a mut crate::sampling::ParallelSampler,
+    reasoning: &'a mut Option<crate::sampling::Qwen4ReasoningEosGuard>,
+    output: &'a mut Option<StagePayload>,
+    peers: &'a mut [StagePeer],
+    peer_outputs: &'a mut Vec<StagePayload>,
+    mrope_cache: Option<&'a std::sync::Arc<StageMrope>>,
+    transfer: Option<StageTransfer<'a>>,
+}
+
+pub(crate) struct StageTransfer<'a> {
+    pub backend: &'a infr_vulkan::VulkanBackend,
+    pub link: &'a crate::pipeline::DeviceStageTransport,
+}
+
+pub(crate) struct StagePeer {
+    pub state: SeamKv,
+    pub history: std::sync::Arc<Vec<u32>>,
+    pub input: Option<ActivationFrame>,
+    pub sampler: crate::sampling::ParallelSampler,
+    pub reasoning: Option<crate::sampling::Qwen4ReasoningEosGuard>,
+    pub multimodal: Option<std::sync::Arc<crate::seam::MropePlan>>,
+    pub mrope_cache: Option<std::sync::Arc<StageMrope>>,
+}
+
+/// Stage-only entry: reuse current model kernels with explicit ownership and append-only state.
+pub(crate) fn stage_batch_supported(
+    be: &dyn Backend,
+    g: &Gguf,
+    c: &Config,
+    ec: &EngineConfig,
+) -> AResult<bool> {
+    Ok(c.moe.is_none() || session_stable(be, g, c, ec)?.moe_batched_ok)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_dense_backend_stage(
+    be: &dyn Backend,
+    bind: &BindWeight,
+    finish_fixed: Option<&dyn Fn() -> AResult<()>>,
+    g: &Gguf,
+    c: &Config,
+    ec: &EngineConfig,
+    embd: TokenEmbd<'_>,
+    ple: Option<&PerLayerEmbd>,
+    history: &[u32],
+    input: Option<ActivationFrame>,
+    outbound: Option<&HostActivationRing>,
+    session: &mut StageSession,
+    max_ctx: usize,
+    layers: std::ops::Range<usize>,
+    start: usize,
+    rows: usize,
+    sample: bool,
+    peers: &mut [StagePeer],
+    peer_outputs: &mut Vec<StagePayload>,
+    mm: Option<&crate::seam::MropePlan>,
+    transfer: Option<StageTransfer<'_>>,
+) -> AResult<StagePayload> {
+    anyhow::ensure!(
+        rows > 0 && start.checked_add(rows) == Some(history.len()),
+        "invalid stage token range"
+    );
+    anyhow::ensure!(history.len() < max_ctx, "stage context capacity exhausted");
+    anyhow::ensure!(
+        session.state.as_ref().map_or(0, |state| state.cached.len()) == start,
+        "stage state does not match append-only frontier"
+    );
+    anyhow::ensure!(
+        session
+            .state
+            .as_ref()
+            .is_none_or(|state| history.starts_with(&state.cached)),
+        "stage history changed before the append-only frontier"
+    );
+    session.prepare_mrope(be, mm, max_ctx)?;
+    let mut output = None;
+    let has_mrope = mm.is_some() || peers.iter().any(|peer| peer.multimodal.is_some());
+    let mut stage = StageForward {
+        first: layers.start,
+        end: layers.end,
+        start,
+        rows,
+        sample,
+        input,
+        outbound,
+        io: &mut session.io,
+        sampler: &mut session.sampler,
+        reasoning: &mut session.reasoning,
+        output: &mut output,
+        peers,
+        peer_outputs,
+        mrope_cache: session.mrope_cache.as_ref().filter(|_| has_mrope),
+        transfer,
+    };
+    generate_dense_backend_inner(
+        be,
+        bind,
+        g,
+        c,
+        ec,
+        embd,
+        ple,
+        history,
+        0,
+        |_| {},
+        &mut session.state,
+        max_ctx,
+        None, // constraint
+        None, // verify
+        None, // verify IDs
+        None, // logits hook
+        None, // hidden hook
+        None, // denoise
+        None, // turn checkpoint
+        None, // request context
+        finish_fixed,
+        mm,
+        None, // parallel decode
+        None, // parallel prefill
+        None, // parallel MTP
+        Some(PreparedParallelPrompt {
+            start,
+            checkpoint_boundaries: [None; super::TURN_CHECKPOINT_COUNT],
+        }),
+        None,
+        Some(&mut stage),
+    )?;
+    output.ok_or_else(|| anyhow!("stage produced no result"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_dense_backend(
     be: &dyn Backend,
@@ -1925,6 +2261,7 @@ pub(crate) fn generate_dense_backend(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -1972,6 +2309,7 @@ pub(crate) fn generate_dense_backend_prepared_prefill(
         None,
         None,
         Some(prepared),
+        None,
         None,
     )
 }
@@ -2024,6 +2362,7 @@ pub(crate) fn generate_dense_backend_mtp_prime(
         None,
         prepared,
         Some(sink),
+        None,
     )
 }
 
@@ -2117,6 +2456,7 @@ pub(crate) fn generate_dense_backend_parallel_sampled(
         None,
         None,
         None,
+        None,
     )?;
     let mut outputs = Vec::with_capacity(prompts.len());
     outputs.push(first);
@@ -2189,6 +2529,7 @@ pub(crate) fn generate_dense_backend_parallel_prefill(
         None,
         None,
         Some(&mut parallel),
+        None,
         None,
         None,
         None,
@@ -2897,6 +3238,7 @@ pub(crate) fn generate_dense_backend_parallel_mtp_verify(
         Some(&mut request),
         None,
         None,
+        None,
     )?;
     Ok(())
 }
@@ -2968,8 +3310,17 @@ fn generate_dense_backend_inner(
     parallel_mtp_verify: Option<&mut ParallelMtpVerifyRequest<'_>>,
     prepared_single: Option<PreparedParallelPrompt>,
     mut mtp_prefill_sink: Option<&mut dyn MtpPrefillHiddenSink>,
+    mut stage_forward: Option<&mut StageForward<'_>>,
 ) -> AResult<(Vec<u32>, GenStats)> {
     let c = cfg;
+    let stage_span = stage_forward.as_ref().map(|s| s.first..s.end);
+    let stage_decode = stage_forward.as_ref().is_some_and(|stage| stage.rows == 1);
+    let stage_scope = stage_span
+        .clone()
+        .map(|layers| super::layer_scope::LayerScope {
+            layers,
+            total_layers: c.n_layer,
+        });
     let state_trace = ec.debug.state_trace;
     let expert_prefetch = c.qwen4exp && ec.paging.expert_prefetch;
     let state_was_cold = state.is_none();
@@ -3244,6 +3595,21 @@ fn generate_dense_backend_inner(
                 }
             };
             let layout = super::weight_upload::describe(c, g.tensors(), names)?;
+            if stage_scope
+                .as_ref()
+                .is_some_and(|scope| !scope.owns_weight(names[0]))
+            {
+                // Preserve the exact tensor index/descriptor, without touching unowned payloads.
+                let (buffer, dtype) = bind_weight(
+                    names[0],
+                    WBytes::Owned(vec![0; 4]),
+                    layout.dtype,
+                    layout.numel,
+                )?;
+                wbufs.push(buffer);
+                wspecs.push((dtype, layout.numel));
+                return Ok(());
+            }
             let (bytes, dt, numel) = if layout.rewrite == super::weight_upload::Rewrite::I2sF16 {
                 // BitNet i2_s carries a per-TENSOR trailing f32 scale and an interleaved 128-group
                 // packing (see `DType::I2S`) — neither composes with the per-row weight streaming
@@ -3457,7 +3823,8 @@ fn generate_dense_backend_inner(
         let segmented_available = be.segmented_kv_available() || pager_deferred;
         let segmented_kv =
             crate::seam::segmented_kv_wanted(c, ec, kv_ring, k_fmt, v_fmt) && segmented_available;
-        if ec.kv.dynamic
+        if stage_span.is_none()
+            && ec.kv.dynamic
             && (c.qwen35 || c.qwen4exp)
             && !kv_ring
             && !ec.kv.overflow
@@ -3470,7 +3837,7 @@ fn generate_dense_backend_inner(
                 "dynamic KV currently requires Q8_0/Q8_0; using flat KV"
             );
         }
-        let want_ctx = if segmented_kv || pager_deferred {
+        let want_ctx = if segmented_kv || pager_deferred || stage_span.is_some() {
             want_ctx
         } else {
             crate::seam::reclamp_ctx_to_live_room(be, c, ec, want_ctx, k_fmt, v_fmt)
@@ -3493,6 +3860,19 @@ fn generate_dense_backend_inner(
         let mut qsa_kbufs: Vec<Option<Box<dyn Buffer>>> = Vec::new();
         let mut qsa_cbufs: Vec<Option<Box<dyn Buffer>>> = Vec::new();
         for l in 0..c.n_layer {
+            if stage_span.as_ref().is_some_and(|span| !span.contains(&l)) {
+                kbufs.push(Some(
+                    be.alloc(4, BufferUsage::KvCache)
+                        .map_err(|e| anyhow!("{e}"))?,
+                ));
+                vbufs.push(Some(
+                    be.alloc(4, BufferUsage::KvCache)
+                        .map_err(|e| anyhow!("{e}"))?,
+                ));
+                qsa_kbufs.push(None);
+                qsa_cbufs.push(None);
+                continue;
+            }
             // The indexer cache MUST hold the whole context: `Op::LightningIndexer` masks causally
             // only, so position 0 stays eligible for every query row and a ring that had wrapped
             // would have overwritten it — every backend refuses `cap_rows < kv_len` rather than
@@ -3577,7 +3957,11 @@ fn generate_dense_backend_inner(
 
         // Fixed recurrent state is a real owner, unlike the Expert filler. Place Qwen3.8's PLE
         // history and both conversation checkpoints before the deferred Vulkan arena too.
-        let ple_state_buf = if (0..c.n_layer).any(|l| c.is_ple_layer(l)) {
+        let ple_state_buf = if (0..c.n_layer).any(|l| c.is_ple_layer(l))
+            && stage_span
+                .as_ref()
+                .is_none_or(|s| s.clone().any(|l| c.is_ple_layer(l)))
+        {
             let hist = (c.ple_conv_kernel - 1) * c.ple_ngram_size;
             let b = be
                 .alloc(hist * c.hc_mult * ne * 4, BufferUsage::KvCache)
@@ -3638,6 +4022,7 @@ fn generate_dense_backend_inner(
                 e2b,
                 gpu_ple,
                 turn_checkpoint.is_some(),
+                stage_span.as_ref(),
             )?);
         }
 
@@ -3711,7 +4096,9 @@ fn generate_dense_backend_inner(
         // Dynamic planes allocate only lightweight address-table handles here. Their 32K physical
         // segments are claimed lazily from the newly measured unified arena at context growth.
         if let Some(layout) = segmented_layout.as_ref() {
-            for l in 0..c.n_layer {
+            for l in
+                (0..c.n_layer).filter(|l| stage_span.as_ref().is_none_or(|span| span.contains(l)))
+            {
                 if kbufs[l].is_none() && layout.plane(l, PlaneKind::K).is_some() {
                     kbufs[l] = Some(alloc_segmented_plane(be, layout, l, PlaneKind::K)?);
                 }
@@ -3757,8 +4144,15 @@ fn generate_dense_backend_inner(
         } else {
             None
         };
-        let ple_worker = super::ple::PleWorker::new(g, c, ec.kernels.ple_single_parallel)?
-            .map(std::sync::Arc::new);
+        let ple_worker = if stage_span
+            .as_ref()
+            .is_none_or(|s| s.clone().any(|l| c.is_ple_layer(l)))
+        {
+            super::ple::PleWorker::new(g, c, ec.kernels.ple_single_parallel)?
+                .map(std::sync::Arc::new)
+        } else {
+            None
+        };
         let weights = std::sync::Arc::new(SeamWeights {
             wbufs,
             wspecs,
@@ -3797,10 +4191,10 @@ fn generate_dense_backend_inner(
             vbufs,
             qsa_kbufs,
             qsa_cbufs,
-            segmented_kv: if segmented_kv {
-                SegmentedKvState::enabled()
-            } else {
-                SegmentedKvState::default()
+            segmented_kv: SegmentedKvState {
+                enabled: segmented_kv,
+                committed_tokens: 0,
+                layers: stage_span.clone(),
             },
             k_fmt,
             v_fmt,
@@ -4018,7 +4412,10 @@ fn generate_dense_backend_inner(
     // that compresses blocks from earlier prefill chunks. Future generated rows are deterministic
     // linear text positions, so fill them once now instead of mutating another persistent cache on
     // every decode step. Text-only calls allocate nothing.
-    let (mrope_history_buf, mrope_positions) = if let Some(plan) = mm {
+    let staged_mrope = stage_forward.as_ref().and_then(|stage| stage.mrope_cache);
+    let (mrope_history_buf, mrope_positions) = if let Some(cache) = staged_mrope {
+        (Some(cache.buffer.clone()), Some(cache.positions.clone()))
+    } else if let Some(plan) = mm {
         if !(c.qwen4exp || c.qwen35) {
             return Err(anyhow!(
                 "multimodal RoPE is currently supported only by qwen4exp and qwen35"
@@ -4080,7 +4477,10 @@ fn generate_dense_backend_inner(
             .map_err(|e| anyhow!("allocate multimodal QSA position table: {e}"))?;
         be.upload(buffer.as_ref(), bytemuck::cast_slice(&all_positions))
             .map_err(|e| anyhow!("upload multimodal QSA position table: {e}"))?;
-        (Some(buffer), Some(all_positions))
+        (
+            Some(std::sync::Arc::<dyn Buffer>::from(buffer)),
+            Some(std::sync::Arc::new(all_positions)),
+        )
     } else {
         (None, None)
     };
@@ -4119,7 +4519,9 @@ fn generate_dense_backend_inner(
             // wrongly skip the reset and the first real prompt would inherit the warmup's state.
             let conv_elems = (c.ssm_d_conv - 1) * c.recurrent_conv_channels();
             let s_elems = c.recurrent_state_elems();
-            for l in 0..c.n_layer {
+            for l in
+                (0..c.n_layer).filter(|l| stage_span.as_ref().is_none_or(|span| span.contains(l)))
+            {
                 if c.is_recurrent_layer(l) {
                     be.upload(
                         kbufs[l].as_ref(),
@@ -4307,6 +4709,17 @@ fn generate_dense_backend_inner(
                     s.penalties()
                         .is_some_and(crate::sampling::Penalties::gpu_supported)
                 })
+            })
+            || stage_forward.as_ref().is_some_and(|stage| {
+                stage
+                    .sampler
+                    .penalties()
+                    .is_some_and(crate::sampling::Penalties::gpu_supported)
+                    || stage.peers.iter().any(|peer| {
+                        peer.sampler
+                            .penalties()
+                            .is_some_and(crate::sampling::Penalties::gpu_supported)
+                    })
             }));
     let host_penalty = penalize
         && !(gpu_penalty_backend
@@ -4484,7 +4897,7 @@ fn generate_dense_backend_inner(
         g.independent_rows = independent_rows;
         if !mtp_verify
             && !denoise
-            && logits_rows > 0
+            && (logits_rows > 0 || stage_decode)
             && batch <= infr_core::backend::MAX_DECODE_ROWS
         {
             let no_interlock_full_graph = use_ids
@@ -4667,6 +5080,15 @@ fn generate_dense_backend_inner(
         let mut qsa_k_cache = Vec::new();
         let mut qsa_block_cache = Vec::new();
         for l in 0..c.n_layer {
+            if stage_span.as_ref().is_some_and(|span| !span.contains(&l)) {
+                k_cache.push(g.input(f32d(1)));
+                v_cache.push(g.input(f32d(1)));
+                mtp_k_trace.push(None);
+                mtp_v_trace.push(None);
+                qsa_k_cache.push(None);
+                qsa_block_cache.push(None);
+                continue;
+            }
             if c.is_recurrent_layer(l) {
                 let conv_elems = (c.ssm_d_conv - 1) * c.recurrent_conv_channels();
                 let s_elems = c.recurrent_state_elems();
@@ -9078,6 +9500,703 @@ fn generate_dense_backend_inner(
             .collect::<Vec<_>>();
         parallel.peer_stats.extend(stats.iter().skip(1).cloned());
         return Ok((Vec::new(), stats[0]));
+    }
+
+    if let Some(stage) = stage_forward.as_deref_mut() {
+        let lanes = stage.peers.len() + 1;
+        anyhow::ensure!(
+            (1..=8).contains(&lanes),
+            "stage decode supports 1..=8 lanes"
+        );
+        anyhow::ensure!(
+            lanes == 1 || stage.rows == 1,
+            "only Decode rows may be coalesced across stage sessions"
+        );
+        let rows = if lanes == 1 { stage.rows } else { lanes };
+        let first = stage.first == 0;
+        let last = stage.end == c.n_layer;
+        let sample = last && stage.sample;
+        let image_rows = first
+            && mm.is_some_and(|plan| {
+                plan.spans.iter().any(|span| {
+                    span.start < prompt.len() && span.start + span.n_tokens > stage.start
+                })
+            });
+        let use_ids = first && gpu_embed && !image_rows;
+        let independent = lanes > 1;
+        let positions = std::iter::once(stage.start)
+            .chain(stage.peers.iter().map(|peer| peer.history.len() - 1))
+            .collect::<Vec<_>>();
+        let penalty_ok = |penalty: Option<&crate::sampling::Penalties>| {
+            penalty.is_none()
+                || (rows == lanes
+                    && gpu_penalty_backend
+                    && penalty.is_some_and(crate::sampling::Penalties::gpu_supported))
+        };
+        let stage_argmax = sample
+            && caps.argmax_rows
+            && ec.spec.gpu_argmax
+            && stage.sampler.can_gpu_argmax()
+            && penalty_ok(stage.sampler.penalties())
+            && stage
+                .peers
+                .iter()
+                .all(|peer| peer.sampler.can_gpu_argmax() && penalty_ok(peer.sampler.penalties()));
+        let stage_stochastic = sample
+            && !stage_argmax
+            && caps.gpu_sample
+            && (lanes == 1 || caps.sample_rows)
+            && ec.spec.gpu_sample
+            && (2..=infr_vulkan::Recorder::SAMPLE_KMAX).contains(&sampler.top_k)
+            && stage.sampler.can_gpu_sample_with(sampler)
+            && penalty_ok(stage.sampler.penalties())
+            && stage.peers.iter().all(|peer| {
+                peer.sampler.can_gpu_sample_with(sampler) && penalty_ok(peer.sampler.penalties())
+            });
+        let stage_gpu_penalties = gpu_penalty_graph && (stage_argmax || stage_stochastic);
+        if stage.io.as_ref().is_none_or(|io| io.rows != rows) {
+            let alloc = |bytes, usage| be.alloc(bytes, usage).map_err(|e| anyhow!("stage IO: {e}"));
+            *stage.io = Some(StageIo {
+                rows,
+                hidden: alloc(rows * ne * 4, BufferUsage::Activations)?,
+                positions: alloc(rows * 4, BufferUsage::Staging)?,
+                positions4: alloc(rows * 16, BufferUsage::Staging)?,
+                tokens: alloc(rows * 4, BufferUsage::Staging)?,
+                wide: c
+                    .qwen4exp
+                    .then(|| alloc(rows * c.hc_mult * ne * 4, BufferUsage::Activations))
+                    .transpose()?,
+                ple: handles_stage_ple(c, stage.first..stage.end)
+                    .then(|| {
+                        alloc(
+                            rows * (c.ple_ngram_size - 1)
+                                * c.ple_heads_per_ngram
+                                * c.ple_head_dim
+                                * 4,
+                            BufferUsage::Staging,
+                        )
+                    })
+                    .transpose()?,
+                id_out: alloc(lanes * 4, BufferUsage::Readback)?,
+                uniforms: alloc(64.max(lanes) * 4, BufferUsage::Staging)?,
+                logits: alloc(lanes * c.vocab * 4, BufferUsage::Readback)?,
+                prepared: None,
+                penalties: None,
+            });
+        }
+        let io = stage.io.as_mut().expect("stage IO initialized");
+        ensure_kv_depth!(prompt.len());
+        for peer in stage.peers.iter_mut() {
+            anyhow::ensure!(
+                peer.state.cached.len() + 1 == peer.history.len()
+                    && peer.history.starts_with(&peer.state.cached),
+                "stage peer frontier changed"
+            );
+            peer.state
+                .ensure_segmented_depth(be, c, peer.history.len())?;
+        }
+        let row_positions = if independent {
+            positions.clone()
+        } else {
+            (stage.start..prompt.len()).collect()
+        };
+        let position_plans = std::iter::once(mm)
+            .chain(stage.peers.iter().map(|peer| peer.multimodal.as_deref()))
+            .collect::<Vec<_>>();
+        let position_values = row_positions
+            .iter()
+            .enumerate()
+            .map(|(row, &p)| {
+                mrope_token_position(position_plans[if independent { row } else { 0 }], p)
+            })
+            .collect::<AResult<Vec<_>>>()?;
+        let position4 = row_positions
+            .iter()
+            .enumerate()
+            .map(|(row, &p)| {
+                mrope_token_positions4(position_plans[if independent { row } else { 0 }], p)
+            })
+            .collect::<AResult<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        be.upload(io.positions4.as_ref(), bytemuck::cast_slice(&position4))
+            .map_err(|e| anyhow!("stage MRoPE rows: {e}"))?;
+        be.upload(
+            io.positions.as_ref(),
+            bytemuck::cast_slice(&position_values),
+        )
+        .map_err(|e| anyhow!("{e}"))?;
+        let tokens = if independent {
+            std::iter::once(*prompt.last().unwrap())
+                .chain(stage.peers.iter().map(|peer| *peer.history.last().unwrap()))
+                .collect::<Vec<_>>()
+        } else {
+            prompt[stage.start..].to_vec()
+        };
+        if first {
+            if use_ids {
+                be.upload(io.tokens.as_ref(), bytemuck::cast_slice(&tokens))
+                    .map_err(|e| anyhow!("{e}"))?;
+            } else {
+                let embedding = token_embd.get()?;
+                let scale = if gemma { (ne as f32).sqrt() } else { 1.0 };
+                let mut hidden = tokens
+                    .iter()
+                    .flat_map(|&token| {
+                        embedding[token as usize * ne..(token as usize + 1) * ne]
+                            .iter()
+                            .map(|&x| x * scale)
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(plan) = mm {
+                    for span in &plan.spans {
+                        let begin = span.start.max(stage.start);
+                        let end = (span.start + span.n_tokens).min(prompt.len());
+                        if begin < end {
+                            hidden[(begin - stage.start) * ne..(end - stage.start) * ne]
+                                .copy_from_slice(
+                                    &span.embeds
+                                        [(begin - span.start) * ne..(end - span.start) * ne],
+                                );
+                        }
+                    }
+                }
+                be.upload(io.hidden.as_ref(), bytemuck::cast_slice(&hidden))
+                    .map_err(|e| anyhow!("{e}"))?;
+            }
+        } else {
+            let inputs = std::iter::once(stage.input.as_ref())
+                .chain(stage.peers.iter().map(|peer| peer.input.as_ref()))
+                .map(|frame| frame.ok_or_else(|| anyhow!("stage input missing")))
+                .collect::<AResult<Vec<_>>>()?;
+            let mut row = 0usize;
+            for frame in inputs {
+                let residual_bytes = frame.rows() * ne * 4;
+                if let Some(ticket) = frame.device_ticket() {
+                    let transfer = stage
+                        .transfer
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("device activation has no receiving endpoint"))?;
+                    let receiver = transfer
+                        .link
+                        .inbound
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("device activation link is absent"))?;
+                    let mut parts = vec![(io.hidden.as_ref(), row * ne * 4, residual_bytes)];
+                    if let Some(wide) = &io.wide {
+                        parts.push((
+                            wide.as_ref(),
+                            row * c.hc_mult * ne * 4,
+                            frame.rows() * c.hc_mult * ne * 4,
+                        ));
+                    }
+                    receiver
+                        .consume_parts(transfer.backend, ticket, &parts)
+                        .map_err(|e| anyhow!("receive activation: {e}"))?;
+                } else {
+                    be.upload_range(
+                        io.hidden.as_ref(),
+                        row * ne * 4,
+                        bytemuck::cast_slice(frame.residual()),
+                    )
+                    .map_err(|e| anyhow!("{e}"))?;
+                    if let Some(wide) = &io.wide {
+                        be.upload_range(
+                            wide.as_ref(),
+                            row * c.hc_mult * ne * 4,
+                            bytemuck::cast_slice(
+                                frame
+                                    .wide_residual()
+                                    .ok_or_else(|| anyhow!("HC stage input missing"))?,
+                            ),
+                        )
+                        .map_err(|e| anyhow!("{e}"))?;
+                    }
+                }
+                row += frame.rows();
+            }
+        }
+        // Submit CPU work before preparing or executing L0. Only its dependent stage waits.
+        let mut ple_tickets = Vec::new();
+        if io.ple.is_some() {
+            let worker = ple_worker
+                .as_ref()
+                .ok_or_else(|| anyhow!("stage PLE worker missing"))?;
+            for position in stage.start..prompt.len() {
+                ple_tickets.push(worker.submit(prompt, position, c.ple_ngram_size)?);
+            }
+            for peer in stage.peers.iter() {
+                ple_tickets.push(worker.submit(
+                    &peer.history,
+                    peer.history.len() - 1,
+                    c.ple_ngram_size,
+                )?);
+            }
+        }
+        if stage_gpu_penalties {
+            let owners = std::iter::once(
+                kbufs[stage.first].as_ref() as *const dyn Buffer as *const () as usize
+            )
+            .chain(stage.peers.iter().map(|peer| {
+                peer.state.kbufs[stage.first].as_ref() as *const dyn Buffer as *const () as usize
+            }))
+            .collect::<Vec<_>>();
+            let continuing = io.penalties.as_ref().is_some_and(|cached| {
+                cached.owners == owners && cached.next_positions == positions
+            });
+            if !continuing {
+                let penalties = std::iter::once(stage.sampler.penalties())
+                    .chain(stage.peers.iter().map(|peer| peer.sampler.penalties()))
+                    .collect::<Vec<_>>();
+                io.penalties = Some(StagePenalties {
+                    buffers: GpuPenaltyBuffers::new(be, c.vocab, &penalties)?,
+                    owners,
+                    next_positions: Vec::new(),
+                });
+            }
+            let cached = io.penalties.as_mut().unwrap();
+            let penalties = std::iter::once(stage.sampler.penalties())
+                .chain(stage.peers.iter().map(|peer| peer.sampler.penalties()));
+            cached.buffers.upload(
+                be,
+                penalties.enumerate().map(|(lane, penalty)| {
+                    GpuPenaltyBuffers::control_row(
+                        penalty,
+                        continuing.then_some(tokens[lane]),
+                        lane,
+                    )
+                }),
+            )?;
+            cached.next_positions = positions.iter().map(|position| position + 1).collect();
+        }
+        let split_ple = first && io.ple.is_some() && stage.end > 1;
+        let spans = independent.then(|| {
+            positions
+                .iter()
+                .enumerate()
+                .map(|(row, &position)| SequenceSpan {
+                    row_start: row as u32,
+                    rows: 1,
+                    start_pos: position as u32,
+                })
+                .collect::<Vec<_>>()
+        });
+        let reusable = !independent
+            && rows == 1
+            && io.prepared.as_ref().is_some_and(|prepared| {
+                prepared.next_position == stage.start
+                    && prepared.sample == sample
+                    && prepared.argmax == stage_argmax
+                    && prepared.stochastic == stage_stochastic
+                    && prepared.penalize == stage_gpu_penalties
+                    && prepared.plan.dynamic_positions()
+            });
+        if !reusable {
+            io.prepared.take();
+            let first_plan = if split_ple {
+                let (graph, handles) = build(
+                    rows,
+                    stage.start,
+                    0,
+                    false,
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    use_ids,
+                    false,
+                    independent,
+                    spans.as_deref(),
+                    Some(0..1),
+                );
+                let plan = be
+                    .compile(&graph)
+                    .map_err(|e| anyhow!("stage L0 compile: {e}"))?;
+                plan.prepare().map_err(|e| anyhow!("{e}"))?;
+                Some((plan, handles))
+            } else {
+                None
+            };
+            let (graph, handles) = build(
+                rows,
+                stage.start,
+                if sample { lanes } else { 0 },
+                false,
+                None,
+                false,
+                false,
+                stage_argmax,
+                stage_stochastic,
+                use_ids && !split_ple,
+                false,
+                independent,
+                spans.as_deref(),
+                Some(if split_ple { 1 } else { stage.first }..stage.end),
+            );
+            let plan = be
+                .compile(&graph)
+                .map_err(|e| anyhow!("stage compile: {e}"))?;
+            plan.prepare().map_err(|e| anyhow!("stage prepare: {e}"))?;
+            io.prepared = Some(StagePrepared {
+                next_position: stage.start,
+                sample,
+                argmax: stage_argmax,
+                stochastic: stage_stochastic,
+                penalize: stage_gpu_penalties,
+                plan,
+                handles,
+                first: first_plan,
+            });
+        }
+        let prepared = io.prepared.as_mut().expect("stage plan prepared");
+        if stage_stochastic {
+            let mut uniforms = vec![0f32; 64.max(lanes)];
+            let slot = if prepared.plan.dynamic_positions() {
+                stage.start & 63
+            } else {
+                0
+            };
+            uniforms[slot] = stage.sampler.next_uniform();
+            for (lane, peer) in stage.peers.iter_mut().enumerate() {
+                uniforms[lane + 1] = peer.sampler.next_uniform();
+            }
+            be.upload(io.uniforms.as_ref(), bytemuck::cast_slice(&uniforms))
+                .map_err(|e| anyhow!("{e}"))?;
+        }
+        let bind = |handles: &DecodeHandles| {
+            let mut bindings = Bindings::new();
+            bindings.bind(handles.hidden, io.hidden.as_ref());
+            bindings.bind(handles.positions, io.positions.as_ref());
+            if let Some(id) = handles.positions4 {
+                bindings.bind(id, io.positions4.as_ref());
+            }
+            if let Some(id) = handles.tok_ids {
+                bindings.bind(id, io.tokens.as_ref());
+            }
+            bind_layer_io(
+                &mut bindings,
+                handles,
+                c.n_layer,
+                rf_buf,
+                yff_buf,
+                kbufs,
+                vbufs,
+                qsa_kbufs,
+                qsa_cbufs,
+                &mrope_history_buf,
+                wbufs,
+                &io.wide,
+                &io.ple,
+                ple_state_buf,
+            );
+            if independent {
+                if let Some(id) = handles.mrope_history {
+                    bindings.bind_rows(
+                        id,
+                        std::iter::once(
+                            mrope_history_buf
+                                .as_deref()
+                                .expect("primary MRoPE cache exists"),
+                        )
+                        .chain(stage.peers.iter().map(|peer| {
+                            peer.mrope_cache
+                                .as_ref()
+                                .expect("peer MRoPE table exists")
+                                .buffer
+                                .as_ref()
+                        }))
+                        .collect(),
+                    );
+                }
+                for layer in stage.first..stage.end {
+                    bindings.bind_rows(
+                        handles.k_cache[layer],
+                        std::iter::once(kbufs[layer].as_ref())
+                            .chain(
+                                stage
+                                    .peers
+                                    .iter()
+                                    .map(|peer| peer.state.kbufs[layer].as_ref()),
+                            )
+                            .collect(),
+                    );
+                    bindings.bind_rows(
+                        handles.v_cache[layer],
+                        std::iter::once(vbufs[layer].as_ref())
+                            .chain(
+                                stage
+                                    .peers
+                                    .iter()
+                                    .map(|peer| peer.state.vbufs[layer].as_ref()),
+                            )
+                            .collect(),
+                    );
+                    for (id, primary, compressed) in [
+                        (
+                            handles.qsa_k_cache[layer],
+                            qsa_kbufs[layer].as_deref(),
+                            false,
+                        ),
+                        (
+                            handles.qsa_block_cache[layer],
+                            qsa_cbufs[layer].as_deref(),
+                            true,
+                        ),
+                    ] {
+                        if let Some(id) = id {
+                            let mut buffers = vec![primary.expect("QSA stage cache exists")];
+                            for peer in stage.peers.iter() {
+                                buffers.push(
+                                    if compressed {
+                                        peer.state.qsa_cbufs[layer].as_deref()
+                                    } else {
+                                        peer.state.qsa_kbufs[layer].as_deref()
+                                    }
+                                    .expect("peer QSA cache exists"),
+                                );
+                            }
+                            bindings.bind_rows(id, buffers);
+                        }
+                    }
+                }
+                if let Some(id) = handles.ple_state {
+                    bindings.bind_rows(
+                        id,
+                        std::iter::once(ple_state_buf.as_deref().expect("PLE state exists"))
+                            .chain(stage.peers.iter().map(|peer| {
+                                peer.state
+                                    .ple_state_buf
+                                    .as_deref()
+                                    .expect("peer PLE state exists")
+                            }))
+                            .collect(),
+                    );
+                }
+            }
+            if let Some(id) = handles.logits {
+                bindings.bind(id, io.logits.as_ref());
+            }
+            if let Some(id) = handles.tok_id {
+                bindings.bind(id, io.id_out.as_ref());
+            }
+            if let Some(id) = handles.u_in {
+                bindings.bind(id, io.uniforms.as_ref());
+            }
+            if stage_gpu_penalties {
+                io.penalties
+                    .as_ref()
+                    .unwrap()
+                    .buffers
+                    .bind(&mut bindings, handles);
+            }
+            bindings
+        };
+        let main_bindings = bind(&prepared.handles);
+        let first_bindings = prepared.first.as_ref().map(|(_, handles)| bind(handles));
+        let row_len = c.ple_ngram_size.saturating_sub(1) * c.ple_heads_per_ngram * c.ple_head_dim;
+        let mut upload_ple = || -> infr_core::error::Result<()> {
+            if let Some(buffer) = &io.ple {
+                let mut values = Vec::with_capacity(rows * row_len);
+                for ticket in ple_tickets.drain(..) {
+                    let row = ticket
+                        .wait()
+                        .map_err(|e| infr_core::error::Error::Backend(e.to_string()))?;
+                    if row.len() != row_len {
+                        return Err(infr_core::error::Error::Backend(
+                            "invalid stage PLE row".into(),
+                        ));
+                    }
+                    values.extend_from_slice(row.as_slice());
+                }
+                be.upload(buffer.as_ref(), bytemuck::cast_slice(&values))?;
+            }
+            Ok(())
+        };
+        if let Some(((plan, _), bindings)) = prepared.first.as_ref().zip(first_bindings.as_ref()) {
+            let stages = [
+                ExecutionStage::new(plan.as_ref(), bindings),
+                ExecutionStage::new(prepared.plan.as_ref(), &main_bindings),
+            ];
+            be.execute_staged(
+                &stages,
+                &mut |index| {
+                    if index == 1 {
+                        upload_ple()?;
+                    }
+                    Ok(())
+                },
+                None,
+            )
+            .map_err(|e| anyhow!("stage PLE execution: {e}"))?;
+        } else {
+            upload_ple().map_err(|e| anyhow!("stage PLE input: {e}"))?;
+            be.execute(prepared.plan.as_ref(), &main_bindings)
+                .map_err(|e| anyhow!("stage execution: {e}"))?;
+        }
+        prepared.next_position = stage.start + stage.rows;
+        let mut outputs = Vec::with_capacity(lanes);
+        if last && sample {
+            let mut sampled_ids = vec![0u32; lanes];
+            if stage_argmax || stage_stochastic {
+                be.download(
+                    io.id_out.as_ref(),
+                    bytemuck::cast_slice_mut(&mut sampled_ids),
+                )
+                .map_err(|e| anyhow!("stage tokens: {e}"))?;
+            }
+            for lane in 0..lanes {
+                let (history, position, sampler, reasoning) = if lane == 0 {
+                    (
+                        prompt,
+                        stage.start,
+                        &mut *stage.sampler,
+                        &mut *stage.reasoning,
+                    )
+                } else {
+                    let peer = &mut stage.peers[lane - 1];
+                    (
+                        peer.history.as_slice(),
+                        positions[lane],
+                        &mut peer.sampler,
+                        &mut peer.reasoning,
+                    )
+                };
+                let guard = reasoning.get_or_insert_with(|| {
+                    crate::sampling::Qwen4ReasoningEosGuard::from_prompt(c, &history[..position])
+                });
+                for &token in &history[position..] {
+                    guard.observe(c, token);
+                }
+                let gpu = stage_argmax || stage_stochastic;
+                let mut token = if gpu {
+                    crate::sampling::ensure_sampled_token(
+                        sampled_ids[lane],
+                        c.vocab,
+                        "pipeline GPU sample",
+                    )?
+                } else {
+                    0
+                };
+                if !gpu || guard.blocks(c, token, ec.sampling.ignore_eos) {
+                    let mut logits = vec![0f32; c.vocab];
+                    be.download_range(
+                        io.logits.as_ref(),
+                        lane * c.vocab * 4,
+                        bytemuck::cast_slice_mut(&mut logits),
+                    )
+                    .map_err(|e| anyhow!("stage logits: {e}"))?;
+                    crate::sampling::ensure_finite_logits(&logits, "pipeline stage")?;
+                    if !ec.sampling.ignore_eos {
+                        guard.mask_eos(c, &mut logits);
+                    }
+                    token = if stage_gpu_penalties {
+                        let token = sampler.sample_penalized(&logits);
+                        sampler.observe(token);
+                        token
+                    } else {
+                        sampler.sample(&mut logits)
+                    };
+                } else {
+                    sampler.observe(token);
+                }
+                outputs.push(StagePayload::Token(token));
+            }
+        } else if last {
+            be.sync().map_err(|e| anyhow!("stage prefill fence: {e}"))?;
+            outputs.push(StagePayload::Prefilled);
+        } else if stage.rows == 1
+            && stage
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.link.outbound.is_some())
+        {
+            let transfer = stage.transfer.as_ref().unwrap();
+            let sender = transfer.link.outbound.as_ref().unwrap();
+            for lane in 0..lanes {
+                let mut parts = vec![(io.hidden.as_ref(), lane * ne * 4, ne * 4)];
+                let wide_len = if let Some(wide) = &io.wide {
+                    parts.push((wide.as_ref(), lane * c.hc_mult * ne * 4, c.hc_mult * ne * 4));
+                    Some(c.hc_mult * ne)
+                } else {
+                    None
+                };
+                let sequence = transfer
+                    .link
+                    .sequence
+                    .fetch_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |sequence| sequence.checked_add(1),
+                    )
+                    .map_err(|_| anyhow!("activation sequence exhausted"))?;
+                let ticket = sender
+                    .publish_parts(transfer.backend, &parts, sequence)
+                    .map_err(|e| anyhow!("publish activation: {e}"))?;
+                outputs.push(StagePayload::Activations(ActivationFrame::from_device(
+                    1, ne, wide_len, ticket,
+                )?));
+            }
+        } else if let Some(ring) = stage.outbound.filter(|_| lanes == 1) {
+            let wide_len = if c.qwen4exp { rows * c.hc_mult * ne } else { 0 };
+            let mut frame = ring.acquire_frame(rows, ne, wide_len)?;
+            be.download(
+                io.hidden.as_ref(),
+                bytemuck::cast_slice_mut(frame.residual_mut()),
+            )
+            .map_err(|e| anyhow!("stage residual: {e}"))?;
+            if let Some(wide) = &io.wide {
+                be.download(
+                    wide.as_ref(),
+                    bytemuck::cast_slice_mut(frame.wide_residual_mut().unwrap()),
+                )
+                .map_err(|e| anyhow!("stage HC: {e}"))?;
+            }
+            outputs.push(StagePayload::Activations(ActivationFrame::from_host(
+                frame,
+            )?));
+        } else {
+            let mut residual = vec![0f32; rows * ne];
+            be.download(io.hidden.as_ref(), bytemuck::cast_slice_mut(&mut residual))
+                .map_err(|e| anyhow!("stage residual: {e}"))?;
+            let wide = if let Some(wide) = &io.wide {
+                let mut values = vec![0f32; rows * c.hc_mult * ne];
+                be.download(wide.as_ref(), bytemuck::cast_slice_mut(&mut values))
+                    .map_err(|e| anyhow!("stage HC: {e}"))?;
+                Some(values)
+            } else {
+                None
+            };
+            for lane in 0..lanes {
+                let (begin, end) = if independent {
+                    (lane, lane + 1)
+                } else {
+                    (0, rows)
+                };
+                let hidden = residual[begin * ne..end * ne].to_vec();
+                let hc = wide
+                    .as_ref()
+                    .map(|values| values[begin * c.hc_mult * ne..end * c.hc_mult * ne].to_vec());
+                outputs.push(StagePayload::Activations(ActivationFrame::new(
+                    end - begin,
+                    ne,
+                    hidden,
+                    hc,
+                )?));
+            }
+        }
+        cached.truncate(stage.start);
+        cached.extend_from_slice(&prompt[stage.start..]);
+        for peer in stage.peers.iter_mut() {
+            peer.state
+                .cached
+                .push(*peer.history.last().expect("validated nonempty peer"));
+        }
+        let mut outputs = outputs.into_iter();
+        *stage.output = outputs.next();
+        stage.peer_outputs.extend(outputs);
+        return Ok((Vec::new(), GenStats::default()));
     }
 
     // ── Phase-2 DiffusionGemma canvas denoise (see `DenoiseReq`'s doc) ───────────────────────

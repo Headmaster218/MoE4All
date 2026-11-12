@@ -83,7 +83,7 @@ for l in false true; do for e in false true; do for a in false true; do
         ! has_arg "$llm"; ! has_arg --parallel
         expected=("$BINARY" serve --dev "$device" --set serve.api_key= --addr 127.0.0.1:8080)
         if [[ $e == false ]]; then expected=("$BINARY" serve --dev cpu --set serve.api_key= --addr 127.0.0.1:8080); fi
-        if [[ $e == true ]]; then expected+=(--embedding-model "$embedding" --embedding-idle-timeout 300); fi
+        if [[ $e == true ]]; then expected+=(--embedding-model "$embedding" --embedding-idle-timeout 300 --embedding-device inherit); fi
         if [[ $a == true ]]; then expected+=(--transcription-model "$audio" --transcription-dev cpu --transcription-threads 4 --transcription-idle-timeout 300 --transcription-upload-dir "$work/upload space's"); fi
         [[ $(printf '<%s>\n' "${COMMAND[@]}") == "$(printf '<%s>\n' "${expected[@]}")" ]]
     fi
@@ -122,7 +122,7 @@ for aux in audio embedding both; do
         printf '\nn\n'
         if [[ $aux == audio ]]; then printf 'n\ny\n'; else printf 'y\n'; [[ $aux != embedding ]] || printf 'n\n'; [[ $aux != both ]] || printf 'y\n'; fi
         printf 'n\n' # Leave speech disabled in these existing module-isolation cases.
-        if [[ $aux != audio ]]; then printf '%s\n\n' "$embedding"; fi
+        if [[ $aux != audio ]]; then printf '%s\n\n\n' "$embedding"; fi
         if [[ $aux != embedding ]]; then printf '%s\n\n\n\n' "$audio"; fi
         if [[ $aux != audio && $platform == linux ]]; then printf '\n'; fi
         printf '\n\n'
