@@ -2572,7 +2572,7 @@ impl Backend for CpuBackend {
                     );
                     let max_blocks = kv_len / ratio;
                     let q = &vals[q.0 as usize];
-                    let norm = &vals[k_norm.0 as usize];
+                    let norm = weight(k_norm);
                     let mrope_positions = positions4.map(|id| &vals[id.0 as usize]);
                     let section_widths = sections.map(|v| v as usize);
                     let section_total: usize = section_widths.iter().sum();
@@ -5298,6 +5298,89 @@ fn deltanet_scan(
 mod tests {
     use super::*;
     use infr_core::tensor::TensorDesc;
+
+    #[test]
+    fn qsa_indexer_reads_learned_normalization_weight() {
+        for dtype in [DType::F32, DType::F16] {
+            let backend = CpuBackend::new();
+            let mut graph = Graph::new();
+            let q = graph.input(TensorDesc::new(vec![32], DType::F16));
+            let raw = graph.input(TensorDesc::new(vec![8, 32], DType::F16));
+            let blocks = graph.input(TensorDesc::new(vec![2, 32], DType::F32));
+            let norm = graph.weight(TensorDesc::new(vec![32], dtype));
+            let indices = graph.output(TensorDesc::new(vec![1], DType::F32));
+            graph.push(Op::QsaIndexer {
+                q,
+                k_cache: raw,
+                block_cache: blocks,
+                k_norm: norm,
+                positions4: None,
+                dst: indices,
+                rows: 1,
+                kv_len: 8,
+                compress_from: 0,
+                n_head: 1,
+                head_dim: 32,
+                top_blocks: 1,
+                ratio: 4,
+                rope_dim: 0,
+                theta: 10000.,
+                eps: 1e-6,
+                scale: 1.,
+                sections: [0; 4],
+            });
+            let upload = |bytes: &[u8], usage| {
+                let buffer = backend.alloc(bytes.len(), usage).unwrap();
+                backend.upload(buffer.as_ref(), bytes).unwrap();
+                buffer
+            };
+            let mut query = vec![0u16; 32];
+            query[0] = half::f16::ONE.to_bits();
+            let query = upload(bytemuck::cast_slice(&query), BufferUsage::Activations);
+            let mut keys = vec![0u16; 8 * 32];
+            for row in 0..8 {
+                keys[row * 32] = half::f16::from_f32(if row < 4 { 1. } else { -1. }).to_bits();
+            }
+            let keys = upload(bytemuck::cast_slice(&keys), BufferUsage::KvCache);
+            let mut gamma = vec![1f32; 32];
+            gamma[0] = 2.;
+            let gamma = if dtype == DType::F32 {
+                upload(bytemuck::cast_slice(&gamma), BufferUsage::Weights)
+            } else {
+                let half: Vec<u16> = gamma
+                    .into_iter()
+                    .map(|v| half::f16::from_f32(v).to_bits())
+                    .collect();
+                upload(bytemuck::cast_slice(&half), BufferUsage::Weights)
+            };
+            let block_buffer = backend.alloc(2 * 32 * 4, BufferUsage::KvCache).unwrap();
+            let output = backend.alloc(4, BufferUsage::Readback).unwrap();
+            let plan = backend.compile(&graph).unwrap();
+            let mut bindings = Bindings::new();
+            bindings
+                .bind(q, query.as_ref())
+                .bind(raw, keys.as_ref())
+                .bind(blocks, block_buffer.as_ref())
+                .bind(norm, gamma.as_ref())
+                .bind(indices, output.as_ref());
+            backend.execute(plan.as_ref(), &bindings).unwrap();
+            let mut selected = [0f32; 1];
+            backend
+                .download(output.as_ref(), bytemuck::cast_slice_mut(&mut selected))
+                .unwrap();
+            assert_eq!(selected, [0.]);
+            let mut compressed = vec![0f32; 64];
+            backend
+                .download(
+                    block_buffer.as_ref(),
+                    bytemuck::cast_slice_mut(&mut compressed),
+                )
+                .unwrap();
+            let expected = 2. / (1f32 / 32. + 1e-6).sqrt();
+            assert!((compressed[0] - expected).abs() < 1e-5);
+            assert!((compressed[32] + expected).abs() < 1e-5);
+        }
+    }
 
     #[test]
     fn gated_rmsnorm_matches_split_graph() {
