@@ -8,6 +8,8 @@ LLM 通过 `multi.pipeline` 按设备顺序连续分层；`multi.pipeline_layers
 
 上例层数合计 40，仅适用于 40 层模型；实际值必须与模型匹配。经典 CMD 可填写设备顺序和层数。启动前先用 `infr.exe devices` 核对索引。
 
+源码工作区的经典 CMD 可通过 `local-work/runtime/moe4all/development/classic-engine.path` 选择已冻结的本地 EXE（文件内容为绝对路径，必须位于该工作区的 `local-work` 内）。发行包仍从启动脚本旁读取 `infr.exe`。
+
 ## 执行与资源
 
 - 每卡一个长期 worker，各层段内部沿用 GPU 驻留控制器、专家驻留表和 LRU。全驻留时不创建专家 RAM 副本；放不下时使用该卡自己的统一显存池和专家 pager。

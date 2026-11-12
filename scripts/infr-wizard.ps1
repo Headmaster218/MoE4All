@@ -70,6 +70,22 @@ $infrPath = if ($script:IsPackagedInstall) {
 } else {
     $sourceInfrPath
 }
+# A source-checkout classic launcher may select a frozen local-work artifact. Keep builds and
+# snapshots out of target/release without changing the beside-the-launcher package contract.
+$developmentEnginePointer = Join-Path $repoRoot 'local-work\runtime\moe4all\development\classic-engine.path'
+if ($ClassicWizard -and (Test-Path -LiteralPath (Join-Path $repoRoot '.git')) -and
+    (Test-Path -LiteralPath $developmentEnginePointer -PathType Leaf)) {
+    $workRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot 'local-work')) + [IO.Path]::DirectorySeparatorChar
+    $selectedEngine = ([IO.File]::ReadAllText($developmentEnginePointer)).Trim()
+    if (-not [IO.Path]::IsPathRooted($selectedEngine)) { throw 'Development engine path must be absolute.' }
+    $selectedEngine = [IO.Path]::GetFullPath($selectedEngine)
+    if (-not $selectedEngine.StartsWith($workRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetExtension($selectedEngine) -ine '.exe' -or
+        -not (Test-Path -LiteralPath $selectedEngine -PathType Leaf)) {
+        throw 'Invalid development engine pointer; select an existing EXE under local-work.'
+    }
+    $infrPath = $selectedEngine
+}
 $dataDir = Join-Path $repoRoot 'gui-data'
 $statePath = Join-Path $dataDir 'wizard-state.json'
 $guiStatePath = Join-Path $dataDir 'state.json'
