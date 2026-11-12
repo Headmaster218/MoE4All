@@ -469,6 +469,12 @@ pub trait Plan: Send + Sync {
     /// Downcast hook so a backend can recover its concrete plan type from a `&dyn Plan`.
     fn as_any(&self) -> &dyn std::any::Any;
 
+    /// The plan reads token positions at execution time and can be replayed for consecutive
+    /// single-token steps with the SAME bindings. False for static/paged/segmented graphs.
+    fn dynamic_positions(&self) -> bool {
+        false
+    }
+
     /// Optionally precompute immutable layout/metadata using CPU work only. The default is a no-op;
     /// callers opt in explicitly, and `compile` need not call this method.
     ///

@@ -1,9 +1,12 @@
 #version 460
 // O07 isolated candidate: retain the original 256-thread gate tree AND the
 // fixed-wave32 HC RMSNorm tree. Both gated residual and normed input survive.
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#endif
+#include "portable_workgroup_size.glsl"
+layout(local_size_x = WG_THREADS, local_size_y = 1, local_size_z = 1) in;
 layout(push_constant) uniform PC { uint hc; uint n_embd; uint groups; float eps; } pc;
 layout(binding = 0) readonly buffer KB { float key[]; };
 layout(binding = 1) readonly buffer QB { float query[]; };
@@ -11,7 +14,7 @@ layout(binding = 2) readonly buffer VB { float value[]; };
 layout(binding = 3) readonly buffer NB { float norm[]; };
 layout(binding = 4) coherent buffer GB { float gated_dst[]; };
 layout(binding = 5) writeonly buffer DB { float normed_dst[]; };
-shared float sums[256];
+shared float sums[WG_THREADS];
 shared float part[8];
 #ifdef PLE_CACHE_LDS
 #ifndef PLE_DIM_MAX
@@ -35,12 +38,12 @@ void main() {
     uint h = group % pc.hc;
     uint base = group * pc.n_embd;
     float acc = 0.0;
-    for (uint d = lane; d < pc.n_embd; d += 256u) {
+    for (uint d = lane; d < pc.n_embd; d += uint(WG_THREADS)) {
         acc += key[base + d] * query[base + d];
     }
     sums[lane] = acc;
     barrier();
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    for (uint stride = uint(WG_THREADS) / 2u; stride > 0u; stride >>= 1u) {
         if (lane < stride) { sums[lane] += sums[lane + stride]; }
         barrier();
     }
@@ -52,7 +55,7 @@ void main() {
     }
     barrier();
     float gate_scale = sums[0];
-    for (uint d = lane; d < pc.n_embd; d += 256u) {
+    for (uint d = lane; d < pc.n_embd; d += uint(WG_THREADS)) {
         float gated = value[r * pc.n_embd + d] * gate_scale;
         gated_dst[base + d] = gated;
 #ifdef PLE_CACHE_LDS
@@ -66,10 +69,19 @@ void main() {
 #endif
     barrier();
     float ss = 0.0;
-    for (uint d = lane; d < pc.n_embd; d += 256u) {
+    for (uint d = lane; d < pc.n_embd; d += uint(WG_THREADS)) {
         float v = GATED_READ(d);
         ss += v * v;
     }
+#ifdef PORTABLE_SUBGROUP
+    sums[lane] = ss;
+    barrier();
+    for (uint stride = uint(WG_THREADS) / 2u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) { sums[lane] += sums[lane + stride]; }
+        barrier();
+    }
+    float total = sums[0];
+#else
     ss = subgroupAdd(ss);
     if (subgroupElect()) { part[gl_SubgroupID] = ss; }
     barrier();
@@ -77,9 +89,10 @@ void main() {
     for (uint subgroup = 0u; subgroup < gl_NumSubgroups; ++subgroup) {
         total += part[subgroup];
     }
+#endif
     float norm_scale = inversesqrt(total / float(pc.n_embd) + pc.eps);
     uint norm_base = h * pc.n_embd;
-    for (uint d = lane; d < pc.n_embd; d += 256u) {
+    for (uint d = lane; d < pc.n_embd; d += uint(WG_THREADS)) {
         normed_dst[base + d] = GATED_READ(d) * norm_scale * norm[norm_base + d];
     }
 }

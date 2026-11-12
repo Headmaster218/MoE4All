@@ -984,6 +984,16 @@ fn main() {
             "qsa_indexer_score_decode8_h4_seg",
             &["-DQSA_SCORE_DECODE8", "-DQSA_SCORE_H4", "-DKV_SEGMENTED"],
         ),
+        (
+            "qsa_indexer_score_portable",
+            "qsa_indexer_score_portable",
+            &[],
+        ),
+        (
+            "qsa_indexer_score_portable",
+            "qsa_indexer_score_seg_portable",
+            &["-DKV_SEGMENTED"],
+        ),
         ("qsa_indexer_topk", "qsa_indexer_topk", &[]),
         ("linear_native_q8_pair", "linear_native_q8_pair", &[]),
         ("silu_mul_quant_q8", "silu_mul_quant_q8", &[]),
@@ -1123,6 +1133,46 @@ fn main() {
             "qsa_attention_batch_gqa12_flash",
             "qsa_attention_batch_q8_seg_gqa12_flash_cm_qk_pv",
             &["-DCOOP_QK", "-DCOOP_PV"],
+        ),
+        (
+            "qsa_attention_batch_portable",
+            "qsa_attention_batch_portable",
+            &[],
+        ),
+        (
+            "qsa_attention_batch_portable",
+            "qsa_attention_batch_kq8_portable",
+            &["-DKQ8"],
+        ),
+        (
+            "qsa_attention_batch_portable",
+            "qsa_attention_batch_vq8_portable",
+            &["-DVQ8"],
+        ),
+        (
+            "qsa_attention_batch_portable",
+            "qsa_attention_batch_q8_portable",
+            &["-DKQ8", "-DVQ8"],
+        ),
+        (
+            "qsa_attention_batch_portable",
+            "qsa_attention_batch_seg_portable",
+            &["-DKV_SEGMENTED"],
+        ),
+        (
+            "qsa_attention_batch_portable",
+            "qsa_attention_batch_kq8_seg_portable",
+            &["-DKQ8", "-DKV_SEGMENTED"],
+        ),
+        (
+            "qsa_attention_batch_portable",
+            "qsa_attention_batch_vq8_seg_portable",
+            &["-DVQ8", "-DKV_SEGMENTED"],
+        ),
+        (
+            "qsa_attention_batch_portable",
+            "qsa_attention_batch_q8_seg_portable",
+            &["-DKQ8", "-DVQ8", "-DKV_SEGMENTED"],
         ),
         // DeepSeek V4 Sinkhorn hyper-connections (Op::HyperConnectMix / Pre / Post). `-DGATES`
         // adds the `post` + `comb` outputs; without it the mix kernel is `build_hc_head`'s
@@ -4748,6 +4798,84 @@ fn main() {
             ));
         }
     }
+    // Portable workgroup-reduction twins for the matrix/expert kernels whose fast builds use
+    // subgroup arithmetic. Keep the original names and SPIR-V untouched: wave32 continues to
+    // select those byte-for-byte, while subgroup-incompatible devices resolve the `_portable`
+    // twin through the generated map below.
+    let portable_sources = [
+        "attn_partial",
+        "native_gemv_id",
+        "native_gemv_id_multi",
+        "native_gemv_mrow",
+        "native_mmv_mrow",
+    ];
+    let portable_builds: Vec<_> = builds
+        .iter()
+        .filter(|(src, _, _)| portable_sources.contains(&src.as_str()))
+        .map(|(src, dst, defs)| {
+            let mut portable_defs = defs.clone();
+            portable_defs.push("-DPORTABLE_SUBGROUP".to_string());
+            (src.clone(), format!("{dst}_portable"), portable_defs)
+        })
+        .collect();
+    builds.extend(portable_builds);
+    // Correctness-first workgroup-reduction twins. These shaders avoid subgroup operations
+    // entirely and are selected only when the device cannot run the established fixed-wave32
+    // path. Keep the original destination names and SPIR-V byte-for-byte untouched.
+    const PORTABLE_SUBGROUP_SOURCES: &[&str] = &[
+        "rmsnorm",
+        "layernorm",
+        "softmax",
+        "qwen_hc_norm",
+        "qwen_hc_inject_norm",
+        "deltanet_norm",
+        "deltanet_seq",
+        "deltanet_seq_trace",
+        "dg_eb_sample",
+        "quant_q8",
+        "quant_q8_row",
+        "quant_f8_row",
+        "store_q8",
+        "dequant_q8_f16",
+        "qk_norm_rope",
+        "qk_norm_rope_q8_segmented",
+        "qwen_ple_gate_norm_o07",
+        "qsa_indexer_topk",
+        "qsa_indexer_topk_select",
+        "qsa_indexer_topk_collect",
+    ];
+    let builds: Vec<(String, String, Vec<String>)> = builds
+        .iter()
+        .flat_map(|(src_stem, dst_stem, defines)| {
+            let base = (src_stem.clone(), dst_stem.clone(), defines.clone());
+            if PORTABLE_SUBGROUP_SOURCES.contains(&src_stem.as_str())
+                && !dst_stem.ends_with("_sg16")
+                // Four independent wave32 blocks have no workgroup-wide reduction ABI.
+                // Portable devices use the scalar workgroup twin instead.
+                && !defines.iter().any(|d| d == "-DFOUR_BLOCKS")
+            {
+                let mut portable_defines = defines.clone();
+                portable_defines.push("-DPORTABLE_SUBGROUP".to_string());
+                portable_defines.push("-DPORTABLE_NTHREAD=128".to_string());
+                // The correctness fallback must also run on Vulkan 1.2 hardware which exposes
+                // 16-bit storage but no shaderFloat16/shaderInt16 (for example GCN4). The Q8 KV
+                // store can unpack/pack half bits through core GLSL and needs neither feature.
+                if src_stem == "store_q8" {
+                    portable_defines.push("-DNO_F16_EXT".to_string());
+                }
+                vec![
+                    base,
+                    (
+                        src_stem.clone(),
+                        format!("{dst_stem}_portable"),
+                        portable_defines,
+                    ),
+                ]
+            } else {
+                vec![base]
+            }
+        })
+        .collect();
     // STREAMED weight builds (resident-BDA): the `-DSTREAMED` build reads the weight from a
     // `bufferDeviceAddress` arena pool (native_weight_addr.glsl) instead of a bound SSBO, lifting the
     // ~4 GiB `maxStorageBufferRange` cap one SSBO binding imposes. `wants_streamed_twin` marks the
@@ -4935,7 +5063,7 @@ fn main() {
         }
         let mut args: Vec<String> = vec![
             "-fshader-stage=comp".into(),
-            "--target-env=vulkan1.3".into(),
+            "--target-env=vulkan1.2".into(),
             "-O".into(),
             format!("-I{out}"),
         ];
@@ -5020,6 +5148,33 @@ fn main() {
         format!("pub(crate) const SHADER_SET_FINGERPRINT: u64 = {h:#x};\n"),
     )
     .expect("write shader_fingerprint.rs");
+    // Runtime bridge from an existing subgroup-dependent kernel name to its portable workgroup
+    // twin. This is generated from the build list so format/ABI variants cannot drift from the
+    // fallback table when new expert dtypes or attention cache layouts are added.
+    let mut portable_names: Vec<String> = builds
+        .iter()
+        .filter_map(|(_, dst, _)| dst.strip_suffix("_portable").map(str::to_owned))
+        .collect();
+    portable_names.sort();
+    portable_names.dedup();
+    let mut portable_map = String::from(
+        "// Generated by build.rs - subgroup-dependent kernel to portable twin.\n\
+         pub(crate) fn portable_subgroup_spv(name: &str) -> Option<(&'static str, &'static [u32])> {\n\
+         \x20   macro_rules! v {\n\
+         \x20       ($base:literal, $portable:literal) => {{\n\
+         \x20           static S: OnceLock<Vec<u32>> = OnceLock::new();\n\
+         \x20           Some(($portable, S.get_or_init(|| spv_words(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/\", $portable, \".spv\")))).as_slice()))\n\
+         \x20       }};\n\
+         \x20   }\n\
+         \x20   match name {\n",
+    );
+    for base in &portable_names {
+        let portable = format!("{base}_portable");
+        portable_map += &format!("        {base:?} => v!({base:?}, {portable:?}),\n");
+    }
+    portable_map += "        _ => None,\n    }\n}\n";
+    std::fs::write(format!("{out}/portable_subgroup_map.rs"), portable_map)
+        .expect("write portable_subgroup_map.rs");
     // Generated dense-GEMM kernel-name → SPIR-V lookup for the prefill GEMM family (native_gemm /
     // native_gemm_warp). `Recorder::matmul_native_{off,f16a,splitk}` compute the kernel name for the
     // tile they want, then load its SPIR-V here — a runtime `&str` → compile-time `include_bytes!`

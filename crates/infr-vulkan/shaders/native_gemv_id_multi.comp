@@ -17,8 +17,10 @@
 // Reduction: subgroupAdd within each wave + one shared combine across the gl_NumSubgroups waves,
 // one barrier total, wave-size-agnostic (no pinned subgroup size) — same pattern as rmsnorm.comp /
 // mul_mat_vec_q.comp; see native_gemv_mrow.comp for why the m=1 native_gemv keeps its tree.
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 // `rows`: total dispatched-should-be workgroup count is rows*n_used*out_f — needed ONLY to bound-
@@ -70,7 +72,11 @@ layout(binding = 3) buffer YB { float y_buf[]; };
 #ifndef NR
 #define NR 1
 #endif
+#ifdef PORTABLE_SUBGROUP
+shared float part[NR][64]; // one partial per output row and workgroup lane
+#else
 shared float part[NR][8]; // one partial per output row and subgroup (8 subgroups maximum)
+#endif
 
 #ifdef PAGED
 uint active_mask_for_row(uint row) {
@@ -217,17 +223,32 @@ void main() {
 #endif
         }
     }
+#ifdef PORTABLE_SUBGROUP
+    for (uint rr = 0u; rr < uint(NR); rr++) { part[rr][t] = acc[rr]; }
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (t < s) {
+            for (uint rr = 0u; rr < uint(NR); rr++) { part[rr][t] += part[rr][t + s]; }
+        }
+        barrier();
+    }
+#else
     for (uint rr = 0u; rr < uint(NR); rr++) {
         float sg = subgroupAdd(acc[rr]);
         if (subgroupElect()) { part[rr][gl_SubgroupID] = sg; }
     }
     barrier();
+#endif
     if (t == 0u) {
         for (uint rr = 0u; rr < uint(NR); rr++) {
             uint o = o0 + rr;
             if (o >= pc.out_f) { continue; }
+#ifdef PORTABLE_SUBGROUP
+            float tot = part[rr][0];
+#else
             float tot = 0.0;
             for (uint s = 0u; s < gl_NumSubgroups; s++) { tot += part[rr][s]; }
+#endif
             y_buf[slot_global * pc.out_f + o] = tot;
         }
     }

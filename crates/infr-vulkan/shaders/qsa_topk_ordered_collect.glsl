@@ -7,8 +7,8 @@ shared uint ordered_above_prefix[256];
 
 void collect_ordered(uint t, uint blocks, uint score_base, uint dst_base,
                      uint threshold, uint rank) {
-    uint begin = blocks * t / 256u;
-    uint end = blocks * (t + 1u) / 256u;
+    uint begin = blocks * t / uint(WG_THREADS);
+    uint end = blocks * (t + 1u) / uint(WG_THREADS);
     uint local_ties = 0u;
     uint local_above = 0u;
 #ifdef COLLECT_MASK
@@ -56,7 +56,7 @@ void collect_ordered(uint t, uint blocks, uint score_base, uint dst_base,
     if (t == 0u) {
         uint ties = 0u;
         uint above = 0u;
-        for (uint lane = 0u; lane < 256u; ++lane) {
+        for (uint lane = 0u; lane < uint(WG_THREADS); ++lane) {
             uint tc = ordered_tie_prefix[lane];
             uint ac = ordered_above_prefix[lane];
             ordered_tie_prefix[lane] = ties;

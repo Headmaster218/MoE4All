@@ -14,6 +14,112 @@ use infr_core::{COOPMAT_TILE_16, COOPMAT_TILE_8};
 
 use ash::vk;
 
+/// Compute subgroup facts, including the native width on devices without size control.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubgroupSupport {
+    pub native_size: u32,
+    pub min_size: u32,
+    pub max_size: u32,
+    /// Includes `requiredSubgroupSizeStages` compute coverage, not just the feature bit.
+    pub size_control: bool,
+    pub compute_full_subgroups: bool,
+    pub compute_stage: bool,
+    pub operations: vk::SubgroupFeatureFlags,
+}
+
+impl SubgroupSupport {
+    pub(crate) fn can_pin(self, width: u32) -> bool {
+        width.is_power_of_two()
+            && self.compute_stage
+            && self.size_control
+            && self.compute_full_subgroups
+            && self.min_size <= width
+            && width <= self.max_size
+    }
+
+    pub(crate) fn supports(self, operations: vk::SubgroupFeatureFlags) -> bool {
+        self.compute_stage && self.operations.contains(operations)
+    }
+
+    /// A native fixed-width device needs no required-subgroup-size pipeline extension.
+    pub(crate) fn can_run(self, width: u32) -> bool {
+        self.supports(REDUCTION_SUBGROUP_OPS)
+            && (self.can_pin(width) || (width.is_power_of_two() && self.native_size == width))
+    }
+
+    pub(crate) fn portable_only(self) -> Self {
+        Self {
+            size_control: false,
+            compute_full_subgroups: false,
+            operations: vk::SubgroupFeatureFlags::empty(),
+            ..self
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubgroupPath {
+    Fixed(u32),
+    Native(u32),
+    Workgroup,
+}
+
+pub(crate) const REDUCTION_SUBGROUP_OPS: vk::SubgroupFeatureFlags =
+    vk::SubgroupFeatureFlags::from_raw(
+        vk::SubgroupFeatureFlags::BASIC.as_raw() | vk::SubgroupFeatureFlags::ARITHMETIC.as_raw(),
+    );
+
+/// Width-independent reductions can use native subgroups up to Vulkan's 128-lane maximum.
+/// The portable shared-memory implementation covers devices without arithmetic collectives.
+pub(crate) fn select_reduction_subgroup(support: SubgroupSupport) -> SubgroupPath {
+    if !support.supports(REDUCTION_SUBGROUP_OPS) {
+        return SubgroupPath::Workgroup;
+    }
+    if support.can_pin(32) {
+        return SubgroupPath::Fixed(32);
+    }
+    if matches!(support.native_size, 4 | 8 | 16 | 32 | 64 | 128) {
+        if support.can_pin(support.native_size) {
+            SubgroupPath::Fixed(support.native_size)
+        } else {
+            SubgroupPath::Native(support.native_size)
+        }
+    } else {
+        SubgroupPath::Workgroup
+    }
+}
+
+/// Only 16/32 have tuned decode builds. Zero tells the caller to choose its portable build.
+pub(crate) fn select_decode_subgroup(support: SubgroupSupport, requested: Option<u32>) -> u32 {
+    let preferred = requested.unwrap_or_else(|| if support.can_run(16) { 16 } else { 32 });
+    if matches!(preferred, 16 | 32) && support.can_run(preferred) {
+        preferred
+    } else if requested == Some(16) && support.can_run(32) {
+        32
+    } else {
+        0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WorkgroupLimits {
+    pub dimensions: [u32; 3],
+    pub invocations: u32,
+    pub shared_bytes: u32,
+}
+
+impl WorkgroupLimits {
+    pub(crate) fn supports(self, dimensions: [u32; 3], shared_bytes: u32) -> bool {
+        let invocations = dimensions.into_iter().try_fold(1u32, u32::checked_mul);
+        dimensions
+            .into_iter()
+            .zip(self.dimensions)
+            .all(|(requested, max)| requested > 0 && requested <= max)
+            && invocations.is_some_and(|n| n <= self.invocations)
+            && shared_bytes <= self.shared_bytes
+    }
+}
+
 // ── cooperative-matrix tile selection ────────────────────────────────────────────────────────────
 
 /// Pick ONE cooperative-matrix (M,N,K) tile for a component type from the device's enumerated
@@ -136,10 +242,8 @@ pub(crate) enum DeviceArch {
     /// Not identified — every vendor this has no probe for, and any device whose probe extensions
     /// are missing. The neutral bucket: no rule may treat it as evidence of anything.
     Other,
-    /// Wave64-only AMD (GCN/CDNA). infr REFUSES such a device earlier than this — the whole kernel
-    /// set pins subgroup 32 — so it cannot reach a dispatch; it is classified anyway because the
-    /// AMD coopmat trust rule is stated over architectures and a wave64 part misfiled as `Other`
-    /// would read as "unknown" instead of "known-unsupported".
+    /// Wave64-only AMD (GCN/CDNA). Uses portable workgroup kernels; it remains distinct because
+    /// the AMD coopmat trust rule must not mistake a known unsupported matrix tier for unknown.
     AmdGcn,
     AmdRdna1,
     AmdRdna2,
@@ -655,6 +759,84 @@ pub(crate) fn check_push_constant_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn subgroup_support(native_size: u32, size_control: bool) -> SubgroupSupport {
+        SubgroupSupport {
+            native_size,
+            min_size: if size_control { native_size } else { 0 },
+            max_size: if size_control { native_size } else { 0 },
+            size_control,
+            compute_full_subgroups: size_control,
+            compute_stage: true,
+            operations: REDUCTION_SUBGROUP_OPS,
+        }
+    }
+
+    #[test]
+    fn portable_widths_preserve_fast_wave32_and_native_geometry() {
+        let mut rdna = subgroup_support(64, true);
+        rdna.min_size = 32;
+        assert_eq!(select_reduction_subgroup(rdna), SubgroupPath::Fixed(32));
+        assert_eq!(select_decode_subgroup(rdna, None), 32);
+        for width in [16, 64, 128] {
+            let pinned = subgroup_support(width, true);
+            let native = subgroup_support(width, false);
+            assert_eq!(
+                select_reduction_subgroup(pinned),
+                SubgroupPath::Fixed(width)
+            );
+            assert_eq!(
+                select_reduction_subgroup(native),
+                SubgroupPath::Native(width)
+            );
+            assert!(!native.can_pin(width));
+            assert!(native.can_run(width));
+            assert_eq!(
+                select_decode_subgroup(native, None),
+                if width == 16 { 16 } else { 0 }
+            );
+        }
+        let native32 = subgroup_support(32, false);
+        assert!(native32.can_run(32));
+        assert_eq!(select_decode_subgroup(native32, None), 32);
+    }
+
+    #[test]
+    fn missing_stage_operations_or_control_never_pretend_to_pin() {
+        let mut support = subgroup_support(64, true);
+        support.compute_stage = false;
+        assert!(!support.can_pin(64));
+        assert!(!support.can_run(64));
+        assert_eq!(select_reduction_subgroup(support), SubgroupPath::Workgroup);
+        support.compute_stage = true;
+        support.compute_full_subgroups = false;
+        assert!(!support.can_pin(64));
+        support.operations = vk::SubgroupFeatureFlags::BASIC;
+        assert_eq!(select_reduction_subgroup(support), SubgroupPath::Workgroup);
+        assert_eq!(select_decode_subgroup(support, Some(32)), 0);
+        let forced = subgroup_support(32, true).portable_only();
+        assert_eq!(select_reduction_subgroup(forced), SubgroupPath::Workgroup);
+        assert_eq!(select_decode_subgroup(forced, Some(32)), 0);
+        for invalid in [0, 3, 17, 33] {
+            assert!(!subgroup_support(32, true).can_pin(invalid));
+        }
+    }
+
+    #[test]
+    fn workgroup_resources_check_each_dimension_product_and_lds() {
+        let limits = WorkgroupLimits {
+            dimensions: [256, 256, 64],
+            invocations: 256,
+            shared_bytes: 32768,
+        };
+        assert!(limits.supports([128, 1, 1], 1024));
+        assert!(limits.supports([32, 8, 1], 32768));
+        assert!(!limits.supports([32, 9, 1], 0));
+        assert!(!limits.supports([0, 1, 1], 0));
+        assert!(!limits.supports([1, 1, 65], 0));
+        assert!(!limits.supports([128, 1, 1], 32769));
+        assert!(!limits.supports([u32::MAX, u32::MAX, 2], 0));
+    }
 
     #[test]
     fn host_dma_import_limit_only_applies_to_nvidia_on_windows() {

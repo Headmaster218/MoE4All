@@ -83,11 +83,7 @@ fn device_limits(be: &VulkanBackend) -> Option<DeviceLimits> {
         && limits.max_storage_buffer_range as usize >= 8_192_000;
     let result = supported.then_some(DeviceLimits {
         alignment: limits.min_storage_buffer_offset_alignment.max(1),
-        range: u64::from(
-            limits
-                .max_storage_buffer_range
-                .min(crate::max_storage_buffer_range()),
-        ),
+        range: u64::from(limits.max_storage_buffer_range),
     });
     cache.push((identity, result));
     result
@@ -144,7 +140,7 @@ fn buffer_range(
         || range
             > limits
                 .range
-                .min(u64::from(crate::max_storage_buffer_range()))
+                .min(u64::from(b.shared.max_storage_buffer_range))
         || !offset.is_multiple_of(limits.alignment)
         || offset.checked_add(range).is_none()
     {

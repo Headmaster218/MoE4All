@@ -78,6 +78,7 @@ pub(crate) struct VkDecodePlan {
     /// True iff the graph is a qwen3-style decode the params-driven `_dyn` kernels can replay (see
     /// [`decode_eligible`]). Computed once at compile time.
     eligible: bool,
+    dynamic_positions: bool,
     /// Built on the first eligible `execute` and replayed on every one after (interior mutability so
     /// `execute` can stay `&dyn Plan`). `None` until then; always `None` for an ineligible graph.
     replay: Mutex<Option<DecodeReplay>>,
@@ -101,6 +102,8 @@ impl VkDecodePlan {
             decode_eligible(be_, graph),
             be_.cfg().kernels.vulkan.static_scratch_memo,
         );
+        plan.dynamic_positions =
+            plan.eligible && be_.unified_client.is_none() && !be_.moe_paged() && !be_.dense_paged();
         if plan.prepare_enabled && graph.ops.iter().any(|op| matches!(op, Op::MoeFfn { .. })) {
             // A non-paged caller may never need this sizing. Preserve execute-time validation
             // for failed estimates instead of rejecting a graph on an unused paging path.
@@ -118,6 +121,7 @@ impl VkDecodePlan {
         VkDecodePlan {
             graph: graph.clone(),
             eligible,
+            dynamic_positions: false,
             replay: Mutex::new(None),
             static_scratch: OnceLock::new(),
             prepare_enabled,
@@ -146,6 +150,10 @@ impl VkDecodePlan {
 impl Plan for VkDecodePlan {
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn dynamic_positions(&self) -> bool {
+        self.dynamic_positions
     }
 
     fn prepare(&self) -> Result<()> {
@@ -2114,7 +2122,11 @@ fn paged_deltanet_scratch_requests(
             seq[1] = seq[1].max((rows * nk * kd * 4).max(4));
             seq[2] = seq[2].max((rows * nv * 4).max(4));
             seq[3] = seq[3].max((rows * nv * 4).max(4));
-        } else if chunked && be_.caps().f16_coopmat() && be_.cfg().kernels.vulkan.dn_split {
+        } else if chunked
+            && be_.can_run_subgroup32()
+            && be_.caps().f16_coopmat()
+            && be_.cfg().kernels.vulkan.dn_split
+        {
             let nchunk = rows.div_ceil(32);
             split[0] = split[0].max((rows * nk * kd * 4).max(4));
             split[1] = split[1].max((rows * nk * kd * 4).max(4));
@@ -2431,7 +2443,7 @@ fn paged_phase_scratch_requests(
         .into_iter()
         .chain(qsa_workspace::requests(
             graph,
-            be_.cfg().kernels.vulkan.qsa_verify_split,
+            be_.cfg().kernels.vulkan.qsa_verify_split && be_.can_run_subgroup32(),
         )?)
         .chain(paged_moe_scratch_requests(be_, graph))
         .chain(owned_splitk_scratch_requests(be_, graph))
@@ -2532,7 +2544,7 @@ static LINEAR_ADD_WEIGHT_OK: fn(infr_core::DType) -> bool = linear_add_weight_ok
 /// (`INFR_NO_FUSE_ADD` hatch) and the `Rope/QkNormRope→WriteKv` KV-write fusion. `plan_fusions`
 /// returns the same `(fused, skip)` the two former private peepholes did.
 fn fusion_cfg(be_: &VulkanBackend) -> infr_core::fusion::FusionCfg<'static> {
-    graph_fusion_cfg(be_.cfg().kernels.vulkan.fuse_add)
+    graph_fusion_cfg(be_.cfg().kernels.vulkan.fuse_add && be_.shader_f16_arithmetic())
 }
 
 fn graph_fusion_cfg(fuse_add: bool) -> infr_core::fusion::FusionCfg<'static> {
@@ -3140,7 +3152,10 @@ fn ple_gate_norm_candidate(
     scratch: &[Option<Box<dyn Buffer>>],
     bindings: &Bindings,
 ) -> Option<PleGateNormPair> {
-    if !be_.cfg().kernels.vulkan.ple_gate_norm_lds || be_.cfg().spec.mtp {
+    if !be_.can_run_subgroup32()
+        || !be_.cfg().kernels.vulkan.ple_gate_norm_lds
+        || be_.cfg().spec.mtp
+    {
         return None;
     }
     if be_.dense_paged() || !be_.prefers_ple_gate_norm_lds() {
@@ -3851,7 +3866,8 @@ fn deltanet_norm_pair(graph: &Graph, idx: usize) -> Option<DeltaNormPair> {
 }
 
 fn deltanet_norm_enabled(be_: &VulkanBackend) -> bool {
-    be_.cfg().kernels.vulkan.delta_fused_norm
+    be_.can_run_subgroup32()
+        && be_.cfg().kernels.vulkan.delta_fused_norm
         && be_.cfg().kernels.vulkan.delta_strided
         && !be_.cfg().spec.mtp
         && be_.prefers_deltanet_fused_norm()
@@ -3946,7 +3962,11 @@ fn lower_op(
         );
         return Ok(());
     }
-    if be_.cfg().kernels.vulkan.hc_up_mix && wsub.is_none() && matches!(op, Op::Linear { .. }) {
+    if be_.can_run_subgroup32()
+        && be_.cfg().kernels.vulkan.hc_up_mix
+        && wsub.is_none()
+        && matches!(op, Op::Linear { .. })
+    {
         if let Some(pair) = hc_up_mix_pair(be_, graph, op_idx, scratch, bindings) {
             rec.qwen_hc_up_mix(r(pair.low)?, r(pair.weight)?, r(pair.x)?, r(pair.dst)?);
             return Ok(());
@@ -4052,6 +4072,29 @@ fn lower_op(
                 let ids = [*weight_a, *weight_b, *x, *dst_a, *dst_b];
                 let buffers = [r(*weight_a)?, r(*weight_b)?, r(*x)?, r(*dst_a)?, r(*dst_b)?];
                 validate_q8_linear_pair(graph, ids, buffers)?;
+                if !be_.can_run_subgroup32() {
+                    rec.linear_native(
+                        infr_core::DType::Q8_0,
+                        buffers[0],
+                        0,
+                        buffers[2],
+                        buffers[3],
+                        1,
+                        *in_f as usize,
+                        *out_f as usize,
+                    );
+                    rec.linear_native(
+                        infr_core::DType::Q8_0,
+                        buffers[1],
+                        0,
+                        buffers[2],
+                        buffers[4],
+                        1,
+                        *in_f as usize,
+                        *out_f as usize,
+                    );
+                    return Ok(());
+                }
                 rec.linear_q8_pair(
                     buffers[0],
                     buffers[1],
@@ -4115,6 +4158,41 @@ fn lower_op(
                 || graph.desc(*inject_dst).numel() != *hc as usize
             {
                 return Err(be("vulkan adapter: QwenHcDownInject row geometry mismatch"));
+            }
+            if !be_.can_run_subgroup32() {
+                rec.linear_native(
+                    infr_core::DType::Q8_0,
+                    r(*down_weight)?,
+                    0,
+                    r(*x)?,
+                    r(*low_dst)?,
+                    1,
+                    *in_f as usize,
+                    *low_rank as usize,
+                );
+                rec.silu_scale(r(*low_dst)?, r(*low_dst)?, *low_rank, *silu_scale);
+                if graph.desc(*inject_weight).dtype == infr_core::DType::Q8_0 {
+                    rec.linear_native(
+                        infr_core::DType::Q8_0,
+                        r(*inject_weight)?,
+                        0,
+                        r(*x)?,
+                        r(*inject_dst)?,
+                        1,
+                        *in_f as usize,
+                        *hc as usize,
+                    );
+                } else {
+                    rec.linear_f32(
+                        r(*inject_weight)?,
+                        r(*x)?,
+                        r(*inject_dst)?,
+                        1,
+                        *in_f as usize,
+                        *hc as usize,
+                    );
+                }
+                return Ok(());
             }
             rec.qwen_hc_down_inject_quantized(
                 r(*x)?,
@@ -4334,7 +4412,8 @@ fn lower_op(
                                 out_f,
                             );
                         }
-                    } else if mmv_decode_enabled(&be_.cfg().kernels.vulkan)
+                    } else if be_.can_run_subgroup32()
+                        && mmv_decode_enabled(&be_.cfg().kernels.vulkan)
                         && be_.caps().i8_dot
                         && in_f % 32 == 0
                         && in_f * out_f >= MMV_MIN_ELEMS
@@ -4397,7 +4476,8 @@ fn lower_op(
             // 9..=16 tier can require them UP FRONT: unlike m<=8 there is no dequant-mrow
             // fallback above 8 rows, so entering the tier is only legal when the int8 kernel is
             // actually dispatchable.
-            let mmv_gate = be_.caps().i8_dot
+            let mmv_gate = !be_.legacy_storage_math()
+                && be_.caps().i8_dot
                 && in_f * out_f >= 8 << 20
                 && out_f < 65536
                 && crate::gemm::native_mmv_mrow_kernel_name(dt).is_some()
@@ -4934,7 +5014,7 @@ fn lower_op(
                         );
                     }
                 } else if m == 1
-                    && mmv_decode_enabled(&be_.cfg().kernels.vulkan)
+                    && be_.can_run_subgroup32() && mmv_decode_enabled(&be_.cfg().kernels.vulkan)
                     && be_.caps().i8_dot
                     && in_f % 32 == 0
                     && in_f * out_f >= MMV_MIN_ELEMS
@@ -6152,7 +6232,7 @@ fn lower_op(
             }
             let verify_spans = qsa_verify_split::causal_row_views(
                 graph,
-                be_.cfg().kernels.vulkan.qsa_verify_split,
+                be_.cfg().kernels.vulkan.qsa_verify_split && be_.can_run_subgroup32(),
                 *rows,
                 *kv_len,
                 *top_blocks,
@@ -7184,7 +7264,9 @@ fn lower_op(
                     let kb = r(*k_cache)?;
                     let vb = r(*v_cache)?;
                     let group = nh / nkv.max(1);
-                    let fast_q8 = (kv_q8
+                    let fast_q8 = (be_.can_run_subgroup32()
+                        && !be_.legacy_storage_math()
+                        && kv_q8
                         && !crate::gemm::attn_decode_disabled(&be_.cfg().kernels.vulkan)
                         && !crate::gemm::attn_hd_spec_disabled(&be_.cfg().kernels.vulkan)
                         && chunk <= 512
@@ -7671,6 +7753,7 @@ fn lower_op(
                 let nc_fa_ok = !flash_ok
                     && !nonfa_ok
                     && !segmented_read
+                    && be_.shader_f16_arithmetic()
                     && !be_.caps().f16_coopmat()
                     && (rows >= 64 || (rows >= flash_min_rows && kv_len >= 8192))
                     && canvas_lo.is_none()
@@ -8517,7 +8600,8 @@ fn lower_op(
                     && vd_.is_multiple_of(crate::recorder::DN_SEQ_NCOL)
                     && be_.cfg().kernels.vulkan.dn_chunk_scan
                     && be_.cfg().kernels.vulkan.dn_split;
-                let chunk_split = be_.cfg().kernels.vulkan.dn_chunk
+                let chunk_split = be_.can_run_subgroup32()
+                    && be_.cfg().kernels.vulkan.dn_chunk
                     && !seq_split
                     && be_.caps().f16_coopmat()
                     && be_.cfg().kernels.vulkan.dn_split;
@@ -8793,7 +8877,11 @@ fn lower_op(
             // (still fast, just not split-prep) `deltanet_chunked` kernel below instead of the
             // sequential one — chunked math doesn't require coopmat, only this particular prep
             // kernel's implementation does.
-            if chunked && be_.caps().f16_coopmat() && be_.cfg().kernels.vulkan.dn_split {
+            if chunked
+                && be_.can_run_subgroup32()
+                && be_.caps().f16_coopmat()
+                && be_.cfg().kernels.vulkan.dn_split
+            {
                 let nchunk = rows_.div_ceil(32);
                 // alloc_uninit: every slot the scan reads is written by prep/gates first.
                 let kn = pooled(pool, be_, "dn_split_kn", rows_ * nk_ * kd_ * 4)?;
@@ -10231,7 +10319,7 @@ fn record_decode_replay(
             }),
         );
     }
-    if be_.cfg().kernels.vulkan.hc_up_mix {
+    if be_.can_run_subgroup32() && be_.cfg().kernels.vulkan.hc_up_mix {
         skip_op.extend(
             (0..graph.ops.len())
                 .filter_map(|i| hc_up_mix_pair(be_, graph, i, &scratch, bindings).map(|_| i + 1)),
@@ -11440,7 +11528,7 @@ impl StageSetup {
         if deltanet_norm_enabled(be_) {
             skip_op.extend(analysis.delta.iter().map(|&i| i + 1));
         }
-        if be_.cfg().kernels.vulkan.hc_up_mix {
+        if be_.can_run_subgroup32() && be_.cfg().kernels.vulkan.hc_up_mix {
             skip_op.extend(analysis.hc.iter().filter_map(|&(i, pair)| {
                 hc_up_mix_candidate(be_, pair, scratch, bindings).map(|_| i + 1)
             }));
@@ -20869,7 +20957,8 @@ fn execute_paged_moe<'a>(
     let n_act = physical_slots * nff;
     let rec2 = rec.as_ref().expect("segment always Some between ops");
     let xb = r(*x)?;
-    let fused_decode_swiglu = rows == 1
+    let fused_decode_swiglu = be_.can_run_subgroup32()
+        && rows == 1
         && shared.is_none()
         && !*fused_gate_up
         && !*weight_before
@@ -21309,6 +21398,7 @@ mod tests {
             setup_analysis: GraphSetupAnalysis::analyze(&graph),
             graph,
             eligible: false,
+            dynamic_positions: false,
             replay: Mutex::new(None),
             static_scratch: OnceLock::new(),
             prepare_enabled: true,
@@ -27866,10 +27956,9 @@ mod tests {
                     .fold(0f32, f32::max)
             );
         }
-        assert_ne!(
-            devs[0].name, devs[1].name,
-            "the two devices must be distinct physical GPUs"
-        );
+        if let (Some(a), Some(b)) = (devs[0].device_uuid, devs[1].device_uuid) {
+            assert_ne!(a, b, "the two devices must be distinct physical GPUs");
+        }
     }
 
     /// diffusion-gemma's `MoeFfn` shape: a SEPARATE `router_x` (not `x`), a FUSED `gate_up_exps`

@@ -1,7 +1,12 @@
 #version 460
 // Apply the exact score-desc/index-asc threshold produced by the parallel radix passes, then sort
 // the selected block indices chronologically for sparse attention.
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+// The portable path keeps radix bucket count (256) independent of worker count (128).
+#ifdef PORTABLE_SUBGROUP
+#undef PARALLEL_SCAN
+#endif
+#include "portable_workgroup_size.glsl"
+layout(local_size_x = WG_THREADS, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PC {
     uint blocks;
@@ -41,8 +46,8 @@ void main() {
 #ifdef ORDERED_COLLECT
     collect_ordered(t, pc.blocks, 0u, 0u, prefix_score, rank);
 #else
-    uint begin = pc.blocks * t / 256u;
-    uint end = pc.blocks * (t + 1u) / 256u;
+    uint begin = pc.blocks * t / uint(WG_THREADS);
+    uint end = pc.blocks * (t + 1u) / uint(WG_THREADS);
 
     uint local_ties = 0u;
     for (uint j = begin; j < end; ++j) {
@@ -57,7 +62,7 @@ void main() {
     barrier();
     if (t == 0u) {
         uint prefix = 0u;
-        for (uint lane = 0u; lane < 256u; ++lane) {
+        for (uint lane = 0u; lane < uint(WG_THREADS); ++lane) {
             uint count = tie_prefix[lane];
             tie_prefix[lane] = prefix;
             prefix += count;
@@ -79,15 +84,13 @@ void main() {
     }
     barrier();
 
-    uint i0 = t;
-    uint i1 = t + 256u;
-    if (i0 >= pc.top_k) { chosen[i0] = INVALID; }
-    if (i1 >= pc.top_k) { chosen[i1] = INVALID; }
+    for (uint i = t; i < 512u; i += uint(WG_THREADS)) {
+        if (i >= pc.top_k) { chosen[i] = INVALID; }
+    }
     barrier();
     for (uint width = 2u; width <= 512u; width <<= 1u) {
         for (uint stride = width >> 1u; stride > 0u; stride >>= 1u) {
-            for (uint pass = 0u; pass < 2u; ++pass) {
-                uint i = t + pass * 256u;
+            for (uint i = t; i < 512u; i += uint(WG_THREADS)) {
                 uint j = i ^ stride;
                 if (j > i) {
                     bool ascending = (i & width) == 0u;
@@ -102,7 +105,6 @@ void main() {
             barrier();
         }
     }
-    if (i0 < pc.top_k) { dst[i0] = chosen[i0]; }
-    if (i1 < pc.top_k) { dst[i1] = chosen[i1]; }
+    for (uint i = t; i < pc.top_k; i += uint(WG_THREADS)) { dst[i] = chosen[i]; }
 #endif
 }

@@ -30,8 +30,10 @@
 // fully unrollable) and NCOL | vd; the caller falls back to the chunked path otherwise. k̂/q̂ arrive
 // pre-normalized from deltanet_norm and β/decay pre-computed from deltanet_gates_seq, so the inner
 // loop is pure FMA + reductions — no transcendentals, no LDS, no barriers.
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 #extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
@@ -56,6 +58,25 @@ layout(binding = 3) readonly buffer BG { float bet[]; };  // [rows, nv] β
 layout(binding = 4) readonly buffer DG { float dec[]; };  // [rows, nv] per-token decay
 layout(binding = 5) buffer SB { float state[]; };         // [nv*kd*vd] in/out
 layout(binding = 6) writeonly buffer OB { float outp[]; };// [rows, nv*vd]
+
+#ifdef PORTABLE_SUBGROUP
+shared float portable_sum[NCOL][32];
+
+float workgroup_add(float value, uint column) {
+    uint lane = gl_LocalInvocationID.x;
+    portable_sum[column][lane] = value;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            portable_sum[column][lane] += portable_sum[column][lane + stride];
+        }
+        barrier();
+    }
+    float total = portable_sum[column][0];
+    barrier();
+    return total;
+}
+#endif
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
@@ -109,7 +130,11 @@ void main() {
         }
         float dl[NCOL];
         [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+#ifdef PORTABLE_SUBGROUP
+            dl[c] = (v[ob + c] - workgroup_add(kvp[c], c)) * beta;
+#else
             dl[c] = (v[ob + c] - subgroupAdd(kvp[c])) * beta;
+#endif
         }
 
         // S += k̂⊗Δ, fused with o = q̂ᵀS on the UPDATED state.
@@ -126,7 +151,11 @@ void main() {
         // stores coalesce (columns are contiguous in `outp`). Indices stay compile-time constant —
         // a lane-indexed register array would spill to scratch.
         [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+#ifdef PORTABLE_SUBGROUP
+            float o = workgroup_add(op[c], c);
+#else
             float o = subgroupAdd(op[c]);
+#endif
             if (lane == c) {
                 outp[ob + c] = o;
             }

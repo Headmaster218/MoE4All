@@ -10,6 +10,8 @@ use infr_core::{backend::BufferUsage, error::Result, Backend};
 
 use super::{as_vk_buf, VulkanBackend};
 
+include!(concat!(env!("OUT_DIR"), "/portable_subgroup_map.rs"));
+
 /// Exact widening builds used by the measured narrow projection policy.
 pub(crate) fn weight_f32_build_spv(
     dtype: infr_core::DType,
@@ -42,6 +44,40 @@ pub(crate) fn spv_words(bytes: &[u8]) -> Vec<u32> {
         .map(|c| u32::from_le_bytes(*c))
         .collect()
 }
+
+macro_rules! portable_spv {
+    ($fn_name:ident, $stem:literal) => {
+        pub(crate) fn $fn_name() -> &'static [u32] {
+            const BYTES: &[u8] =
+                include_bytes!(concat!(env!("OUT_DIR"), "/", $stem, "_portable.spv"));
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            S.get_or_init(|| spv_words(BYTES))
+        }
+    };
+}
+
+portable_spv!(quant_q8_portable_spv, "quant_q8");
+portable_spv!(quant_q8_gather_portable_spv, "quant_q8_gather");
+portable_spv!(quant_q8_row_portable_spv, "quant_q8_row");
+portable_spv!(quant_f8_row_portable_spv, "quant_f8_row");
+portable_spv!(rmsnorm_portable_spv, "rmsnorm");
+portable_spv!(rmsnorm_wide_portable_spv, "rmsnorm_wide");
+portable_spv!(rmsnorm_gate_portable_spv, "rmsnorm_gate");
+portable_spv!(rmsnorm_gate_sigmoid_portable_spv, "rmsnorm_gate_sigmoid");
+portable_spv!(rmsnorm_add_portable_spv, "rmsnorm_add");
+portable_spv!(rmsnorm_f16_portable_spv, "rmsnorm_f16");
+portable_spv!(rmsnorm_nw_portable_spv, "rmsnorm_nw");
+portable_spv!(layernorm_portable_spv, "layernorm");
+portable_spv!(qwen_hc_norm_portable_spv, "qwen_hc_norm");
+portable_spv!(qwen_hc_inject_norm_portable_spv, "qwen_hc_inject_norm");
+portable_spv!(softmax_portable_spv, "softmax");
+portable_spv!(softmax_dyn_portable_spv, "softmax_dyn");
+portable_spv!(store_q8_portable_spv, "store_q8");
+portable_spv!(store_q8_dyn_portable_spv, "store_q8_dyn");
+portable_spv!(store_q8_f16_portable_spv, "store_q8_f16");
+portable_spv!(store_q8_f16_dyn_portable_spv, "store_q8_f16_dyn");
+portable_spv!(store_q8_seg_portable_spv, "store_q8_seg");
+portable_spv!(store_q8_f16_seg_portable_spv, "store_q8_f16_seg");
 
 // Generated `native_gemm_spv(name) -> &'static [u32]`: resident dense-GEMM kernel name to
 // its `-DSTREAMED` arena-addressed twin (see build.rs and the Recorder's `matmul_native_*` streamed
@@ -5566,6 +5602,16 @@ impl VulkanBackend {
 mod tests {
     use super::*;
 
+    fn assert_vulkan12_spirv(name: &str, spv: &[u32]) {
+        assert!(spv.len() >= 5, "{name}: malformed SPIR-V header");
+        assert_eq!(spv[0], 0x0723_0203, "{name}: bad SPIR-V magic");
+        assert!(
+            spv[1] <= 0x0001_0500,
+            "{name}: shader targets SPIR-V version {:#x}, above Vulkan 1.2's SPIR-V 1.5 ceiling",
+            spv[1]
+        );
+    }
+
     #[test]
     fn q8_mrow_uses_fixed_row_specializations() {
         assert_eq!(
@@ -5624,6 +5670,332 @@ mod tests {
                     "{dt:?} has a wide A_GLOBAL tile but no NARROW_N twin"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn matrix_and_expert_selectors_have_portable_twins() {
+        use infr_core::DType::*;
+
+        let expert_dtypes = [
+            Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2K, Q3K, Q4K, Q5K, Q6K, Iq4Nl, Iq4Xs, Mxfp4, Nvfp4,
+            Tq1_0, Tq2_0, Q2_0, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S, Iq1S, Iq1M, Bf16, F16, F32,
+        ];
+        for dtype in expert_dtypes {
+            for (name, spv) in [
+                native_id_build_spv(dtype).expect("id selector"),
+                native_idm_build_spv(dtype).expect("idm selector"),
+            ] {
+                let (portable_name, portable) =
+                    portable_subgroup_spv(name).unwrap_or_else(|| panic!("missing {name}"));
+                assert_vulkan12_spirv(portable_name, portable);
+                assert_eq!(portable_name, format!("{name}_portable"));
+                assert!(!spv.is_empty() && !portable.is_empty());
+                assert_ne!(
+                    spv.as_ptr(),
+                    portable.as_ptr(),
+                    "{name} reused its fast SPIR-V"
+                );
+            }
+
+            let paged_name =
+                crate::linear::native_id_paged_kernel_name(dtype).expect("paged id name");
+            let (portable_name, portable) =
+                portable_subgroup_spv(paged_name).unwrap_or_else(|| panic!("missing {paged_name}"));
+            assert_vulkan12_spirv(portable_name, portable);
+            let paged_multi_name =
+                crate::linear::native_idm_paged_kernel_name(dtype).expect("paged idm name");
+            let (portable_name, portable) = portable_subgroup_spv(paged_multi_name)
+                .unwrap_or_else(|| panic!("missing {paged_multi_name}"));
+            assert_vulkan12_spirv(portable_name, portable);
+        }
+
+        for dtype in [
+            Q8_0, Bf16, Q4_0, Q4_1, Q5_0, Q5_1, Q2K, Q3K, Q4K, Q5K, Q6K, Iq4Nl, Iq4Xs, Q2_0,
+        ] {
+            let (name, _) = native_mrow_spv(dtype, 3).expect("mrow selector");
+            let (portable_name, portable) =
+                portable_subgroup_spv(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_vulkan12_spirv(portable_name, portable);
+        }
+
+        for dtype in [
+            Q4K, Q6K, Iq4Xs, Q2K, Q3K, Q5K, Q8_0, Q4_0, Q5_0, Q4_1, Q5_1, Iq4Nl,
+        ] {
+            for (o4, m4) in [(false, false), (false, true), (true, false), (true, true)] {
+                if let Some((name, _)) = native_mmv_mrow_variant_spv(dtype, o4, m4, false) {
+                    let (portable_name, portable) =
+                        portable_subgroup_spv(name).unwrap_or_else(|| panic!("missing {name}"));
+                    assert_vulkan12_spirv(portable_name, portable);
+                }
+            }
+            let (name, _) = native_mmv_mrow_m16_spv(dtype).expect("m16 selector");
+            let (portable_name, portable) =
+                portable_subgroup_spv(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_vulkan12_spirv(portable_name, portable);
+        }
+    }
+
+    #[test]
+    fn portable_reduction_shaders_target_vulkan12_spirv() {
+        for (name, spv) in [
+            ("quant_q8", quant_q8_portable_spv()),
+            ("quant_q8_gather", quant_q8_gather_portable_spv()),
+            ("quant_q8_row", quant_q8_row_portable_spv()),
+            ("quant_f8_row", quant_f8_row_portable_spv()),
+            ("rmsnorm", rmsnorm_portable_spv()),
+            ("rmsnorm_wide", rmsnorm_wide_portable_spv()),
+            ("rmsnorm_gate", rmsnorm_gate_portable_spv()),
+            ("rmsnorm_gate_sigmoid", rmsnorm_gate_sigmoid_portable_spv()),
+            ("rmsnorm_add", rmsnorm_add_portable_spv()),
+            ("rmsnorm_f16", rmsnorm_f16_portable_spv()),
+            ("rmsnorm_nw", rmsnorm_nw_portable_spv()),
+            ("layernorm", layernorm_portable_spv()),
+            ("qwen_hc_norm", qwen_hc_norm_portable_spv()),
+            ("qwen_hc_inject_norm", qwen_hc_inject_norm_portable_spv()),
+            ("softmax", softmax_portable_spv()),
+            ("softmax_dyn", softmax_dyn_portable_spv()),
+            ("store_q8", store_q8_portable_spv()),
+            ("store_q8_dyn", store_q8_dyn_portable_spv()),
+            ("store_q8_f16", store_q8_f16_portable_spv()),
+            ("store_q8_f16_dyn", store_q8_f16_dyn_portable_spv()),
+            ("store_q8_seg", store_q8_seg_portable_spv()),
+            ("store_q8_f16_seg", store_q8_f16_seg_portable_spv()),
+        ] {
+            assert_vulkan12_spirv(name, spv);
+        }
+    }
+
+    #[test]
+    fn portable_q8_stores_do_not_require_f16_or_int16_shaders() {
+        const OP_CAPABILITY: u16 = 17;
+        const OP_TYPE_INT: u16 = 21;
+        const OP_TYPE_FLOAT: u16 = 22;
+        const CAP_FLOAT16: u32 = 9;
+        const CAP_INT16: u32 = 22;
+
+        for (name, spv) in [
+            ("store_q8", store_q8_portable_spv()),
+            ("store_q8_dyn", store_q8_dyn_portable_spv()),
+            ("store_q8_f16", store_q8_f16_portable_spv()),
+            ("store_q8_f16_dyn", store_q8_f16_dyn_portable_spv()),
+            ("store_q8_seg", store_q8_seg_portable_spv()),
+            ("store_q8_f16_seg", store_q8_f16_seg_portable_spv()),
+        ] {
+            assert_vulkan12_spirv(name, spv);
+            let mut i = 5usize;
+            while i < spv.len() {
+                let wc = (spv[i] >> 16) as usize;
+                assert!(wc > 0 && i + wc <= spv.len(), "{name}: malformed SPIR-V");
+                let opcode = (spv[i] & 0xffff) as u16;
+                if opcode == OP_CAPABILITY {
+                    assert_ne!(spv[i + 1], CAP_FLOAT16, "{name}: requires shaderFloat16");
+                    assert_ne!(spv[i + 1], CAP_INT16, "{name}: requires shaderInt16");
+                }
+                if opcode == OP_TYPE_INT || opcode == OP_TYPE_FLOAT {
+                    assert_ne!(spv[i + 2], 16, "{name}: contains a 16-bit arithmetic type");
+                }
+                i += wc;
+            }
+        }
+    }
+
+    /// Q8 KV prefill expands into storage-f16 scratch on devices with no f16
+    /// arithmetic. Both descriptor and segmented readers, including the PACKED4
+    /// dispatch geometry, must resolve a storage-only portable module.
+    #[test]
+    fn portable_q8_dequant_does_not_require_half_arithmetic() {
+        for name in [
+            "dequant_q8_f16",
+            "dequant_q8_f16_seg",
+            "dequant_q8_f16_packed4",
+            "dequant_q8_f16_seg_packed4",
+        ] {
+            let (portable_name, spv) = portable_subgroup_spv(name)
+                .unwrap_or_else(|| panic!("missing portable Q8 dequant variant {name}"));
+            assert_eq!(portable_name, format!("{name}_portable"));
+            assert_vulkan12_spirv(portable_name, spv);
+            let mut i = 5;
+            while i < spv.len() {
+                let words = (spv[i] >> 16) as usize;
+                let opcode = spv[i] & 0xffff;
+                assert!(
+                    words > 0 && i + words <= spv.len(),
+                    "{portable_name}: malformed SPIR-V"
+                );
+                if opcode == 17 {
+                    // OpCapability: storage16 is allowed, arithmetic16 is not.
+                    assert_ne!(spv[i + 1], 9, "{portable_name}: requires shaderFloat16");
+                    assert_ne!(spv[i + 1], 22, "{portable_name}: requires shaderInt16");
+                }
+                assert!(
+                    !(333..=366).contains(&opcode),
+                    "{portable_name}: subgroup opcode {opcode}"
+                );
+                i += words;
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_and_shared_shaders_target_vulkan12_spirv() {
+        for (name, spv) in [
+            ("rmsnorm", rmsnorm_spv()),
+            ("attn_combine", attn_combine_spv()),
+            ("attn_partial", attn_partial_spv()),
+        ] {
+            assert_vulkan12_spirv(name, spv);
+        }
+    }
+
+    #[test]
+    fn split_attention_selectors_have_portable_twins() {
+        fn assert_no_subgroup_ops(name: &str, spv: &[u32]) {
+            assert_vulkan12_spirv(name, spv);
+            let mut i = 5usize;
+            while i < spv.len() {
+                let wc = (spv[i] >> 16) as usize;
+                assert!(wc > 0 && i + wc <= spv.len(), "{name}: malformed SPIR-V");
+                let opcode = (spv[i] & 0xffff) as u16;
+                assert!(
+                    !(333..=366).contains(&opcode),
+                    "{name}: portable SPIR-V contains subgroup opcode {opcode}"
+                );
+                i += wc;
+            }
+        }
+
+        let fixed_variants = [
+            "attn_partial",
+            "attn_partial_nohd",
+            "attn_partial_dyn",
+            "attn_partial_dyn_nohd",
+            "attn_partial_dynac",
+            "attn_partial_dynac_nohd",
+            "attn_partial_q8",
+            "attn_partial_kq8",
+            "attn_partial_vq8",
+            "attn_partial_dyn_q8",
+            "attn_partial_dynac_q8",
+            "attn_partial_bda",
+            "attn_partial_nohd_bda",
+            "attn_partial_kq8_bda",
+            "attn_partial_vq8_bda",
+            "attn_partial_q8_bda",
+            "attn_partial_dyn_bda",
+            "attn_partial_dyn_nohd_bda",
+            "attn_partial_dynac_bda",
+            "attn_partial_dynac_nohd_bda",
+            "attn_partial_dynac_q8_bda",
+            "attn_partial_seg",
+            "attn_partial_seg_nohd",
+            "attn_partial_seg_kq8",
+            "attn_partial_seg_vq8",
+            "attn_partial_seg_q8",
+        ];
+        for name in fixed_variants {
+            let (portable_name, spv) =
+                portable_subgroup_spv(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(portable_name, format!("{name}_portable"));
+            assert!(!spv.is_empty());
+            assert_no_subgroup_ops(portable_name, spv);
+        }
+
+        for dtype in [
+            infr_core::DType::Q4_0,
+            infr_core::DType::Q4_1,
+            infr_core::DType::Q5_0,
+            infr_core::DType::Q5_1,
+        ] {
+            for no_hd in [false, true] {
+                let (name, fast) = attn_partial_ml_kernel(dtype, no_hd);
+                let (_, portable) =
+                    portable_subgroup_spv(name).unwrap_or_else(|| panic!("missing {name}"));
+                assert!(!fast.is_empty() && !portable.is_empty());
+                assert_ne!(fast.as_ptr(), portable.as_ptr());
+                assert_no_subgroup_ops(name, portable);
+            }
+        }
+    }
+
+    #[test]
+    fn qsa_fallbacks_are_subgroup_independent() {
+        fn assert_no_subgroup_ops(name: &str, spv: &[u32]) {
+            assert_vulkan12_spirv(name, spv);
+            let mut i = 5usize;
+            while i < spv.len() {
+                let wc = (spv[i] >> 16) as usize;
+                assert!(wc > 0 && i + wc <= spv.len(), "{name}: malformed SPIR-V");
+                let opcode = (spv[i] & 0xffff) as u16;
+                assert!(
+                    !(333..=366).contains(&opcode),
+                    "{name}: portable SPIR-V contains subgroup opcode {opcode}"
+                );
+                i += wc;
+            }
+        }
+
+        for name in ["qsa_indexer_score", "qsa_indexer_score_seg"] {
+            let (portable_name, portable) =
+                portable_subgroup_spv(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_vulkan12_spirv(portable_name, portable);
+            assert_eq!(portable_name, format!("{name}_portable"));
+            assert_no_subgroup_ops(portable_name, portable);
+        }
+        for name in [
+            "qsa_attention_batch",
+            "qsa_attention_batch_kq8",
+            "qsa_attention_batch_vq8",
+            "qsa_attention_batch_q8",
+            "qsa_attention_batch_seg",
+            "qsa_attention_batch_kq8_seg",
+            "qsa_attention_batch_vq8_seg",
+            "qsa_attention_batch_q8_seg",
+        ] {
+            let (portable_name, portable) =
+                portable_subgroup_spv(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(portable_name, format!("{name}_portable"));
+            assert_no_subgroup_ops(portable_name, portable);
+        }
+    }
+
+    #[test]
+    fn deltanet_sequential_fallbacks_are_subgroup_independent() {
+        for name in ["deltanet_norm", "deltanet_seq", "deltanet_seq_trace"] {
+            let (portable_name, spv) =
+                portable_subgroup_spv(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_vulkan12_spirv(portable_name, spv);
+            assert_eq!(portable_name, format!("{name}_portable"));
+            let mut i = 5usize;
+            while i < spv.len() {
+                let wc = (spv[i] >> 16) as usize;
+                assert!(wc > 0 && i + wc <= spv.len(), "{name}: malformed SPIR-V");
+                let opcode = (spv[i] & 0xffff) as u16;
+                assert!(
+                    !(333..=366).contains(&opcode),
+                    "{portable_name}: subgroup opcode {opcode}"
+                );
+                i += wc;
+            }
+        }
+    }
+
+    #[test]
+    fn diffusion_sampler_fallback_is_subgroup_independent() {
+        let (name, spv) =
+            portable_subgroup_spv("dg_eb_sample").expect("portable DiffusionGemma sampler");
+        assert_vulkan12_spirv(name, spv);
+        assert_eq!(name, "dg_eb_sample_portable");
+        let mut i = 5usize;
+        while i < spv.len() {
+            let wc = (spv[i] >> 16) as usize;
+            assert!(wc > 0 && i + wc <= spv.len(), "malformed {name} SPIR-V");
+            let opcode = (spv[i] & 0xffff) as u16;
+            assert!(
+                !(333..=366).contains(&opcode),
+                "{name}: subgroup opcode {opcode}"
+            );
+            i += wc;
         }
     }
 

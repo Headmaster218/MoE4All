@@ -755,6 +755,21 @@ fn execute_inner(
         },
     );
     let result = (|| {
+        // Retained Decode workspaces are an optimization of primary paged Decode, not a
+        // restriction of Backend::execute_staged. Prefill, fully resident and auxiliary plans
+        // retain the generic ordered-stage contract under the caller's one execution lease.
+        let retain_decode = be_.unified_client.is_none()
+            && be_.moe_paged()
+            && !be_.dense_paged()
+            && plans.iter().all(|plan| {
+                !plan.graph.mtp_verify
+                    && paged_static_phase(&plan.graph) == Some(RuntimePhase::Decode)
+            });
+        if !retain_decode {
+            return run_sequence(stages.len(), input_ready, |index| {
+                super::execute(be_, stages[index].plan, stages[index].bindings)
+            });
+        }
         let _forward = super::preflight_stages(be_, stages)?;
         let _staged_forward = forward_guard(be_);
         if super::staged_continuity_supported(be_, &plans) {

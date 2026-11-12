@@ -39,6 +39,8 @@ pub mod manifest;
 pub mod partial;
 mod reasoning;
 pub use reasoning::ReasoningEffort;
+mod placement;
+pub use placement::ExecutionTarget;
 
 #[cfg(test)]
 mod tests;
@@ -82,6 +84,26 @@ impl std::fmt::Display for AutoProfile {
 }
 
 // ── sections ─────────────────────────────────────────────────────────────────
+
+cfg_struct! {
+    /// Explicit module placement. Inheritance preserves the established shared-device path.
+    ModulePlacement / PartialModulePlacement {
+        /// Embedding execution target: inherit, cpu, or vulkan:N (physical enumeration index).
+        embedding: ExecutionTarget = ExecutionTarget::Inherit,
+        /// Vision is a whole module on one Vulkan device, independent of LLM layer placement.
+        vision: ExecutionTarget = ExecutionTarget::Inherit,
+        /// Optional expected Vulkan device name. This validates the indexed adapter; the name
+        /// alone is never used as a unique device identity.
+        embedding_device_name: Option<String> = None,
+        /// Independent native CPU embedding worker limit. Zero is rejected before loading.
+        embedding_threads: usize = 2,
+        /// Independent Vulkan embedding ceiling. Different GPUs do not inherit the LLM ceiling.
+        /// Same-device embedding shares the LLM's arena and cannot override that arena's budget.
+        embedding_vram_budget: Option<SizeSpec> = None,
+        /// Additional reserve for an independent Embedding GPU (in addition to its allocator guard).
+        embedding_vram_reserve: Option<SizeSpec> = None,
+    }
+}
 
 cfg_struct! {
     /// Device selection and batch shape (`INFR_DEV`, `INFR_CTX`, `INFR_UBATCH`, threads).
@@ -343,6 +365,8 @@ cfg_struct! {
             gemv: GemvCfg => PartialGemvCfg,
         }
         leaves {
+        /// `INFR_SUBGROUP_PORTABLE`: force workgroup-memory kernels for portability validation.
+        subgroup_portable: bool = false,
         /// `INFR_NO_COOPMAT` (inverted). ANDed with [`VulkanCfg::f16`] at the probe: with
         /// `INFR_NO_F16` set, coopmat is off regardless — preserve that AND (§5.2).
         coopmat: bool = true,
@@ -913,11 +937,15 @@ cfg_struct! {
     MultiCfg / PartialMultiCfg {
         /// `INFR_PIPELINE`: layer-split device list, minimum 2 devices.
         pipeline: Option<Vec<usize>> = None,
+        /// Explicit contiguous layer counts in execution-device order, e.g. "32,16". Empty uses
+        /// an equal layer split. This does not imply automatic hardware or memory fitting.
+        pipeline_layers: String = String::new(),
         /// `INFR_TENSOR_PARALLEL`: minimum 2 devices.
         tensor_parallel: Option<Vec<usize>> = None,
         /// `INFR_EXPERT_PARALLEL`: minimum **1** device — the three minimums differ, preserve them.
         expert_parallel: Option<Vec<usize>> = None,
-        /// `INFR_PIPELINE_HOST` (inverted): its ABSENCE selects the P2P transport.
+        /// `INFR_PIPELINE_HOST` (inverted): prefer a prepared shared-RAM GPU copy link when true.
+        /// Unsupported pairs retain host-buffer transport; this is not a remote-VRAM P2P promise.
         pipeline_p2p: bool = true,
         /// `INFR_TP_HOST` (inverted).
         tp_p2p: bool = true,
@@ -1174,6 +1202,8 @@ cfg_struct! {
         subs {
             /// Device selection and batch shape.
             device: DeviceCfg => PartialDeviceCfg,
+            /// Explicit execution targets for independently hosted modules.
+            placement: ModulePlacement => PartialModulePlacement,
             /// Process-default sampling.
             sampling: SamplingCfg => PartialSamplingCfg,
             /// KV cache.

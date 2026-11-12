@@ -13,8 +13,10 @@
 // buffer binding + one L1-cache-hot uint read; the non-PAGED build is BYTE-IDENTICAL to before this
 // existed (zero cost when paging is off — this #ifdef is the "new shader variant" the resident-bank
 // fast path keeps, not a runtime branch).
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 // -DPAGED extends the push constant with the arena's 64-bit base address (split lo/hi to dodge the
@@ -59,7 +61,11 @@ layout(binding = 4) buffer YB { float y_buf[]; };
 layout(binding = 3) buffer YB { float y_buf[]; };
 #endif
 
+#ifdef PORTABLE_SUBGROUP
+shared float part[64];  // one partial per workgroup lane
+#else
 shared float part[8];   // one partial per subgroup (64 threads / min 8-wide subgroup = 8 max)
+#endif
 
 #if defined(PAGED) || defined(STREAMED)
 // Arena read via 64-bit device address (see native_weight_addr.glsl): `w_addr` is set once in main
@@ -111,12 +117,25 @@ void main() {
     for (uint s = t; s < nsub; s += 64u) {
         acc += dqsub(wbase + s * 32u, xbase + s * 32u);
     }
+#ifdef PORTABLE_SUBGROUP
+    part[t] = acc;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (t < s) { part[t] += part[t + s]; }
+        barrier();
+    }
+#else
     float sg = subgroupAdd(acc);
     if (subgroupElect()) { part[gl_SubgroupID] = sg; }
     barrier();
+#endif
     if (t == 0u) {
+#ifdef PORTABLE_SUBGROUP
+        float tot = part[0];
+#else
         float tot = 0.0;
         for (uint s = 0u; s < gl_NumSubgroups; s++) { tot += part[s]; }
+#endif
         y_buf[unit] = tot;
     }
 }

@@ -141,6 +141,14 @@ pub fn parse(get: Get) -> Result<PartialConfig, ConfigError> {
     // The raw spec, unfiltered: the CLI's `.filter(|s| !s.trim().is_empty())` is that consumer's
     // policy and stays at its site, and `resolve_infr_dev_index` tolerates an empty value.
     p.device.dev = opt_text(get, "INFR_DEV");
+    if let Some(raw) = get("INFR_EMBEDDING_DEVICE") {
+        p.placement.embedding = Some(raw.parse().map_err(|message| ConfigError::Env {
+            key: "INFR_EMBEDDING_DEVICE",
+            message,
+        })?);
+    }
+    p.placement.embedding_threads = num_pos(get, "INFR_EMBEDDING_THREADS");
+    p.placement.embedding_device_name = opt_text(get, "INFR_EMBEDDING_DEVICE_NAME");
     p.device.ctx = opt_size(get, "INFR_CTX");
     if let Some(v) = get("INFR_AUTO_PROFILE") {
         p.device.auto_profile = Some(v.parse::<AutoProfile>().map_err(|()| ConfigError::Env {
@@ -234,6 +242,7 @@ pub fn parse(get: Get) -> Result<PartialConfig, ConfigError> {
 
     // ── kernels.vulkan ───────────────────────────────────────────────────────
     let v = &mut p.kernels.vulkan;
+    v.subgroup_portable = flag(get, "INFR_SUBGROUP_PORTABLE");
     v.coopmat = presence_inv(get, "INFR_NO_COOPMAT");
     v.coopmat_8x8 = presence(get, "INFR_CM_8X8");
     v.bf16_coopmat = presence(get, "INFR_BF16_COOPMAT");

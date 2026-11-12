@@ -1,6 +1,11 @@
 #version 460
 // Merge one byte-radix histogram and persist the selected prefix/rank for the next pass.
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+// The portable path keeps radix bucket count (256) independent of worker count (128).
+#ifdef PORTABLE_SUBGROUP
+#undef PARALLEL_SCAN
+#endif
+#include "portable_workgroup_size.glsl"
+layout(local_size_x = WG_THREADS, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PC {
     uint blocks;
@@ -27,11 +32,13 @@ void main() {
         input_prefix = pc.level == 0u ? 0u : work[pc.state_base];
     }
 #endif
-    uint total = 0u;
-    for (uint group = 0u; group < pc.groups; ++group) {
-        total += work[group * 256u + t];
+    for (uint digit = t; digit < 256u; digit += uint(WG_THREADS)) {
+        uint total = 0u;
+        for (uint group = 0u; group < pc.groups; ++group) {
+            total += work[group * 256u + digit];
+        }
+        bucket[digit] = total;
     }
-    bucket[t] = total;
     barrier();
 
 #ifdef PARALLEL_SCAN

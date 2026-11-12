@@ -17,7 +17,7 @@ layout(push_constant) uniform PC { uint n; uint cap;
 #ifdef KV_SEGMENTED
 layout(binding = 0) readonly buffer SB { uvec2 segments[]; };
 #endif
-#ifdef PACKED4
+#if defined(PACKED4) && !defined(PORTABLE_SUBGROUP)
 layout(binding = 1) writeonly buffer DB { uint dst4[]; };
 #else
 layout(binding = 1) writeonly buffer DB { float16_t dst[]; };
@@ -54,6 +54,15 @@ void main() {
     float d = unpackHalf2x16(SU((pc.cap >> 2u) + (bk >> 1u)))[bk & 1u];
 #endif
 #ifdef PACKED4
+#ifdef PORTABLE_SUBGROUP
+    // Keep the typed F16 storage conversion, including its rounding semantics, but never retain
+    // a half value in function storage: legacy devices expose storage16 without shaderFloat16.
+    // Four scalar stores write exactly the same contiguous half bytes as the packed fast path.
+    dst[i] = float16_t(d * float(bitfieldExtract(cw, 0, 8)));
+    dst[i + 1u] = float16_t(d * float(bitfieldExtract(cw, 8, 8)));
+    dst[i + 2u] = float16_t(d * float(bitfieldExtract(cw, 16, 8)));
+    dst[i + 3u] = float16_t(d * float(bitfieldExtract(cw, 24, 8)));
+#else
     // Conversion to f16 is deliberately performed before packing: float16 conversion and
     // packHalf2x16 can otherwise use different rounding modes on the same driver.
     float16_t v0 = float16_t(d * float(bitfieldExtract(cw, 0, 8)));
@@ -62,6 +71,7 @@ void main() {
     float16_t v3 = float16_t(d * float(bitfieldExtract(cw, 24, 8)));
     dst4[i >> 1u] = packHalf2x16(vec2(float(v0), float(v1)));
     dst4[(i >> 1u) + 1u] = packHalf2x16(vec2(float(v2), float(v3)));
+#endif
 #else
     dst[i] = float16_t(d * float(c));
 #endif

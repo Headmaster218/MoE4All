@@ -181,7 +181,13 @@ fn evaluate(
 fn row1_quant_reuse_respects_input_changes_and_aliases() {
     for legacy in [false, true] {
         let mut cfg = Config::default();
-        cfg.device.dev = std::env::var("INFR_DEV").ok();
+        cfg.device.dev =
+            infr_core::config::Config::load_from_layers(&[infr_core::config::env::parse(&|key| {
+                std::env::var(key).ok()
+            })
+            .unwrap()])
+            .device
+            .dev;
         cfg.kernels.vulkan.mmv_mw = Some(!legacy);
         cfg.kernels.vulkan.mmv_decode = legacy;
         cfg.kernels.vulkan.mmv_fuse_quant = false;

@@ -1,14 +1,15 @@
 //! Vulkan backend (`ash` + SPIR-V). The MVP `Backend` impl.
 //!
 //! Reference: `~/Projects/llama.cpp/ggml/src/ggml-vulkan/` and its `vulkan-shaders/*.comp`
-//! (reuse the tuned quant matmul / dequant / attention shaders). Enable device features
-//! `VK_KHR_cooperative_matrix`, `shaderFloat16`, `VK_KHR_16bit_storage`,
-//! `VK_KHR_shader_subgroup_extended_types`. See docs/plan.md.
+//! (reuse the tuned quant matmul / dequant / attention shaders). Vulkan 1.2, buffer-device-address
+//! and 16-bit storage form the baseline. Matrix units, half arithmetic and subgroup geometry are
+//! probed independently; unsupported fast paths use portable workgroup kernels.
 #![allow(dead_code)]
 // GPU kernel record/dispatch APIs bind many distinct buffers (weights, scales, activations,
 // scratch) — wide signatures are inherent here, not a refactor smell.
 #![allow(clippy::too_many_arguments)]
 
+pub mod activation_link;
 mod adapter;
 mod arena;
 pub mod benchmark_report;
@@ -87,13 +88,26 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 
 mod host_ready;
+mod shader_contract;
 use std::time::{Duration, Instant};
 
 use ash::vk;
+
+fn compatible_instance_api(entry: &ash::Entry) -> Result<u32> {
+    let supported = unsafe { entry.try_enumerate_instance_version() }
+        .map_err(|e| be(format!("enumerate instance version: {e}")))?
+        .unwrap_or(vk::API_VERSION_1_0);
+    if supported < vk::API_VERSION_1_2 {
+        return Err(be(
+            "infr's Vulkan backend requires a Vulkan 1.2 loader or newer",
+        ));
+    }
+    Ok(supported.min(vk::API_VERSION_1_3))
+}
 use gpu_allocator::vulkan::{
     Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc,
 };
@@ -258,27 +272,10 @@ static DEVICE_CLASS: std::sync::OnceLock<DeviceClass> = std::sync::OnceLock::new
 /// A PROCESS-GLOBAL because its one consumer, the seam's `ubatch_rows`, is itself a process-global
 /// funnel: the prefill loop, the activation reserve, and the SWA ring sizing must all agree on ONE
 /// chunk height, and they are reached from call sites that hold no backend handle. Same shape and
-/// lifetime as the seam's existing `PINNED_UBATCH`. A multi-GPU process mixing an iGPU and a dGPU
-/// would pin whichever opened first; infr opens exactly one device per process today.
+/// lifetime as the legacy one-shot placement pins. Multi-device stages supply a device-local
+/// placement scope and do not use this fallback for their chunk sizing.
 pub fn device_class() -> Option<DeviceClass> {
     DEVICE_CLASS.get().copied()
-}
-
-/// The SMALLEST `maxStorageBufferRange` any device opened in this process reported — the real
-/// ceiling on one descriptor binding's reach, which used to be assumed at 4 GiB and checked only in
-/// debug builds.
-///
-/// Process-global for the same reason as [`DEVICE_CLASS`]: its consumer is `Recorder::vkb`, the
-/// single choke point every descriptor binding goes through, which is reached from ~360 expression
-/// positions that hold no backend handle. Taking the MINIMUM keeps it conservative if a process
-/// ever opens two devices with different limits (a multi-GPU run) — a bind that fits the smallest
-/// device's limit fits every device's.
-static MAX_STORAGE_BUFFER_RANGE: AtomicU32 = AtomicU32::new(u32::MAX);
-
-/// See [`MAX_STORAGE_BUFFER_RANGE`]. `u32::MAX` before any device has been opened, i.e. the check
-/// it feeds is inert until a real limit has been reported.
-pub(crate) fn max_storage_buffer_range() -> u32 {
-    MAX_STORAGE_BUFFER_RANGE.load(Ordering::Relaxed)
 }
 
 // ── shared GPU state ──────────────────────────────────────────────────────────
@@ -737,6 +734,8 @@ struct VulkanShared {
     _entry: ash::Entry,
     instance: ash::Instance,
     physical_device: vk::PhysicalDevice,
+    device_index: usize,
+    device_uuid: Option<[u8; vk::UUID_SIZE]>,
     exact_silu_quant_order: bool,
     narrow_f32_device: bool,
     /// VK_DRIVER_ID_AMD_PROPRIETARY (amdvlk / LLPC) — read once from the probed driver, because the
@@ -784,9 +783,18 @@ struct VulkanShared {
     /// Must be dropped before the device is destroyed.
     allocator: ManuallyDrop<Mutex<Allocator>>,
     caps: Capabilities,
+    subgroup: crate::caps::SubgroupSupport,
+    shader_int16: bool,
+    shader_int64: bool,
+    storage16: bool,
+    storage8: bool,
+    spirv_1_6: bool,
+    maintenance4: bool,
+    workgroup_limits: crate::caps::WorkgroupLimits,
     max_compute_workgroup_invocations: u32,
     max_compute_workgroup_size_x: u32,
     max_compute_workgroup_count: [u32; 3],
+    max_storage_buffer_range: u32,
     /// Subgroup operations actually available to compute shaders; empty means scalar fallback.
     compute_subgroup_operations: vk::SubgroupFeatureFlags,
     /// Architecture bucket retained for narrow Vulkan kernel-policy decisions that must not leak
@@ -2622,6 +2630,19 @@ fn device_local_heap_bytes(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
         .sum()
 }
 
+fn physical_device_uuid(
+    instance: &ash::Instance,
+    pd: vk::PhysicalDevice,
+) -> Option<[u8; vk::UUID_SIZE]> {
+    let mut ids = vk::PhysicalDeviceIDProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
+    unsafe { instance.get_physical_device_properties2(pd, &mut properties) };
+    ids.device_uuid
+        .iter()
+        .any(|&b| b != 0)
+        .then_some(ids.device_uuid)
+}
+
 /// Prefer the discrete GPU with the most device-local memory. Vulkan enumeration order is not a
 /// useful performance signal on multi-GPU Windows systems, where a small display adapter may be
 /// `Vulkan0`. Ties retain the first enumerated device; with no discrete GPU, device 0 remains the
@@ -2645,6 +2666,9 @@ fn preferred_device_index(devices: &[(vk::PhysicalDeviceType, u64)]) -> usize {
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub index: usize,
+    /// Vulkan deviceUUID identifies the physical adapter across duplicate ICD enumeration entries.
+    /// All-zero (unknown) values are represented as None and must not alias unrelated devices.
+    pub device_uuid: Option<[u8; vk::UUID_SIZE]>,
     pub name: String,
     /// Vulkan's PCI vendor/device identity. These stay available even when the driver does not
     /// expose `VK_EXT_pci_bus_info`, so platform benchmark collectors can disambiguate adapters.
@@ -3474,6 +3498,49 @@ impl VulkanBackend {
         &self.shared.caps
     }
 
+    /// Enumeration index used for this physical device, including the default selection.
+    pub fn device_index(&self) -> usize {
+        self.shared.device_index
+    }
+
+    pub fn device_uuid(&self) -> Option<[u8; vk::UUID_SIZE]> {
+        self.shared.device_uuid
+    }
+
+    pub(crate) fn can_run_subgroup32(&self) -> bool {
+        self.shared.subgroup.can_run(32)
+    }
+
+    pub(crate) fn can_force_subgroup(&self, width: u32) -> bool {
+        self.shared.subgroup.can_pin(width)
+    }
+
+    pub(crate) fn portable_subgroups(&self) -> bool {
+        !self.can_run_subgroup32()
+    }
+
+    pub(crate) fn shader_int16(&self) -> bool {
+        self.shared.shader_int16
+    }
+
+    pub(crate) fn shader_f16_arithmetic(&self) -> bool {
+        self.shared.caps.f16
+    }
+
+    pub(crate) fn storage16(&self) -> bool {
+        self.shared.storage16
+    }
+
+    pub(crate) fn legacy_storage_math(&self) -> bool {
+        !self.shader_f16_arithmetic() || !self.shader_int16()
+    }
+
+    pub(crate) fn workgroup_supported(&self, dimensions: [u32; 3], shared_bytes: u32) -> bool {
+        self.shared
+            .workgroup_limits
+            .supports(dimensions, shared_bytes)
+    }
+
     /// True on the AMD proprietary Windows driver (amdvlk / LLPC). Kernel-tier picks use this to
     /// dodge driver compiler faults — the hd256 fused flash build is the current case, see
     /// `attn_flash_warp_hd256.comp`'s UNROLL macro. RADV (`AMD_OPEN_SOURCE`) and every other vendor
@@ -3800,7 +3867,7 @@ impl VulkanBackend {
         Self::reject_on_apple()?;
         let entry =
             unsafe { ash::Entry::load() }.map_err(|e| be(format!("ash::Entry::load: {e}")))?;
-        let app_info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let app_info = vk::ApplicationInfo::default().api_version(compatible_instance_api(&entry)?);
         let instance = unsafe {
             entry.create_instance(
                 &vk::InstanceCreateInfo::default().application_info(&app_info),
@@ -3817,6 +3884,7 @@ impl VulkanBackend {
             let mut out = Vec::with_capacity(pdevices.len());
             for (index, &pd) in pdevices.iter().enumerate() {
                 let p = unsafe { instance.get_physical_device_properties(pd) };
+                let device_uuid = physical_device_uuid(&instance, pd);
                 let name = unsafe { CStr::from_ptr(p.device_name.as_ptr()) }
                     .to_string_lossy()
                     .into_owned();
@@ -3859,6 +3927,7 @@ impl VulkanBackend {
                 );
                 out.push(DeviceInfo {
                     index,
+                    device_uuid,
                     name,
                     vendor_id: p.vendor_id,
                     device_id: p.device_id,
@@ -3968,13 +4037,14 @@ impl VulkanBackend {
         let entry =
             unsafe { ash::Entry::load() }.map_err(|e| be(format!("ash::Entry::load: {e}")))?;
 
-        // ── instance (Vulkan 1.3) ──────────────────────────────────────────────
+        // Vulkan 1.2 is the compatibility floor; newer shader features remain individually gated.
+        let instance_api_version = compatible_instance_api(&entry)?;
         let app_info = vk::ApplicationInfo::default()
             .application_name(c"infr")
             .application_version(vk::make_api_version(0, 0, 1, 0))
             .engine_name(c"infr-vulkan")
             .engine_version(vk::make_api_version(0, 0, 1, 0))
-            .api_version(vk::API_VERSION_1_3);
+            .api_version(instance_api_version);
 
         // Native Vulkan drivers only (Linux/Windows AMD/NVIDIA/Intel). The MoltenVK portability
         // opt-in that used to live here was removed with the Apple guard above — Apple is the only
@@ -4066,6 +4136,16 @@ impl VulkanBackend {
             })?,
             None => Self::pick_default_device(&instance, &pdevices, cfg.device.dev.as_deref())?,
         };
+        let device_index = pdevices
+            .iter()
+            .position(|&pd| pd == physical_device)
+            .unwrap();
+        let device_uuid = physical_device_uuid(&instance, physical_device);
+        let physical_properties =
+            unsafe { instance.get_physical_device_properties(physical_device) };
+        if physical_properties.api_version < vk::API_VERSION_1_2 {
+            return Err(be("infr's Vulkan backend requires Vulkan 1.2 or newer"));
+        }
 
         // Selection log: which of the enumerated devices this backend actually bound.
         {
@@ -4169,8 +4249,14 @@ impl VulkanBackend {
         }
 
         let has_coop_matrix = has_ext(c"VK_KHR_cooperative_matrix");
-        let has_16bit_storage = has_ext(c"VK_KHR_16bit_storage");
-        let has_8bit_storage = has_ext(c"VK_KHR_8bit_storage");
+        let has_sgsize_ext = has_ext(c"VK_EXT_subgroup_size_control");
+        let has_sgsize_api = physical_properties.api_version.min(instance_api_version)
+            >= vk::API_VERSION_1_3
+            || has_sgsize_ext;
+        let has_maintenance4_ext = has_ext(c"VK_KHR_maintenance4");
+        let has_maintenance4_api = physical_properties.api_version.min(instance_api_version)
+            >= vk::API_VERSION_1_3
+            || has_maintenance4_ext;
         // Packed i8 (int8) dot (dp4a) — the decode i8 `mmv` accumulate. Promoted to core in Vulkan
         // 1.3; probed via the KHR ext for pre-1.3 drivers. Detection-only here (caps.i8_dot); the
         // adapter's i8-mmv gate consults it so a device without packed dot routes to the scalar
@@ -4251,6 +4337,11 @@ impl VulkanBackend {
         let mut f16_feat = vk::PhysicalDeviceShaderFloat16Int8Features::default();
         let mut memmodel_feat = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
         let mut sgsize_feat = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+        let mut storage16_feat = vk::PhysicalDevice16BitStorageFeatures::default();
+        let mut storage8_feat = vk::PhysicalDevice8BitStorageFeatures::default();
+        let mut subgroup_types_feat =
+            vk::PhysicalDeviceShaderSubgroupExtendedTypesFeatures::default();
+        let mut maintenance4_feat = vk::PhysicalDeviceMaintenance4Features::default();
         let mut coopmat_feat = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut intdot_feat = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
         // Buffer-device-address: lets a shader read a buffer via a 64-bit `VkDeviceAddress`
@@ -4267,11 +4358,23 @@ impl VulkanBackend {
         let mut feat2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut f16_feat)
             .push_next(&mut memmodel_feat)
-            .push_next(&mut sgsize_feat)
-            .push_next(&mut coopmat_feat)
-            .push_next(&mut intdot_feat)
+            .push_next(&mut storage16_feat)
+            .push_next(&mut storage8_feat)
+            .push_next(&mut subgroup_types_feat)
             .push_next(&mut bda_feat)
             .push_next(&mut timeline_feat);
+        if has_sgsize_api {
+            feat2 = feat2.push_next(&mut sgsize_feat);
+        }
+        if has_maintenance4_api {
+            feat2 = feat2.push_next(&mut maintenance4_feat);
+        }
+        if has_coop_matrix {
+            feat2 = feat2.push_next(&mut coopmat_feat);
+        }
+        if has_i8_dot_ext {
+            feat2 = feat2.push_next(&mut intdot_feat);
+        }
         if probe_conditional {
             feat2 = feat2.push_next(&mut conditional_feat);
         }
@@ -4294,6 +4397,14 @@ impl VulkanBackend {
         // or vkCreateShaderModule for those kernels violates the VUID under validation. Core 1.0
         // feature; RADV/desktop support it universally, probed here for portability devices.
         let has_int64 = feat2.features.shader_int64 != 0;
+        let has_16bit_storage = storage16_feat.storage_buffer16_bit_access != 0;
+        let has_8bit_storage = storage8_feat.storage_buffer8_bit_access != 0;
+        let has_subgroup_types = subgroup_types_feat.shader_subgroup_extended_types != 0;
+        let has_maintenance4 = has_maintenance4_api && maintenance4_feat.maintenance4 != 0;
+        // Existing model storage formats include FP16 SSBOs, even on the FP32 arithmetic path.
+        if !has_16bit_storage {
+            return Err(be("infr's Vulkan model kernels require storageBuffer16BitAccess; shaderFloat16 arithmetic is optional"));
+        }
         // Read AFTER the `feat2.features` access above: `feat2` holds a mutable borrow of every
         // pushed feature struct (incl. `bda_feat`) until its last use, so the pushed structs can
         // only be read once `feat2` itself is done being touched.
@@ -4343,8 +4454,8 @@ impl VulkanBackend {
         let has_f16 = f16_feat.shader_float16 != 0;
         let has_memmodel = memmodel_feat.vulkan_memory_model != 0;
         let has_memmodel_dev = memmodel_feat.vulkan_memory_model_device_scope != 0;
-        let has_sgsize = sgsize_feat.subgroup_size_control != 0;
-        let has_full_sg = sgsize_feat.compute_full_subgroups != 0;
+        let has_sgsize = has_sgsize_api && sgsize_feat.subgroup_size_control != 0;
+        let has_full_sg = has_sgsize_api && sgsize_feat.compute_full_subgroups != 0;
         // Packed i8 dot: ext advertised AND the feature bit set (same ext-AND-feature discipline as
         // coopmat). Detection-only — the current i8 mmv is DEFAULT-OFF at m=1 (scalar wins), and no
         // shader here uses the ext builtin yet, so we don't add it to the enabled feature chain; the
@@ -4559,7 +4670,7 @@ impl VulkanBackend {
         // coopmat too — preserve that AND, it is not a bug.
         let has_f16 = has_f16 && vkcfg.f16;
         let coopmat_f16 = coopmat_f16
-            .filter(|_| has_f16 && vkcfg.coopmat)
+            .filter(|_| has_f16 && vkcfg.coopmat && !vkcfg.subgroup_portable)
             .filter(|&s| {
                 // 8x8x16 additionally needs a pinnable subgroup size 16: the `_cm8` builds run
                 // 128 threads = 8 warps × 16 lanes (XMX/DPAS is SIMD16-native) and reuse the
@@ -4567,13 +4678,21 @@ impl VulkanBackend {
                 // (Checked here so the coopmat ext is never enabled for a shape we then refuse.
                 // The physical-device subgroup range is queried again for `caps` below; this
                 // early copy exists because that query currently runs after device creation.)
-                if s != infr_core::COOPMAT_TILE_8 {
-                    return true;
-                }
+                let width = if s == infr_core::COOPMAT_TILE_8 {
+                    16
+                } else {
+                    32
+                };
                 let mut sgp = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
                 let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sgp);
                 unsafe { instance.get_physical_device_properties2(physical_device, &mut p2) };
-                has_sgsize && sgp.min_subgroup_size <= 16 && 16 <= sgp.max_subgroup_size
+                has_sgsize
+                    && has_full_sg
+                    && sgp
+                        .required_subgroup_size_stages
+                        .contains(vk::ShaderStageFlags::COMPUTE)
+                    && sgp.min_subgroup_size <= width
+                    && width <= sgp.max_subgroup_size
             });
         // `has_coop_matrix` = ANY usable f16 coopmat shape — drives the ext enable + feature
         // chain below. On a 16x16x16 device this is exactly the old boolean; on an 8x8x16-only
@@ -4630,14 +4749,20 @@ impl VulkanBackend {
         if has_coop_matrix {
             ext_ptrs.push(c"VK_KHR_cooperative_matrix".as_ptr());
         }
-        if has_16bit_storage {
+        if has_ext(c"VK_KHR_16bit_storage") {
             ext_ptrs.push(c"VK_KHR_16bit_storage".as_ptr());
         }
-        if has_8bit_storage {
+        if has_ext(c"VK_KHR_8bit_storage") {
             ext_ptrs.push(c"VK_KHR_8bit_storage".as_ptr());
         }
         if has_subgroup_ext {
             ext_ptrs.push(c"VK_KHR_shader_subgroup_extended_types".as_ptr());
+        }
+        if has_sgsize_ext {
+            ext_ptrs.push(c"VK_EXT_subgroup_size_control".as_ptr());
+        }
+        if has_maintenance4_ext {
+            ext_ptrs.push(c"VK_KHR_maintenance4".as_ptr());
         }
         if has_mem_budget {
             ext_ptrs.push(c"VK_EXT_memory_budget".as_ptr());
@@ -4729,14 +4854,19 @@ impl VulkanBackend {
         //   (required by coopmat), cooperativeMatrix itself.
         let mut shader_f16_ci = vk::PhysicalDeviceShaderFloat16Int8Features::default()
             .shader_float16(has_f16)
-            .shader_int8(true);
+            .shader_int8(has_int8);
         let mut storage16_ci = vk::PhysicalDevice16BitStorageFeatures::default()
             .storage_buffer16_bit_access(has_16bit_storage);
         let mut storage8_ci = vk::PhysicalDevice8BitStorageFeatures::default()
             .storage_buffer8_bit_access(has_8bit_storage);
+        let mut subgroup_types_ci =
+            vk::PhysicalDeviceShaderSubgroupExtendedTypesFeatures::default()
+                .shader_subgroup_extended_types(has_subgroup_types);
         let mut memmodel_ci = vk::PhysicalDeviceVulkanMemoryModelFeatures::default()
             .vulkan_memory_model(has_memmodel)
             .vulkan_memory_model_device_scope(has_memmodel_dev);
+        let mut maintenance4_ci =
+            vk::PhysicalDeviceMaintenance4Features::default().maintenance4(has_maintenance4);
         // Chained below only when `has_coop_matrix` (ext AND probed feature) — see the probe.
         let mut coopmat_ci =
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
@@ -4779,9 +4909,15 @@ impl VulkanBackend {
             .push_next(&mut shader_f16_ci)
             .push_next(&mut storage16_ci)
             .push_next(&mut storage8_ci)
+            .push_next(&mut subgroup_types_ci)
             .push_next(&mut memmodel_ci)
-            .push_next(&mut sgsize_ci)
             .push_next(&mut bda_ci);
+        if has_sgsize_api {
+            device_ci = device_ci.push_next(&mut sgsize_ci);
+        }
+        if has_maintenance4_api {
+            device_ci = device_ci.push_next(&mut maintenance4_ci);
+        }
         if has_i8_dot {
             device_ci = device_ci.push_next(&mut intdot_ci);
         }
@@ -4868,9 +5004,11 @@ impl VulkanBackend {
                 >= vk::API_VERSION_1_3;
         let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default()
-            .push_next(&mut sgsize_props)
             .push_next(&mut maint3_props)
             .push_next(&mut subgroup_props);
+        if has_sgsize_api {
+            props2 = props2.push_next(&mut sgsize_props);
+        }
         if has_maint4_props {
             props2 = props2.push_next(&mut maint4_props);
         }
@@ -4898,9 +5036,12 @@ impl VulkanBackend {
         let device_name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
             .to_string_lossy()
             .into_owned();
-        // (0,0) when subgroup-size-control is unsupported: can't pin any size — the adapter treats
-        // that as "no 32-pin available" and uses the driver's default subgroup for the fallback.
-        let (subgroup_min, subgroup_max) = if has_sgsize {
+        // A range is usable only when compute pipelines may request it.
+        let compute_sgsize = has_sgsize
+            && sgsize_props
+                .required_subgroup_size_stages
+                .contains(vk::ShaderStageFlags::COMPUTE);
+        let (subgroup_min, subgroup_max) = if compute_sgsize {
             (
                 sgsize_props.min_subgroup_size,
                 sgsize_props.max_subgroup_size,
@@ -4908,69 +5049,63 @@ impl VulkanBackend {
         } else {
             (0, 0)
         };
-
-        // infr's Vulkan compute kernels are written for a PINNED subgroup size of 32 (RDNA3 wave32):
-        // rmsnorm / softmax / quant_q8 / the coopmat GEMM / attention QK+PV / flash / DeltaNet all
-        // run at wave32. Explicit specializations dispatch via `kernel_sg(..., 32)`; the ordinary
-        // `kernel()` builder also inspects SPIR-V and safely pins subgroup-using modules to 32. Both
-        // set `requiredSubgroupSize=32` and FAIL pipeline creation on any device that can't provide
-        // it (no `subgroup_size_control`, or 32 outside `[minSubgroupSize, maxSubgroupSize]`).
-        // rmsnorm/softmax run on EVERY forward
-        // and are NOT coopmat-gated, so gating only the coopmat caps wouldn't prevent the crash —
-        // the whole backend needs 32. Refuse the Vulkan backend here (a clean Err, not a mid-forward
-        // panic) so `gpu_available()`/the seam falls back to CPU. Every real target — RADV (32-64),
-        // NVIDIA (32), Intel Arc (…-32) — provides 32; this only rejects exotic no-32 /
-        // no-size-control devices (older/mobile/llvmpipe), which can't run these wave32 kernels
-        // correctly anyway.
-        if !(has_sgsize && subgroup_min <= 32 && 32 <= subgroup_max) {
-            return Err(be(format!(
-                "infr's Vulkan backend requires a pinnable subgroup size of 32 (wave32); this \
-                 device's subgroup range is [{subgroup_min}, {subgroup_max}] and \
-                 subgroup_size_control={has_sgsize} — falling back to another backend"
-            )));
-        }
-
-        // ── sg_pref: pinned subgroup size for the decode GEMV/reduction family ────────────────
-        // Capability-driven: any device whose smallest pinnable subgroup is ≤16 likely has
-        // SIMD8/SIMD16 EUs (Intel Arc, future small-subgroup GPUs) where pinning the decode
-        // GEMV family at 32 starves per-lane registers (llama.cpp pins 16 for mul_mat_vec
-        // on Intel for exactly this). `max(16, subgroup_min)` keeps this Battlemage-proof
-        // (min=8 SKUs still get 16, never 8 — the kernels' lane math is only built for 16/32).
-        // Everything else (RADV 32-64, NVIDIA 32) keeps 32, so the default kernel/pipeline
-        // set there is byte-identical to before this field existed.
-        let sg_default = if subgroup_min <= 16 {
-            16u32.max(subgroup_min)
-        } else {
-            32
+        let detected_subgroup = crate::caps::SubgroupSupport {
+            native_size: subgroup_props.subgroup_size,
+            min_size: subgroup_min,
+            max_size: subgroup_max,
+            size_control: compute_sgsize,
+            compute_full_subgroups: has_full_sg,
+            compute_stage: subgroup_props
+                .supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE),
+            operations: subgroup_props.supported_operations,
         };
-        // `device.subgroup_pref` (`INFR_SG=16|32`): A/B override (Intel testers; inert on devices
-        // that can't pin the value). The env layer already rejects anything but "16"/"32" with the
-        // pre-S5a wording, but the field is now also reachable from the TOML file and `--set`, so
-        // the "only 16 and 32 have builds" POLICY stays here at the consumer (R5) and still refuses
-        // a value it has no kernels for.
-        let sg_pref = match cfg.device.subgroup_pref {
-            Some(16) => 16,
-            Some(32) => 32,
+        let subgroup = if vkcfg.subgroup_portable {
+            detected_subgroup.portable_only()
+        } else {
+            detected_subgroup
+        };
+        let sg_request = match cfg.device.subgroup_pref {
+            Some(16) => Some(16),
+            Some(32) => Some(32),
             Some(other) => {
                 return Err(be(format!(
-                    "device.subgroup_pref (INFR_SG) must be 16 or 32 (got {other}) — the decode \
-                     GEMV family only has subgroup-16 and subgroup-32 builds"
+                    "device.subgroup_pref (INFR_SG) must be 16 or 32 (got {other})"
                 )))
             }
-            None => sg_default,
+            None => None,
         };
-        // A 16 request/default is only usable where 16 is pinnable; otherwise CLEANLY fall back
-        // to 32 (e.g. INFR_SG=16 on RADV wave32: subgroup_min == 32 → stays 32, path set
-        // unchanged). 32 is always pinnable here (hard-required above).
-        let sg_pref = if sg_pref == 16 && !(subgroup_min <= 16 && 16 <= subgroup_max) {
-            tracing::warn!(
-                "[infr] INFR_SG=16 requested but this device's subgroup range \
-                 [{subgroup_min}, {subgroup_max}] cannot pin 16 — keeping 32"
+        let sg_pref = crate::caps::select_decode_subgroup(subgroup, sg_request);
+        if let Some(requested) = sg_request {
+            if requested != sg_pref {
+                tracing::warn!(requested, selected = sg_pref,
+                    "[infr] requested decode subgroup unavailable; zero selects portable workgroup kernels");
+            }
+        }
+        if vkcfg.subgroup_portable || !subgroup.can_run(32) {
+            tracing::info!(
+                native_subgroup = detected_subgroup.native_size,
+                subgroup_min, subgroup_max,
+                size_control = compute_sgsize,
+                compute_full_subgroups = has_full_sg,
+                reduction_path = ?crate::caps::select_reduction_subgroup(subgroup),
+                decode_subgroup = sg_pref,
+                forced = vkcfg.subgroup_portable,
+                "[infr] portable Vulkan subgroup compatibility path selected"
             );
-            32
-        } else {
-            sg_pref
+        }
+        let workgroup_limits = crate::caps::WorkgroupLimits {
+            dimensions: props.limits.max_compute_work_group_size,
+            invocations: props.limits.max_compute_work_group_invocations,
+            shared_bytes: props.limits.max_compute_shared_memory_size,
         };
+        // Portable reductions use 128 threads, while several common elementwise kernels retain
+        // local_size_x=256. Pipeline creation checks each shader's actual dimensions and LDS too.
+        if !workgroup_limits.supports([256, 1, 1], 1024) {
+            return Err(be(format!(
+                "Vulkan device lacks portable-kernel workgroup resources: {workgroup_limits:?}"
+            )));
+        }
 
         // ── integrated GPU + compute-unit count ───────────────────────────────────────────────
         // An iGPU/APU is NOT just "a slow discrete card": it is forced onto the non-coopmat kernel
@@ -5044,11 +5179,6 @@ impl VulkanBackend {
             // bound `Input` writes the caller's memory and the next execute sees it.
             graph_input_inplace: true,
         };
-
-        // Publish this device's descriptor-range ceiling before anything can record a binding
-        // against it (see `MAX_STORAGE_BUFFER_RANGE`).
-        MAX_STORAGE_BUFFER_RANGE
-            .fetch_min(props.limits.max_storage_buffer_range, Ordering::Relaxed);
 
         // Publish the device class BEFORE any caller can size a prefill chunk against it (the seam
         // reads this in `ubatch_rows`, which runs on the first session/KV allocation — strictly
@@ -5349,6 +5479,8 @@ impl VulkanBackend {
                 _entry: entry,
                 instance,
                 physical_device,
+                device_index,
+                device_uuid,
                 // This fusion preserves the split shader's measured driver arithmetic order.
                 // Unknown compilers retain the original pair until exactness is qualified.
                 exact_silu_quant_order: device_probe.driver_id_reported
@@ -5381,9 +5513,19 @@ impl VulkanBackend {
                 recorder_submit_query_pools: Mutex::new(Vec::new()),
                 allocator: ManuallyDrop::new(Mutex::new(allocator)),
                 caps,
+                subgroup,
+                shader_int16: has_int16,
+                shader_int64: has_int64,
+                storage16: has_16bit_storage,
+                storage8: has_8bit_storage,
+                spirv_1_6: physical_properties.api_version.min(instance_api_version)
+                    >= vk::API_VERSION_1_3,
+                maintenance4: has_maintenance4,
+                workgroup_limits,
                 max_compute_workgroup_invocations: props.limits.max_compute_work_group_invocations,
                 max_compute_workgroup_size_x: props.limits.max_compute_work_group_size[0],
                 max_compute_workgroup_count: props.limits.max_compute_work_group_count,
+                max_storage_buffer_range: props.limits.max_storage_buffer_range,
                 compute_subgroup_operations,
                 device_arch,
                 largest_device_local_heap_only: uses_largest_device_local_heap_only(
@@ -6651,6 +6793,50 @@ impl VulkanBackend {
         Ok(pool)
     }
 
+    /// Fill currently unused device room for a standalone auxiliary arena. A failed physical
+    /// allocation can reveal pressure not yet represented by the driver's budget snapshot.
+    /// Retry allocation failures only; never retry a queue/device failure or alter fixed owners.
+    pub fn init_unified_vram_from_available(
+        &self,
+        reserve: u64,
+    ) -> Result<Arc<crate::unified::UnifiedVramPool>> {
+        if let Some(pool) = self.unified_vram() {
+            return Ok(pool);
+        }
+        let mut bytes = self.alloc_room().saturating_sub(reserve) / 256 * 256;
+        for attempt in 0..16 {
+            if bytes < 64 * 1024 * 1024 {
+                return Err(be("no safe device room remains for an auxiliary arena"));
+            }
+            match self.init_unified_vram(
+                usize::try_from(bytes).map_err(|_| be("auxiliary arena size exceeds usize"))?,
+            ) {
+                Ok(pool) => {
+                    pool.verify_final_residency(self)?;
+                    return Ok(pool);
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    let allocation_failure = message.contains("VRAM budget exceeded")
+                        || message.contains("ERROR_OUT_OF_DEVICE_MEMORY")
+                        || message.contains("ERROR_OUT_OF_HOST_MEMORY");
+                    if !allocation_failure || attempt == 15 {
+                        return Err(error);
+                    }
+                    let next = bytes
+                        .saturating_sub((bytes / 20).max(256 * 1024 * 1024))
+                        .min(self.alloc_room().saturating_sub(reserve))
+                        / 256
+                        * 256;
+                    tracing::warn!(attempt=attempt+1, old_bytes=bytes, new_bytes=next,
+                        reason=%message, "auxiliary arena physical allocation retry");
+                    bytes = next;
+                }
+            }
+        }
+        unreachable!()
+    }
+
     /// Expert-aware initializer: physical shard boundaries are placed between slots so the
     /// driver allocation cap never strands an unusable tail smaller than the next slot.
     fn plan_unified_vram_for_expert_slots(
@@ -7733,7 +7919,25 @@ impl VulkanBackend {
         let buffer = unsafe { self.shared.device.create_buffer(&buf_ci, None) }
             .map_err(|e| be(format!("create_buffer: {e}")))?;
 
-        let requirements = unsafe { self.shared.device.get_buffer_memory_requirements(buffer) };
+        let mut requirements = unsafe { self.shared.device.get_buffer_memory_requirements(buffer) };
+
+        // Request-scoped auxiliary weights may upload while a resident Decode tape keeps its
+        // scratch alive. CpuToGpu's preferred type can be the tiny DEVICE_LOCAL BAR heap, even
+        // though ordinary system RAM is plentiful. Auxiliary transfer staging belongs in host
+        // RAM when that type is compatible; leave LLM allocation and UMA planning unchanged.
+        if self.unified_client.is_some()
+            && !self.shared.caps.unified_memory
+            && location == MemoryLocation::CpuToGpu
+            && matches!(label, "upload_staging" | "upload_range_staging")
+        {
+            if let Some(ty) = self.shared.host_overflow_type {
+                if requirements.memory_type_bits & (1 << ty) != 0 {
+                    // Keep gpu-allocator's pooled lifetime and reuse; a dedicated allocation for
+                    // every tiny norm tensor needlessly churns the driver's host-memory objects.
+                    requirements.memory_type_bits = 1 << ty;
+                }
+            }
+        }
 
         // Large buffers (KV cache, big weights) get a DEDICATED exact-size VkDeviceMemory; otherwise
         // they sub-allocate into gpu-allocator's 256 MiB blocks and waste the remainder (e.g. 3×67 MiB
@@ -12017,6 +12221,32 @@ mod tests {
         drop(vision_weights);
         primary.runtime_phase.lock().unwrap().release_phase();
         assert_eq!(pool.stats().allocated_bytes, 0);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn auxiliary_upload_staging_uses_host_memory_without_charging_vram() {
+        let primary = VulkanBackend::new().unwrap();
+        primary.init_unified_vram(8 * 1024 * 1024).unwrap();
+        let auxiliary = primary.fork_vision_client().unwrap();
+        let before = primary.shared.device_used.load(Ordering::Relaxed);
+        let staging = auxiliary
+            .make_buf(4096, MemoryLocation::CpuToGpu, "upload_staging")
+            .unwrap();
+        assert!(staging.mapped_ptr().is_some());
+        if !primary.shared.caps.unified_memory && primary.shared.host_overflow_type.is_some() {
+            let Backing::Pooled(allocation) = &staging.backing else {
+                panic!("auxiliary staging must retain the normal allocator's pooled lifetime");
+            };
+            assert!(!allocation
+                .memory_properties()
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
+            assert_eq!(primary.shared.device_used.load(Ordering::Relaxed), before);
+        }
+        auxiliary.upload(&staging, &[83; 4096]).unwrap();
+        let mut bytes = [0; 4096];
+        auxiliary.download(&staging, &mut bytes).unwrap();
+        assert_eq!(bytes, [83; 4096]);
     }
 
     #[test]

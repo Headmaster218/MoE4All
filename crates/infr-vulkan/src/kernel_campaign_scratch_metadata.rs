@@ -86,6 +86,7 @@ fn plan(graph: &Graph) -> VkDecodePlan {
     VkDecodePlan {
         graph: graph.clone(),
         eligible: false,
+        dynamic_positions: false,
         replay: Mutex::new(None),
         static_scratch: OnceLock::new(),
         prepare_enabled: true,

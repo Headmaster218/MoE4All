@@ -16,8 +16,10 @@
 // native_gemv.comp deliberately KEEPS its tree: measured neutral-to-negative there (RDNA3 wave64
 // runs a 64-thread workgroup as one wave, so its barriers are nearly free; qwen3-8b tg128 lost 6%
 // with the subgroup form), while this kernel's 8-row tree was the real cost.
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -38,8 +40,12 @@ layout(binding = 2) buffer YB { float y_buf[]; };
 #define MR 8
 #endif
 const uint MAX_ROWS = MR;
-const uint MAX_SG = 8u;             // 64 threads / min 8-wide subgroup
-shared float part[MAX_ROWS * MAX_SG]; // one partial per (row, subgroup)
+#ifdef PORTABLE_SUBGROUP
+const uint REDUCE_SLOTS = 64u;
+#else
+const uint REDUCE_SLOTS = 8u;       // 64 threads / min 8-wide subgroup
+#endif
+shared float part[MAX_ROWS * REDUCE_SLOTS];
 
 #include "native_weight_addr.glsl"
 #define NW(i) arena_word(i)
@@ -79,16 +85,37 @@ void main() {
             }
         }
     }
+#ifdef PORTABLE_SUBGROUP
+    for (uint r = 0u; r < MAX_ROWS; r++) {
+        if (r < pc.rows) { part[r * REDUCE_SLOTS + t] = acc[r]; }
+    }
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (t < s) {
+            for (uint r = 0u; r < MAX_ROWS; r++) {
+                if (r < pc.rows) {
+                    part[r * REDUCE_SLOTS + t] += part[r * REDUCE_SLOTS + t + s];
+                }
+            }
+        }
+        barrier();
+    }
+#else
     for (uint r = 0u; r < MAX_ROWS; r++) {
         if (r < pc.rows) {
             float sg = subgroupAdd(acc[r]);
-            if (subgroupElect()) { part[r * MAX_SG + gl_SubgroupID] = sg; }
+            if (subgroupElect()) { part[r * REDUCE_SLOTS + gl_SubgroupID] = sg; }
         }
     }
     barrier();
+#endif
     if (t < pc.rows) {
+#ifdef PORTABLE_SUBGROUP
+        float tot = part[t * REDUCE_SLOTS];
+#else
         float tot = 0.0;
-        for (uint s = 0u; s < gl_NumSubgroups; s++) { tot += part[t * MAX_SG + s]; }
+        for (uint s = 0u; s < gl_NumSubgroups; s++) { tot += part[t * REDUCE_SLOTS + s]; }
+#endif
         y_buf[t * pc.out_f + o] = tot;
     }
 }

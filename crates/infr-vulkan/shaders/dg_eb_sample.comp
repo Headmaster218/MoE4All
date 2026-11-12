@@ -21,10 +21,13 @@
 //      chunk sums taken in thread order reproduce the same cumulative walk as the host's serial
 //      loop. Thread 0 finds which chunk crosses `target` from the (cheap, 256-element) chunk-sum
 //      array, then ONLY that one thread re-scans its own (bounded) chunk to pin the exact index.
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#include "portable_workgroup_size.glsl"
+layout(local_size_x = WG_THREADS, local_size_y = 1, local_size_z = 1) in;
 layout(push_constant) uniform PC { uint dim; float temp_inv; } pc;
 layout(binding = 0) readonly buffer LB { float logits[]; };   // [rows, dim]
 layout(binding = 1) readonly buffer UB { float u[]; };        // [rows] host-drawn uniform in [0,1)
@@ -32,8 +35,8 @@ layout(binding = 2) writeonly buffer AB { uint argmax_id[]; };  // [rows]
 layout(binding = 3) writeonly buffer EB { float entropy[]; };   // [rows]
 layout(binding = 4) writeonly buffer SB { uint sampled_id[]; }; // [rows]
 
-shared float sval[256];
-shared uint sidx[256];
+shared float sval[WG_THREADS];
+shared uint sidx[WG_THREADS];
 // Sized 256/MIN_SG (min subgroup 16) so a 16-lane subgroup can't overrun; the pipeline pins
 // requiredSubgroupSize=32 (kernel_sg(..., 32)), so only part[0..gl_NumSubgroups) (=8) is ever used.
 shared float part[16]; // one partial per subgroup (256 threads / sg; 8 waves @ sg32)
@@ -53,14 +56,14 @@ void main() {
     // `argmax.comp`'s tie-break) ─────────────────────────────────────────────────────────────
     float best = -1e30; // sentinel below any real logit (matches argmax.comp)
     uint bi = 0u;
-    for (uint i = t; i < dim; i += 256u) {
+    for (uint i = t; i < dim; i += uint(WG_THREADS)) {
         float z = logits[base + i] * temp_inv;
         if (z > best) { best = z; bi = i; }
     }
     sval[t] = best;
     sidx[t] = bi;
     barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
+    for (uint s = uint(WG_THREADS) / 2u; s > 0u; s >>= 1u) {
         // Lower-index-wins tie-break, matching argmax.comp + the host's first-maximum argmax.
         if (t < s
             && (sval[t + s] > sval[t] || (sval[t + s] == sval[t] && sidx[t + s] < sidx[t]))) {
@@ -79,12 +82,29 @@ void main() {
     // ── Pass 2: Z = sum(e_i), S = sum(e_i*(z_i-m)) — order-independent, subgroup-reduced ──────
     float sum_e = 0.0;
     float sum_ez = 0.0;
-    for (uint i = t; i < dim; i += 256u) {
+    for (uint i = t; i < dim; i += uint(WG_THREADS)) {
         float z = logits[base + i] * temp_inv;
         float e = exp(z - m);
         sum_e += e;
         sum_ez += e * (z - m);
     }
+#ifdef PORTABLE_SUBGROUP
+    sval[t] = sum_e;
+    barrier();
+    for (uint s = uint(WG_THREADS) / 2u; s > 0u; s >>= 1u) {
+        if (t < s) { sval[t] += sval[t + s]; }
+        barrier();
+    }
+    float tot_e = sval[0];
+    barrier();
+    sval[t] = sum_ez;
+    barrier();
+    for (uint s = uint(WG_THREADS) / 2u; s > 0u; s >>= 1u) {
+        if (t < s) { sval[t] += sval[t + s]; }
+        barrier();
+    }
+    float tot_ez = sval[0];
+#else
     sum_e = subgroupAdd(sum_e);
     if (subgroupElect()) { part[gl_SubgroupID] = sum_e; }
     barrier();
@@ -97,6 +117,7 @@ void main() {
     barrier();
     float tot_ez = 0.0;
     for (uint s = 0u; s < gl_NumSubgroups; s++) { tot_ez += part[s]; }
+#endif
 
     if (t == 0u) {
         sh_zsum = tot_e;
@@ -106,7 +127,7 @@ void main() {
     float zs = sh_zsum;
 
     // ── Pass 3: forward CDF inversion in vocab order — target = u[row]*zs ─────────────────────
-    uint csz = (dim + 255u) / 256u;
+    uint csz = (dim + uint(WG_THREADS) - 1u) / uint(WG_THREADS);
     uint c0 = min(t * csz, dim);
     uint c1 = min(c0 + csz, dim);
     float local_sum = 0.0;
@@ -120,10 +141,10 @@ void main() {
     float target = u[row] * zs;
     if (t == 0u) {
         float running = 0.0;
-        uint sel = 255u; // fallback: last chunk (mirrors the host's `sampled = vocab-1` default)
+        uint sel = uint(WG_THREADS) - 1u; // fallback: last chunk (mirrors the host's `sampled = vocab-1` default)
         float local_target = 1.0e30; // huge => the fallback chunk's scan never "finds" early
         bool found = false;
-        for (uint b = 0u; b < 256u; b++) {
+        for (uint b = 0u; b < uint(WG_THREADS); b++) {
             float nxt = running + sval[b];
             if (!found && nxt >= target) {
                 sel = b;

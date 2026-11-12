@@ -1,4 +1,7 @@
 #version 460
+#if defined(PORTABLE_SUBGROUP) && defined(FOUR_BLOCKS)
+#error Four-block quantization requires its independent wave32 layout
+#endif
 // Quantize f32 activations A[m,k] → symmetric int8 (Q8) per BLK-element block, for the dp4a mmq
 // prefill matmul. One workgroup (= one subgroup, 32 threads) per (row, block). Outputs:
 //   qa[m,k]    int8   — q = round(a / d), d = amax/127  (K contiguous → read as packed u32 by mmq)
@@ -8,8 +11,10 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_8bit_storage : require
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 #ifdef FOUR_BLOCKS
 // The host pins a 32-wide subgroup: four independent blocks per workgroup.
@@ -38,6 +43,9 @@ layout(binding = 0) readonly buffer ABuf { float a[]; };       // [m, k]
 layout(binding = QB) writeonly buffer QBuf { int8_t qa[]; };    // [m, k]
 layout(binding = DBI) writeonly buffer DBuf { float16_t dact[]; }; // [m, nblk]
 layout(binding = SBI) writeonly buffer SBuf { float16_t sact[]; }; // [m, nblk]
+#ifdef PORTABLE_SUBGROUP
+shared float portable_part[32];
+#endif
 
 void main() {
     // Uniform before any access/collective; the host validates the same u32 index domain.
@@ -65,13 +73,37 @@ void main() {
 #else
     float v = a[idx];
 #endif
-    float amax = subgroupMax(abs(v));
+    float amax;
+#ifdef PORTABLE_SUBGROUP
+    portable_part[t] = abs(v);
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (t < stride) { portable_part[t] = max(portable_part[t], portable_part[t + stride]); }
+        barrier();
+    }
+    amax = portable_part[0];
+    // Retire every max read before this scratch is reused for the dequantized sum.
+    barrier();
+#else
+    amax = subgroupMax(abs(v));
+#endif
     float d = amax / 127.0;
     float inv = (amax > 0.0) ? 1.0 / d : 0.0;
     int q = int(round(v * inv));
     q = clamp(q, -127, 127);
     qa[idx] = int8_t(q);
-    float s = subgroupAdd(d * float(q));
+    float s;
+#ifdef PORTABLE_SUBGROUP
+    portable_part[t] = d * float(q);
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (t < stride) { portable_part[t] += portable_part[t + stride]; }
+        barrier();
+    }
+    s = portable_part[0];
+#else
+    s = subgroupAdd(d * float(q));
+#endif
     if (t == 0u) {
         dact[row * nblk + blk] = float16_t(d);
         sact[row * nblk + blk] = float16_t(s);

@@ -9,10 +9,13 @@
 // because the mean must be known before any variance term can be formed.
 // Only user: deepseek32's `indexer_k_norm` (`Op::LayerNorm`) — the family's one non-RMS norm.
 // Requires requiredSubgroupSize=32 (wave32 -> 8 subgroups).
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
-#define NTHREAD 256u
+#include "portable_workgroup_size.glsl"
+#define NTHREAD uint(WG_THREADS)
 #define NSGMAX 8
 
 layout(local_size_x = NTHREAD, local_size_y = 1, local_size_z = 1) in;
@@ -24,11 +27,26 @@ layout(binding = 2) readonly buffer BB { float b[]; };
 layout(binding = 3) buffer YB { float y[]; };
 
 shared float part[NSGMAX];
+#ifdef PORTABLE_SUBGROUP
+shared float portable_part[NTHREAD];
+#endif
 
 // Sum `v` across the whole workgroup; every invocation gets the total. Called twice (mean, then
 // variance) from uniform control flow, so the trailing barrier is load-bearing: it retires every
 // invocation's reads of `part` before the next call overwrites the same slots.
 float wg_sum(float v) {
+#ifdef PORTABLE_SUBGROUP
+    uint t = gl_LocalInvocationIndex;
+    portable_part[t] = v;
+    barrier();
+    for (uint stride = NTHREAD >> 1u; stride > 0u; stride >>= 1u) {
+        if (t < stride) { portable_part[t] += portable_part[t + stride]; }
+        barrier();
+    }
+    float tot = portable_part[0];
+    barrier();
+    return tot;
+#else
     v = subgroupAdd(v);
     if (subgroupElect()) { part[gl_SubgroupID] = v; }
     barrier();
@@ -37,6 +55,7 @@ float wg_sum(float v) {
     for (uint s = 0u; s < nsg; s++) { tot += part[s]; }
     barrier();
     return tot;
+#endif
 }
 
 void main() {

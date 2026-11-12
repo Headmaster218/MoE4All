@@ -4,11 +4,24 @@ use super::*;
 use infr_core::backend::BufferUsage;
 use infr_core::{config::Config, DType};
 
+fn selected_device_config() -> Config {
+    let resolved = VulkanBackend::cfg_from_env().expect("resolve test device configuration");
+    let mut config = Config::default();
+    config.device.dev = resolved.device.dev.clone();
+    config
+}
+
 #[test]
 #[ignore = "requires a Vulkan GPU with int8 dot and 256-thread workgroups"]
 fn q8_i8_gqa2_replay_matches_one_head_partials() {
     let mut config = Config::default();
-    config.device.dev = std::env::var("INFR_DEV").ok();
+    config.device.dev =
+        infr_core::config::Config::load_from_layers(&[infr_core::config::env::parse(&|key| {
+            std::env::var(key).ok()
+        })
+        .unwrap()])
+        .device
+        .dev;
     let be = VulkanBackend::new_with(Arc::new(config)).unwrap();
     if !be.caps().i8_dot
         || be.max_shared_memory_bytes() < 16_384
@@ -238,7 +251,13 @@ fn quant_q8_gather_four_matches_scalar_including_duplicate_rows() {
 
 fn check_quant_q8_four(gather: bool) {
     let mut config = Config::default();
-    config.device.dev = std::env::var("INFR_DEV").ok();
+    config.device.dev =
+        infr_core::config::Config::load_from_layers(&[infr_core::config::env::parse(&|key| {
+            std::env::var(key).ok()
+        })
+        .unwrap()])
+        .device
+        .dev;
     let be = VulkanBackend::new_with(Arc::new(config)).unwrap();
     if be.shared.max_compute_workgroup_invocations < 128
         || be.shared.max_compute_workgroup_size_x < 128
@@ -355,8 +374,7 @@ fn check_quant_q8_four(gather: bool) {
 #[test]
 #[ignore = "requires a Vulkan GPU with buffer device address support"]
 fn q8_dequant_packed_matches_scalar_for_flat_and_segmented_kv() {
-    let mut config = Config::default();
-    config.device.dev = std::env::var("INFR_DEV").ok();
+    let config = selected_device_config();
     let be = VulkanBackend::new_with(Arc::new(config)).unwrap();
     let make_data = |cap: usize, salt: usize| {
         let mut data = vec![0u8; cap + cap / 32 * 2];
@@ -499,8 +517,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(dt: DType, rows: usize, k: usize, n: usize, group_outs: usize) -> Self {
-        let mut config = Config::default();
-        config.device.dev = std::env::var("INFR_DEV").ok();
+        let config = selected_device_config();
         let be = VulkanBackend::new_with(Arc::new(config)).unwrap();
         let (block, bytes) = infr_gguf::block_layout(dt);
         let w_base = std::env::var("MOE4ALL_AB_WBASE_BLOCKS")
@@ -791,8 +808,7 @@ fn portable_mmv_ab() {
 fn portable_q8_attention_ab() {
     let old_spv = shader("MOE4ALL_AB_OLD_SPV");
     let new_spv = shader("MOE4ALL_AB_NEW_SPV");
-    let mut config = Config::default();
-    config.device.dev = std::env::var("INFR_DEV").ok();
+    let config = selected_device_config();
     let be = VulkanBackend::new_with(Arc::new(config)).unwrap();
     let old = be.kernel_sg("portable_q8_ab_old", &old_spv, 6, 60, 32);
     let new = be.kernel_sg("portable_q8_ab_new", &new_spv, 6, 60, 32);

@@ -124,6 +124,10 @@ macro_rules! knobs {
 knobs! {
     // ── device (§6.1) ────────────────────────────────────────────────────────
     "INFR_DEV"                  => "device.dev",               Text, Ignored, "vulkan0", migrated;
+    "INFR_EMBEDDING_DEVICE"     => "placement.embedding", Literal, Error, "vulkan:1", migrated;
+    "INFR_EMBEDDING_DEVICE_NAME" => "placement.embedding_device_name", Text, Ignored, "Adapter", migrated;
+    "INFR_EMBEDDING_THREADS"    => "placement.embedding_threads", Int, Ignored, "2", migrated;
+    "INFR_SUBGROUP_PORTABLE"    => "kernels.vulkan.subgroup_portable", Flag, Ignored, "1", migrated;
     "INFR_CTX"                  => "device.ctx",               Size, Ignored, "32k",     migrated;
     "INFR_AUTO_PROFILE"         => "device.auto_profile",      Literal, Error, "aggressive", migrated;
     "INFR_VRAM_BUDGET"          => "device.vram_budget",       Size, Ignored, "23GiB",   migrated;
@@ -440,4 +444,13 @@ pub const NOT_MIGRATED: &[(&str, &str)] = &[
 /// - `INFR_CPU` / `INFR_METAL` — DEAD. Removed as backend selectors; the only references left are
 ///   `cli/main.rs`'s `legacy_metal_cpu_flags_are_no_longer_read` regression test and doc comments.
 ///   Do not add them to `Config`; do not remove that test.
-pub const NOT_KNOBS: &[&str] = &["INFR_TP", "INFR_EP", "INFR_CPU", "INFR_METAL"];
+/// - `INFR_SHADER_BUILD_JOBS` — build.rs-only shader compiler concurrency, not runtime policy.
+///   A positive usize overrides CARGO_BUILD_JOBS / available_parallelism; compilation caps it
+///   at four and at the number of shader jobs. Invalid values fail the build.
+pub const NOT_KNOBS: &[&str] = &[
+    "INFR_TP",
+    "INFR_EP",
+    "INFR_CPU",
+    "INFR_METAL",
+    "INFR_SHADER_BUILD_JOBS",
+];

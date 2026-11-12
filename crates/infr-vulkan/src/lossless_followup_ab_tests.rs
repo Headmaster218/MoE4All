@@ -128,7 +128,13 @@ fn compare(
 
 fn backend() -> VulkanBackend {
     let mut config = infr_core::config::Config::default();
-    config.device.dev = std::env::var("INFR_DEV").ok();
+    config.device.dev =
+        infr_core::config::Config::load_from_layers(&[infr_core::config::env::parse(&|key| {
+            std::env::var(key).ok()
+        })
+        .unwrap()])
+        .device
+        .dev;
     VulkanBackend::new_with(Arc::new(config)).unwrap()
 }
 

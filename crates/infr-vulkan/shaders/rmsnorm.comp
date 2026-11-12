@@ -25,18 +25,22 @@
 // workgroups) and the per-head V/Q/K norms (rows=n_head, small dim) keep the 256-thread build.
 // Mutually exclusive with GATE/ADD/F16IO.
 // Requires requiredSubgroupSize=32 (wave32 → 8 subgroups, or 32 under WIDE).
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 #ifdef F16IO
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #endif
 
-#ifdef WIDE
+#include "portable_workgroup_size.glsl"
+
+#if defined(WIDE) && !defined(PORTABLE_SUBGROUP)
 #define NTHREAD 1024u
 #define NSGMAX 32
 #else
-#define NTHREAD 256u
+#define NTHREAD uint(WG_THREADS)
 #define NSGMAX 8
 #endif
 
@@ -73,6 +77,20 @@ layout(binding = 2) buffer YB { float y[]; };
 #endif
 
 shared float part[NSGMAX];
+#ifdef PORTABLE_SUBGROUP
+shared float portable_part[NTHREAD];
+
+float workgroup_sum(float value) {
+    uint t = gl_LocalInvocationIndex;
+    portable_part[t] = value;
+    barrier();
+    for (uint stride = NTHREAD >> 1u; stride > 0u; stride >>= 1u) {
+        if (t < stride) { portable_part[t] += portable_part[t + stride]; }
+        barrier();
+    }
+    return portable_part[0];
+}
+#endif
 
 void main() {
     uint r = gl_WorkGroupID.x;
@@ -99,13 +117,16 @@ void main() {
 #endif
 #endif
 
+    float tot = 0.0;
+#ifdef PORTABLE_SUBGROUP
+    tot = workgroup_sum(ss);
+#else
     ss = subgroupAdd(ss);
     if (subgroupElect()) { part[gl_SubgroupID] = ss; }
     barrier();
-
-    float tot = 0.0;
     uint nsg = gl_NumSubgroups;
     for (uint s = 0u; s < nsg; s++) { tot += part[s]; }
+#endif
     float scale = inversesqrt(tot / float(pc.dim) + pc.eps);
 
 #ifdef WIDE

@@ -8,7 +8,9 @@
 // One 32-lane workgroup per (token, k-head): the lanes split the kd-dim reduction and the norm is a
 // single subgroupAdd — no LDS, no barriers. Grid is rows·nk (8192 at rows=512, nk=16), so this pass
 // is embarrassingly parallel and effectively free next to the scan.
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -25,6 +27,23 @@ layout(binding = 1) readonly buffer KB { float k[]; };    // [rows, nk*kd] raw
 layout(binding = 2) writeonly buffer KN { float kng[]; }; // [rows, nk*kd] k̂
 layout(binding = 3) writeonly buffer QN { float qng[]; }; // [rows, nk*kd] q̂ ×1/√kd
 
+#ifdef PORTABLE_SUBGROUP
+shared float portable_sum[32];
+
+float workgroup_add(float value) {
+    uint lane = gl_LocalInvocationID.x;
+    portable_sum[lane] = value;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) { portable_sum[lane] += portable_sum[lane + stride]; }
+        barrier();
+    }
+    float total = portable_sum[0];
+    barrier();
+    return total;
+}
+#endif
+
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint tok = gl_WorkGroupID.x / pc.nk;
@@ -38,8 +57,13 @@ void main() {
         ks += a * a;
         qs += b * b;
     }
+#ifdef PORTABLE_SUBGROUP
+    float kinv = 1.0 / sqrt(workgroup_add(ks) + pc.eps);
+    float qinv = pc.qscale / sqrt(workgroup_add(qs) + pc.eps);
+#else
     float kinv = 1.0 / sqrt(subgroupAdd(ks) + pc.eps);
     float qinv = pc.qscale / sqrt(subgroupAdd(qs) + pc.eps);
+#endif
 
     for (uint i = lane; i < pc.kd; i += 32u) {
         kng[base + i] = k[base + i] * kinv;

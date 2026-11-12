@@ -1,0 +1,78 @@
+#version 460
+#ifdef KV_SEGMENTED
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+// Correctness-first QSA indexer score path for devices that cannot execute the fixed-wave32
+// tile. One workgroup owns one (query row, compressed KV block); reductions use workgroup memory
+// only. The fixed qsa_indexer_score shaders remain the performance path on wave32 hardware.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint kv_len;
+    uint n_head;
+    uint head_dim;
+    uint ratio;
+    float scale;
+#ifdef KV_SEGMENTED
+    uint block_shift;
+#endif
+} pc;
+layout(binding = 0) readonly buffer QB { uint q[]; };
+#ifdef KV_SEGMENTED
+layout(binding = 1) readonly buffer KB { uvec2 block_segments[]; };
+#include "kv_addr.glsl"
+#else
+layout(binding = 1) readonly buffer KB { float block_k[]; };
+#endif
+layout(binding = 2) writeonly buffer SB { float scores[]; };
+
+shared float parts[128];
+
+float qread(uint i) {
+    uint w = q[i >> 1u];
+    uint h = (i & 1u) == 0u ? w & 0xffffu : w >> 16u;
+    return unpackHalf2x16(h).x;
+}
+
+float block_read(uint block, uint d) {
+    uint elem = block * pc.head_dim + d;
+#ifdef KV_SEGMENTED
+    uint segment = kv_segment(elem, pc.block_shift);
+    uint local = kv_segment_local(elem, pc.block_shift);
+    return kv_f32(kv_segment_base(block_segments[segment]), local);
+#else
+    return block_k[elem];
+#endif
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint block = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint max_blocks = pc.kv_len / pc.ratio;
+    if (row >= pc.rows || block >= max_blocks) { return; }
+    uint visible = pc.kv_len - pc.rows + row + 1u;
+    if (block >= visible / pc.ratio) { return; }
+
+    float key = lane < pc.head_dim ? block_read(block, lane) : 0.0;
+    float score = 0.0;
+    for (uint head = 0u; head < pc.n_head; ++head) {
+        float part = lane < pc.head_dim
+            ? qread((row * pc.n_head + head) * pc.head_dim + lane) * key
+            : 0.0;
+        parts[lane] = part;
+        barrier();
+        for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { parts[lane] += parts[lane + stride]; }
+            barrier();
+        }
+        if (lane == 0u) { score += max(parts[0], 0.0); }
+        barrier();
+    }
+    if (lane == 0u) {
+        scores[row * max_blocks + block] = score * pc.scale;
+    }
+}

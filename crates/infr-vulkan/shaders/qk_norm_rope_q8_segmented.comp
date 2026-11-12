@@ -5,10 +5,14 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #ifdef DIRECT_Q8
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#ifndef PORTABLE_SUBGROUP
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
 #extension GL_EXT_shader_8bit_storage : require
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 #define KV_STORE_BYTE
 #endif
 
@@ -30,7 +34,13 @@ layout(binding = 3) readonly buffer YB { uvec2 segments[]; };
 
 shared float xs[512];
 shared float red[64];
+#ifdef PORTABLE_SUBGROUP
+shared float rounded16[512];
+#define ROUND_HALF(v) unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x
+#else
 shared float16_t rounded16[512];
+#define ROUND_HALF(v) float16_t(v)
+#endif
 
 uint rope_plane(uint pair) {
     uint sector = pair % (pc.s0 + pc.s1 + pc.s2 + pc.s3);
@@ -76,11 +86,11 @@ void main() {
         float s = sin(angle);
         float c = cos(angle);
         // Preserve the unfused qk_norm_rope -> F16 scratch -> store_q8_f16 boundary.
-        rounded16[i0] = float16_t(a * c - b * s);
-        rounded16[i1] = float16_t(a * s + b * c);
+        rounded16[i0] = ROUND_HALF(a * c - b * s);
+        rounded16[i1] = ROUND_HALF(a * s + b * c);
     }
     for (uint i = pc.rope_dim + t; i < pc.hd; i += 64u) {
-        rounded16[i] = float16_t(xs[i] * scale * nw[i]);
+        rounded16[i] = ROUND_HALF(xs[i] * scale * nw[i]);
     }
     barrier();
 
@@ -89,11 +99,31 @@ void main() {
 #ifdef DIRECT_Q8
     // Exactly store_q8_f16_seg's subgroup reduction, division, rounding and byte encoding.
     // Each 32-element block is wholly inside one committed physical segment.
+#ifdef PORTABLE_SUBGROUP
+    uint lane = t & 31u;
+    uint slot = t >> 5u;
+    for (uint base = 0u; base < pc.hd / 32u; base += 2u) {
+        uint block = base + slot;
+        bool valid = block < pc.hd / 32u;
+#else
     uint lane = gl_SubgroupInvocationID;
     for (uint block = gl_SubgroupID; block < pc.hd / 32u; block += 2u) {
+#endif
         uint i = block * 32u + lane;
+#ifdef PORTABLE_SUBGROUP
+        float value = valid ? rounded16[i] : 0.0;
+        red[t] = abs(value);
+        barrier();
+        for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { red[t] = max(red[t], red[t + stride]); }
+            barrier();
+        }
+        float amax = red[slot * 32u];
+        if (valid) {
+#else
         float value = float(rounded16[i]);
         float amax = subgroupMax(abs(value));
+#endif
         float d = amax / 127.0;
         float inv = amax > 0.0 ? 1.0 / d : 0.0;
         int code = clamp(int(round(value * inv)), -127, 127);
@@ -103,10 +133,19 @@ void main() {
         kv_store_byte(address, local, uint(code) & 0xffu);
         if (lane == 0u) {
             uint scale_byte = segment_elems + (local / 32u) * 2u;
+#ifdef PORTABLE_SUBGROUP
+            uint bits = packHalf2x16(vec2(d, 0.0));
+            kv_store_byte(address, scale_byte, bits & 0xffu);
+#else
             uint16_t bits = float16BitsToUint16(float16_t(d));
             kv_store_byte(address, scale_byte, uint(bits & uint16_t(0xffu)));
+#endif
             kv_store_byte(address, scale_byte + 1u, uint(bits >> 8));
         }
+#ifdef PORTABLE_SUBGROUP
+        }
+        barrier();
+#endif
     }
 #else
     for (uint i = t; i < pc.hd; i += 64u) {

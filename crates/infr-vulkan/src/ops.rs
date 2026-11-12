@@ -13,8 +13,8 @@ use super::{as_vk_buf, be, VulkanBackend};
 
 /// The subgroup-width promise attached to a compute pipeline.
 ///
-/// The maintenance backend guarantees that every accepted device can pin wave32. Most callers use
-/// [`VulkanBackend::kernel`], whose safe default is therefore to pin subgroup-using SPIR-V to 32.
+/// [`VulkanBackend::kernel`] conservatively treats subgroup-using SPIR-V as wave32. Its caller must
+/// choose a portable shader when the device cannot provide that geometry.
 /// Width-independent portable shaders must opt into [`VulkanBackend::kernel_native`] explicitly;
 /// tuned wave16/wave32 shaders keep using [`VulkanBackend::kernel_sg`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -470,11 +470,25 @@ impl VulkanBackend {
         push_size: u32,
         subgroup_request: SubgroupRequest,
     ) -> ComputeKernel {
+        // Eager helpers and direct backend callers share the recorder's portability policy.
+        // Replacing the shader also replaces its geometry contract; unmapped shaders retain the
+        // original contract and are checked below before Vulkan object creation.
+        let (name, spv, subgroup_request) =
+            if self.portable_subgroups() || self.legacy_storage_math() {
+                match crate::gemm::portable_subgroup_spv(name) {
+                    Some((portable_name, portable_spv)) => {
+                        (portable_name, portable_spv, SubgroupRequest::Automatic)
+                    }
+                    None => (name, spv, subgroup_request),
+                }
+            } else {
+                (name, spv, subgroup_request)
+            };
         let mut map = self.shared.kernels.lock().unwrap();
         let mut built = false;
         let k = *map.entry(name).or_insert_with(|| {
             built = true;
-            let subgroup_contract = resolve_subgroup_contract(subgroup_request, spv);
+            let subgroup_contract = self.validate_kernel_contract(name, spv, subgroup_request);
             make_compute_kernel(
                 &self.shared.device,
                 self.shared.pipeline_cache,
@@ -496,11 +510,15 @@ impl VulkanBackend {
                     matches!(
                         k.subgroup_contract,
                         SubgroupContract::None | SubgroupContract::Fixed(32)
-                    )
+                    ) || (k.subgroup_contract == SubgroupContract::Native
+                        && self.shared.subgroup.can_run(32))
                 }
                 SubgroupRequest::Native => k.subgroup_contract == SubgroupContract::Native,
                 SubgroupRequest::Fixed(size) => {
                     k.subgroup_contract == SubgroupContract::Fixed(size)
+                        || (k.subgroup_contract == SubgroupContract::Native
+                            && self.shared.subgroup.can_run(size)
+                            && !self.shared.subgroup.can_pin(size))
                 }
             };
             assert!(
@@ -529,6 +547,97 @@ impl VulkanBackend {
             );
         }
         k
+    }
+
+    /// Refuse unsupported features/resources before creating a shader or pipeline. Dispatch
+    /// routing owns the fallback; silently relaxing a fixed-width shader's contract is unsafe.
+    fn validate_kernel_contract(
+        &self,
+        name: &str,
+        spv: &[u32],
+        request: SubgroupRequest,
+    ) -> SubgroupContract {
+        let requirements =
+            crate::shader_contract::inspect(spv).unwrap_or_else(|e| panic!("kernel {name:?}: {e}"));
+        let shared = &self.shared;
+        let max_version = if shared.spirv_1_6 {
+            0x0001_0600
+        } else {
+            0x0001_0500
+        };
+        assert!(
+            requirements.version <= max_version,
+            "kernel {name:?} requires SPIR-V {:x}; this device supports at most {:x}",
+            requirements.version,
+            max_version
+        );
+        assert!(
+            !requirements.local_size_id || shared.maintenance4,
+            "kernel {name:?} uses LocalSizeId without enabled maintenance4"
+        );
+        assert!(requirements.unsupported_storage_capability.is_none(),
+            "kernel {name:?} requires unenabled narrow UBO/push-constant/stage-IO storage capability {:?}",
+            requirements.unsupported_storage_capability);
+        for (required, enabled, feature) in [
+            (
+                requirements.float16,
+                self.shader_f16_arithmetic(),
+                "shaderFloat16",
+            ),
+            (requirements.int16, shared.shader_int16, "shaderInt16"),
+            (requirements.int64, shared.shader_int64, "shaderInt64"),
+            (requirements.int8, shared.caps.i8, "shaderInt8"),
+            (
+                requirements.storage16,
+                shared.storage16,
+                "storageBuffer16BitAccess",
+            ),
+            (
+                requirements.storage8,
+                shared.storage8,
+                "storageBuffer8BitAccess",
+            ),
+        ] {
+            assert!(!required || enabled,
+                "kernel {name:?} requires disabled {feature}; select the portable arithmetic/storage fallback");
+        }
+        if !requirements.subgroup_ops.is_empty() {
+            assert!(
+                shared.subgroup.supports(requirements.subgroup_ops),
+                "kernel {name:?} requires unsupported compute subgroup operations {:?}",
+                requirements.subgroup_ops
+            );
+        }
+        if let Some(dimensions) = requirements.local_size {
+            // The sum of SPIR-V Workgroup declarations is only an upper bound. The driver can
+            // reuse storage with disjoint lifetimes or promote arrays while lowering the shader
+            // (notably GDN prep). Rejecting this sum would disable previously valid fast paths.
+            // Route-specific admission still checks its working set; pipeline creation validates
+            // the final allocation. Static invocation/dimension limits remain exact here.
+            assert!(
+                self.workgroup_supported(dimensions, 0),
+                "kernel {name:?} exceeds workgroup dimensions: local={dimensions:?}, limits={:?}",
+                shared.workgroup_limits
+            );
+        } else {
+            panic!("kernel {name:?} has no statically resolvable compute local size");
+        }
+        let contract = resolve_subgroup_contract(request, spv);
+        match contract {
+            SubgroupContract::Fixed(width) => {
+                assert!(shared.subgroup.can_run(width),
+                    "kernel {name:?} requires subgroup {width}, device provides {:?}; select the portable fallback",
+                    shared.subgroup);
+                if shared.subgroup.can_pin(width) {
+                    contract
+                } else {
+                    // The driver-selected width is already the exact requested width. Do not
+                    // attach the unavailable required-subgroup-size pNext or full-subgroups flag.
+                    SubgroupContract::Native
+                }
+            }
+            _ => contract,
+        }
     }
 
     /// Build the [`EagerBind`] for one one-shot dispatch of `k`: with push descriptors the

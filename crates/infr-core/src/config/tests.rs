@@ -22,6 +22,60 @@ fn env_layer(pairs: &[(&str, &str)]) -> PartialConfig {
 }
 
 #[test]
+fn module_placement_is_typed_and_layered_without_changing_the_chat_device() {
+    use super::ExecutionTarget;
+    assert_eq!(
+        Config::default().placement.embedding,
+        ExecutionTarget::Inherit
+    );
+    for (raw, expected) in [
+        ("inherit", ExecutionTarget::Inherit),
+        ("cpu", ExecutionTarget::Cpu),
+        ("vulkan:0", ExecutionTarget::Vulkan(0)),
+        ("Vulkan3", ExecutionTarget::Vulkan(3)),
+    ] {
+        let setting = format!("placement.embedding={raw}");
+        let toml = format!("[placement]\nembedding='{raw}'\n");
+        for layer in [
+            file_layer(&toml),
+            env_layer(&[("INFR_EMBEDDING_DEVICE", raw)]),
+            cli_layer(&[&setting]),
+        ] {
+            let cfg = Config::load_from_layers(&[layer]);
+            assert_eq!(cfg.placement.embedding, expected);
+            assert_eq!(cfg.device.dev, None);
+        }
+    }
+    for raw in ["", "auto", "vulkan", "vulkan:-1", "vulkan:abc", "metal"] {
+        assert!(try_env_layer(&[("INFR_EMBEDDING_DEVICE", raw)]).is_err());
+        assert!(PartialConfig::default()
+            .set_path("placement.embedding", raw)
+            .is_err());
+    }
+    let cfg = Config::load_from_layers(&[
+        file_layer("[placement]\nembedding='vulkan:0'\nembedding_threads=3\n"),
+        env_layer(&[("INFR_EMBEDDING_DEVICE", "cpu")]),
+        cli_layer(&["placement.embedding=inherit"]),
+    ]);
+    assert_eq!(cfg.placement.embedding, ExecutionTarget::Inherit);
+    assert_eq!(cfg.placement.embedding_threads, 3);
+}
+
+#[test]
+fn portable_subgroup_mask_has_explicit_false_and_preserves_the_default() {
+    assert!(!Config::default().kernels.vulkan.subgroup_portable);
+    for (raw, expected) in [("", false), ("0", false), ("1", true)] {
+        let cfg = Config::load_from_layers(&[env_layer(&[("INFR_SUBGROUP_PORTABLE", raw)])]);
+        assert_eq!(cfg.kernels.vulkan.subgroup_portable, expected);
+    }
+    let cfg = Config::load_from_layers(&[
+        file_layer("[kernels.vulkan]\nsubgroup_portable=true\n"),
+        cli_layer(&["kernels.vulkan.subgroup_portable=false"]),
+    ]);
+    assert!(!cfg.kernels.vulkan.subgroup_portable);
+}
+
+#[test]
 fn amdvlk_hd256_flash_has_value_aware_env_and_config_fallbacks() {
     assert!(Config::default().kernels.vulkan.amdvlk_hd256_flash);
     for (value, expected) in [("", false), ("0", false), ("1", true)] {
@@ -353,6 +407,20 @@ fn attention_splits_validate_final_values_without_changing_layer_precedence() {
         ]);
         assert!(cfg.kernels.vulkan.validate_attention_splits().is_err());
     }
+}
+
+#[test]
+fn pipeline_layer_counts_match_between_toml_and_cli() {
+    let file = file_layer("[multi]\npipeline = [3, 1]\npipeline_layers = '32,16'\n");
+    let cli = cli_layer(&[
+        "multi.pipeline=Vulkan3,Vulkan1",
+        "multi.pipeline_layers=32,16",
+    ]);
+    assert_eq!(file, cli);
+    let cfg = Config::load_from_layers(&[file]);
+    assert_eq!(cfg.multi.pipeline, Some(vec![3, 1]));
+    assert_eq!(cfg.multi.pipeline_layers, "32,16");
+    assert!(Config::default().multi.pipeline_layers.is_empty());
 }
 
 #[test]
@@ -2075,6 +2143,10 @@ fn migrated_keys_are_exactly_the_landed_slices() {
     /// they were born reading `Config` (`docs/config-plan.md` R3), so they are `migrated` from
     /// their first commit and this list exists only to keep the count honest.
     const POST_MIGRATION: &[&str] = &[
+        "INFR_EMBEDDING_DEVICE",
+        "INFR_EMBEDDING_DEVICE_NAME",
+        "INFR_EMBEDDING_THREADS",
+        "INFR_SUBGROUP_PORTABLE",
         "INFR_NO_NARROW_F32_GEMV",
         "INFR_AMDVLK_HD256_FLASH",
         "INFR_RAM_BUDGET",

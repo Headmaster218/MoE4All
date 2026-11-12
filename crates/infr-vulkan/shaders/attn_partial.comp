@@ -6,8 +6,10 @@
 // This replaces the old thread-per-key WGSL kernel whose 64 threads read keys 2 KiB apart (fully
 // uncoalesced, ~25x bandwidth amplification — the decode bottleneck at long context). Uses almost
 // no shared memory, so occupancy stays high. Requires requiredSubgroupSize=32 (wave32 → 2 sgs).
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -56,7 +58,12 @@ uint64_t dq_addr = 0ul;
 // the prepass), but building an `f16vec4` then `vec4()`-converting is the SAME op the bound f16 path
 // runs on a memory `f16vec4` (`vec4(k4[i])`), so the 16-bit round survives → byte-identical.
 vec4 mlround(vec4 v) {
+#ifdef PORTABLE_SUBGROUP
+    // Explicit packed conversion preserves the prepass's binary16 rounding without Float16.
+    return vec4(unpackHalf2x16(packHalf2x16(v.xy)), unpackHalf2x16(packHalf2x16(v.zw)));
+#else
     return vec4(f16vec4(float16_t(v.x), float16_t(v.y), float16_t(v.z), float16_t(v.w)));
+#endif
 }
 // ── COALESCED, block-AMORTIZED inline vec4 decoders (v2) ────────────────────────────────────────
 // The v1 arm called native_decode `dq()` PER ELEMENT — uncoalesced scalar reads + a re-decoded block
@@ -386,6 +393,31 @@ void main() {
 #endif
     // QK via subgroup reduction (one key per subgroup-iteration; vec4 coalesced K reads). Each lane's
     // query vec4(s) are loop-invariant across keys → hold in registers (no q_sh, no barrier).
+#ifdef PORTABLE_SUBGROUP
+    // Correctness floor for devices without a legal fixed subgroup width. One 64-thread workgroup
+    // cooperates on each key and reduces through LDS; no subgroup operation or width assumption is
+    // left in this build. The fixed-wave32 build below remains unchanged.
+    float lmax = -3.0e38;
+    uint qbase = (row * pc.nh + h) * hd4;
+    for (uint j = j0; j < j1; j++) {
+        uint kbase4 = (RROW(j) * pc.nkv + kvh) * hd4;
+        float part = 0.0;
+        for (uint r = t; r < hd4; r += 64u) {
+            part += dot(vec4(q4[qbase + r]), KVEC4(kbase4 + r));
+        }
+        red[t] = part;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (t < s) { red[t] += red[t + s]; }
+            barrier();
+        }
+        float dotv = red[0] * scale;
+        if (t == 0u) { sc[j - j0] = dotv; }
+        lmax = max(lmax, dotv);
+        // Every lane must consume red[0] before lane 0 publishes the next key's partial.
+        barrier();
+    }
+#else
     uint sg = gl_SubgroupID;            // 0..1
     uint lane = gl_SubgroupInvocationID; // 0..31
     uint nsg = gl_NumSubgroups;          // 2
@@ -485,6 +517,7 @@ void main() {
         if (lane == 0u) { sc[j - j0] = dot; }
         lmax = max(lmax, dot);
     }
+#endif
     red[t] = lmax;
     barrier();
     for (uint s = 32u; s > 0u; s >>= 1u) {
@@ -516,6 +549,19 @@ void main() {
 #endif
     // V: thread owns a vec4 of output dims; one wide coalesced load per key.
     uint pbase = ((row * pc.nh + h) * pc.n_chunks + c) * hd;
+#ifdef PORTABLE_SUBGROUP
+    // Generic dimension ownership is independent of subgroup geometry.
+    for (uint g = t; g < hd4; g += 64u) {
+        vec4 acc = vec4(0.0);
+        for (uint j = j0; j < j1; j++) {
+            acc += sc[j - j0] * VVEC4((RROW(j) * pc.nkv + kvh) * hd4 + g);
+        }
+        pacc[pbase + 4u * g] = acc.x;
+        pacc[pbase + 4u * g + 1u] = acc.y;
+        pacc[pbase + 4u * g + 2u] = acc.z;
+        pacc[pbase + 4u * g + 3u] = acc.w;
+    }
+#else
     if (hd4 <= 32u) {
         // Full-occupancy V: each lane owns dim `lane`, and the TWO subgroups split the key range
         // (sg reads keys j0+sg, j0+sg+nsg, …). Both subgroups now issue V loads — the old loop ran V
@@ -603,6 +649,7 @@ void main() {
             pacc[pbase + 4u * g + 3u] = acc.w;
         }
     }
+#endif
     if (t == 0u) {
         pm[(row * pc.nh + h) * pc.n_chunks + c] = m;
         pl[(row * pc.nh + h) * pc.n_chunks + c] = l;

@@ -39,8 +39,10 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_integer_dot_product : require
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 // Same push layout as native_gemv/native_mmv (w_base = element offset for fused-QKV slices).
@@ -90,7 +92,12 @@ const uint MAX_SG = 8u;                  // 64 threads / min 8-wide subgroup
 #ifndef OUTS4
 // Only the 2-output (non-OUTS4) reduction uses this tree; the OUTS4 build reduces via part4, so
 // declaring `part` there just burned 512 B of LDS and cut occupancy on the small-in_f shape.
-shared float part[2u * MR * MAX_SG];     // one partial per (output, row, subgroup)
+#ifdef PORTABLE_SUBGROUP
+const uint REDUCE_SLOTS = 64u;
+#else
+const uint REDUCE_SLOTS = MAX_SG;
+#endif
+shared float part[2u * MR * REDUCE_SLOTS];
 #endif
 
 // Weight-word read chokepoint — see native_mmv.comp for why this family declares its own `NW(i)`
@@ -812,24 +819,51 @@ void main() {
             }
         }
     }
+#ifdef PORTABLE_SUBGROUP
+    for (uint r = 0u; r < MR; r++) {
+        if (r < pc.rows) {
+            part[r * REDUCE_SLOTS + t] = acc0[r];
+            part[(MR + r) * REDUCE_SLOTS + t] = acc1[r];
+        }
+    }
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (t < s) {
+            for (uint r = 0u; r < MR; r++) {
+                if (r < pc.rows) {
+                    part[r * REDUCE_SLOTS + t] += part[r * REDUCE_SLOTS + t + s];
+                    part[(MR + r) * REDUCE_SLOTS + t] +=
+                        part[(MR + r) * REDUCE_SLOTS + t + s];
+                }
+            }
+        }
+        barrier();
+    }
+#else
     for (uint r = 0u; r < MR; r++) {
         if (r < pc.rows) {
             float s0 = subgroupAdd(acc0[r]);
             float s1 = subgroupAdd(acc1[r]);
             if (subgroupElect()) {
-                part[r * MAX_SG + gl_SubgroupID] = s0;
-                part[(MR + r) * MAX_SG + gl_SubgroupID] = s1;
+                part[r * REDUCE_SLOTS + gl_SubgroupID] = s0;
+                part[(MR + r) * REDUCE_SLOTS + gl_SubgroupID] = s1;
             }
         }
     }
     barrier();
+#endif
     if (t < pc.rows) {
+#ifdef PORTABLE_SUBGROUP
+        float t0 = part[t * REDUCE_SLOTS];
+        float t1 = part[(MR + t) * REDUCE_SLOTS];
+#else
         float t0 = 0.0;
         float t1 = 0.0;
         for (uint s = 0u; s < gl_NumSubgroups; s++) {
-            t0 += part[t * MAX_SG + s];
-            t1 += part[(MR + t) * MAX_SG + s];
+            t0 += part[t * REDUCE_SLOTS + s];
+            t1 += part[(MR + t) * REDUCE_SLOTS + s];
         }
+#endif
 #ifdef USE_RES
         // Same reasoning as the OUTS4 write above: USE_RES only ever dispatches at pc.rows=1, so
         // this is only reached by t==0.

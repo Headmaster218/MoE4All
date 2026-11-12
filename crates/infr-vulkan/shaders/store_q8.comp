@@ -8,12 +8,18 @@
 //   SRC_F16 : source is f16 (the un-fused roped K staging); default source is f32 (V projection).
 //   USE_PARAMS : record-once decode — off = p_pos*n from a host-updated params SSBO (one KV row).
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#ifndef NO_F16_EXT
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 #extension GL_EXT_shader_8bit_storage : require
+#ifndef NO_F16_EXT
 #extension GL_EXT_shader_16bit_storage : require
+#endif
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -25,7 +31,18 @@ layout(push_constant) uniform PC { uint n; uint off; uint cap; uint src_off;
     uint d_lo; uint d_hi;
 } pc;
 #ifdef SRC_F16
+#ifdef NO_F16_EXT
+// Old Vulkan 1.2 devices may expose 16-bit storage without shaderFloat16. Read the tightly packed
+// half source as two values per u32 and expand with the core GLSL unpack builtin instead of
+// declaring a float16_t SSBO element or performing f16 arithmetic.
+layout(binding = 0) readonly buffer SB { uint src[]; };
+float load_src(uint i) {
+    vec2 pair = unpackHalf2x16(src[i >> 1u]);
+    return (i & 1u) == 0u ? pair.x : pair.y;
+}
+#else
 layout(binding = 0) readonly buffer SB { float16_t src[]; };
+#endif
 #else
 layout(binding = 0) readonly buffer SB { float src[]; };
 #endif
@@ -38,8 +55,14 @@ layout(binding = 2) readonly buffer CB { uvec2 segments[]; };
 layout(binding = 1) readonly buffer CB { uvec2 segments[]; };
 #endif
 #define KV_STORE_BYTE
+#ifdef NO_F16_EXT
+#define KV_NO_HALF
+#endif
 #include "kv_addr.glsl"
 #define STB(bo, v) kv_store_byte(k_addr, (bo), (v))
+#ifdef PORTABLE_SUBGROUP
+shared float portable_part[32];
+#endif
 
 void main() {
     uint blk = gl_WorkGroupID.x;         // 0 .. n/32-1  (source block)
@@ -59,8 +82,27 @@ void main() {
 #else
     uint off = pc.off;
 #endif
+#ifdef NO_F16_EXT
+#ifdef SRC_F16
+    float v = load_src(pc.src_off + blk * 32u + t);
+#else
     float v = float(src[pc.src_off + blk * 32u + t]);
-    float amax = subgroupMax(abs(v));
+#endif
+#else
+    float v = float(src[pc.src_off + blk * 32u + t]);
+#endif
+    float amax;
+#ifdef PORTABLE_SUBGROUP
+    portable_part[t] = abs(v);
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (t < stride) { portable_part[t] = max(portable_part[t], portable_part[t + stride]); }
+        barrier();
+    }
+    amax = portable_part[0];
+#else
+    amax = subgroupMax(abs(v));
+#endif
     float d = amax / 127.0;
     float inv = (amax > 0.0) ? 1.0 / d : 0.0;
     int q = clamp(int(round(v * inv)), -127, 127);
@@ -85,8 +127,16 @@ void main() {
         uint block = off / 32u + blk;
         uint sb = pc.cap + block * 2u;
 #endif
+        // d is finite and non-negative. The compatibility variant uses core GLSL packing, while
+        // the established fast path keeps its original native half conversion byte-for-byte.
+#ifdef NO_F16_EXT
+        uint s = packHalf2x16(vec2(d, 0.0));
+        STB(sb, s & 0xFFu);
+        STB(sb + 1u, (s >> 8u) & 0xFFu);
+#else
         uint16_t s = float16BitsToUint16(float16_t(d));
         STB(sb, uint(s & uint16_t(0xFFu)));
         STB(sb + 1u, uint(s >> 8));
+#endif
     }
 }

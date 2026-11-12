@@ -45,10 +45,12 @@ uint64_t kv_segment_base(uvec2 address) { return kv_base(address.x, address.y); 
 // ── Scalar reads (used by attention_kv this slice) ─────────────────────────────────────────────
 // One f16 element `i` off `base` (the f16 KV cache read: `float(k[i])` / `float(v[i])`). Byte
 // offset `i<<1` is built in u32 and added before the cast; deref index is the constant 0 → saddr.
+#ifndef KV_NO_HALF
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer KvHalf { float16_t v[]; };
 float kv_half(uint64_t base, uint i) {
     return float(KvHalf(base + uint64_t(i << 1u)).v[0]);
 }
+#endif
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer KvF32 { float v[]; };
 float kv_f32(uint64_t base, uint i) {
@@ -67,7 +69,7 @@ float kv_f32(uint64_t base, uint i) {
 // descriptor stays the DEFAULT; `-DKV_COOPMAT_BDA` is the alternate for silicon that addresses coopmat
 // loads better (NVIDIA cm2, future drivers). See kv-u64-campaign slice 4 + kv-decode-perf-levers.
 // Guarded on KV_COOPMAT_BDA so the decode `-DKV_BDA` includers (no coopmat) don't emit this block.
-#ifdef KV_COOPMAT_BDA
+#if defined(KV_COOPMAT_BDA) && !defined(KV_NO_HALF)
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer KvMat { float16_t v[]; };
 #endif
 
@@ -113,12 +115,14 @@ uvec2 kv_word2(uint64_t base, uint wbase) {
 // tracker, so the bound-at-write-slot dst is what preserves the store→(later)read barrier (the
 // write-side analog of slice 1's inert read bind). See each Recorder `*_at` store method.
 
-// One f16 element `i` (byte offset `i<<1`): store_f16 / qk_norm_rope* / rope(-DOUT_F16). float16 is
-// enabled by every kv_addr includer (all read + write f16), so this block is unconditional.
+// One f16 element `i` (byte offset `i<<1`): store_f16 / qk_norm_rope* / rope(-DOUT_F16). Pure byte
+// writers define KV_NO_HALF so compatibility builds do not inherit an unused Float16 capability.
+#ifndef KV_NO_HALF
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer KvHalfW { float16_t v[]; };
 void kv_store_half(uint64_t base, uint i, float val) {
     KvHalfW(base + uint64_t(i << 1u)).v[0] = float16_t(val);
 }
+#endif
 
 // One f32 element `i` (byte offset `i<<2`): store_kv_dense -DDST_F32. Core `float` type, unconditional.
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer KvF32W { float v[]; };

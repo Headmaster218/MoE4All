@@ -19,8 +19,10 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_8bit_storage : require
+#ifndef PORTABLE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 #extension GL_EXT_control_flow_attributes : require
 
 #ifndef SG
@@ -28,7 +30,8 @@
 #endif
 #define NSG (256 / SG)
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#include "portable_workgroup_size.glsl"
+layout(local_size_x = WG_THREADS, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PC { uint m; uint k; } pc;
 layout(binding = 0) readonly buffer ABuf { float a[]; };            // [m, k]
@@ -37,6 +40,9 @@ layout(binding = 2) writeonly buffer DBuf { float16_t dactRow[]; }; // [m] — O
 
 shared float red[NSG]; // one subgroupMax partial per subgroup (256/SG subgroups)
 shared float rowMaxSh;
+#ifdef PORTABLE_SUBGROUP
+shared float portable_part[WG_THREADS];
+#endif
 
 void main() {
     uint row = gl_WorkGroupID.x;
@@ -44,9 +50,19 @@ void main() {
     uint base = row * pc.k;
 
     float lmax = 0.0;
-    for (uint i = t; i < pc.k; i += 256u) {
+    for (uint i = t; i < pc.k; i += uint(WG_THREADS)) {
         lmax = max(lmax, abs(a[base + i]));
     }
+    float amax;
+#ifdef PORTABLE_SUBGROUP
+    portable_part[t] = lmax;
+    barrier();
+    for (uint stride = uint(WG_THREADS) / 2u; stride > 0u; stride >>= 1u) {
+        if (t < stride) { portable_part[t] = max(portable_part[t], portable_part[t + stride]); }
+        barrier();
+    }
+    amax = portable_part[0];
+#else
     float sgmax = subgroupMax(lmax);
     if (gl_SubgroupInvocationID == 0u) {
         red[gl_SubgroupID] = sgmax;
@@ -60,11 +76,11 @@ void main() {
         rowMaxSh = rmax;
     }
     barrier();
-
-    float amax = rowMaxSh;
+    amax = rowMaxSh;
+#endif
     float d = amax / 127.0;
     float inv = (amax > 0.0) ? 1.0 / d : 0.0;
-    for (uint i = t; i < pc.k; i += 256u) {
+    for (uint i = t; i < pc.k; i += uint(WG_THREADS)) {
         int q = clamp(int(round(a[base + i] * inv)), -127, 127);
         qa[base + i] = int8_t(q);
     }
