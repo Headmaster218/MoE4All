@@ -103,7 +103,9 @@ impl VulkanBackend {
         });
         let xb = self.alloc(m * k * 4, BufferUsage::Activations)?;
         let wb = self.alloc(n * k * 2, BufferUsage::Weights)?;
-        let yb = self.alloc(m * n * 4, BufferUsage::Readback)?;
+        // Time device-local matrix output. A host-visible readback target would fold PCIe
+        // writes into the supposed compute rate; verification downloads happen after timing.
+        let yb = self.alloc(m * n * 4, BufferUsage::Activations)?;
         self.upload(xb.as_ref(), bytemuck::cast_slice(&vec![0.03125f32; m * k]))?;
         self.upload(
             wb.as_ref(),
@@ -114,7 +116,13 @@ impl VulkanBackend {
         bindings.bind(w, wb.as_ref());
         bindings.bind(y, yb.as_ref());
         let plan = self.compile(&graph)?;
-        self.execute(plan.as_ref(), &bindings)?;
+        let warmup = Instant::now();
+        for _ in 0..64 {
+            self.execute(plan.as_ref(), &bindings)?;
+            if warmup.elapsed().as_millis() >= 25 {
+                break;
+            }
+        }
         let mut seconds = [0.; 3];
         for sample in &mut seconds {
             *sample = self.placement_matrix_seconds(plan.as_ref(), &bindings)?;
@@ -152,6 +160,15 @@ impl VulkanBackend {
             down.replay()?;
             *d = started.elapsed().as_secs_f64().max(1e-9);
         }
+        self.download(transfer.as_ref(), &mut output)?;
+        if output != source {
+            return Err(be("placement upload probe failed byte verification"));
+        }
+        // Clear the host destination first: a skipped/no-op copy must not pass by observing
+        // the original source bytes. All verification is outside the timed samples.
+        output.fill(0);
+        self.upload(host.as_ref(), &output)?;
+        down.replay()?;
         self.download(host.as_ref(), &mut output)?;
         if output != source {
             return Err(be("placement transfer probe failed byte verification"));
