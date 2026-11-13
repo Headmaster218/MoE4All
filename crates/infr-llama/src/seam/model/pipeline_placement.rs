@@ -45,6 +45,10 @@ impl SeamModel {
             .moe
             .as_ref()
             .map_or(1., |moe| moe.n_used as f64 / moe.n_expert.max(1) as f64);
+        let resident_layers = seam::expert_placement::ResidentLayers::parse(
+            &self.ecfg.paging.resident_layers,
+            self.cfg.n_layer,
+        )?;
         let explicit_output = self
             .gguf
             .tensors()
@@ -96,7 +100,12 @@ impl SeamModel {
                     {
                         let routed = seam::moe_role_of(&tensor.name).is_some();
                         let factor = if routed { ratio } else { 1. };
-                        if routed {
+                        // Explicitly pinned banks already belong to fixed_bytes. They still
+                        // contribute compute, but cannot generate host expert traffic.
+                        if routed
+                            && seam::exps_layer(&tensor.name)
+                                .is_none_or(|layer| !resident_layers.contains(layer))
+                        {
                             active_bytes += tensor.nbytes as f64 * factor;
                         }
                         // Embedding is a gather, except the last stage's tied output projection.
@@ -124,10 +133,29 @@ impl SeamModel {
                         }
                     }
                     let mut estimate = None;
-                    for ubatch in seam::ubatch_candidates(&self.ecfg) {
-                        let state = scope
-                            .kv_bytes(&self.cfg, max_ctx, ring, ubatch, k, v)
-                            .saturating_mul(slots as u64);
+                    let candidates = if self.cfg.moe.is_some() {
+                        seam::moe_ubatch_fallback_candidates(&self.ecfg)
+                    } else {
+                        seam::ubatch_candidates(&self.ecfg)
+                    };
+                    for ubatch in candidates {
+                        let logical = scope.kv_bytes(&self.cfg, max_ctx, ring, ubatch, k, v);
+                        let per_slot =
+                            if seam::segmented_kv_wanted(&self.cfg, &self.ecfg, ring, k, v) {
+                                let mut layout = seam::segmented_kv::SegmentedKvLayout::for_qwen(
+                                    &self.cfg, max_ctx, k, v,
+                                )
+                                .expect("segmented placement has Qwen geometry");
+                                layout
+                                    .planes
+                                    .retain(|plane| scope.layers.contains(&plane.layer));
+                                logical
+                                    .saturating_sub(layout.logical_bytes())
+                                    .saturating_add(layout.committed_bytes(max_ctx))
+                            } else {
+                                logical
+                            };
+                        let state = per_slot.saturating_mul(slots as u64);
                         let reserved = state
                             .saturating_add(seam::runtime_reserve_at(
                                 &self.cfg, &caps, max_ctx, ring, ubatch, k, v,
@@ -158,6 +186,19 @@ impl SeamModel {
                                 .map(|spec| spec.resolve(measured.available_bytes)),
                         };
                         estimate = work.seconds(&measured);
+                        tracing::debug!(
+                            device,
+                            first,
+                            end,
+                            ubatch,
+                            fixed_bytes = work.fixed_bytes,
+                            state_bytes = state,
+                            reserved_bytes = reserved,
+                            floor_bytes = work.minimum_expert_bytes,
+                            available_bytes = measured.available_bytes,
+                            feasible = estimate.is_some(),
+                            "automatic placement candidate capacity"
+                        );
                         if estimate.is_some() {
                             break;
                         }
