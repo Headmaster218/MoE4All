@@ -7410,11 +7410,7 @@ fn cmd_serve(
             .ctx
             .map(|spec| spec.resolve(loaded.config().n_ctx_train as u64) as usize)
             .unwrap_or_else(|| loaded.config().n_ctx_train.min(32 * 1024));
-        let placement = infr_llama::pipeline::PipelinePlacement::from_counts_text(
-            devices,
-            &stage_cfg.multi.pipeline_layers,
-            loaded.config().n_layer,
-        )?;
+        let placement = loaded.plan_vulkan_pipeline(devices, max_ctx, parallel)?;
         let (engine, mut modules) = infr_llama::pipeline::PipelineEngine::with_modules(
             loaded,
             placement,

@@ -18,6 +18,58 @@ pub enum PlacementGoal {
     Throughput,
 }
 
+/// Per-candidate accounting, supplied by the model's ordinary weight/KV/runtime planners.
+/// The estimator does not allocate memory or change a configured budget.
+pub(crate) struct StageEstimate {
+    pub fixed_bytes: u64,
+    pub expert_bytes: u64,
+    pub minimum_expert_bytes: u64,
+    pub reserved_bytes: u64,
+    pub active_expert_bytes: f64,
+    pub flops: f64,
+    pub activation_upload_bytes: u64,
+    pub activation_download_bytes: u64,
+    pub cache_cap_bytes: Option<u64>,
+}
+
+impl StageEstimate {
+    pub fn seconds(&self, profile: &infr_vulkan::placement_probe::PlacementProbe) -> Option<f64> {
+        if [
+            profile.f16_flops_per_second,
+            profile.host_to_device_bytes_per_second,
+            profile.device_to_host_bytes_per_second,
+        ]
+        .iter()
+        .any(|v| !v.is_finite() || *v <= 0.)
+            || !self.flops.is_finite()
+            || self.flops < 0.
+            || !self.active_expert_bytes.is_finite()
+            || self.active_expert_bytes < 0.
+        {
+            return None;
+        }
+        let mandatory = self.fixed_bytes.checked_add(self.reserved_bytes)?;
+        let mut cache = profile.available_bytes.checked_sub(mandatory)?;
+        if let Some(cap) = self.cache_cap_bytes {
+            cache = cache.min(cap);
+        }
+        if cache < self.minimum_expert_bytes {
+            return None;
+        }
+        let hit = if self.expert_bytes == 0 {
+            1.
+        } else {
+            (cache as f64 / self.expert_bytes as f64).min(1.)
+        };
+        Some(
+            self.flops / profile.f16_flops_per_second
+                + (self.active_expert_bytes * (1. - hit) + self.activation_upload_bytes as f64)
+                    / profile.host_to_device_bytes_per_second
+                + self.activation_download_bytes as f64 / profile.device_to_host_bytes_per_second,
+        )
+    }
+}
+
 impl PipelinePlacement {
     /// Enumerate integer contiguous cuts. The caller supplies measured/modelled stage costs and
     /// returns None for a memory-infeasible span. This deliberately embeds no model-specific Miss
@@ -130,6 +182,41 @@ impl PipelinePlacement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_capacity_compute_and_bus_have_independent_effects() {
+        let mut p = infr_vulkan::placement_probe::PlacementProbe {
+            available_bytes: 1000,
+            f16_flops_per_second: 100.,
+            host_to_device_bytes_per_second: 100.,
+            device_to_host_bytes_per_second: 100.,
+        };
+        let work = StageEstimate {
+            fixed_bytes: 100,
+            expert_bytes: 1000,
+            minimum_expert_bytes: 100,
+            reserved_bytes: 100,
+            active_expert_bytes: 100.,
+            flops: 100.,
+            activation_upload_bytes: 0,
+            activation_download_bytes: 0,
+            cache_cap_bytes: None,
+        };
+        let base = work.seconds(&p).unwrap();
+        p.host_to_device_bytes_per_second = 200.;
+        assert!(work.seconds(&p).unwrap() < base);
+        p.available_bytes = 1200;
+        let resident = work.seconds(&p).unwrap();
+        p.host_to_device_bytes_per_second = 1.;
+        assert_eq!(work.seconds(&p), Some(resident)); // All experts fit: no invented PCIe cost.
+        p.f16_flops_per_second = 200.;
+        assert!(work.seconds(&p).unwrap() < resident);
+        p.available_bytes = 299;
+        assert!(work.seconds(&p).is_none());
+        p.available_bytes = u64::MAX;
+        p.f16_flops_per_second = f64::NAN;
+        assert!(work.seconds(&p).is_none());
+    }
 
     #[test]
     fn heterogeneous_split_preserves_explicit_device_order() {

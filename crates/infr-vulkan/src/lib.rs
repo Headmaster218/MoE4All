@@ -30,6 +30,7 @@ pub mod p2p;
 pub mod pager;
 mod pcache;
 pub mod pipeline;
+pub mod placement_probe;
 mod quant_dispatch;
 mod recorder;
 mod timeline;

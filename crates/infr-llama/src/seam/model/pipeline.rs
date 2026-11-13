@@ -38,11 +38,7 @@ impl SeamModel {
         if max_new == 0 {
             return Ok(String::new());
         }
-        let placement = PipelinePlacement::from_counts_text(
-            devices,
-            &self.ecfg.multi.pipeline_layers,
-            self.cfg.n_layer,
-        )?;
+        let placement = self.plan_vulkan_pipeline(devices, max_ctx, 1)?;
         let chunk = crate::seam::ubatch_rows(&self.ecfg);
         let mut scheduler = self.vulkan_pipeline(placement, max_ctx, 1, chunk)?;
         let eos = if self.ecfg.sampling.ignore_eos {

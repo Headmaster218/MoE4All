@@ -942,8 +942,8 @@ cfg_struct! {
     MultiCfg / PartialMultiCfg {
         /// `INFR_PIPELINE`: layer-split device list, minimum 2 devices.
         pipeline: Option<Vec<usize>> = None,
-        /// Explicit contiguous layer counts in execution-device order, e.g. "32,16". Empty uses
-        /// an equal layer split. This does not imply automatic hardware or memory fitting.
+        /// Explicit contiguous layer counts in execution-device order, e.g. "32,16". Empty/auto uses
+        /// startup device measurements and the model's weight/KV/runtime capacity estimates.
         pipeline_layers: String = String::new(),
         /// Decode rows per stage submission: 0 divides active sessions into pipeline microbatches;
         /// 1..=8 provides an explicit cap for hardware/throughput comparisons.

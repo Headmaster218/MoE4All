@@ -19,6 +19,7 @@ mod simulated;
 mod stage;
 mod transport;
 pub use placement::{PipelinePlacement, PlacementGoal};
+pub(crate) use placement::StageEstimate;
 pub use scheduler::{PipelineEvent, PipelineScheduler, SessionStatus};
 pub use service::PipelineEngine;
 #[doc(hidden)]

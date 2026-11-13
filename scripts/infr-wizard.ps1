@@ -3883,7 +3883,9 @@ if (-not $reuseSavedSettings) {
             $pipelineDevices = $deviceList -join ','
             $device = $deviceList[0]
             do {
-                $pipelineLayers = Read-TextValue -Label '每张卡的连续层数（留空均分）/ Contiguous layers per GPU (blank for equal split)' -Default $pipelineLayers
+                $pipelineLayerDefault = if ([string]::IsNullOrWhiteSpace($pipelineLayers)) { 'auto' } else { $pipelineLayers }
+                $pipelineLayers = Read-TextValue -Label '每张卡的连续层数，auto 为自动 / Contiguous layers per GPU, auto for automatic placement' -Default $pipelineLayerDefault
+                if ($pipelineLayers.Trim() -ieq 'auto') { $pipelineLayers = '' }
                 $validLayers = [string]::IsNullOrWhiteSpace($pipelineLayers) -or ($pipelineLayers -match '^\s*[1-9][0-9]*\s*(,\s*[1-9][0-9]*\s*)+$' -and @($pipelineLayers -split ',').Count -eq $deviceList.Count)
                 if (-not $validLayers) { Write-Host '每张卡需要一个正整数层数。/ Enter one positive layer count for each GPU.' -ForegroundColor Yellow }
             } until ($validLayers)
