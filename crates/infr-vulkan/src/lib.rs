@@ -16,6 +16,7 @@ pub mod benchmark_report;
 mod caps;
 mod cpu_miss;
 pub mod ep;
+mod execution_edges;
 mod gemm;
 #[cfg(test)]
 mod host_ready_combined_test_support;
@@ -9622,7 +9623,13 @@ impl Backend for VulkanBackend {
             // Drain stage-owned work during unwind, but release the outer lease before the
             // panic crosses it. A caller callback must not poison unrelated later requests.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let result = adapter::stages::execute_lookahead(self, stages, input_ready, next);
+                let mut ready = |index| {
+                    crate::execution_edges::stage(&self.shared, 0, usize::MAX);
+                    let ready = input_ready(index);
+                    crate::execution_edges::stage(&self.shared, index, stages.len());
+                    ready
+                };
+                let result = adapter::stages::execute_lookahead(self, stages, &mut ready, next);
                 let result = self.recover_decode_execution(result);
                 if let Some(reaper) = &self.auxiliary_runtime_reaper {
                     if result.is_err() {

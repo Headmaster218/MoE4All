@@ -13884,6 +13884,9 @@ fn execute_static_walk(
                     if final_stage && !using_phase_arena {
                         transient.extend(pool.drain_values());
                     }
+                    if final_stage {
+                        crate::execution_edges::finish(&be_.shared);
+                    }
                     if let Some(last) = rec.take() {
                         submitted_dispatches += last.dispatches();
                         #[cfg(test)]
@@ -13895,7 +13898,10 @@ fn execute_static_walk(
                                 }
                             });
                         }
-                        if resident_chunk.is_some() && last.dispatches() == 0 {
+                        if resident_chunk.is_some()
+                            && last.dispatches() == 0
+                            && !crate::execution_edges::suffix_pending(&be_.shared)
+                        {
                             last.discard()?;
                         } else if token_row_paged_moe
                             && !graph.mtp_verify

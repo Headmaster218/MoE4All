@@ -1477,8 +1477,18 @@ impl PreparedCommand {
             query.activate_prepared(infr_core::timeline::context());
             query.submitted();
         }
+        let (edge_prefix, edge_suffix) = crate::execution_edges::take(&self.shared);
+        let mut commands = [vk::CommandBuffer::null(); 3];
+        let mut count = 0;
+        for command in [edge_prefix, Some(self.cmd), edge_suffix]
+            .into_iter()
+            .flatten()
+        {
+            commands[count] = command;
+            count += 1;
+        }
         let result = self.shared.queue_submit_commands_recovering(
-            &[self.cmd],
+            &commands[..count],
             fence,
             Some(self.dispatches),
             "prepared queue_submit",
@@ -2172,17 +2182,22 @@ impl<'a> Recorder<'a> {
         {
             query.submitted();
         }
-        let commands = [
-            prefix
-                .as_ref()
-                .map_or(vk::CommandBuffer::null(), |cmd| cmd.cmd),
-            self.cmd,
-        ];
-        let batch = if prefix.is_some() {
-            &commands[..]
-        } else {
-            &commands[1..]
-        };
+        let (edge_prefix, edge_suffix) = crate::execution_edges::take(&self.be.shared);
+        let mut commands = [vk::CommandBuffer::null(); 4];
+        let mut count = 0;
+        for command in [
+            edge_prefix,
+            prefix.as_ref().map(|cmd| cmd.cmd),
+            Some(self.cmd),
+            edge_suffix,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            commands[count] = command;
+            count += 1;
+        }
+        let batch = &commands[..count];
         let host_ready = self.host_ready_wait.borrow();
         let result = self.be.shared.queue_submit_commands_host_ready_recovering(
             batch,
@@ -13597,6 +13612,14 @@ impl<'a> Recorder<'a> {
     /// Make writes through an imported coherent host pointer visible to transfer reads. This is
     /// separate from ordinary buffer hazard tracking because the CPU write has no recorded Vulkan
     /// producer command for `sync` to observe.
+    pub(crate) fn activation_edge(
+        &self,
+        copies: &[crate::activation_link::CopyRegion],
+        publish: bool,
+    ) {
+        crate::activation_link::record_regions(self.be, self.cmd, copies, publish);
+    }
+
     pub(crate) fn host_transfer_barrier(&self) {
         let mb = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::HOST_WRITE)
@@ -17438,24 +17461,40 @@ impl RecordedCmd {
     /// cross-segment RAW/WAR memory dependency (a pipeline barrier's first scope spans everything
     /// submitted earlier on the same queue). A discrete GPU has exactly ONE segment, so this is a
     /// single submit + wait — byte-identical to the record-once fast path.
+    pub(crate) fn edge_command(&self) -> vk::CommandBuffer {
+        assert_eq!(self.segments.len(), 1);
+        self.segments[0].cmd
+    }
+
     pub fn replay(&self) -> Result<()> {
         let prof = pager_profile::active();
         let mut timeline = crate::timeline::ReplayTrace::new(&self.shared, self.dispatches)?;
         let submit_trace = infr_core::timeline::span("decode_replay_submit");
         for (index, seg) in self.segments.iter().enumerate() {
-            let mut stamped = Vec::new();
-            let commands = if let Some(trace) = &timeline {
-                if index == 0 {
-                    stamped.push(trace.prefix());
-                }
-                stamped.push(seg.cmd);
-                if index + 1 == self.segments.len() {
-                    stamped.push(trace.suffix());
-                }
-                stamped.as_slice()
+            if index + 1 == self.segments.len() {
+                crate::execution_edges::finish(&self.shared);
+            }
+            let (prefix, suffix) = crate::execution_edges::take(&self.shared);
+            let mut commands = [vk::CommandBuffer::null(); 5];
+            let mut count = 0;
+            let trace_prefix = if index == 0 {
+                timeline.as_ref().map(|t| t.prefix())
             } else {
-                std::slice::from_ref(&seg.cmd)
+                None
             };
+            let trace_suffix = if index + 1 == self.segments.len() {
+                timeline.as_ref().map(|t| t.suffix())
+            } else {
+                None
+            };
+            for command in [prefix, trace_prefix, Some(seg.cmd), trace_suffix, suffix]
+                .into_iter()
+                .flatten()
+            {
+                commands[count] = command;
+                count += 1;
+            }
+            let commands = &commands[..count];
             let submits = [vk::SubmitInfo::default().command_buffers(commands)];
             if index == 0 {
                 if let Some(trace) = &mut timeline {

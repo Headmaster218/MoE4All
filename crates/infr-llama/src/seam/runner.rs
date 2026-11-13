@@ -9659,6 +9659,7 @@ fn generate_dense_backend_inner(
         } else {
             prompt[stage.start..].to_vec()
         };
+        let mut activation_imports = Vec::new();
         if first {
             if use_ids {
                 be.upload(io.tokens.as_ref(), bytemuck::cast_slice(&tokens))
@@ -9716,9 +9717,8 @@ fn generate_dense_backend_inner(
                             frame.rows() * c.hc_mult * ne * 4,
                         ));
                     }
-                    receiver
-                        .consume_parts(transfer.backend, ticket, &parts)
-                        .map_err(|e| anyhow!("receive activation: {e}"))?;
+                    let _ = receiver;
+                    activation_imports.push((ticket.clone(), parts));
                 } else {
                     be.upload_range(
                         io.hidden.as_ref(),
@@ -10046,28 +10046,91 @@ fn generate_dense_backend_inner(
             }
             Ok(())
         };
-        stage_measure.mark("stage_bindings");
-        if let Some(((plan, _), bindings)) = prepared.first.as_ref().zip(first_bindings.as_ref()) {
-            let stages = [
-                ExecutionStage::new(plan.as_ref(), bindings),
-                ExecutionStage::new(prepared.plan.as_ref(), &main_bindings),
-            ];
-            be.execute_staged(
-                &stages,
-                &mut |index| {
-                    if index == 1 {
-                        upload_ple()?;
+        let mut activation_writes = Vec::new();
+        if !last && stage.rows == 1 {
+            if let Some(transfer) = &stage.transfer {
+                if let Some(sender) = &transfer.link.outbound {
+                    for lane in 0..lanes {
+                        let mut parts = vec![(io.hidden.as_ref(), lane * ne * 4, ne * 4)];
+                        if let Some(wide) = &io.wide {
+                            parts.push((
+                                wide.as_ref(),
+                                lane * c.hc_mult * ne * 4,
+                                c.hc_mult * ne * 4,
+                            ));
+                        }
+                        let sequence = transfer
+                            .link
+                            .sequence
+                            .fetch_update(
+                                std::sync::atomic::Ordering::Relaxed,
+                                std::sync::atomic::Ordering::Relaxed,
+                                |n| n.checked_add(1),
+                            )
+                            .map_err(|_| anyhow!("activation sequence exhausted"))?;
+                        activation_writes.push(infr_vulkan::activation_link::ActivationWrite {
+                            sender,
+                            sequence,
+                            parts,
+                        });
                     }
-                    Ok(())
-                },
-                None,
-            )
-            .map_err(|e| anyhow!("stage PLE execution: {e}"))?;
-        } else {
-            upload_ple().map_err(|e| anyhow!("stage PLE input: {e}"))?;
-            be.execute(prepared.plan.as_ref(), &main_bindings)
-                .map_err(|e| anyhow!("stage execution: {e}"))?;
+                }
+            }
         }
+        stage_measure.mark("stage_bindings");
+        let mut execute = || -> infr_core::error::Result<()> {
+            if let Some(((plan, _), bindings)) =
+                prepared.first.as_ref().zip(first_bindings.as_ref())
+            {
+                let stages = [
+                    ExecutionStage::new(plan.as_ref(), bindings),
+                    ExecutionStage::new(prepared.plan.as_ref(), &main_bindings),
+                ];
+                be.execute_staged(
+                    &stages,
+                    &mut |index| {
+                        if index == 1 {
+                            upload_ple()?;
+                        }
+                        Ok(())
+                    },
+                    None,
+                )?;
+            } else {
+                upload_ple()?;
+                be.execute(prepared.plan.as_ref(), &main_bindings)?;
+            }
+            Ok(())
+        };
+        let outgoing_tickets = if let Some(transfer) = &stage.transfer {
+            let reads = activation_imports
+                .iter()
+                .map(|(ticket, parts)| {
+                    Ok(infr_vulkan::activation_link::ActivationRead {
+                        receiver: transfer
+                            .link
+                            .inbound
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("activation receiver absent"))?,
+                        ticket,
+                        parts: parts.clone(),
+                    })
+                })
+                .collect::<AResult<Vec<_>>>()?;
+            infr_vulkan::activation_link::execute_activation_batch(
+                transfer.backend,
+                &reads,
+                &activation_writes,
+                execute,
+            )
+            .map_err(|e| anyhow!("stage activation execution: {e}"))?
+            .1
+        } else {
+            execute().map_err(|e| anyhow!("stage execution: {e}"))?;
+            Vec::new()
+        };
+        drop(activation_writes);
+        drop(activation_imports);
         prepared.next_position = stage.start + stage.rows;
         stage_measure.mark("stage_backend_execute");
         let mut outputs = Vec::with_capacity(lanes);
@@ -10146,30 +10209,16 @@ fn generate_dense_backend_inner(
                 .as_ref()
                 .is_some_and(|transfer| transfer.link.outbound.is_some())
         {
-            let transfer = stage.transfer.as_ref().unwrap();
-            let sender = transfer.link.outbound.as_ref().unwrap();
-            for lane in 0..lanes {
-                let mut parts = vec![(io.hidden.as_ref(), lane * ne * 4, ne * 4)];
-                let wide_len = if let Some(wide) = &io.wide {
-                    parts.push((wide.as_ref(), lane * c.hc_mult * ne * 4, c.hc_mult * ne * 4));
-                    Some(c.hc_mult * ne)
-                } else {
-                    None
-                };
-                let sequence = transfer
-                    .link
-                    .sequence
-                    .fetch_update(
-                        std::sync::atomic::Ordering::Relaxed,
-                        std::sync::atomic::Ordering::Relaxed,
-                        |sequence| sequence.checked_add(1),
-                    )
-                    .map_err(|_| anyhow!("activation sequence exhausted"))?;
-                let ticket = sender
-                    .publish_parts(transfer.backend, &parts, sequence)
-                    .map_err(|e| anyhow!("publish activation: {e}"))?;
+            anyhow::ensure!(
+                outgoing_tickets.len() == lanes,
+                "stage activation ticket count mismatch"
+            );
+            for ticket in outgoing_tickets {
                 outputs.push(StagePayload::Activations(ActivationFrame::from_device(
-                    1, ne, wide_len, ticket,
+                    1,
+                    ne,
+                    io.wide.as_ref().map(|_| c.hc_mult * ne),
+                    ticket,
                 )?));
             }
         } else if let Some(ring) = stage.outbound.filter(|_| lanes == 1) {

@@ -2,6 +2,179 @@
 use super::*;
 use infr_core::backend::{Backend, BufferUsage};
 
+#[test]
+#[ignore = "requires explicit activation-link GPU pair"]
+fn activation_execution_envelope_roundtrip_and_abort() -> Result<()> {
+    use infr_core::{DType, Graph, Op, TensorDesc};
+    let indices = std::env::var("MOE4ALL_TEST_ACTIVATION_LINK_DEVICES").map_err(be)?;
+    let indices = indices
+        .split(',')
+        .map(str::parse::<usize>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(be)?;
+    assert_eq!(indices.len(), 2);
+    assert_ne!(indices[0], indices[1]);
+    let a = VulkanBackend::new_on(indices[0])?;
+    let b = VulkanBackend::new_on(indices[1])?;
+    for lanes in [1, 2, 4, 8] {
+        let bytes = lanes * 256 * 4;
+        let x = a.alloc(bytes, BufferUsage::Activations)?;
+        let a_out = a.alloc(bytes, BufferUsage::Activations)?;
+        let b_in = b.alloc(bytes, BufferUsage::Activations)?;
+        let b_out = b.alloc(bytes, BufferUsage::Activations)?;
+        let result = a.alloc(bytes, BufferUsage::Readback)?;
+        fn make<'a>(
+            be_: &VulkanBackend,
+            input: &'a dyn Buffer,
+            output: &'a dyn Buffer,
+            scale: f32,
+            lanes: usize,
+        ) -> Result<(Box<dyn infr_core::Plan>, infr_core::Bindings<'a>)> {
+            let mut graph = Graph::new();
+            let x = graph.input(TensorDesc::new(vec![lanes * 256], DType::F32));
+            let y = graph.output(TensorDesc::new(vec![lanes * 256], DType::F32));
+            graph.push(Op::Scale {
+                x,
+                dst: y,
+                s: scale,
+                n: (lanes * 256) as u32,
+            });
+            let plan = be_.compile(&graph)?;
+            let mut bindings = infr_core::backend::Bindings::new();
+            bindings.bind(x, input);
+            bindings.bind(y, output);
+            Ok::<_, Error>((plan, bindings))
+        }
+        let (p0, bind0) = make(&a, x.as_ref(), a_out.as_ref(), 2.0, lanes)?;
+        let (p0b, bind0b) = make(&a, a_out.as_ref(), a_out.as_ref(), 7.0, lanes)?;
+        let (p1, bind1) = make(&b, b_in.as_ref(), b_out.as_ref(), 3.0, lanes)?;
+        let (p2, bind2) = make(&a, a_out.as_ref(), result.as_ref(), 5.0, lanes)?;
+        let (ab_tx, ab_rx) = shared_activation_link(&a, &b, 1024, lanes)?;
+        let (ba_tx, ba_rx) = shared_activation_link(&b, &a, 1024, lanes)?;
+        for round in 0..5 {
+            let expected = (0..lanes * 256)
+                .map(|i| (i + round * 3) as f32 * 0.03125)
+                .collect::<Vec<_>>();
+            a.upload(x.as_ref(), bytemuck::cast_slice(&expected))?;
+            let writes = (0..lanes)
+                .map(|lane| ActivationWrite {
+                    sender: &ab_tx,
+                    sequence: (round * lanes + lane) as u64,
+                    parts: vec![(a_out.as_ref(), lane * 1024, 1024)],
+                })
+                .collect::<Vec<_>>();
+            let (_, tickets) = execute_activation_batch(&a, &[], &writes, || {
+                a.execute_staged(
+                    &[
+                        infr_core::backend::ExecutionStage::new(p0.as_ref(), &bind0),
+                        infr_core::backend::ExecutionStage::new(p0b.as_ref(), &bind0b),
+                    ],
+                    &mut |_| Ok(()),
+                    None,
+                )
+            })?;
+            let reads = tickets
+                .iter()
+                .enumerate()
+                .map(|(lane, ticket)| ActivationRead {
+                    receiver: &ab_rx,
+                    ticket,
+                    parts: vec![(b_in.as_ref(), lane * 1024, 1024)],
+                })
+                .collect::<Vec<_>>();
+            let writes = (0..lanes)
+                .map(|lane| ActivationWrite {
+                    sender: &ba_tx,
+                    sequence: (round * lanes + lane) as u64,
+                    parts: vec![(b_out.as_ref(), lane * 1024, 1024)],
+                })
+                .collect::<Vec<_>>();
+            let (_, returned) =
+                execute_activation_batch(&b, &reads, &writes, || b.execute(p1.as_ref(), &bind1))?;
+            let reads = returned
+                .iter()
+                .enumerate()
+                .map(|(lane, ticket)| ActivationRead {
+                    receiver: &ba_rx,
+                    ticket,
+                    parts: vec![(a_out.as_ref(), lane * 1024, 1024)],
+                })
+                .collect::<Vec<_>>();
+            execute_activation_batch(&a, &reads, &[], || a.execute(p2.as_ref(), &bind2))?;
+            let mut actual = vec![0f32; expected.len()];
+            a.download(result.as_ref(), bytemuck::cast_slice_mut(&mut actual))?;
+            assert_eq!(
+                actual,
+                expected.iter().map(|v| v * 210.0).collect::<Vec<_>>()
+            );
+        }
+        println!(
+            "activation envelope lanes={lanes}: producer + consumer/producer + consumer passed"
+        );
+    }
+    let source = a.alloc(1024, BufferUsage::Activations)?;
+    let (tx, _) = shared_activation_link(&a, &b, 1024, 1)?;
+    let writes = [ActivationWrite {
+        sender: &tx,
+        sequence: 0,
+        parts: vec![(source.as_ref(), 0, 1024)],
+    }];
+    assert!(execute_activation_batch(&a, &[], &writes, || Err::<(), _>(Error::Aborted)).is_err());
+    assert_eq!(
+        tx.0.book()?.free.len(),
+        1,
+        "unsubmitted cancellation releases the reservation"
+    );
+    let ticket = tx.publish(&a, source.as_ref(), 1024, 1)?;
+    drop(ticket);
+    assert!(
+        crate::execution_edges::run(&a.shared, None, None, || Ok(())).is_ok(),
+        "scope unwinds after error"
+    );
+    let (tx, rx) = shared_activation_link(&a, &b, 1024, 1)?;
+    let target = b.alloc(1024, BufferUsage::Activations)?;
+    let ticket = tx.publish(&a, source.as_ref(), 1024, 0)?;
+    let reads = [ActivationRead {
+        receiver: &rx,
+        ticket: &ticket,
+        parts: vec![(target.as_ref(), 0, 1024)],
+    }];
+    assert!(execute_activation_batch(&b, &reads, &[], || Err::<(), _>(Error::Aborted)).is_err());
+    assert_eq!(ticket.0.phase.load(Ordering::Acquire), READY);
+    rx.consume(&b, &ticket, target.as_ref())?;
+    drop(reads);
+    drop(ticket);
+    assert_eq!(tx.0.book()?.free.len(), 1);
+
+    let (tx, _) = shared_activation_link(&a, &b, 1024, 1)?;
+    let writes = [ActivationWrite {
+        sender: &tx,
+        sequence: 0,
+        parts: vec![(source.as_ref(), 0, 1024)],
+    }];
+    let mut graph = Graph::new();
+    let out = graph.output(TensorDesc::new(vec![256], DType::F32));
+    graph.push(Op::Scale {
+        x: out,
+        dst: out,
+        s: 1.0,
+        n: 256,
+    });
+    let plan = a.compile(&graph)?;
+    let mut bindings = infr_core::backend::Bindings::new();
+    bindings.bind(out, source.as_ref());
+    assert!(execute_activation_batch(&a, &[], &writes, || {
+        a.execute(plan.as_ref(), &bindings)?;
+        Err::<(), _>(Error::Aborted)
+    })
+    .is_err());
+    assert!(
+        tx.0.book().is_err(),
+        "uncertain submitted payload stays quarantined"
+    );
+    Ok(())
+}
+
 fn book(slots: usize) -> Book {
     Book {
         free: (0..slots).rev().collect(),

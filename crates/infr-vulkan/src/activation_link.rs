@@ -70,6 +70,18 @@ struct Ring {
 }
 pub struct ActivationSender(Arc<Ring>);
 pub struct ActivationReceiver(Arc<Ring>);
+/// An input plane pack. All buffers remain borrowed until the whole forward has completed.
+pub struct ActivationRead<'a> {
+    pub receiver: &'a ActivationReceiver,
+    pub ticket: &'a ActivationTicket,
+    pub parts: Vec<(&'a dyn Buffer, usize, usize)>,
+}
+/// One output frame in a coalesced batch; sequence numbers retain their link-global meaning.
+pub struct ActivationWrite<'a> {
+    pub sender: &'a ActivationSender,
+    pub sequence: u64,
+    pub parts: Vec<(&'a dyn Buffer, usize, usize)>,
+}
 /// Clones share a single lease. Its slot cannot be reused until the LAST clone drops.
 #[derive(Clone)]
 pub struct ActivationTicket(Arc<Lease>);
@@ -311,12 +323,13 @@ fn validate_parts(
     Ok(total)
 }
 
-fn witnessed_parts(
-    be_: &VulkanBackend,
+pub(crate) type CopyRegion = (vk::Buffer, usize, vk::Buffer, usize, usize);
+
+fn part_regions(
     parts: &[(&dyn Buffer, usize, usize)],
     shared: &dyn Buffer,
     publish: bool,
-) -> Result<()> {
+) -> Result<Vec<CopyRegion>> {
     let shared = as_vk_buf(shared)?;
     let mut offset = shared.sub_offset;
     let mut copies = Vec::with_capacity(parts.len());
@@ -335,14 +348,16 @@ fn witnessed_parts(
             .checked_add(bytes)
             .ok_or_else(|| be("activation offset overflow"))?;
     }
-    let _phase = infr_core::timeline::device_enabled().then(|| {
-        infr_core::timeline::device_phase_scope(if publish {
-            "activation_publish_copy"
-        } else {
-            "activation_consume_copy"
-        })
-    });
-    be_.one_shot(|cmd| unsafe {
+    Ok(copies)
+}
+
+pub(crate) fn record_regions(
+    be_: &VulkanBackend,
+    cmd: vk::CommandBuffer,
+    copies: &[CopyRegion],
+    publish: bool,
+) {
+    unsafe {
         let before = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_WRITE)
             .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
@@ -355,7 +370,7 @@ fn witnessed_parts(
             &[],
             &[],
         );
-        for &(src, src_offset, dst, dst_offset, bytes) in &copies {
+        for &(src, src_offset, dst, dst_offset, bytes) in copies {
             be_.shared.device.cmd_copy_buffer(
                 cmd,
                 src,
@@ -387,7 +402,154 @@ fn witnessed_parts(
             &[],
             &[],
         );
-    }) // Existing execution gate, queue serialization and completion witness; no CPU payload access.
+    }
+}
+
+fn witnessed_parts(
+    be_: &VulkanBackend,
+    parts: &[(&dyn Buffer, usize, usize)],
+    shared: &dyn Buffer,
+    publish: bool,
+) -> Result<()> {
+    let copies = part_regions(parts, shared, publish)?;
+    let _phase = infr_core::timeline::device_enabled().then(|| {
+        infr_core::timeline::device_phase_scope(if publish {
+            "activation_publish_copy"
+        } else {
+            "activation_consume_copy"
+        })
+    });
+    be_.one_shot(|cmd| record_regions(be_, cmd, &copies, publish))
+}
+
+/// Execute imports, an ordinary model forward and exports without independent copy submits.
+/// Completion, ticket order, poisoning and buffer ownership are unchanged. A partially executed
+/// forward is never retried. Unsupported transports keep their existing host-frame fallback.
+pub fn execute_activation_batch<T>(
+    be_: &VulkanBackend,
+    reads: &[ActivationRead<'_>],
+    writes: &[ActivationWrite<'_>],
+    execute: impl FnOnce() -> Result<T>,
+) -> Result<(T, Vec<ActivationTicket>)> {
+    if reads.is_empty() && writes.is_empty() {
+        return execute().map(|value| (value, Vec::new()));
+    }
+    struct Leases {
+        tickets: Vec<(ActivationTicket, bool)>,
+        used: Arc<AtomicBool>,
+        complete: bool,
+    }
+    impl Drop for Leases {
+        fn drop(&mut self) {
+            if !self.complete {
+                for (ticket, publish) in &self.tickets {
+                    if self.used.load(Ordering::Acquire) {
+                        ticket.0.phase.store(FAILED, Ordering::Release);
+                        Ring::quarantine(&ticket.0.ring);
+                    } else if *publish {
+                        // No edge reached a submit: undo reservation, retaining monotonic sequence.
+                        if let Ok(mut book) = ticket.0.ring.book() {
+                            book.release(ticket.0.slot, ticket.0.sequence);
+                        }
+                        ticket.0.phase.store(CONSUMED, Ordering::Release);
+                    } else {
+                        ticket.0.phase.store(READY, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+    let mut leases = Leases {
+        tickets: Vec::new(),
+        used: Arc::new(AtomicBool::new(false)),
+        complete: false,
+    };
+    let mut prefix = Vec::new();
+    let mut suffix = Vec::new();
+    for (index, read) in reads.iter().enumerate() {
+        let lease = &read.ticket.0;
+        if !Arc::ptr_eq(&read.receiver.0, &lease.ring) {
+            return Err(be("activation batch input belongs to another link"));
+        }
+        let bytes = validate_parts(
+            be_,
+            &read.receiver.0.consumer,
+            &read.parts,
+            read.receiver.0.capacity,
+        )?;
+        if bytes != lease.bytes {
+            return Err(be("activation batch input size mismatch"));
+        }
+        let before = reads[..index]
+            .iter()
+            .filter(|r| Arc::ptr_eq(&r.receiver.0, &read.receiver.0))
+            .count();
+        let book = read.receiver.0.book()?;
+        if book.order.get(before) != Some(&lease.slot)
+            || book.sequence[lease.slot] != Some(lease.sequence)
+        {
+            return Err(be("activation batch input is stale or out of order"));
+        }
+        lease
+            .phase
+            .compare_exchange(READY, READING, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| be("activation batch input already claimed"))?;
+        leases.tickets.push((read.ticket.clone(), false));
+        prefix.extend(part_regions(
+            &read.parts,
+            read.receiver.0.slots[lease.slot].consumer.as_ref(),
+            false,
+        )?);
+    }
+    let mut outputs = Vec::with_capacity(writes.len());
+    for write in writes {
+        let ring = &write.sender.0;
+        let bytes = validate_parts(be_, &ring.producer, &write.parts, ring.capacity)?;
+        let slot = ring.book()?.reserve(write.sequence)?;
+        let ticket = ActivationTicket(Arc::new(Lease {
+            ring: Arc::clone(ring),
+            slot,
+            bytes,
+            sequence: write.sequence,
+            phase: AtomicU8::new(WRITING),
+        }));
+        leases.tickets.push((ticket.clone(), true));
+        suffix.extend(part_regions(
+            &write.parts,
+            ring.slots[slot].producer.as_ref(),
+            true,
+        )?);
+        outputs.push(ticket);
+    }
+    let record = |copies: &[CopyRegion], publish| -> Result<Option<crate::recorder::RecordedCmd>> {
+        if copies.is_empty() {
+            return Ok(None);
+        }
+        let recorder = be_.recorder_persistent()?;
+        recorder.activation_edge(copies, publish);
+        Ok(Some(recorder.finish_record()?))
+    };
+    let input = record(&prefix, false)?;
+    let output = record(&suffix, true)?;
+    let value = crate::execution_edges::run_observed(
+        &be_.shared,
+        input.as_ref().map(|cmd| cmd.edge_command()),
+        output.as_ref().map(|cmd| cmd.edge_command()),
+        Arc::clone(&leases.used),
+        execute,
+    )?;
+    for read in reads {
+        let lease = &read.ticket.0;
+        let mut book = read.receiver.0.book()?;
+        book.validate(lease.slot, lease.sequence)?;
+        book.order.pop_front();
+        lease.phase.store(CONSUMED, Ordering::Release);
+    }
+    for ticket in &outputs {
+        ticket.0.phase.store(READY, Ordering::Release);
+    }
+    leases.complete = true;
+    Ok((value, outputs))
 }
 
 impl ActivationSender {
