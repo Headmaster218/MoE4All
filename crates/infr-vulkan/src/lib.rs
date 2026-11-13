@@ -3633,6 +3633,16 @@ impl VulkanBackend {
             && self.shared.exact_silu_quant_order
     }
 
+    pub(crate) fn can_silu_quant_q8(&self, rows: usize, k: usize) -> bool {
+        self.can_run_subgroup32()
+            && !self.legacy_storage_math()
+            && self.cfg.kernels.vulkan.silu_quant_q8
+            && self.prefers_silu_quant_q8()
+            && rows > 0
+            && rows <= 40960
+            && matches!(k, 512 | 640 | 1024)
+    }
+
     pub(crate) fn prefers_qsa_topk_ordered(&self) -> bool {
         cfg!(target_os = "windows")
             && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3

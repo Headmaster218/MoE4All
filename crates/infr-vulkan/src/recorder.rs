@@ -3373,13 +3373,7 @@ impl<'a> Recorder<'a> {
     }
 
     pub(crate) fn can_silu_quant_q8(&self, rows: usize, k: usize) -> bool {
-        self.be.can_run_subgroup32()
-            && !self.be.legacy_storage_math()
-            && self.vk().silu_quant_q8
-            && self.be.prefers_silu_quant_q8()
-            && rows > 0
-            && rows <= 40960
-            && matches!(k, 512 | 640 | 1024)
+        self.be.can_silu_quant_q8(rows, k)
     }
 
     pub(crate) fn silu_mul_quant_q8(

@@ -110,6 +110,7 @@ pub(super) fn workspace(
     let Op::MoeFfn { fused_gate_up, .. } = op else {
         unreachable!()
     };
+    let has_activation = requests.iter().any(|(tag, _)| *tag == "moe_pgb_ae");
     let mut keys = pooled_batch(pool, be_, &requests)?.into_iter();
     let mut next = || keys.next().expect("MoE MMQ requests match workspace");
     Ok(PagedMmqScratch {
@@ -124,7 +125,7 @@ pub(super) fn workspace(
         qsa: next(),
         ge: next(),
         ue: if *fused_gate_up { None } else { Some(next()) },
-        ae: next(),
+        ae: has_activation.then(&mut next),
         dqa: next(),
         dda: next(),
         dsa: next(),
@@ -280,35 +281,18 @@ pub(super) fn record_mmq(
             *swiglu_clamp,
         );
     } else {
-        match &ue {
-            // Split: gate and up are separate [n_pairs, nff] buffers.
-            Some(ue) => rec.silu_mul(
-                pool[&ge].as_ref(),
-                pool[ue].as_ref(),
-                pool[&ae].as_ref(),
-                n_pairs * nff,
-                *swiglu_clamp,
-            ),
-            // Fused: `ge` already holds [n_pairs, 2*nff] (gate half first, up half second per
-            // row) from the single wide GEMM above — the resident batched fused arm's shape.
-            None => match act {
-                Activation::Silu => rec.silu_mul_fused(
-                    pool[&ge].as_ref(),
-                    pool[&ae].as_ref(),
-                    n_pairs,
-                    nff,
-                    *swiglu_clamp,
-                ),
-                Activation::Gelu => rec.gelu_mul_fused(
-                    pool[&ge].as_ref(),
-                    pool[&ae].as_ref(),
-                    n_pairs,
-                    nff,
-                    *swiglu_clamp,
-                ),
-                Activation::Sigmoid => unreachable!("act_ok gate above excludes Sigmoid"),
-            },
-        }
+        let ae = ae.expect("unfused activation workspace follows the kernel selector");
+        activation(
+            rec,
+            *act,
+            pool[&ge].as_ref(),
+            ue.map(|key| pool[&key].as_ref()),
+            pool[&ae].as_ref(),
+            n_pairs,
+            nff,
+            *swiglu_clamp,
+            None,
+        )?;
         rec.quant_q8(
             pool[&ae].as_ref(),
             pool[&dqa].as_ref(),

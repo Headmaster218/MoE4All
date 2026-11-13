@@ -18,22 +18,33 @@ struct SharedGraph {
 
 impl SharedGraph {
     fn new(rows: usize, dtype: DType) -> Self {
+        Self::new_width(rows, dtype, N)
+    }
+
+    fn new_width(rows: usize, dtype: DType, nff: usize) -> Self {
         let mut graph = Graph::new();
         graph.mtp_verify = false;
         let f32_desc = |n| TensorDesc::new(vec![n], DType::F32);
         let x = graph.input(f32_desc(rows * K));
         let routing = graph.input(f32_desc(rows * K));
         let router = graph.weight(f32_desc(EXP * K));
-        let roles = [dtype, dtype, DType::Q6K]
-            .map(|dtype| graph.weight(TensorDesc::new(vec![EXP * K * N], dtype)));
+        // K-quants require a complete 256-value input row. FlashNext's 640-wide Down
+        // uses a 32-value format; using Q6_K here would make the CPU oracle row invalid.
+        let down_dtype = if nff.is_multiple_of(256) {
+            DType::Q6K
+        } else {
+            DType::Iq4Nl
+        };
+        let roles = [dtype, dtype, down_dtype]
+            .map(|dtype| graph.weight(TensorDesc::new(vec![EXP * K * nff], dtype)));
         let scalar = graph.weight(f32_desc(K));
         let shared =
-            std::array::from_fn(|_| graph.weight(TensorDesc::new(vec![K * N], DType::Q8_0)));
+            std::array::from_fn(|_| graph.weight(TensorDesc::new(vec![K * nff], DType::Q8_0)));
         let moe = graph.internal(f32_desc(rows * K));
         let gate = graph.internal(f32_desc(rows));
-        let gbuf = graph.internal(f32_desc(rows * N));
-        let ubuf = graph.internal(f32_desc(rows * N));
-        let act = graph.internal(f32_desc(rows * N));
+        let gbuf = graph.internal(f32_desc(rows * nff));
+        let ubuf = graph.internal(f32_desc(rows * nff));
+        let act = graph.internal(f32_desc(rows * nff));
         let down = graph.internal(f32_desc(rows * K));
         let out = graph.output(f32_desc(rows * K));
         graph.push(Op::MoeFfn {
@@ -47,7 +58,7 @@ impl SharedGraph {
             ne: K as u32,
             n_expert: EXP as u32,
             n_used: USED as u32,
-            n_ff_exp: N as u32,
+            n_ff_exp: nff as u32,
             down_scale: None,
             fused_gate_up: false,
             scale: 1.0,
@@ -78,7 +89,7 @@ impl SharedGraph {
                 dst,
                 m: rows as u32,
                 in_f: K as u32,
-                out_f: N as u32,
+                out_f: nff as u32,
                 w_off: 0,
             });
         }
@@ -87,7 +98,7 @@ impl SharedGraph {
             up: ubuf,
             dst: act,
             rows: rows as u32,
-            nff: N as u32,
+            nff: nff as u32,
             act: Activation::Silu,
             up_off: 0,
             up_stride: 0,
@@ -100,7 +111,7 @@ impl SharedGraph {
             weight: shared[2],
             dst: down,
             m: rows as u32,
-            in_f: N as u32,
+            in_f: nff as u32,
             out_f: K as u32,
             w_off: 0,
         });
@@ -194,9 +205,9 @@ fn resident_shared_graph_rows_and_formats() {
 fn unified_prefill_mmq_matches_cpu_reference() {
     let be = VulkanBackend::new_on(0).unwrap();
     let cpu = infr_cpu::CpuBackend::new();
-    for rows in [32usize, 128] {
+    for (rows, nff) in [(32usize, 512usize), (128, 640), (256, 1024)] {
         for dtype in [DType::Q4K, DType::Q6K, DType::Iq3S] {
-            let f = SharedGraph::new(rows, dtype);
+            let f = SharedGraph::new_width(rows, dtype, nff);
             let vals = |n: usize, scale: f32| {
                 (0..n)
                     .map(|i| ((i * 17 % 131) as f32 - 65.0) * scale)

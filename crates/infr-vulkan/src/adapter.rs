@@ -890,7 +890,7 @@ struct PagedMmqScratch {
     qsa: ScratchKey,
     ge: ScratchKey,
     ue: Option<ScratchKey>,
-    ae: ScratchKey,
+    ae: Option<ScratchKey>,
     dqa: ScratchKey,
     dda: ScratchKey,
     dsa: ScratchKey,
@@ -1981,6 +1981,7 @@ fn paged_mmq_scratch_requests(
         n_expert,
         n_used,
         n_ff_exp,
+        act,
         ..
     } = op
     else {
@@ -2012,8 +2013,10 @@ fn paged_mmq_scratch_requests(
     if !*fused_gate_up {
         requests.push(("moe_pgb_ue", npad * nff * 4));
     }
+    if *act != Activation::Silu || !be_.can_silu_quant_q8(n_pairs, nff) {
+        requests.push(("moe_pgb_ae", npad * nff * 4));
+    }
     requests.extend([
-        ("moe_pgb_ae", npad * nff * 4),
         ("moe_pgb_dqa", npad * nff),
         ("moe_pgb_dda", npad * (nff / 32) * 2),
         ("moe_pgb_dsa", npad * (nff / 32) * 2),
