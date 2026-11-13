@@ -497,7 +497,7 @@ fn native_id_sg_choice(
 /// `native_gemv_id.comp`'s and the `native_gemm_mmq_*.comp` family's `#elif defined(STREAMED)`
 /// docs. `stride` is always a whole number of the dtype's GGUF blocks (weight strides never split
 /// a block), so `stride_bytes = stride / block_elems * block_bytes` is exact.
-fn expert_stride_bytes(dtype: infr_core::DType, stride: usize) -> u32 {
+pub(crate) fn expert_stride_bytes(dtype: infr_core::DType, stride: usize) -> u32 {
     let (block_elems, block_bytes) = infr_gguf::block_layout(dtype);
     debug_assert!(
         stride.is_multiple_of(block_elems),

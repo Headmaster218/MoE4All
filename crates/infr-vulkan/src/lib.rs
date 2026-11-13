@@ -2050,6 +2050,8 @@ enum Backing {
     },
 }
 
+type ResidentExpertTables = Arc<Mutex<HashMap<(usize, usize), Arc<dyn Buffer>>>>;
+
 struct VkBuffer {
     shared: Arc<VulkanShared>,
     buffer: vk::Buffer,
@@ -2080,6 +2082,8 @@ struct VkBuffer {
     /// staging, readback), which the activation high-water mark deliberately does not count.
     /// Set by `make_alloc`, released by this buffer's `Drop`.
     act_bytes: u64,
+    /// Immutable resident expert addresses, shared by recording aliases and freed with the weight.
+    expert_addresses: ResidentExpertTables,
 }
 
 #[cfg_attr(infr_profile, infr_prof::instrument)]
@@ -2113,6 +2117,7 @@ impl VkBuffer {
             sub_offset: self.sub_offset,
             own_addr: self.device_addr(),
             act_bytes: 0,
+            expert_addresses: Arc::clone(&self.expert_addresses),
         }
     }
 
@@ -5957,6 +5962,7 @@ impl VulkanBackend {
             sub_offset: 0,
             own_addr,
             act_bytes: 0,
+            expert_addresses: Arc::default(),
         });
         Ok(ImportedHostShard {
             offset,
@@ -6535,6 +6541,7 @@ impl VulkanBackend {
             sub_offset: 0,
             own_addr,
             act_bytes: 0,
+            expert_addresses: Arc::default(),
         })
     }
 
@@ -6703,6 +6710,7 @@ impl VulkanBackend {
             sub_offset: 0,
             own_addr: Some(address),
             act_bytes: 0,
+            expert_addresses: Arc::default(),
         };
         Ok((Box::new(arena), address))
     }
@@ -7087,6 +7095,7 @@ impl VulkanBackend {
             sub_offset: range.offset,
             own_addr: None,
             act_bytes: 0,
+            expert_addresses: Arc::default(),
         })
     }
 
@@ -7648,6 +7657,7 @@ impl VulkanBackend {
                 sub_offset: placement.offset as usize,
                 own_addr: None,
                 act_bytes: 0,
+                expert_addresses: Arc::default(),
             });
         }
         // Load-time guard for the BYTE half of the addressing invariant (see
@@ -7690,6 +7700,7 @@ impl VulkanBackend {
                     // `sub_offset` — no own address needed here.
                     own_addr: None,
                     act_bytes: 0,
+                    expert_addresses: Arc::default(),
                 });
             }
         }
@@ -7743,6 +7754,7 @@ impl VulkanBackend {
             sub_offset: 0,
             own_addr: None,
             act_bytes: 0,
+            expert_addresses: Arc::default(),
         })
     }
 
@@ -8068,6 +8080,7 @@ impl VulkanBackend {
             sub_offset: 0,
             own_addr,
             act_bytes: 0,
+            expert_addresses: Arc::default(),
         })
     }
 

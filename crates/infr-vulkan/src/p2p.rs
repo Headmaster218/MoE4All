@@ -256,6 +256,7 @@ impl VulkanBackend {
                 sub_offset: 0,
                 own_addr: None,
                 act_bytes: 0,
+                expert_addresses: Arc::default(),
             },
             fd,
             mem_size: req.size,
@@ -401,6 +402,7 @@ impl VulkanBackend {
             sub_offset: 0,
             own_addr: None,
             act_bytes: 0,
+            expert_addresses: Arc::default(),
         }))
     }
 }

@@ -1337,6 +1337,7 @@ fn make_dedicated_host_transfer_buffer(
         sub_offset: 0,
         own_addr: None,
         act_bytes: 0,
+        expert_addresses: Arc::default(),
     })
 }
 

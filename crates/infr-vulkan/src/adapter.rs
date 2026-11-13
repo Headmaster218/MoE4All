@@ -50,6 +50,11 @@ mod qsa_workspace;
 #[cfg(test)]
 #[path = "adapter_resident_ahead_tests.rs"]
 mod resident_ahead_tests;
+#[path = "adapter_resident_shared.rs"]
+mod resident_shared;
+#[cfg(test)]
+#[path = "adapter_resident_shared_tests.rs"]
+mod resident_shared_tests;
 #[cfg(test)]
 #[path = "adapter_row1_quant_memo_tests.rs"]
 mod row1_quant_memo_tests;
@@ -3920,6 +3925,7 @@ fn lower_op(
     // (`native_dense_supported`) and never the fused-residual peephole (filtered by `execute_static`
     // before the loop).
     wsub: Option<u64>,
+    shared: Option<PagedMoeShared>,
 ) -> Result<()> {
     let _timeline_lower = infr_core::timeline::span(op.kind());
     let memo_prev = mmv_memo.take();
@@ -9167,6 +9173,11 @@ fn lower_op(
             swiglu_clamp,
             expert_ids,
         } => {
+            if let Some(shared) = shared {
+                return resident_shared::record(
+                    be_, graph, op, shared, rec, scratch, bindings, pool,
+                );
+            }
             // Router gating (softmax vs sigmoid) and renormalization are `moe_topk` push-constant
             // flags — see its shader doc. `weight_before` (llama4: the routing weight scales the
             // expert INPUT) is folded in as a post-GEMM/GEMV, pre-activation scale of the gate/up
@@ -10331,6 +10342,14 @@ fn record_decode_replay(
         );
     }
 
+    let shared_ops =
+        paged_moe_shared_candidates(graph, std::env::var_os("INFR_NO_MOE_SHARED_SLOT").is_some())
+            .filter(|&(index, _)| resident_shared::eligible(be_, graph, index, &scratch, bindings))
+            .collect::<HashMap<_, _>>();
+    for &index in shared_ops.keys() {
+        skip_op.extend(index + 1..index + 7);
+    }
+
     let mut transient: Vec<Box<dyn Buffer>> = Vec::new();
     let mut dyn_args: Vec<DynAttnCtx> = Vec::new();
     let mut pool = ScratchPool::default();
@@ -10452,6 +10471,7 @@ fn record_decode_replay(
             &mut pool,
             &mut mmv_memo,
             None,
+            shared_ops.get(&op_idx).copied(),
         )?;
     }
     for c in dyn_args.drain(..) {
@@ -11492,8 +11512,8 @@ impl StageSetup {
                     crate::pager::buffer_identity(gbuf),
                 )
             });
-            if paged {
-                if allow_verify_iq2_nr8 && paged_moe_shared_at(graph, op_idx).is_none() {
+            if paged || resident_shared::eligible(be_, graph, op_idx, scratch, bindings) {
+                if paged && allow_verify_iq2_nr8 && paged_moe_shared_at(graph, op_idx).is_none() {
                     static VERIFY_SHARED_FUSION_LOGGED: AtomicBool = AtomicBool::new(false);
                     if !VERIFY_SHARED_FUSION_LOGGED.swap(true, Ordering::Relaxed) {
                         tracing::info!(
@@ -13644,6 +13664,7 @@ fn execute_static_walk(
                                                 pool,
                                                 &mut mmv_memo,
                                                 None,
+                                                paged_moe_shared.get(&tail_index).copied(),
                                             ) {
                                                 return Err(abort_segment(rec.take(), error));
                                             }
@@ -13810,6 +13831,7 @@ fn execute_static_walk(
                                         pool,
                                         &mut mmv_memo,
                                         Some(arena_addr),
+                                        None,
                                     ) {
                                         return Err(abort_segment(
                                             rec.take(),
@@ -13841,6 +13863,7 @@ fn execute_static_walk(
                             pool,
                             &mut mmv_memo,
                             None,
+                            paged_moe_shared.get(&op_idx).copied(),
                         ) {
                             return Err(abort_segment(
                                 rec.take(),
@@ -18635,12 +18658,45 @@ fn paged_moe_shared_candidates_with_policy(
     disabled: bool,
     allow_verify_iq2_nr8: bool,
 ) -> impl Iterator<Item = (usize, PagedMoeShared)> + '_ {
-    graph.ops.iter().enumerate().filter_map(move |(idx, op)| {
-        if disabled || !matches!(op, Op::MoeFfn { .. }) {
-            return None;
+    let mut admitted = HashSet::new();
+    if !disabled {
+        // Backward value liveness, rather than global reference counts: the runner deliberately
+        // reuses logical FFN scratch across layers. A later overwrite ends this value's lifetime.
+        let mut live = HashSet::new();
+        for index in (0..graph.ops.len()).rev() {
+            if index >= 6 && matches!(graph.ops[index], Op::MoeSharedExpertAdd { .. }) {
+                let start = index - 6;
+                if let Some(shared) =
+                    paged_moe_shared_at_with_policy(graph, start, allow_verify_iq2_nr8)
+                {
+                    let private = graph.ops[start..=index]
+                        .iter()
+                        .flat_map(|op| op.io_inline().1)
+                        .filter(|id| *id != shared.gate && *id != shared.dst)
+                        .all(|id| {
+                            graph.tensors[id.0 as usize].kind == TensorKind::Internal
+                                && !live.contains(&id)
+                        });
+                    if private {
+                        admitted.insert(start);
+                    }
+                }
+            }
+            let (reads, writes) = graph.ops[index].io_inline();
+            for id in writes {
+                live.remove(&id);
+            }
+            live.extend(reads);
         }
-        paged_moe_shared_at_with_policy(graph, idx, allow_verify_iq2_nr8)
-            .map(|shared| (idx, shared))
+    }
+    graph.ops.iter().enumerate().filter_map(move |(idx, _)| {
+        admitted
+            .contains(&idx)
+            .then(|| {
+                paged_moe_shared_at_with_policy(graph, idx, allow_verify_iq2_nr8)
+                    .map(|shared| (idx, shared))
+            })
+            .flatten()
     })
 }
 

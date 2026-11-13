@@ -1709,6 +1709,7 @@ fn record_with_horizon(
                         crate::pager::buffer_identity(gate),
                     )
                 })
+                || resident_shared::eligible(be_, graph, index, scratch, bindings)
             {
                 shared_ops.insert(index, shared);
                 skip.extend(index + 1..index + 7);
@@ -1874,6 +1875,7 @@ fn record_with_horizon(
             &mut pool,
             &mut memo,
             None,
+            shared_ops.get(&index).copied(),
         )?;
     }
     recording_checkpoint(cancelled, RecordingCheckpoint::Finalize)?;
