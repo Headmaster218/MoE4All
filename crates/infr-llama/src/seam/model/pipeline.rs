@@ -222,10 +222,10 @@ impl SeamModel {
             .into_iter()
             .map(|runner| Box::new(runner) as Box<dyn StageExecutor>)
             .collect();
-        Ok((
-            PipelineScheduler::with_limits(executors, 1, max_sessions, measured_chunk)?,
-            modules,
-        ))
+        let mut scheduler =
+            PipelineScheduler::with_limits(executors, 1, max_sessions, measured_chunk)?;
+        scheduler.set_decode_batch_rows(self.ecfg.multi.pipeline_batch_rows)?;
+        Ok((scheduler, modules))
     }
 
     pub(crate) fn execute_vulkan_pipeline_stage(

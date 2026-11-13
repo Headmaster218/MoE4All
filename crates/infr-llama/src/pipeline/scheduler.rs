@@ -173,6 +173,28 @@ pub struct PipelineScheduler {
     prefill_chunk: usize,
     prefill_owner: Option<SessionId>,
     batch_rows: Vec<usize>,
+    decode_batch_cap: usize,
+}
+
+fn decode_batch_rows(active: usize, stages: usize, requested: usize, supported: usize) -> usize {
+    let cap = if requested == 0 {
+        active.div_ceil(stages.max(1))
+    } else {
+        requested
+    };
+    cap.clamp(1, supported.clamp(1, 8))
+}
+
+#[test]
+fn pipeline_microbatch_rows_preserve_single_and_hardware_caps() {
+    for active in 1..=8 {
+        assert_eq!(decode_batch_rows(active, 2, 0, 8), active.div_ceil(2));
+        assert_eq!(decode_batch_rows(active, 1, 0, 8), active);
+        assert_eq!(decode_batch_rows(active, 2, 8, 8), 8);
+        assert_eq!(decode_batch_rows(active, 2, 0, 1), 1);
+    }
+    assert_eq!(decode_batch_rows(0, 0, 0, 0), 1);
+    assert_eq!(decode_batch_rows(8, 2, 2, 8), 2);
 }
 
 impl PipelineScheduler {
@@ -233,7 +255,29 @@ impl PipelineScheduler {
             prefill_chunk,
             prefill_owner: None,
             batch_rows,
+            decode_batch_cap: 0,
         })
+    }
+
+    pub fn set_decode_batch_rows(&mut self, rows: usize) -> Result<()> {
+        anyhow::ensure!(rows <= 8, "pipeline Decode batch rows must be 0..=8");
+        self.decode_batch_cap = rows;
+        Ok(())
+    }
+
+    fn decode_rows(&self, stage: usize) -> usize {
+        let active = self
+            .sessions
+            .values()
+            .filter(|s| s.status == SessionStatus::Running && s.next_position >= s.prompt.len())
+            .count()
+            .max(1);
+        decode_batch_rows(
+            active,
+            self.workers.len(),
+            self.decode_batch_cap,
+            self.batch_rows[stage],
+        )
     }
 
     pub fn admit(
@@ -491,7 +535,7 @@ impl PipelineScheduler {
                     .clone();
                 let mut tasks = vec![task];
                 if matches!(tasks[0].work, WorkKind::Decode { .. }) {
-                    while tasks.len() < self.batch_rows[stage]
+                    while tasks.len() < self.decode_rows(stage)
                         && self.pending[stage]
                             .front()
                             .is_some_and(|task| matches!(task.work, WorkKind::Decode { .. }))

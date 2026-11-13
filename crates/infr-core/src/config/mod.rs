@@ -945,6 +945,9 @@ cfg_struct! {
         /// Explicit contiguous layer counts in execution-device order, e.g. "32,16". Empty uses
         /// an equal layer split. This does not imply automatic hardware or memory fitting.
         pipeline_layers: String = String::new(),
+        /// Decode rows per stage submission: 0 divides active sessions into pipeline microbatches;
+        /// 1..=8 provides an explicit cap for hardware/throughput comparisons.
+        pipeline_batch_rows: usize = 0,
         /// `INFR_TENSOR_PARALLEL`: minimum 2 devices.
         tensor_parallel: Option<Vec<usize>> = None,
         /// `INFR_EXPERT_PARALLEL`: minimum **1** device — the three minimums differ, preserve them.
