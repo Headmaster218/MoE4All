@@ -274,7 +274,9 @@ void execute_owner(bool prefix_ready) {
             atomicOr(work_missing,1u);
             continue;
         }
-        if ((e.z != READY && !(e.z == COPYING && p.pool_start0 == 1u)) || !local_slot(e.w,r)) {
+        // Recovery may reuse an assignment only after payload completion was
+        // published. COPYING still owns a destination, not readable expert bytes.
+        if (e.z != READY || !local_slot(e.w,r)) {
             atomicOr(work_invalid,1u); continue;
         }
         uvec4 physical = nodes[address_base+e.w], slot = nodes[slot_base+e.w];

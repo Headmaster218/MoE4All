@@ -587,6 +587,25 @@ fn linked_cancelled_ram_fill_frees_slots_without_resurrecting_old_bytes() {
         assert!(jobs
             .chunks_exact(8)
             .any(|j| j[7] & ram::FILL != 0 && j[7] & ram::SLOT_MASK != ram::SLOT_MASK));
+        let before_nodes = read_mapped_words(fixture.copy.candidates.as_ref()).unwrap();
+        let before_overlay = read_mapped_words(fixture.copy.overlay.as_ref()).unwrap();
+        let rejected = fixture.prepare_recovery(&be, [2, 1, 1]);
+        assert_eq!(
+            rejected[RESIDENT_JOURNAL_STATUS_WORD], 3,
+            "an assigned but unpublished payload must never become a recovery hit"
+        );
+        assert_eq!(
+            read_mapped_words(fixture.copy.candidates.as_ref()).unwrap(),
+            before_nodes
+        );
+        assert_eq!(
+            read_mapped_words(fixture.copy.overlay.as_ref()).unwrap(),
+            before_overlay
+        );
+        assert_eq!(
+            read_mapped_range(fixture.copy.jobs.as_ref(), 0, 16).unwrap(),
+            jobs
+        );
         // The prepared recorder has drained; simulate a cancelled CPU service.
         // Neither publish nor recovery may run after unsuccessful I/O.
         fixture.copy.finish_owned_forward();
@@ -1124,7 +1143,9 @@ fn owned_session_abort_frees_pending_slots_without_restoring_evicted_owners() {
             rejected[RESIDENT_JOURNAL_STATUS_WORD], 3,
             "COPYING is not recovery-ready"
         );
-        assert_eq!(rejected[RESIDENT_JOURNAL_JOB_COUNT_WORD], 0);
+        // On STATUS_INVALID this word carries the validator's rejection reason,
+        // not a payload job count. No upload may consume it as a job count.
+        assert_ne!(rejected[RESIDENT_JOURNAL_JOB_COUNT_WORD], 0);
         assert_eq!(
             read_mapped_words(fixture.copy.overlay.as_ref()).unwrap(),
             before_overlay
