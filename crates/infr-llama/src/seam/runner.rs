@@ -1917,6 +1917,7 @@ pub(crate) struct StageMrope {
 
 struct StageIo {
     rows: usize,
+    gpu_logits: bool,
     hidden: Box<dyn Buffer>,
     positions: Box<dyn Buffer>,
     positions4: Box<dyn Buffer>,
@@ -9562,10 +9563,18 @@ fn generate_dense_backend_inner(
                 peer.sampler.can_gpu_sample_with(sampler) && penalty_ok(peer.sampler.penalties())
             });
         let stage_gpu_penalties = gpu_penalty_graph && (stage_argmax || stage_stochastic);
-        if stage.io.as_ref().is_none_or(|io| io.rows != rows) {
+        // GPU sampling consumes the complete vocabulary on the device. Keep only the
+        // selected IDs host-visible; CPU sampling still uses directly readable logits.
+        let gpu_logits = stage_argmax || stage_stochastic;
+        if stage
+            .io
+            .as_ref()
+            .is_none_or(|io| io.rows != rows || io.gpu_logits != gpu_logits)
+        {
             let alloc = |bytes, usage| be.alloc(bytes, usage).map_err(|e| anyhow!("stage IO: {e}"));
             *stage.io = Some(StageIo {
                 rows,
+                gpu_logits,
                 hidden: alloc(rows * ne * 4, BufferUsage::Activations)?,
                 positions: alloc(rows * 4, BufferUsage::Staging)?,
                 positions4: alloc(rows * 16, BufferUsage::Staging)?,
@@ -9587,7 +9596,14 @@ fn generate_dense_backend_inner(
                     .transpose()?,
                 id_out: alloc(lanes * 4, BufferUsage::Readback)?,
                 uniforms: alloc(64.max(lanes) * 4, BufferUsage::Staging)?,
-                logits: alloc(lanes * c.vocab * 4, BufferUsage::Readback)?,
+                logits: alloc(
+                    lanes * c.vocab * 4,
+                    if gpu_logits {
+                        BufferUsage::Activations
+                    } else {
+                        BufferUsage::Readback
+                    },
+                )?,
                 prepared: None,
                 penalties: None,
             });
