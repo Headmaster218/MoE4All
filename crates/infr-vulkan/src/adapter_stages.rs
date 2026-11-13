@@ -567,10 +567,8 @@ pub(crate) fn prepare_decode_workspaces(
     if stages.is_empty() {
         return Ok(());
     }
-    if be_.unified_client.is_some() || !be_.moe_paged() || be_.dense_paged() {
-        return Err(be(
-            "staged workspace retention requires primary paged Decode",
-        ));
+    if be_.unified_client.is_some() || be_.dense_paged() {
+        return Err(be("staged workspace retention requires primary MoE Decode"));
     }
     let mut layouts = Vec::with_capacity(stages.len());
     let mut topologies = HashSet::new();
@@ -755,11 +753,10 @@ fn execute_inner(
         },
     );
     let result = (|| {
-        // Retained Decode workspaces are an optimization of primary paged Decode, not a
-        // restriction of Backend::execute_staged. Prefill, fully resident and auxiliary plans
-        // retain the generic ordered-stage contract under the caller's one execution lease.
+        // Residency only determines whether a stage needs miss recovery. Immutable and
+        // pageable MoE plans share retained workspace and ordered CPU-input boundaries.
+        // Other graphs keep the generic staged contract under the same execution lease.
         let retain_decode = be_.unified_client.is_none()
-            && be_.moe_paged()
             && !be_.dense_paged()
             && plans.iter().all(|plan| {
                 !plan.graph.mtp_verify

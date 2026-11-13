@@ -9459,33 +9459,39 @@ fn lower_op(
                 pool,
                 be_,
                 no_pool,
-                "moe_sm_logits",
+                "moe_paged_logits",
                 moe_router_logits_rows(
                     rows,
                     moe_router_gemm_applies(be_, graph.desc(*router).dtype, rows, ne, n_expert),
                 ) * n_expert,
             )?;
-            let ids = sm_buf(pool, be_, no_pool, "moe_sm_ids", n_slots)?;
-            let wts = sm_buf(pool, be_, no_pool, "moe_sm_wts", n_slots)?;
+            let ids = sm_buf(pool, be_, no_pool, "moe_paged_ids", n_slots)?;
+            let wts = sm_buf(pool, be_, no_pool, "moe_paged_wts", n_slots)?;
             // Fused: one [n_slots, 2*nff] gate|up buffer (gate half first, up half second per row —
             // `Op::GatedActFused`'s convention); split: separate [n_slots, nff] gate/up buffers.
             let gubuf = if *fused_gate_up {
-                Some(sm_buf(pool, be_, no_pool, "moe_sm_gu", n_slots * 2 * nff)?)
+                Some(sm_buf(
+                    pool,
+                    be_,
+                    no_pool,
+                    "moe_paged_g",
+                    n_slots * 2 * nff,
+                )?)
             } else {
                 None
             };
             let gbuf = if *fused_gate_up {
                 None
             } else {
-                Some(sm_buf(pool, be_, no_pool, "moe_sm_g", n_slots * nff)?)
+                Some(sm_buf(pool, be_, no_pool, "moe_paged_g", n_slots * nff)?)
             };
             let ubuf = if *fused_gate_up {
                 None
             } else {
-                Some(sm_buf(pool, be_, no_pool, "moe_sm_u", n_slots * nff)?)
+                Some(sm_buf(pool, be_, no_pool, "moe_paged_u", n_slots * nff)?)
             };
-            let abuf = sm_buf(pool, be_, no_pool, "moe_sm_a", n_slots * nff)?;
-            let ybuf = sm_buf(pool, be_, no_pool, "moe_sm_y", n_slots * ne)?;
+            let abuf = sm_buf(pool, be_, no_pool, "moe_paged_a", n_slots * nff)?;
+            let ybuf = sm_buf(pool, be_, no_pool, "moe_paged_y", n_slots * ne)?;
             // All `sm_buf` allocations are done — from here `pool` is only indexed immutably (via
             // `SmB::get`), so multiple pooled buffers can be resolved at once (the batched arm's
             // `pool[&k]` discipline).
@@ -9536,7 +9542,6 @@ fn lower_op(
                     ep_lo + n_expert_local as u32,
                 );
             }
-            let n_act = n_slots * nff;
             if let Some(gubuf) = &gubuf {
                 // Fused per-role expert GEMV: ONE dispatch over all rows' [ne, 2*nff] expert slices.
                 rec.linear_native_id_multi(
@@ -9559,27 +9564,17 @@ fn lower_op(
                 if *weight_before {
                     rec.moe_weight_scale(gubuf.get(pool), wts.get(pool), n_slots, 2 * nff);
                 }
-                match act {
-                    Activation::Silu => rec.silu_mul_fused(
-                        gubuf.get(pool),
-                        abuf.get(pool),
-                        n_slots,
-                        nff,
-                        *swiglu_clamp,
-                    ),
-                    Activation::Gelu => rec.gelu_mul_fused(
-                        gubuf.get(pool),
-                        abuf.get(pool),
-                        n_slots,
-                        nff,
-                        *swiglu_clamp,
-                    ),
-                    Activation::Sigmoid => {
-                        return Err(be(
-                            "vulkan adapter: fused_gate_up MoeFfn Sigmoid unsupported",
-                        ));
-                    }
-                }
+                moe_compute::activation(
+                    rec,
+                    *act,
+                    gubuf.get(pool),
+                    None,
+                    abuf.get(pool),
+                    n_slots,
+                    nff,
+                    *swiglu_clamp,
+                    None,
+                )?;
             } else {
                 // Split per-role expert GEMVs: gate/up read the shared row; down reads each slot's act.
                 let (gbuf, ubuf) = (gbuf.as_ref().unwrap(), ubuf.as_ref().unwrap());
@@ -9613,36 +9608,17 @@ fn lower_op(
                     rec.moe_weight_scale(gbuf.get(pool), wts.get(pool), n_slots, nff);
                     rec.moe_weight_scale(ubuf.get(pool), wts.get(pool), n_slots, nff);
                 }
-                match act {
-                    Activation::Silu => rec.silu_mul(
-                        gbuf.get(pool),
-                        ubuf.get(pool),
-                        abuf.get(pool),
-                        n_act,
-                        *swiglu_clamp,
-                    ),
-                    Activation::Sigmoid => rec.mul_sigmoid(
-                        gbuf.get(pool),
-                        ubuf.get(pool),
-                        abuf.get(pool),
-                        n_act,
-                        0,
-                        0,
-                        0,
-                    ),
-                    Activation::Gelu => rec.gelu_mul_off(
-                        gbuf.get(pool),
-                        ubuf.get(pool),
-                        0,
-                        0,
-                        nff,
-                        0,
-                        nff,
-                        0,
-                        abuf.get(pool),
-                        n_act,
-                    ),
-                }
+                moe_compute::activation(
+                    rec,
+                    *act,
+                    gbuf.get(pool),
+                    Some(ubuf.get(pool)),
+                    abuf.get(pool),
+                    n_slots,
+                    nff,
+                    *swiglu_clamp,
+                    None,
+                )?;
             }
             rec.linear_native_id_multi(
                 ddt,
@@ -11983,63 +11959,63 @@ fn execute_static_inner(
         reset_retained_scratch = start.reset_retained_scratch;
         arena.grow_workspace(be_, layout, &[])?;
         Some(arena)
-    } else if be_.moe_paged() {
-        if let Some(phase) = paged_static_phase(graph) {
-            if phase == RuntimePhase::Prefill {
-                cancel_decode_prefetch(be_)?;
-            }
-            let mut arena = be_.runtime_phase.lock().unwrap();
-            let start = arena.begin_execute(phase, layout);
-            reset_retained_scratch = start.reset_retained_scratch;
-            let pager_transition =
-                pager_static_transition(start.previous, phase, be_.cfg().paging.moe_layer_stream);
-
-            // Finish the old phase before any scratch or lazy per-op pool for the new phase can
-            // borrow unified VRAM. Prefill reserves/protects its whole-layer lanes; Decode releases
-            // those temporary lanes so all of its allocations see the final Decode topology.
-            if let Some(pager_phase) = pager_transition {
-                let mut guard = be_.moe_pager().lock().unwrap();
-                let sess = guard
-                    .as_mut()
-                    .ok_or_else(|| be("paged static execution requires a MoE pager session"))?;
-                match pager_phase {
-                    RuntimePhase::Prefill => {
-                        sess.configure_prefill_runtime(graph.prefill_runtime_reserve_bytes)?;
-                        sess.enter_prefill_layer(be_)?;
-                    }
-                    RuntimePhase::Decode => {
-                        sess.enter_decode();
-                    }
-                    RuntimePhase::Auxiliary => {
-                        unreachable!("auxiliary clients do not change the MoE phase")
-                    }
-                }
-            }
-
-            let uncached_requests;
-            let workspace_requests = match plan.phase_requests.as_ref() {
-                Some(requests) => requests,
-                None => {
-                    uncached_requests = stages::compiled_workspace_requests(be_, graph)?;
-                    &uncached_requests
-                }
-            };
-            if phase == RuntimePhase::Decode
-                && !graph.mtp_verify
-                && !stages::staged_forward_active()
-                && resident_graph_layouts(be_, graph, true).is_some()
-                && be_.cfg().kernels.vulkan.decode_gpu_resident_copy != Some(false)
-            {
-                // Admit every layer's lazy workspace before the first resident window starts.
-                // The staged path already performed this admission for all of its graphs.
-                stages::grow_decode_workspace(be_, &mut arena, layout, workspace_requests)?;
-            } else {
-                arena.grow_workspace(be_, layout, &workspace_requests.activation)?;
-            }
-            Some(arena)
-        } else {
-            None
+    } else if let Some(phase) = paged_static_phase(graph) {
+        if phase == RuntimePhase::Prefill {
+            cancel_decode_prefetch(be_)?;
         }
+        let mut arena = be_.runtime_phase.lock().unwrap();
+        let start = arena.begin_execute(phase, layout);
+        reset_retained_scratch = start.reset_retained_scratch;
+        let pager_transition = be_
+            .moe_paged()
+            .then(|| {
+                pager_static_transition(start.previous, phase, be_.cfg().paging.moe_layer_stream)
+            })
+            .flatten();
+
+        // Finish the old phase before any scratch or lazy per-op pool for the new phase can
+        // borrow unified VRAM. Prefill reserves/protects its whole-layer lanes; Decode releases
+        // those temporary lanes so all of its allocations see the final Decode topology.
+        if let Some(pager_phase) = pager_transition {
+            let mut guard = be_.moe_pager().lock().unwrap();
+            let sess = guard
+                .as_mut()
+                .ok_or_else(|| be("paged static execution requires a MoE pager session"))?;
+            match pager_phase {
+                RuntimePhase::Prefill => {
+                    sess.configure_prefill_runtime(graph.prefill_runtime_reserve_bytes)?;
+                    sess.enter_prefill_layer(be_)?;
+                }
+                RuntimePhase::Decode => {
+                    sess.enter_decode();
+                }
+                RuntimePhase::Auxiliary => {
+                    unreachable!("auxiliary clients do not change the MoE phase")
+                }
+            }
+        }
+
+        let uncached_requests;
+        let workspace_requests = match plan.phase_requests.as_ref() {
+            Some(requests) => requests,
+            None => {
+                uncached_requests = stages::compiled_workspace_requests(be_, graph)?;
+                &uncached_requests
+            }
+        };
+        if phase == RuntimePhase::Decode
+            && !graph.mtp_verify
+            && !stages::staged_forward_active()
+            && resident_graph_layouts(be_, graph, true).is_some()
+            && be_.cfg().kernels.vulkan.decode_gpu_resident_copy != Some(false)
+        {
+            // Admit every layer's lazy workspace before the first resident window starts.
+            // The staged path already performed this admission for all of its graphs.
+            stages::grow_decode_workspace(be_, &mut arena, layout, workspace_requests)?;
+        } else {
+            arena.grow_workspace(be_, layout, &workspace_requests.activation)?;
+        }
+        Some(arena)
     } else {
         None
     };
@@ -20595,7 +20571,6 @@ fn execute_paged_moe<'a>(
     let ubuf = scratch.ubuf;
     let abuf = scratch.abuf;
     let ybuf = scratch.ybuf;
-    let n_act = physical_slots * nff;
     let rec2 = rec.as_ref().expect("segment always Some between ops");
     let xb = r(*x)?;
     let fused_decode_swiglu = be_.can_run_subgroup32()
@@ -20687,70 +20662,17 @@ fn execute_paged_moe<'a>(
                 rec2.moe_weight_scale(pool[ubuf].as_ref(), pool[&wts].as_ref(), n_slots, nff);
             }
         }
-        match &ubuf {
-            Some(ubuf) => match act {
-                Activation::Silu if narrow_hit_activation => rec2.silu_mul_masked(
-                    pool[&gbuf].as_ref(),
-                    pool[ubuf].as_ref(),
-                    pool[&abuf].as_ref(),
-                    nff,
-                    active_mask,
-                    *swiglu_clamp,
-                ),
-                Activation::Silu => rec2.silu_mul(
-                    pool[&gbuf].as_ref(),
-                    pool[ubuf].as_ref(),
-                    pool[&abuf].as_ref(),
-                    n_act,
-                    *swiglu_clamp,
-                ),
-                Activation::Sigmoid => rec2.mul_sigmoid(
-                    pool[&gbuf].as_ref(),
-                    pool[ubuf].as_ref(),
-                    pool[&abuf].as_ref(),
-                    n_act,
-                    0,
-                    0,
-                    0,
-                ),
-                Activation::Gelu => rec2.gelu_mul_off(
-                    pool[&gbuf].as_ref(),
-                    pool[ubuf].as_ref(),
-                    0,
-                    0,
-                    nff,
-                    0,
-                    nff,
-                    0,
-                    pool[&abuf].as_ref(),
-                    n_act,
-                ),
-            },
-            // Fused: `gbuf` is [n_slots, 2*nff] gate|up rows; the fused activation kernels split it
-            // (gate half first, up half second per row — `Op::GatedActFused`'s convention), exactly
-            // like the resident small-m fused arm.
-            None => match act {
-                Activation::Silu => rec2.silu_mul_fused(
-                    pool[&gbuf].as_ref(),
-                    pool[&abuf].as_ref(),
-                    n_slots,
-                    nff,
-                    *swiglu_clamp,
-                ),
-                Activation::Gelu => rec2.gelu_mul_fused(
-                    pool[&gbuf].as_ref(),
-                    pool[&abuf].as_ref(),
-                    n_slots,
-                    nff,
-                    *swiglu_clamp,
-                ),
-                Activation::Sigmoid => {
-                    return Err(be(
-                        "vulkan adapter: fused_gate_up paged MoeFfn Sigmoid unsupported",
-                    ));
-                }
-            },
-        }
+        moe_compute::activation(
+            rec2,
+            *act,
+            pool[&gbuf].as_ref(),
+            ubuf.map(|key| pool[&key].as_ref()),
+            pool[&abuf].as_ref(),
+            physical_slots,
+            nff,
+            *swiglu_clamp,
+            narrow_hit_activation.then_some(active_mask),
+        )?;
     }
     let rec2 = rec.as_ref().expect("segment always Some between ops");
     if !cpu_offload {

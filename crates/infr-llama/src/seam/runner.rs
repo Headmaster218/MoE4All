@@ -31,8 +31,10 @@ use infr_core::tensor::{DType, TensorDesc, TensorId};
 use infr_core::WeightSource;
 use infr_gguf::Gguf;
 
-fn paged_decode_stages_enabled(be: &dyn Backend, mtp: bool) -> bool {
-    !mtp && be.moe_paged() && !be.dense_paged()
+fn decode_stages_enabled(be: &dyn Backend, mtp: bool) -> bool {
+    // PLE is an optional CPU input, independent of expert storage. The Backend default
+    // supplies ordered execution when a device cannot retain a staged forward.
+    !mtp && !be.dense_paged()
 }
 
 fn execute_decode_stages(
@@ -54,7 +56,7 @@ fn execute_decode_stages(
             }
         }
         Some(first) => {
-            // MTP and backends outside paged Decode retain their per-plan boundaries.
+            // MTP retains its separate per-plan boundaries.
             input_ready(0)?;
             be.execute(first.plan, first.bindings)?;
             input_ready(1)?;
@@ -82,7 +84,7 @@ fn execute_parallel_token_forward(
     next: Option<(&dyn Plan, &Bindings, &[usize])>,
     next_stages: Option<ExecutionLookahead<'_>>,
 ) -> infr_core::error::Result<()> {
-    let staged_ple = has_ple && paged_decode_stages_enabled(be, mtp);
+    let staged_ple = has_ple && decode_stages_enabled(be, mtp);
     execute_decode_stages(be, staged_ple, first, main, input_ready, next, next_stages)
 }
 
@@ -12378,7 +12380,7 @@ fn generate_dense_backend_inner(
                                 && candidate.logits_rows == lanes
                                 && !ec.spec.mtp
                                 && !capture_hidden
-                                && paged_decode_stages_enabled(be, false))
+                                && decode_stages_enabled(be, false))
                             .then(|| {
                                 (
                                     candidate.main.0.as_ref(),
@@ -14291,7 +14293,7 @@ fn generate_dense_backend_inner(
                         if !command_ahead || !is_decode {
                             return execute_decode_stages(
                                 be,
-                                paged_decode_stages_enabled(be, ec.spec.mtp),
+                                decode_stages_enabled(be, ec.spec.mtp),
                                 first,
                                 main,
                                 input_ready,
@@ -14363,7 +14365,7 @@ fn generate_dense_backend_inner(
                                 && !ec.spec.mtp
                                 && !shape.want_h
                                 && h_out.is_none()
-                                && paged_decode_stages_enabled(be, ec.spec.mtp))
+                                && decode_stages_enabled(be, ec.spec.mtp))
                             .then(|| {
                                 (
                                     candidate.main.0.as_ref(),
@@ -14388,7 +14390,7 @@ fn generate_dense_backend_inner(
                         );
                         execute_decode_stages(
                             be,
-                            paged_decode_stages_enabled(be, ec.spec.mtp),
+                            decode_stages_enabled(be, ec.spec.mtp),
                             first,
                             main,
                             input_ready,
@@ -15172,7 +15174,7 @@ mod tests {
             let plans = [TestPlan(0), TestPlan(1), TestPlan(2)];
             let bindings = Bindings::new();
             let caller = std::thread::current().id();
-            let staged = has_ple && !mtp && paged && !dense && split;
+            let staged = has_ple && !mtp && !dense && split;
             let result = execute_parallel_token_forward(
                 &be,
                 has_ple,
@@ -15201,9 +15203,9 @@ mod tests {
         }
 
         #[test]
-        fn serial_split_gate_preserves_resident_dense_paged_and_mtp_execution() {
+        fn serial_split_gate_unifies_residency_and_preserves_dense_paging_and_mtp() {
             for (paged, dense, mtp, staged) in [
-                (false, false, false, false), // All weights fit, including CPU/Metal defaults.
+                (false, false, false, true), // Resident and pageable experts share staged inputs.
                 (true, true, false, false),
                 (true, false, true, false),
                 (true, false, false, true),
@@ -15219,7 +15221,7 @@ mod tests {
                 let bindings = Bindings::new();
                 execute_decode_stages(
                     &be,
-                    paged_decode_stages_enabled(&be, mtp),
+                    decode_stages_enabled(&be, mtp),
                     Some(ExecutionStage::new(&plans[0], &bindings)),
                     ExecutionStage::new(&plans[1], &bindings),
                     &mut |index| {
@@ -15280,7 +15282,17 @@ mod tests {
             ] {
                 let (ok, events) = forward(has_ple, mtp, paged, dense, split, false, None);
                 assert!(ok);
-                let expected = if split {
+                let expected = if split && has_ple && !mtp && !dense {
+                    vec![
+                        "staged",
+                        "ready_L0",
+                        "L0",
+                        "PLE_upload",
+                        "lookahead",
+                        "tail",
+                        "end_staged",
+                    ]
+                } else if split {
                     vec!["ready_L0", "L0", "PLE_upload", "lookahead", "tail"]
                 } else {
                     vec!["PLE_upload", "lookahead", "tail"]

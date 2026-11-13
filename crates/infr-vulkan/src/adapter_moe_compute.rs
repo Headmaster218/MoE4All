@@ -2,6 +2,39 @@
 //! the address provider; routing, workspace geometry, quantization and activation are shared.
 use super::*;
 
+/// Shared activation semantics for the resident, leased, hit and miss projections. The
+/// optional mask is only used when a scalar hit-first pass must preserve untouched miss slots.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn activation(
+    rec: &Recorder<'_>,
+    kind: Activation,
+    gate: &dyn Buffer,
+    up: Option<&dyn Buffer>,
+    output: &dyn Buffer,
+    slots: usize,
+    nff: usize,
+    clamp: Option<f32>,
+    mask: Option<u32>,
+) -> Result<()> {
+    match (up, kind) {
+        (Some(up), Activation::Silu) => {
+            if let Some(mask) = mask {
+                rec.silu_mul_masked(gate, up, output, nff, mask, clamp)
+            } else {
+                rec.silu_mul(gate, up, output, slots * nff, clamp)
+            }
+        }
+        (Some(up), Activation::Gelu) => {
+            rec.gelu_mul_off(gate, up, 0, 0, nff, 0, nff, 0, output, slots * nff)
+        }
+        (Some(up), Activation::Sigmoid) => rec.mul_sigmoid(gate, up, output, slots * nff, 0, 0, 0),
+        (None, Activation::Silu) => rec.silu_mul_fused(gate, output, slots, nff, clamp),
+        (None, Activation::Gelu) => rec.gelu_mul_fused(gate, output, slots, nff, clamp),
+        (None, Activation::Sigmoid) => return Err(be("fused Gate/Up with Sigmoid is unsupported")),
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ExpertBank<'a> {
     /// Fixed bank: never a victim and never mirrored into the host expert store.
@@ -438,4 +471,42 @@ pub(super) fn record_resident_mmq(
         down_scale.map(r).transpose()?,
         local_experts,
     )
+}
+
+/// The table belongs to the immutable weight buffer, not to a token/plan or a raw BDA cache.
+/// Recording aliases share it; dropping the weight retires it with the existing recording epoch.
+pub(super) fn addresses(
+    be_: &VulkanBackend,
+    bank: &dyn Buffer,
+    experts: usize,
+    stride: usize,
+) -> Result<Arc<dyn Buffer>> {
+    let weight = bank
+        .as_any()
+        .downcast_ref::<crate::VkBuffer>()
+        .ok_or_else(|| be("resident expert bank is not Vulkan storage"))?;
+    let base = bank
+        .device_addr()
+        .ok_or_else(|| be("resident expert bank has no device address"))?;
+    if experts == 0
+        || stride == 0
+        || experts
+            .checked_mul(stride)
+            .is_none_or(|n| n > bank.len_bytes())
+    {
+        return Err(be("resident expert address table exceeds weight bank"));
+    }
+    let mut tables = weight.expert_addresses.lock().unwrap();
+    if let Some(table) = tables.get(&(experts, stride)) {
+        return Ok(Arc::clone(table));
+    }
+    let values = (0..experts)
+        .map(|id| base + (id * stride) as u64)
+        .collect::<Vec<_>>();
+    // Only 8 bytes per expert, read-only and reused by every row count. Staging avoids
+    // introducing a queue submit while another recorder is under construction.
+    let table: Arc<dyn Buffer> = be_.alloc(values.len() * 8, BufferUsage::Staging)?.into();
+    be_.upload(table.as_ref(), bytemuck::cast_slice(&values))?;
+    tables.insert((experts, stride), Arc::clone(&table));
+    Ok(table)
 }
