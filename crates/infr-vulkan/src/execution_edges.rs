@@ -134,9 +134,20 @@ pub(crate) fn run_observed<T>(
             .is_some_and(|s| s.prefix.is_none() && s.suffix.is_none())
     });
     if !complete {
-        return Err(be(
-            "execution did not submit every activation edge; forward must not be retried",
-        ));
+        let pending = ACTIVE.with(|active| {
+            active.borrow().as_ref().map(|s| {
+                (
+                    s.prefix.is_some(),
+                    s.suffix.is_some(),
+                    s.finish,
+                    s.allow_finish,
+                )
+            })
+        });
+        return Err(be(format!(
+            "execution did not submit every activation edge; forward must not be retried \
+             (input_pending, output_pending, finish, finish_allowed)={pending:?}"
+        )));
     }
     Ok(value)
 }

@@ -152,7 +152,26 @@ fn gpu_owned_prepared_complete_stage_discards_empty_boundary_and_recovers_cpu_mi
         }
         fixture.reset_frontend();
         let counts = Counts::begin();
-        execute_static(&fixture.backend, &next, &bindings).unwrap();
+        let copied = fixture
+            .backend
+            .alloc(NE * 4, BufferUsage::Readback)
+            .unwrap();
+        let suffix = fixture.backend.recorder_persistent().unwrap();
+        suffix.copy(
+            fixture.buffer(fixture.outputs[0]),
+            0,
+            copied.as_ref(),
+            0,
+            NE * 4,
+        );
+        let suffix = suffix.finish_record().unwrap();
+        crate::execution_edges::run(
+            &fixture.backend.shared,
+            None,
+            Some(suffix.edge_command()),
+            || execute_static(&fixture.backend, &next, &bindings),
+        )
+        .unwrap();
         let (discarded, recovery) = counts.values();
         assert_eq!(
             discarded, 1,
@@ -171,6 +190,7 @@ fn gpu_owned_prepared_complete_stage_discards_empty_boundary_and_recovers_cpu_mi
         assert!(next.prepared_prefix.lock().unwrap().is_none());
         fixture.assert_frontend(fixture.buffer(fixture.frontend), 1.0);
         assert_eq!(fixture.read(fixture.buffer(fixture.outputs[0])), expected);
+        assert_eq!(fixture.read(copied.as_ref()), expected);
         let mut guard = fixture.backend.moe_pager().lock().unwrap();
         let session = guard.as_mut().unwrap();
         session.handoff_gpu_decode(&fixture.backend).unwrap();

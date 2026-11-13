@@ -13650,6 +13650,15 @@ fn execute_static_walk(
                     }
                     if final_stage {
                         crate::execution_edges::finish(&be_.shared);
+                        if rec.is_none() && crate::execution_edges::suffix_pending(&be_.shared) {
+                            // A complete CPU-serviced packet may have drained its useful fence
+                            // and discarded the seed-only recorder before the envelope became
+                            // final. Its activation copy still needs a submission. This contains
+                            // no model work and is only needed when co-submission was impossible.
+                            let edge_tail = be_.recorder()?;
+                            edge_tail.seed_barrier();
+                            rec = Some(edge_tail);
+                        }
                     }
                     if let Some(last) = rec.take() {
                         submitted_dispatches += last.dispatches();
