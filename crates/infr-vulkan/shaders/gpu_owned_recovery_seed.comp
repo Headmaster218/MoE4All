@@ -28,7 +28,7 @@ void main() {
             && journal[base + COUNT_WORD] <= INFR_MAX_DECODE_ROWS * 16u * 3u
             && journal[base + COUNT_WORD + 1u] == p.generation_lo
             && journal[base + COUNT_WORD + 2u] == p.generation_hi
-            && nodes[0].x == 4u && nodes[0].w == p.generation_lo
+            && (nodes[0].x == 4u || nodes[0].x == 5u) && nodes[0].w == p.generation_lo
             && nodes[1].x == p.generation_hi;
     }
     control[4] = 0u;

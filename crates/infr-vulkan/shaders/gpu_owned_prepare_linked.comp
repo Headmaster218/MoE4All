@@ -1,0 +1,128 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef OWNER_TOPK_FUSED
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_GOOGLE_include_directive : require
+#endif
+// Certified single-row WG64/Fixed32 path: split hot preflight plus complete cold admission.
+// Full cold revalidation/reset on uniform fast fallback; no status6 mailbox dependency.
+#ifdef OWNER_TOPK_MANY_ROW
+layout(local_size_x = 256) in;
+#elif defined(OWNER_TOPK_TWO_ROW)
+layout(local_size_x = 128) in;
+#else
+layout(local_size_x = 64) in;
+#endif
+
+layout(std430, binding = 0) buffer Ids { uint ids[]; };
+layout(std430, binding = 1) buffer Tape { uvec2 addresses[]; };
+layout(std430, binding = 2) buffer Control {
+    uint run; uint stopped; uint reached; uint invalid; uint hit_run; uint predicates[];
+};
+layout(std430, binding = 3) buffer Journal { uint journal[]; };
+layout(std430, binding = 4) readonly buffer Sources { uvec4 sources[]; };
+layout(std430, binding = 5) buffer Candidates { uvec4 nodes[]; };
+layout(std430, binding = 6) buffer Overlay { uvec4 overlay[]; };
+layout(std430, binding = 7) buffer Jobs { uvec4 jobs[]; };
+#ifdef COPY_OVERLAP
+layout(std430, binding = 8) buffer MissPredicates { uint miss_jobs[]; };
+#endif
+layout(push_constant, std430) uniform Params {
+    uint count; uint experts; uint gate_base; uint up_base; uint down_base;
+    uint ordinal; uint used; uint shared_mask; uint immutable_predicates;
+    uint role_block_base0; uint role_block_base1; uint role_block_base2;
+    uint pool_start0; uint pool_start1; uint pool_start2; // owned: 1 = recovery refresh
+    uint pool_count0; uint pool_count1; uint pool_count2;
+    uint copy_groups;
+    // CPU-certified per registered bank: {pool, bytes, first physical slot, physical capacity}.
+    // Scalar array stride is 4 bytes: the original 76-byte prefix plus 48 = 124 bytes.
+    layout(offset = 76) uint role_geometry[12];
+} p;
+
+const uint NONE = 0xffffffffu;
+const uint FREE = 0u, READY = 1u, COPYING = 2u;
+const uint MAX_ROUTED = INFR_MAX_DECODE_ROWS * 16u;
+const uint JOB_CAPACITY = MAX_ROUTED * 3u;
+const uint MASK_WORD = MAX_ROUTED;
+const uint COUNT_WORD = MASK_WORD + INFR_MAX_DECODE_ROWS;
+const uint STATUS_WORD = COUNT_WORD + 3u;
+const uint JOURNAL_WORDS = STATUS_WORD + 1u;
+const uint NEEDS_SLOW = 6u;
+const uint FIRST_MASK = 0x1ffu;
+const uint TAPE_WRITER = 0x80000000u;
+const uint WAS_MISSING = 0x40000000u;
+const uint LOG_VICTIM = 0x20000000u;
+#ifdef OWNER_TOPK_FUSED
+// Single-row TopK can retain a checked hot prefix for ordinary FREE misses. All other
+// failures still rerun the complete cold validator before any ownership mutation.
+const uint HOT_MISS = 1u, HOT_DECLINE = 2u, PARTIAL_READY = 3u;
+#else
+// Preserve the original non-TopK hot/cold rejection value and compiled instruction path.
+#define HOT_DECLINE 1u
+#endif
+
+shared uint pool_count, slot_count, pool_base, slot_base, address_base, heap_base;
+shared uint request_count, work_valid, work_invalid, work_missing, miss_count;
+shared uvec2 old_clock, new_clock;
+shared uint blocks[JOB_CAPACITY];
+shared uint tapes[JOB_CAPACITY];
+shared uint placements[JOB_CAPACITY];
+shared uint firsts[JOB_CAPACITY];
+shared uint lasts[JOB_CAPACITY];
+shared uvec4 source_values[JOB_CAPACITY];
+shared uint plan_count;
+shared uvec4 pool_info[3]; // pool, bytes, first global slot, physical capacity
+shared uvec4 pool_lists[3]; // queue-header index, resident count, free head, enabled
+shared uvec4 pool_counts[3]; // touches, unique misses, unique requests, free pops
+shared uint free_after[3];
+#ifdef OWNER_TOPK_MANY_ROW
+shared uvec4 scan_min[256];
+#elif defined(OWNER_TOPK_TWO_ROW)
+shared uvec4 scan_min[128]; // FIFO {slot,eligible,malformed,0}; compaction borrows w as keep flag
+#else
+shared uvec4 scan_min[64]; // FIFO {slot,eligible,malformed,0}; compaction borrows w as keep flag
+#endif
+shared uvec4 queue_state[3]; // head, tail, log capacity, unique touches to append
+shared uint selected_index, need_scan, job_count, cpu_jobs;
+#ifdef OWNER_TOPK_FUSED
+// Published with the wrapper's routed IDs and exact first/last indices.
+shared uint route_unique_ids;
+#endif
+
+
+#ifndef OWNER_TOPK_FUSED
+shared uint route_unique_ids;
+#endif
+#ifndef LINKED_VARIANT
+#define LINKED_VARIANT 10
+#endif
+#include "gpu_owned_linked_owner.glsl"
+#ifdef OWNER_TOPK_MANY_ROW
+#include "gpu_owned_topk_many_row_route.glsl"
+#elif defined(OWNER_TOPK_TWO_ROW)
+#include "gpu_owned_topk_two_row_route.glsl"
+#elif defined(OWNER_TOPK_FUSED)
+#include "gpu_owned_topk_route.glsl"
+#else
+void main() {
+    if (any(notEqual(gl_WorkGroupID,uvec3(0u)))) return;
+    uint lane=gl_LocalInvocationIndex;
+    if (lane==0u) { initialize(); route_unique_ids=0u; }
+    barrier();
+    if (work_valid==0u) return;
+    for (uint i=lane;i<p.count;i+=gl_WorkGroupSize.x) blocks[i]=ids[i];
+    barrier();
+    for (uint i=lane;i<p.count;i+=gl_WorkGroupSize.x) {
+        uint first=i,last=i;
+        for (uint j=0u;j<p.count;++j)
+            if (blocks[j]==blocks[i]) { first=min(first,j);last=max(last,j); }
+        firsts[i]=first;lasts[i]=last;
+        tapes[i]=uint(first==i)|(uint(last==i)<<1u);
+        if (first==i) atomicAdd(route_unique_ids,1u);
+    }
+    barrier();
+    execute_owner(true);
+}
+#endif

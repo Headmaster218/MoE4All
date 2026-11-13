@@ -3655,6 +3655,15 @@ impl MoePagerSession {
         role_buf_ids: &[usize],
         local_id: u32,
     ) -> Result<ExpertPrefetchSource> {
+        if self
+            .gpu_decode_owner
+            .as_ref()
+            .is_some_and(|o| o.linked_owner() && o.owned_active())
+        {
+            // CPU snapshots are frozen during device ownership. Speculation may
+            // resume after the explicit phase handoff, never as a second owner.
+            return Ok(ExpertPrefetchSource::Loading);
+        }
         let mut seen = HashSet::with_capacity(role_buf_ids.len());
         let mut bytes = 0usize;
         let mut loading = false;
@@ -4175,6 +4184,17 @@ impl MoePagerSession {
         role_buf_ids: &[usize],
         local_id: u32,
     ) -> Result<PreparedHostPush> {
+        if self
+            .gpu_decode_owner
+            .as_ref()
+            .is_some_and(|o| o.linked_owner() && o.owned_active())
+        {
+            return Ok(PreparedHostPush {
+                requested: 0,
+                bytes: 0,
+                transfer: PreparedTransfer::default(),
+            });
+        }
         type PrefetchEntry = (usize, u32, Option<usize>, usize);
         let mut by_pool: BTreeMap<usize, Vec<PrefetchEntry>> = BTreeMap::new();
         let mut seen = HashSet::with_capacity(role_buf_ids.len());

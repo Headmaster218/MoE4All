@@ -4,6 +4,10 @@
 //! Oracle: actual moe_topk_sg (one WG/row), then the unchanged general WG64 owner.
 use super::*;
 
+#[path = "recorder_gpu_owner_cost_tests.rs"]
+mod cost_tests;
+#[path = "recorder_gpu_owner_linked_tests.rs"]
+mod linked_tests;
 #[path = "recorder_gpu_owner_recovery_candidate_tests.rs"]
 mod recovery_candidate_tests;
 
@@ -291,12 +295,23 @@ struct Probe {
 
 impl Probe {
     fn new(be: &VulkanBackend, shape: Shape, slots: usize) -> Self {
-        assert!((3..=8).contains(&shape.rows) && (1..=16).contains(&shape.used));
+        Self::new_geometry(be, shape, slots, shape.count(), LAYERS - 1)
+    }
+
+    fn new_geometry(
+        be: &VulkanBackend,
+        shape: Shape,
+        slots: usize,
+        resident_ids: usize,
+        layer: usize,
+    ) -> Self {
+        assert!((1..=8).contains(&shape.rows) && (1..=16).contains(&shape.used));
+        assert!(layer < LAYERS && resident_ids >= shape.count() && resident_ids <= EXPERTS);
         let count = shape.count();
         let total = 2 * slots;
         let address_base = SLOT_BASE + total;
         let heap_base = address_base + total;
-        let roles = [0, 1, 2].map(|r| ((LAYERS - 1) * 3 + r) * EXPERTS);
+        let roles = [0, 1, 2].map(|r| (layer * 3 + r) * EXPERTS);
         let clock = (1u64 << 32) - 10;
         let mut nodes = vec![[0u32; 4]; heap_base];
         nodes[0] = [4, 2, total as u32, 41];
@@ -315,7 +330,7 @@ impl Probe {
         }
         let requested: HashSet<_> = roles
             .iter()
-            .flat_map(|base| (0..count).map(move |id| base + id))
+            .flat_map(|base| (0..resident_ids).map(move |id| base + id))
             .collect();
         for pool in 0..2 {
             let start = pool * slots;

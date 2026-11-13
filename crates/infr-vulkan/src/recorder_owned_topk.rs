@@ -405,31 +405,47 @@ impl Recorder<'_> {
         push[15] = topk.predicate as u32;
         let mut bindings = buffers.to_vec();
         bindings.extend([topk.logits, topk.weights]);
-        let (name, spv) = match (topk.mode, overlap) {
-            (OwnedTopkMode::Wave32, false) => (
-                "gpu_owned_prepare_topk_fused",
-                crate::gemm::gpu_owned_prepare_topk_fused_spv(),
-            ),
-            (OwnedTopkMode::Wave32, true) => (
-                "gpu_owned_prepare_topk_fused_overlap",
-                crate::gemm::gpu_owned_prepare_topk_fused_overlap_spv(),
-            ),
-            (OwnedTopkMode::TwoRowGeneral, false) => (
-                "gpu_owned_prepare_topk_fused_two_row",
-                crate::gemm::gpu_owned_prepare_topk_fused_two_row_spv(),
-            ),
-            (OwnedTopkMode::TwoRowGeneral, true) => (
-                "gpu_owned_prepare_topk_fused_two_row_overlap",
-                crate::gemm::gpu_owned_prepare_topk_fused_two_row_overlap_spv(),
-            ),
-            (OwnedTopkMode::ManyRowGeneral, false) => (
-                "gpu_owned_prepare_topk_fused_many_row",
-                crate::gemm::gpu_owned_prepare_topk_fused_many_row_spv(false),
-            ),
-            (OwnedTopkMode::ManyRowGeneral, true) => (
-                "gpu_owned_prepare_topk_fused_many_row_overlap",
-                crate::gemm::gpu_owned_prepare_topk_fused_many_row_spv(true),
-            ),
+        let (name, spv) = if copy.linked_owner() {
+            push[16] = 0x4c52_5531;
+            let name = match (topk.mode, overlap) {
+                (OwnedTopkMode::Wave32, false) => "gpu_owned_linked_topk",
+                (OwnedTopkMode::Wave32, true) => "gpu_owned_linked_topk_overlap",
+                (OwnedTopkMode::TwoRowGeneral, false) => "gpu_owned_linked_two",
+                (OwnedTopkMode::TwoRowGeneral, true) => "gpu_owned_linked_two_overlap",
+                (OwnedTopkMode::ManyRowGeneral, false) => "gpu_owned_linked_many",
+                (OwnedTopkMode::ManyRowGeneral, true) => "gpu_owned_linked_many_overlap",
+            };
+            (
+                name,
+                crate::gemm::gpu_owned_linked_spv(topk.params.rows, overlap),
+            )
+        } else {
+            match (topk.mode, overlap) {
+                (OwnedTopkMode::Wave32, false) => (
+                    "gpu_owned_prepare_topk_fused",
+                    crate::gemm::gpu_owned_prepare_topk_fused_spv(),
+                ),
+                (OwnedTopkMode::Wave32, true) => (
+                    "gpu_owned_prepare_topk_fused_overlap",
+                    crate::gemm::gpu_owned_prepare_topk_fused_overlap_spv(),
+                ),
+                (OwnedTopkMode::TwoRowGeneral, false) => (
+                    "gpu_owned_prepare_topk_fused_two_row",
+                    crate::gemm::gpu_owned_prepare_topk_fused_two_row_spv(),
+                ),
+                (OwnedTopkMode::TwoRowGeneral, true) => (
+                    "gpu_owned_prepare_topk_fused_two_row_overlap",
+                    crate::gemm::gpu_owned_prepare_topk_fused_two_row_overlap_spv(),
+                ),
+                (OwnedTopkMode::ManyRowGeneral, false) => (
+                    "gpu_owned_prepare_topk_fused_many_row",
+                    crate::gemm::gpu_owned_prepare_topk_fused_many_row_spv(false),
+                ),
+                (OwnedTopkMode::ManyRowGeneral, true) => (
+                    "gpu_owned_prepare_topk_fused_many_row_overlap",
+                    crate::gemm::gpu_owned_prepare_topk_fused_many_row_spv(true),
+                ),
+            }
         };
         let kernel = self
             .be

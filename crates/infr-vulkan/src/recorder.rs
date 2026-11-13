@@ -14721,6 +14721,30 @@ impl<'a> Recorder<'a> {
         else {
             return false;
         };
+        if copy.linked_owner() {
+            let name = if overlap {
+                "gpu_owned_linked_overlap"
+            } else {
+                "gpu_owned_linked"
+            };
+            let kernel = self.kernel(
+                name,
+                crate::gemm::gpu_owned_linked_spv(0, overlap),
+                buffers.len(),
+                GPU_OWNED_FAST_PUSH_BYTES,
+            );
+            let mut push = gpu_owned_fast_push(base, &geometry);
+            push[16] = 0x4c52_5531;
+            self.dispatch(
+                kernel,
+                buffers,
+                buffers.len(),
+                bytemuck::cast_slice(&push),
+                1,
+            );
+            self.owned_timeline_boundary("resident_owned_mailbox_completion_interval");
+            return true;
+        }
         // Two ordinary rows of used8/10, plus recovery-only rows3..8 used8/10
         // and the exact 8x16 corner are qualified. Other shapes retain split preparation.
         self.dispatch_owned_prepare_geometry(buffers, base, overlap, &geometry, true)

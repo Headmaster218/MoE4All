@@ -36,16 +36,34 @@ impl BlockIo for PatternIo {
     }
 }
 
+struct BoundedPatternIo;
+impl BlockIo for BoundedPatternIo {
+    fn read_block(&self, desc: &BlockDesc, dst: &mut [u8]) -> Result<()> {
+        for (offset, byte) in dst[..desc.nbytes()].iter_mut().enumerate() {
+            *byte = pattern(
+                desc.id / EXPERTS as u32,
+                (desc.id as usize % EXPERTS) * SLOT_BYTES + offset,
+            );
+        }
+        Ok(())
+    }
+}
+
 fn backend() -> VulkanBackend {
     backend_with_stats(false)
 }
 
 fn backend_with_stats(stats: bool) -> VulkanBackend {
-    let mut cfg = infr_core::config::Config::default();
-    cfg.device.dev = Some(
+    backend_on_device(
+        stats,
         std::env::var("MOE4ALL_TEST_DEVICE")
             .expect("central GPU runner must explicitly select an idle device"),
-    );
+    )
+}
+
+fn backend_on_device(stats: bool, device: String) -> VulkanBackend {
+    let mut cfg = infr_core::config::Config::default();
+    cfg.device.dev = Some(device);
     cfg.paging.host_dma = false;
     cfg.paging.stats = stats;
     cfg.paging.expert_prefetch = false;
@@ -84,6 +102,20 @@ struct Fixture {
 
 impl Fixture {
     fn new(be: &VulkanBackend) -> Self {
+        Self::new_with_ram(be, None)
+    }
+
+    fn new_with_ram(be: &VulkanBackend, ram_slots: Option<usize>) -> Self {
+        let host_tier = ram_slots.map(|n| {
+            Arc::new(
+                InclusiveHostTier::new(
+                    n * SLOT_BYTES,
+                    &[(SLOT_BYTES, 2 * EXPERTS)],
+                    Arc::new(BoundedPatternIo),
+                )
+                .unwrap(),
+            )
+        });
         let mut session = MoePagerSession::new(
             be,
             MoePagerLayout {
@@ -94,7 +126,7 @@ impl Fixture {
                     n_slots: PHYSICAL_SLOTS,
                     min_enabled_slots: 3,
                 }],
-                host_tier: None,
+                host_tier,
                 host_store_io: Some(Arc::new(PatternIo)),
                 dynamic_state_reserve_bytes: 0,
                 dynamic_state_max_allocation_bytes: 0,
@@ -114,7 +146,7 @@ impl Fixture {
         let claim = session
             .unified_pool
             .plan_owner_claim(
-                &[RUNTIME_BYTES],
+                &[RUNTIME_BYTES - if ram_slots.is_some() { SLOT_BYTES } else { 0 }],
                 crate::unified::UnifiedVramClass::LlmRuntime,
                 &[],
             )
@@ -125,6 +157,18 @@ impl Fixture {
             .into_iter()
             .enumerate()
         {
+            if let Some(host) = &session.pools[0].host {
+                for expert in 0..EXPERTS {
+                    host.register(BlockDesc {
+                        id: (role.index() * EXPERTS + expert) as u32,
+                        extents: vec![BlockExtent {
+                            offset: 0,
+                            len: SLOT_BYTES,
+                        }],
+                    })
+                    .unwrap();
+                }
+            }
             session
                 .register(
                     role,
@@ -355,6 +399,212 @@ impl Fixture {
             self.assert_payload(be, block, self.initial_slot(block));
         }
     }
+}
+
+#[test]
+#[ignore = "explicit idle GPU; intrusive VRAM/RAM ownership, exact SSD fills and phase handoff"]
+fn linked_ram_owner_payload_and_phase_handoff() {
+    assert!(
+        super::linked::requested(),
+        "run with the linked runtime test environment"
+    );
+    for capacity in [1usize, 4, 8] {
+        let be = backend();
+        be.with_unified_exclusive(|| {
+            let mut fixture = Fixture::new_with_ram(&be, Some(capacity));
+            let host = fixture.session.pools[0].host.as_ref().unwrap().clone();
+            // Start, stop and restart the device domain, like Prefill or a runtime
+            // allocation phase between token batches. A fresh owner generation is required.
+            for phase in 0..2 {
+                fixture.copy.begin(&be, &mut fixture.session).unwrap();
+                let generation = fixture
+                    .copy
+                    .owned
+                    .as_ref()
+                    .unwrap()
+                    .generation
+                    .load(Ordering::Acquire);
+                let before = host.gpu_owner_base(generation).unwrap();
+                assert!(host.block_state(0).is_err());
+                let mut had_service = false;
+                for routed in [[2u32, 1, 1], [0, 1, 1], [3, 1, 1], [2, 1, 1]] {
+                    fixture.copy.begin(&be, &mut fixture.session).unwrap();
+                    let words = fixture.prepare(&be, routed);
+                    if words[RESIDENT_JOURNAL_STATUS_WORD] == 5 {
+                        had_service = true;
+                        let count = words[RESIDENT_JOURNAL_JOB_COUNT_WORD] as usize;
+                        let jobs =
+                            read_mapped_range(fixture.copy.jobs.as_ref(), 0, count * 8).unwrap();
+                        let (push, leases) = fixture
+                            .copy
+                            .prepare_owned_upload(&fixture.session, &be, 0, &words)
+                            .unwrap();
+                        push.complete_without_recorder(&be).unwrap();
+                        drop(leases);
+                        for job in jobs.chunks_exact(8) {
+                            fixture.assert_payload(&be, job[5], job[6]);
+                        }
+                        let rec = be.recorder().unwrap();
+                        rec.publish_owned_cpu(fixture.copy.as_ref(), fixture.journal.as_ref(), 0);
+                        rec.publish_host_reads();
+                        rec.finish().unwrap();
+                        let recovered = fixture.prepare_recovery(&be, routed);
+                        assert_eq!(recovered[RESIDENT_JOURNAL_STATUS_WORD], 1);
+                    } else {
+                        assert_eq!(words[RESIDENT_JOURNAL_STATUS_WORD], 1);
+                    }
+                    fixture.copy.finish_owned_forward();
+                    assert_eq!(
+                        host.gpu_owner_base(generation).unwrap(),
+                        before,
+                        "CPU RAM pager changed during Decode"
+                    );
+                }
+                assert!(had_service);
+                fixture.session.handoff_gpu_decode(&be).unwrap();
+                let snapshot = host.gpu_owner_snapshot().unwrap();
+                assert!(snapshot.resident_lru().len() <= capacity);
+                for &(block, _) in snapshot.resident_lru() {
+                    host.promote(block, None, |bytes| {
+                        for (offset, &b) in bytes.iter().enumerate() {
+                            assert_eq!(
+                                b,
+                                pattern(
+                                    block / EXPERTS as u32,
+                                    (block as usize % EXPERTS) * SLOT_BYTES + offset
+                                )
+                            );
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                    host.release_gpu_blocks(&[block]);
+                }
+                eprintln!("LINKED_RAM_PHASE capacity={capacity} phase={phase} passed");
+            }
+        });
+    }
+}
+
+fn drive_linked_frame(be: &VulkanBackend, fixture: &mut Fixture, routed: [u32; 3]) {
+    fixture.copy.begin(be, &mut fixture.session).unwrap();
+    let words = fixture.prepare(be, routed);
+    if words[RESIDENT_JOURNAL_STATUS_WORD] == 5 {
+        let count = words[RESIDENT_JOURNAL_JOB_COUNT_WORD] as usize;
+        let jobs = read_mapped_range(fixture.copy.jobs.as_ref(), 0, count * 8).unwrap();
+        let (push, leases) = fixture
+            .copy
+            .prepare_owned_upload(&fixture.session, be, 0, &words)
+            .unwrap();
+        push.complete_without_recorder(be).unwrap();
+        drop(leases);
+        for job in jobs.chunks_exact(8) {
+            fixture.assert_payload(be, job[5], job[6]);
+        }
+        let rec = be.recorder().unwrap();
+        rec.publish_owned_cpu(fixture.copy.as_ref(), fixture.journal.as_ref(), 0);
+        rec.publish_host_reads();
+        rec.finish().unwrap();
+        assert_eq!(
+            fixture.prepare_recovery(be, routed)[RESIDENT_JOURNAL_STATUS_WORD],
+            1
+        );
+    } else {
+        assert_eq!(words[RESIDENT_JOURNAL_STATUS_WORD], 1);
+    }
+    fixture.copy.finish_owned_forward();
+}
+
+#[test]
+#[ignore = "two explicitly selected idle GPUs; independent RAM/VRAM ownership domains"]
+fn linked_two_device_domains_never_share_ram_lru() {
+    assert!(super::linked::requested());
+    let devices = [
+        std::env::var("MOE4ALL_TEST_DEVICE").unwrap(),
+        std::env::var("MOE4ALL_TEST_SECOND_DEVICE").expect("select a second idle GPU"),
+    ];
+    assert_ne!(devices[0], devices[1]);
+    let backends = devices.map(|d| backend_on_device(false, d));
+    let mut fixtures: Vec<_> = backends
+        .iter()
+        .map(|be| be.with_unified_exclusive(|| Fixture::new_with_ram(be, Some(4))))
+        .collect();
+    assert!(!Arc::ptr_eq(
+        fixtures[0].session.pools[0].host.as_ref().unwrap(),
+        fixtures[1].session.pools[0].host.as_ref().unwrap()
+    ));
+    for frame in 0..8 {
+        for d in 0..2 {
+            backends[d].with_unified_exclusive(|| {
+                drive_linked_frame(
+                    &backends[d],
+                    &mut fixtures[d],
+                    [((frame + d) % 4) as u32, 1, 1],
+                )
+            });
+        }
+    }
+    // Only one domain changes phase; the other stays authoritative and continues.
+    backends[0].with_unified_exclusive(|| {
+        fixtures[0]
+            .session
+            .handoff_gpu_decode(&backends[0])
+            .unwrap()
+    });
+    assert!(fixtures[1].copy.owned_active());
+    backends[1]
+        .with_unified_exclusive(|| drive_linked_frame(&backends[1], &mut fixtures[1], [2, 1, 1]));
+    backends[0]
+        .with_unified_exclusive(|| drive_linked_frame(&backends[0], &mut fixtures[0], [3, 1, 1]));
+    for d in 0..2 {
+        backends[d].with_unified_exclusive(|| {
+            fixtures[d]
+                .session
+                .handoff_gpu_decode(&backends[d])
+                .unwrap()
+        });
+        fixtures[d].session.pools[0]
+            .host
+            .as_ref()
+            .unwrap()
+            .gpu_owner_snapshot()
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "explicit idle GPU; drained cancellation discards unpublished RAM/VRAM assignments"]
+fn linked_cancelled_ram_fill_frees_slots_without_resurrecting_old_bytes() {
+    assert!(super::linked::requested());
+    let be = backend();
+    be.with_unified_exclusive(|| {
+        let mut fixture = Fixture::new_with_ram(&be, Some(1));
+        let host = fixture.session.pools[0].host.as_ref().unwrap().clone();
+        fixture.copy.begin(&be, &mut fixture.session).unwrap();
+        let words = fixture.prepare(&be, [2, 1, 1]);
+        assert_eq!(words[RESIDENT_JOURNAL_STATUS_WORD], 5);
+        let jobs = read_mapped_range(fixture.copy.jobs.as_ref(), 0, 16).unwrap();
+        assert!(jobs
+            .chunks_exact(8)
+            .any(|j| j[7] & ram::FILL != 0 && j[7] & ram::SLOT_MASK != ram::SLOT_MASK));
+        // The prepared recorder has drained; simulate a cancelled CPU service.
+        // Neither publish nor recovery may run after unsuccessful I/O.
+        fixture.copy.finish_owned_forward();
+        fixture.session.handoff_gpu_decode(&be).unwrap();
+        let snapshot = host.gpu_owner_snapshot().unwrap();
+        assert!(snapshot.resident_lru().is_empty());
+        assert_eq!(snapshot.free().len(), 1);
+        for block in [2, (2 * EXPERTS + 2) as u32] {
+            assert!(!fixture
+                .snapshot()
+                .resident_lru()
+                .iter()
+                .any(|e| e.0 == block));
+        }
+        drive_linked_frame(&be, &mut fixture, [3, 1, 1]);
+        fixture.session.handoff_gpu_decode(&be).unwrap();
+        host.gpu_owner_snapshot().unwrap();
+    });
 }
 
 #[test]

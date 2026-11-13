@@ -2,6 +2,11 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[path = "pager_gpu_owner_linked.rs"]
+mod linked;
+#[path = "pager_gpu_owner_ram.rs"]
+mod ram;
+
 const NONE: u32 = u32::MAX;
 const FREE: u32 = 0;
 const READY: u32 = 1;
@@ -143,6 +148,7 @@ pub(crate) struct OwnedSeed {
 }
 
 pub(crate) struct OwnedState {
+    linked: bool,
     pub active: AtomicBool,
     pub in_forward: AtomicBool,
     pub generation: AtomicU64,
@@ -213,10 +219,14 @@ impl Drop for OwnedHostLease {
 
 /// Validated immutable CPU sources and the exact GPU-selected destinations. No pager lock
 /// is needed during execution; the active forward keeps residency ownership unchanged.
-type BoundedTransfers = (
-    Arc<InclusiveHostCache>,
-    Vec<(BlockId, DeviceTransferTarget)>,
-);
+type BoundedJob = (BlockId, DeviceTransferTarget, Option<RamAssignment>);
+type BoundedTransfers = (Arc<InclusiveHostCache>, Vec<BoundedJob>);
+
+#[derive(Clone, Copy)]
+struct RamAssignment {
+    generation: u64,
+    slot: Option<(u32, bool)>,
+}
 
 pub(crate) struct OwnedUploadPlan {
     transfer_plan: Arc<SessionTransferPlan>,
@@ -296,14 +306,49 @@ impl OwnedUploadPlan {
         )?;
         for (host, jobs) in self.bounded {
             let _host = infr_core::timeline::background_span("resident_owned_upload_host_cache");
-            leases.extend(jobs.iter().map(|&(block, _)| OwnedHostLease {
+            leases.extend(jobs.iter().map(|&(block, _, _)| OwnedHostLease {
                 host: Arc::clone(&host),
                 block,
             }));
+            if jobs.first().is_some_and(|j| j.2.is_some()) {
+                use rayon::prelude::*;
+                let collected = std::sync::Mutex::new(PreparedTransfer::default());
+                jobs.par_iter()
+                    .try_for_each(|(block, target, assignment)| -> Result<()> {
+                        let assignment =
+                            assignment.ok_or_else(|| be("mixed CPU/GPU RAM owners in one pool"))?;
+                        let upload = |data: &[u8]| {
+                            let mut part = PreparedTransfer::default();
+                            self.transfer_plan
+                                .prepare_upload(executor, data, target, &mut part)?;
+                            collected.lock().unwrap().append(part);
+                            Ok(())
+                        };
+                        match assignment.slot {
+                            Some((slot, fill)) => {
+                                // Exact generation, block, source class, RAM slot and unique target
+                                // were checked before the worker started. Recovery publishes only
+                                // after this complete upload batch has drained.
+                                unsafe {
+                                    host.service_gpu_slot(
+                                        assignment.generation,
+                                        *block,
+                                        slot,
+                                        fill,
+                                        upload,
+                                    )
+                                }
+                            }
+                            None => host.service_gpu_stream(assignment.generation, *block, upload),
+                        }
+                    })?;
+                transfer.append(collected.into_inner().unwrap());
+                continue;
+            }
             let requests = jobs
                 .iter()
                 .enumerate()
-                .map(|(i, &(id, _))| (id, None, i))
+                .map(|(i, &(id, _, _))| (id, None, i))
                 .collect::<Vec<_>>();
             let collected = std::sync::Mutex::new(PreparedTransfer::default());
             host.promote_batch(&requests, |data, index| {
@@ -719,10 +764,16 @@ pub(crate) fn seed(session: &MoePagerSession, generation: u64) -> Result<OwnedSe
             return Err(be("GPU owner bank has inconsistent immutable geometry"));
         }
     }
+    let use_linked = linked::requested();
+    if use_linked {
+        nodes = linked::encode(&nodes, &counts)?;
+        ram::append(&mut nodes, session, generation)?;
+    }
     Ok(OwnedSeed {
         nodes,
         blocks,
         state: OwnedState {
+            linked: use_linked,
             active: AtomicBool::new(false),
             in_forward: AtomicBool::new(false),
             generation: AtomicU64::new(generation),
@@ -780,7 +831,7 @@ impl super::gpu_copy::GpuCopyBuffers {
             return Err(be("GPU owner statistics require a drained token boundary"));
         }
         // Diagnostics reuse the explicit snapshot transport, never import its LRU or clear active.
-        let (nodes, _) = readback_owner_snapshot(
+        let (mut nodes, _) = readback_owner_snapshot(
             backend,
             self.candidates.as_ref(),
             self.overlay.as_ref(),
@@ -791,6 +842,9 @@ impl super::gpu_copy::GpuCopyBuffers {
             .iter()
             .map(|pool| pool.pager.n_slots())
             .collect::<Vec<_>>();
+        if state.linked {
+            nodes = linked::decode(&nodes, &counts, state.generation.load(Ordering::Acquire))?;
+        }
         let (pool_base, _) = validate_handoff_geometry(&nodes, state, &counts)?;
         session
             .pools
@@ -819,6 +873,10 @@ impl super::gpu_copy::GpuCopyBuffers {
 
     pub(crate) fn owned_role_geometry(&self, bases: [u32; 3], experts: u32) -> Option<[u32; 12]> {
         self.owned.as_ref()?.role_geometry(bases, experts)
+    }
+
+    pub(crate) fn linked_owner(&self) -> bool {
+        self.owned.as_ref().is_some_and(|s| s.linked)
     }
 
     pub(crate) fn is_owned(&self) -> bool {
@@ -858,6 +916,20 @@ impl super::gpu_copy::GpuCopyBuffers {
                 .load(Ordering::Relaxed)
                 .checked_add(1)
                 .ok_or_else(|| be("GPU owner generation overflow"))?;
+            // No RAM pins or loading jobs may cross the ownership boundary. This
+            // is also required before encoding the bounded-RAM linked seed.
+            for pool in session.pools.iter().filter(|_| state.linked) {
+                if let Some(host) = &pool.host {
+                    let ids = pool
+                        .pager
+                        .pager
+                        .resident_slots_lru()
+                        .iter()
+                        .map(|&(id, _)| id)
+                        .collect::<Vec<_>>();
+                    host.release_gpu_blocks(&ids);
+                }
+            }
             let initial = seed(session, generation)?;
             if initial.nodes.len() * 4 != self.candidates.len_bytes()
                 || initial.blocks.len() * 4 != self.overlay.len_bytes()
@@ -870,9 +942,9 @@ impl super::gpu_copy::GpuCopyBuffers {
                     "GPU owner directory geometry or registered sources changed",
                 ));
             }
-            // Bounded RAM retains its own cache policy. Old GPU shadow pins no longer express
-            // VRAM ownership; new upload sources are leased only until their transfers finish.
-            for pool in &session.pools {
+            // The legacy owner releases shadow pins after its seed. Linked RAM
+            // must release them before capturing the RAM ownership snapshot.
+            for pool in session.pools.iter().filter(|_| !state.linked) {
                 if let Some(host) = &pool.host {
                     let ids = pool
                         .pager
@@ -884,7 +956,20 @@ impl super::gpu_copy::GpuCopyBuffers {
                     host.release_gpu_blocks(&ids);
                 }
             }
-            self.upload_owned_seed(backend, &initial.nodes, &initial.blocks)?;
+            let claims = if state.linked {
+                ram::claim(&initial.nodes, session, generation)?
+            } else {
+                Vec::new()
+            };
+            if let Err(error) = self.upload_owned_seed(backend, &initial.nodes, &initial.blocks) {
+                for host in claims {
+                    // Metadata seed upload failed before any owned kernel ran.
+                    unsafe {
+                        host.cancel_gpu_claim(generation);
+                    }
+                }
+                return Err(error);
+            }
             state
                 .layout_generation
                 .store(session.unified_pool.generation(), Ordering::Relaxed);
@@ -934,7 +1019,7 @@ impl super::gpu_copy::GpuCopyBuffers {
                 "cannot change unified VRAM layout during a GPU-owned forward; prepare its resources before execution",
             ));
         }
-        let (nodes, overlay) = readback_owner_snapshot(
+        let (mut nodes, overlay) = readback_owner_snapshot(
             backend,
             self.candidates.as_ref(),
             self.overlay.as_ref(),
@@ -945,6 +1030,14 @@ impl super::gpu_copy::GpuCopyBuffers {
             .iter()
             .map(|pool| pool.pager.n_slots())
             .collect::<Vec<_>>();
+        let ram_snapshots = if state.linked {
+            ram::snapshots(&nodes, session, state.generation.load(Ordering::Acquire))?
+        } else {
+            Vec::new()
+        };
+        if state.linked {
+            nodes = linked::decode(&nodes, &counts, state.generation.load(Ordering::Acquire))?;
+        }
         let (pool_base, slot_base) = validate_handoff_geometry(&nodes, state, &counts)?;
         if overlay.len() != record_words(state.source_blocks.len())? {
             return Err(be("GPU owner block directory geometry changed"));
@@ -1090,6 +1183,13 @@ impl super::gpu_copy::GpuCopyBuffers {
                 .validate_handoff(snapshot)
                 .map_err(|e| be(format!("GPU owner validation: {e:?}")))?;
         }
+        for (host, snapshot) in &ram_snapshots {
+            // The token and upload producers have drained; every pool was
+            // validated above before RAM or VRAM ownership changes.
+            unsafe {
+                host.restore_gpu_handoff(state.generation.load(Ordering::Acquire), snapshot)?;
+            }
+        }
         for (pool, snapshot) in session.pools.iter_mut().zip(&snapshots) {
             pool.pager
                 .pager
@@ -1163,7 +1263,8 @@ impl super::gpu_copy::GpuCopyBuffers {
             .and_then(|(&start, &count)| start.checked_add(count))
             .ok_or_else(|| be("invalid GPU owner upload pool geometry"))?;
         let mut uploads = Vec::with_capacity(count);
-        let mut bounded = BTreeMap::<usize, Vec<(BlockId, DeviceTransferTarget)>>::new();
+        let mut bounded = BTreeMap::<usize, Vec<BoundedJob>>::new();
+        let mut ram_destinations = HashSet::new();
         let mut bytes = 0usize;
         let mut requested = 0;
         let mut seen = HashSet::with_capacity(count);
@@ -1229,6 +1330,14 @@ impl super::gpu_copy::GpuCopyBuffers {
                 continue;
             }
             let target = pool.pager.slot_copy_target(slot)?;
+            if !Arc::ptr_eq(
+                &as_vk_buf(self.candidates.as_ref())?.shared,
+                &as_vk_buf(target.buffer())?.shared,
+            ) {
+                return Err(be(
+                    "GPU CPU-upload destination belongs to a different device",
+                ));
+            }
             if let Some(chunk) = source.host_chunk {
                 let offset = source.host_offset;
                 if session
@@ -1244,7 +1353,22 @@ impl super::gpu_copy::GpuCopyBuffers {
                 if session.pools[pool_index].host.is_none() {
                     return Err(be("GPU CPU-upload has no RAM or SSD source"));
                 }
-                bounded.entry(pool_index).or_default().push((block, target));
+                let assignment =
+                    if state.linked && pool.host.as_ref().is_some_and(|h| h.n_slots() != 0) {
+                        let slot = ram::decode_job(session, pool_index, job[7])?;
+                        if let Some((slot, _)) = slot {
+                            if !ram_destinations.insert((pool_index, slot)) {
+                                return Err(be("GPU CPU-upload repeated a RAM destination"));
+                            }
+                        }
+                        Some(RamAssignment { generation, slot })
+                    } else {
+                        None
+                    };
+                bounded
+                    .entry(pool_index)
+                    .or_default()
+                    .push((block, target, assignment));
             }
             bytes = bytes
                 .checked_add(source.stride_bytes)
@@ -1287,6 +1411,7 @@ mod geometry_tests {
         let mut nodes = vec![0; 29 * 4];
         nodes[..8].copy_from_slice(&[4, 2, 5, 42, 0, 3, 7, 12]);
         let state = OwnedState {
+            linked: false,
             active: AtomicBool::new(true),
             in_forward: AtomicBool::new(false),
             generation: AtomicU64::new(42),
@@ -1375,7 +1500,7 @@ mod geometry_tests {
         assert!(registered_blocks(usize::MAX, &[], std::iter::empty()).is_err());
     }
 
-    fn fifo_fixture() -> (Vec<u32>, usize, usize) {
+    pub(super) fn fifo_fixture() -> (Vec<u32>, usize, usize) {
         let geometry = directory_geometry(1, 4).unwrap();
         let mut nodes = vec![0; geometry.words];
         let q = geometry.queue_base;

@@ -4400,6 +4400,52 @@ pub(crate) fn gpu_owned_prepare_topk_fused_spv() -> &'static [u32] {
     WORDS.get_or_init(|| spv_words(BYTES))
 }
 
+pub(crate) fn gpu_owned_linked_spv(rows: usize, overlap: bool) -> &'static [u32] {
+    #[cfg(test)]
+    if rows == 0 && std::env::var_os("MOE4ALL_LINKED_GENERIC_OVERRIDE").is_some() {
+        static TEST_GENERIC: [OnceLock<Vec<u32>>; 2] = [const { OnceLock::new() }; 2];
+        return TEST_GENERIC[usize::from(overlap)].get_or_init(|| {
+            let root =
+                std::path::PathBuf::from(std::env::var_os("MOE4ALL_LINKED_OWNER_DIR").unwrap());
+            let bytes = std::fs::read(root.join(if overlap {
+                "linked-generic-overlap.spv"
+            } else {
+                "linked-generic.spv"
+            }))
+            .unwrap();
+            ash::util::read_spv(&mut std::io::Cursor::new(bytes)).unwrap()
+        });
+    }
+    const BYTES: [&[u8]; 8] = [
+        include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_linked.spv")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_linked_overlap.spv")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_linked_topk.spv")),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/gpu_owned_linked_topk_overlap.spv"
+        )),
+        include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_linked_two.spv")),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/gpu_owned_linked_two_overlap.spv"
+        )),
+        include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_linked_many.spv")),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/gpu_owned_linked_many_overlap.spv"
+        )),
+    ];
+    static WORDS: [OnceLock<Vec<u32>>; 8] = [const { OnceLock::new() }; 8];
+    let group = match rows {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 3,
+    };
+    let index = group * 2 + usize::from(overlap);
+    WORDS[index].get_or_init(|| spv_words(BYTES[index]))
+}
+
 pub(crate) fn gpu_owned_prepare_topk_fused_overlap_spv() -> &'static [u32] {
     const BYTES: &[u8] = include_bytes!(concat!(
         env!("OUT_DIR"),

@@ -39,7 +39,7 @@ bool valid_span(uvec2 a, uint bytes) {
 bool initialize_publish() {
     if (p.ordinal >= uint(journal.length()) / JOURNAL_WORDS
         || p.ordinal >= uint(jobs.length()) / (JOB_CAPACITY * 2u)
-        || uint(nodes.length()) < 3u || (nodes[0].x != 4u && nodes[0].x != 2u)) return false;
+        || uint(nodes.length()) < 3u || (nodes[0].x != 5u && nodes[0].x != 4u && nodes[0].x != 2u)) return false;
     uint base = p.ordinal * JOURNAL_WORDS;
     uint status = journal[base + STATUS_WORD];
     if (status != 4u && status != 5u) return false;

@@ -1250,6 +1250,50 @@ fn main() {
             &[],
         ),
         ("gpu_owned_prepare", "gpu_owned_prepare", &[]),
+        ("gpu_owned_prepare_linked", "gpu_owned_linked", &[]),
+        (
+            "gpu_owned_prepare_linked",
+            "gpu_owned_linked_overlap",
+            &["-DCOPY_OVERLAP"],
+        ),
+        (
+            "gpu_owned_prepare_linked",
+            "gpu_owned_linked_topk",
+            &["-DOWNER_TOPK_FUSED"],
+        ),
+        (
+            "gpu_owned_prepare_linked",
+            "gpu_owned_linked_topk_overlap",
+            &["-DOWNER_TOPK_FUSED", "-DCOPY_OVERLAP"],
+        ),
+        (
+            "gpu_owned_prepare_linked",
+            "gpu_owned_linked_two",
+            &["-DOWNER_TOPK_FUSED", "-DOWNER_TOPK_TWO_ROW"],
+        ),
+        (
+            "gpu_owned_prepare_linked",
+            "gpu_owned_linked_two_overlap",
+            &[
+                "-DOWNER_TOPK_FUSED",
+                "-DOWNER_TOPK_TWO_ROW",
+                "-DCOPY_OVERLAP",
+            ],
+        ),
+        (
+            "gpu_owned_prepare_linked",
+            "gpu_owned_linked_many",
+            &["-DOWNER_TOPK_FUSED", "-DOWNER_TOPK_MANY_ROW"],
+        ),
+        (
+            "gpu_owned_prepare_linked",
+            "gpu_owned_linked_many_overlap",
+            &[
+                "-DOWNER_TOPK_FUSED",
+                "-DOWNER_TOPK_MANY_ROW",
+                "-DCOPY_OVERLAP",
+            ],
+        ),
         ("gpu_owned_prepare_fused", "gpu_owned_prepare_fused", &[]),
         (
             "gpu_owned_prepare_fused",
@@ -5056,10 +5100,15 @@ fn main() {
         let src = format!("shaders/{src_stem}.comp");
         let dst = format!("{out}/{dst_stem}.spv");
         println!("cargo:rerun-if-changed={src}");
-        if src_stem == "gpu_owned_prepare_fused" {
+        if src_stem == "gpu_owned_prepare_fused" || src_stem == "gpu_owned_prepare_linked" {
             println!("cargo:rerun-if-changed=shaders/gpu_owned_topk_route.glsl");
             println!("cargo:rerun-if-changed=shaders/gpu_owned_topk_two_row_route.glsl");
             println!("cargo:rerun-if-changed=shaders/gpu_owned_topk_many_row_route.glsl");
+        }
+        if src_stem == "gpu_owned_prepare_linked" {
+            println!("cargo:rerun-if-changed=shaders/gpu_owned_linked_owner.glsl");
+            println!("cargo:rerun-if-changed=shaders/gpu_owned_linked_batch.glsl");
+            println!("cargo:rerun-if-changed=shaders/gpu_owned_linked_ram.glsl");
         }
         let mut args: Vec<String> = vec![
             "-fshader-stage=comp".into(),
@@ -5078,6 +5127,7 @@ fn main() {
             || src_stem == "gpu_resident_copy_payload"
             || src_stem == "gpu_owned_prepare"
             || src_stem == "gpu_owned_prepare_fused"
+            || src_stem == "gpu_owned_prepare_linked"
             || src_stem == "gpu_owned_prepare_fast"
             || src_stem == "gpu_owned_prepare_slow"
             || src_stem == "gpu_owned_prepare_reference"

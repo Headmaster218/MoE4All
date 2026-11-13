@@ -27,7 +27,7 @@ bool valid_span(uvec2 a, uint bytes) {
 bool initialize() {
     if (p.mode > 1u || p.ordinal >= uint(journal.length()) / JOURNAL_WORDS
         || p.ordinal >= uint(jobs.length()) / (JOB_CAPACITY * 2u)
-        || uint(nodes.length()) < 3u || (nodes[0].x != 4u && nodes[0].x != 2u)) return false;
+        || uint(nodes.length()) < 3u || (nodes[0].x != 5u && nodes[0].x != 4u && nodes[0].x != 2u)) return false;
     uint base = p.ordinal * JOURNAL_WORDS;
     uint status = journal[base + STATUS_WORD];
     if (status != 4u && status != 5u) return false;
@@ -59,6 +59,20 @@ bool valid_job(uint j) {
         || slot.z != b.y || (slot.w != 1u && slot.w != 2u)
         || entry.z != slot.w || entry.w != b.z
         || any(notEqual(entry.xy, a.zw)) || any(notEqual(address.xy, a.zw))) return false;
+    // Intrusive bounded-RAM assignments are carried with the CPU upload notice.
+    // Ready is published only after the entire CPU read/upload batch has drained.
+    if (nodes[0].x == 5u && (b.w & 0x80000000u) != 0u) {
+        uint root=address_base+slot_count, s=b.w&0x3fffffffu;
+        if (root+1u >= uint(nodes.length()) || nodes[root].x!=0x52414d31u) return false;
+        if (s!=0x3fffffffu) {
+            uvec4 geometry=nodes[root+1u];
+            if (s>=geometry.z || geometry.x+s>=uint(nodes.length())
+                || geometry.y+b.y>=uint(nodes.length())) return false;
+            uvec4 ram_slot=nodes[geometry.x+s], ram_entry=nodes[geometry.y+b.y];
+            if (ram_slot.z!=b.y || (ram_slot.w!=1u && ram_slot.w!=2u)
+                || ram_entry.x!=s || ram_entry.y!=ram_slot.w) return false;
+        }
+    }
     for (uint k = 0u; k < j; ++k) {
         uvec4 other = jobs[job_base + k * 2u + 1u];
         if (other.y == b.y || other.z == b.z) return false;
@@ -94,5 +108,10 @@ void main() {
         if (p.mode == 0u && all(equal(a.xy, uvec2(0u)))) continue;
         nodes[slot_base + b.z].w = 1u;
         overlay[b.y].z = 1u;
+        if (nodes[0].x==5u && (b.w&0x80000000u)!=0u && (b.w&0x3fffffffu)!=0x3fffffffu) {
+            uvec4 ram=nodes[address_base+slot_count+1u];
+            nodes[ram.x+(b.w&0x3fffffffu)].w=1u;
+            nodes[ram.y+b.y].y=1u;
+        }
     }
 }
