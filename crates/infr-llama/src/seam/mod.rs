@@ -3036,10 +3036,6 @@ fn moe_role_index(name: &str) -> Option<usize> {
 /// The pager's physical size classes, derived from the same expert banks its binder diverts.
 /// Keeping this outside the binder lets the default-context preflight reserve the exact one-layer
 /// floor before any Vulkan allocation exists.
-fn moe_logical_pools(g: &Gguf, cfg: &Config, n_paged: usize) -> Vec<(usize, usize, [usize; 3])> {
-    moe_logical_pools_for_layers(g, cfg, |layer| layer < n_paged)
-}
-
 fn moe_logical_pools_for_layers(
     g: &Gguf,
     cfg: &Config,
@@ -3110,14 +3106,6 @@ fn moe_pool_physical_floor_bytes(
         .try_fold(0u64, |sum, (&(slot_bytes, ..), slots)| {
             sum.checked_add((slot_bytes as u64).checked_mul(slots as u64)?)
         })
-}
-
-pub(crate) fn moe_prefill_floor_bytes(g: &Gguf, cfg: &Config) -> u64 {
-    let Some(moe) = cfg.moe.as_ref() else {
-        return 0;
-    };
-    let pools = moe_logical_pools(g, cfg, cfg.n_layer);
-    moe_pool_floor_bytes(&pools, moe.n_expert.max(1)).unwrap_or(u64::MAX)
 }
 
 fn moe_prefill_floor_for_layers(g: &Gguf, cfg: &Config, layers: &[bool]) -> u64 {
@@ -6691,6 +6679,7 @@ pub(super) struct VulkanWeightPlan {
     pub fixed_bytes: u64,
     pub resident_bytes: u64,
     pub pinned_expert_payload: u64,
+    pub minimum_pageable_expert_bytes: u64,
 }
 
 pub(crate) fn planned_weight_footprint(
@@ -6765,6 +6754,7 @@ fn vulkan_weight_plan_scoped(
         fixed_bytes,
         resident_bytes,
         pinned_expert_payload,
+        minimum_pageable_expert_bytes: moe_prefill_floor_for_layers(g, cfg, &paged_layers),
     })
 }
 

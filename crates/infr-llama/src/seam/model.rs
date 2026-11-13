@@ -480,10 +480,7 @@ impl SeamModel {
                     &self.cfg, &self.ecfg,
                 ))
                 .saturating_add(crate::seam::POST_KV_DEVICE_RESERVE);
-            (
-                fixed,
-                crate::seam::moe_prefill_floor_bytes(&self.gguf, &self.cfg),
-            )
+            (fixed, plan.minimum_pageable_expert_bytes)
         } else {
             (plan.resident_bytes, 0)
         }

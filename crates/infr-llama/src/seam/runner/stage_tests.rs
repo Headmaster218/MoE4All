@@ -67,6 +67,11 @@ fn fixed_and_paged_expert_layers_match_full_resident_gpu() -> AResult<()> {
             ec.sampling.seed = Some(1);
             let reference = infr_vulkan::VulkanBackend::new_on_with(device, Arc::new(ec.clone()))?;
             let mixed = infr_vulkan::VulkanBackend::new_on_with(device, Arc::new(ec.clone()))?;
+            let memory_plan = crate::seam::vulkan_weight_plan_scoped(&mixed, &g, &c, &ec, None)?;
+            assert_eq!(
+                memory_plan.minimum_pageable_expert_bytes == 0,
+                pinned == "all"
+            );
             let mut ref_session = StageSession::new(&ec);
             let mut mixed_session = StageSession::new(&ec);
             let mut history = vec![2, 7, 11];
