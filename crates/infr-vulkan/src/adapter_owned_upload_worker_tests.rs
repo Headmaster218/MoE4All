@@ -485,12 +485,14 @@ fn upload_context_is_carried_per_job_and_does_not_leak_on_reuse() {
     for context in [
         Some(infr_core::timeline::Context {
             step: 101,
+            device: None,
             lanes: 8,
             layer: 17,
         }),
         None,
         Some(infr_core::timeline::Context {
             step: 102,
+            device: None,
             lanes: 1,
             layer: 3,
         }),

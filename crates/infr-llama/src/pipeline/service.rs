@@ -209,6 +209,8 @@ impl PipelineEngine {
         let mut ids = Vec::new();
         let mut emitted = String::new();
         let mut first = None;
+        // Optional aggregate only. The default path performs no per-token clock reads.
+        let mut frontend_profile = self.model.engine_cfg().prof.stages.then_some([0u64; 2]);
         loop {
             if crate::sampling::abort_requested(Some(request)) {
                 let _ = self.tx.try_send(Command::Cancel(id));
@@ -237,7 +239,11 @@ impl PipelineEngine {
                         context_tokens: (n_prompt + ids.len()) as u64,
                         context_limit: self.max_ctx as u64,
                     });
+                    let profile_start = frontend_profile
+                        .as_ref()
+                        .map(|_| infr_core::timeline::clock_ns());
                     let text = self.model.decode(&ids)?;
+                    let profile_decoded = profile_start.map(|_| infr_core::timeline::clock_ns());
                     if let Some(suffix) = text.strip_prefix(&emitted) {
                         // Token decoders can end on an incomplete UTF-8 scalar. Wait for its next
                         // token instead of exposing a replacement character then retracting it.
@@ -245,6 +251,12 @@ impl PipelineEngine {
                             on_piece(suffix);
                             emitted = text;
                         }
+                    }
+                    if let (Some(totals), Some(start), Some(decoded)) =
+                        (&mut frontend_profile, profile_start, profile_decoded)
+                    {
+                        totals[0] += decoded.saturating_sub(start);
+                        totals[1] += infr_core::timeline::clock_ns().saturating_sub(decoded);
                     }
                 }
                 Ok(Reply::Done) => {
@@ -268,6 +280,11 @@ impl PipelineEngine {
             }
         }
         let finished = Instant::now();
+        if let Some([decode_ns, callback_ns]) = frontend_profile {
+            use std::io::Write;
+            let json = serde_json::json!({"session":id.0,"tokens":ids.len(),"decode_ns":decode_ns,"callback_ns":callback_ns});
+            let _ = writeln!(std::io::stderr().lock(), "[prof:pipeline_frontend] {json}");
+        }
         let first = first.unwrap_or(finished);
         Ok(GenStats {
             n_prompt,

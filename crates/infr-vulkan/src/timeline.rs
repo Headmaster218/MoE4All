@@ -56,7 +56,7 @@ impl Clock {
         })
     }
 
-    pub(crate) fn sample(&self, period: f32, step: u64) {
+    pub(crate) fn sample(&self, period: f32, step: u64, device: usize) {
         use std::sync::atomic::Ordering;
         if self.last_step.swap(step, Ordering::Relaxed) == step {
             return;
@@ -72,6 +72,7 @@ impl Clock {
             {
                 let host_ns = timeline::calibrated_host_ns(ticks[1]);
                 let sample = timeline::ClockSample {
+                    device,
                     host_ns,
                     device_tick: ticks[0],
                     period_ns: period,
@@ -92,6 +93,7 @@ impl Clock {
 
 pub(crate) struct Query {
     device: ash::Device,
+    device_index: usize,
     pools: Arc<Mutex<Vec<vk::QueryPool>>>,
     pool: vk::QueryPool,
     cmd: vk::CommandBuffer,
@@ -129,7 +131,11 @@ impl Query {
         let clock = shared.timeline_clock.as_ref().ok_or_else(|| {
             be("timeline requires VK_EXT_calibrated_timestamps and a compatible host clock")
         })?;
-        clock.sample(shared.submit_timestamp_period_ns, ctx.step);
+        clock.sample(
+            shared.submit_timestamp_period_ns,
+            ctx.step,
+            shared.device_index,
+        );
         let pool = match shared.timeline_query_pools.lock().unwrap().pop() {
             Some(pool) => pool,
             None => unsafe {
@@ -152,6 +158,7 @@ impl Query {
         }
         Ok(Some(Self {
             device: shared.device.clone(),
+            device_index: shared.device_index,
             pools: Arc::clone(&shared.timeline_query_pools),
             pool,
             cmd,
@@ -234,6 +241,11 @@ impl Query {
         self.host_submit_ns = timeline::clock_ns();
     }
 
+    fn close_in(&mut self, cmd: vk::CommandBuffer, dispatches: usize) {
+        self.cmd = cmd;
+        self.close(dispatches, 0, 0, 0);
+    }
+
     pub(crate) fn resolve(mut self) {
         if !self.emit {
             return;
@@ -284,6 +296,7 @@ impl Query {
 
     fn event(&self, name: &'static str, start: u64, end: u64, context: Context) {
         timeline::record_device(DeviceEvent {
+            device: self.device_index,
             name,
             queue: self.queue,
             context,
@@ -308,6 +321,111 @@ impl Drop for Query {
                 self.device.destroy_query_pool(self.pool, None);
             }
         }
+    }
+}
+
+/// Timestamp-only bookends around an unchanged persistent recording. They travel in the
+/// original submissions and retire at its original completion wait, without changing kernels,
+/// position advancement, chain length, or the watchdog's segmentation.
+pub(crate) struct ReplayTrace {
+    shared: Arc<VulkanShared>,
+    pool: vk::CommandPool,
+    commands: [vk::CommandBuffer; 2],
+    query: Option<Query>,
+    in_flight: bool,
+}
+
+impl ReplayTrace {
+    pub(crate) fn new(
+        shared: &Arc<VulkanShared>,
+        dispatches: usize,
+    ) -> crate::Result<Option<Self>> {
+        if !timeline::device_enabled() || timeline::context().is_none() {
+            return Ok(None);
+        }
+        let _span = timeline::span("trace_replay_bookends");
+        let pool = unsafe {
+            shared.device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(shared.queue_family_index)
+                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                None,
+            )
+        }
+        .map_err(|e| be(format!("trace replay pool: {e}")))?;
+        let mut trace = Self {
+            shared: Arc::clone(shared),
+            pool,
+            commands: [vk::CommandBuffer::null(); 2],
+            query: None,
+            in_flight: false,
+        };
+        let commands = unsafe {
+            shared.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(2),
+            )
+        }
+        .map_err(|e| be(format!("trace replay commands: {e}")))?;
+        trace.commands.copy_from_slice(&commands);
+        for &command in &commands {
+            unsafe {
+                shared.device.begin_command_buffer(
+                    command,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+            }
+            .map_err(|e| be(format!("trace replay begin: {e}")))?;
+        }
+        let mut query = Query::new(
+            shared,
+            commands[0],
+            "main",
+            shared.submit_timestamp_valid_bits,
+        )?
+        .ok_or_else(|| be("trace replay context disappeared"))?;
+        query.mark("replay_completion_interval");
+        query.close_in(commands[1], dispatches);
+        trace.query = Some(query);
+        for command in commands {
+            unsafe { shared.device.end_command_buffer(command) }
+                .map_err(|e| be(format!("trace replay end: {e}")))?;
+        }
+        Ok(Some(trace))
+    }
+
+    pub(crate) fn prefix(&self) -> vk::CommandBuffer {
+        self.commands[0]
+    }
+    pub(crate) fn suffix(&self) -> vk::CommandBuffer {
+        self.commands[1]
+    }
+    pub(crate) fn submitted(&mut self) {
+        self.in_flight = true;
+        if let Some(query) = &mut self.query {
+            query.submitted();
+        }
+    }
+    pub(crate) fn complete(mut self) {
+        self.in_flight = false;
+        if let Some(query) = self.query.take() {
+            query.resolve();
+        }
+    }
+}
+
+impl Drop for ReplayTrace {
+    fn drop(&mut self) {
+        if self.in_flight {
+            // Error cleanup only. Never free timestamp commands still referenced by a partially
+            // submitted split replay. A successful replay uses its existing completion wait.
+            let _ = self.shared.queue_wait_idle_serialized();
+        }
+        self.query.take();
+        unsafe { self.shared.device.destroy_command_pool(self.pool, None) };
     }
 }
 

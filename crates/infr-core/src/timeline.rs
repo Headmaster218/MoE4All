@@ -78,6 +78,9 @@ pub struct Context {
     pub step: u64,
     pub lanes: usize,
     pub layer: i32,
+    /// Present for a device-stage worker; absent on the original single-device path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -96,10 +99,19 @@ struct Step {
     positions: Vec<usize>,
     start_ns: u64,
     end_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sessions: Vec<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sequences: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_layer: Option<usize>,
 }
 
 #[derive(Clone, Copy, Serialize)]
 pub struct ClockSample {
+    pub device: usize,
     pub host_ns: u64,
     pub device_tick: u64,
     pub period_ns: f32,
@@ -108,6 +120,7 @@ pub struct ClockSample {
 
 #[derive(Serialize)]
 pub struct DeviceEvent {
+    pub device: usize,
     pub name: &'static str,
     pub queue: &'static str,
     pub context: Context,
@@ -305,6 +318,16 @@ pub struct StepGuard {
 }
 
 pub fn begin_step(positions: &[usize]) -> Option<StepGuard> {
+    begin_stage_step(positions, None, -1)
+}
+
+/// The ordinary capture windows also bound stage workers. Each stage batch is one step;
+/// positions and device identify matching forwards across cards without sharing GPU clocks.
+pub fn begin_stage_step(
+    positions: &[usize],
+    device: Option<usize>,
+    first_layer: i32,
+) -> Option<StepGuard> {
     if !enabled() || crate::prof::suppressed() {
         return None;
     }
@@ -332,7 +355,8 @@ pub fn begin_step(positions: &[usize]) -> Option<StepGuard> {
     let ctx = Context {
         step: id,
         lanes: positions.len(),
-        layer: -1,
+        layer: first_layer,
+        device,
     };
     let previous = CONTEXT.with(|current| current.replace(Some(ctx)));
     Some(StepGuard {
@@ -343,8 +367,20 @@ pub fn begin_step(positions: &[usize]) -> Option<StepGuard> {
             positions: positions.to_vec(),
             start_ns: clock_ns(),
             end_ns: 0,
+            device,
+            sessions: Vec::new(),
+            sequences: Vec::new(),
+            end_layer: None,
         },
     })
+}
+
+impl StepGuard {
+    /// Only called for selected batches, so untraced work never allocates metadata.
+    pub fn stage_batch(&mut self, end_layer: usize, identities: impl Iterator<Item = (u64, u64)>) {
+        (self.step.sessions, self.step.sequences) = identities.unzip();
+        self.step.end_layer = Some(end_layer);
+    }
 }
 
 impl Drop for StepGuard {
@@ -369,6 +405,10 @@ impl Drop for StepGuard {
             positions: std::mem::take(&mut self.step.positions),
             start_ns: self.step.start_ns,
             end_ns: self.step.end_ns,
+            device: self.step.device,
+            sessions: std::mem::take(&mut self.step.sessions),
+            sequences: std::mem::take(&mut self.step.sequences),
+            end_layer: self.step.end_layer,
         });
         if let (Some(start), Some(locked)) = (flush_start, flush_locked) {
             // Flushing happens outside the recorded step. Account for the profiler itself
@@ -378,6 +418,7 @@ impl Drop for StepGuard {
                 step: self.step.id,
                 lanes: self.step.lanes,
                 layer: -1,
+                device: self.step.device,
             };
             for (name, start_ns, end_ns) in [
                 ("trace_step_flush_lock", start, locked),
@@ -533,6 +574,18 @@ pub fn record_clock(sample: ClockSample) {
     }
 }
 
+fn calibration_for(clocks: &[ClockSample], device: usize, host_ns: u64) -> Option<ClockSample> {
+    clocks
+        .iter()
+        .filter(|sample| sample.device == device)
+        .min_by_key(|sample| sample.host_ns.abs_diff(host_ns))
+        .copied()
+}
+
+fn host_track(device: Option<usize>, kind: u64) -> u64 {
+    device.map_or(kind, |device| 10 + device as u64 * 4 + kind)
+}
+
 pub fn flush() -> std::io::Result<()> {
     let Some(state) = STATE.get() else {
         return Ok(());
@@ -542,35 +595,48 @@ pub fn flush() -> std::io::Result<()> {
     let origin = state.origin_ns;
     for step in &state.steps {
         trace.push(
-            serde_json::json!({"name":"decode_step", "ph":"X", "pid":1, "tid":1,
+            serde_json::json!({"name":"decode_step", "ph":"X", "pid":1, "tid":host_track(step.device, 1),
             "ts":step.start_ns.saturating_sub(origin) as f64 / 1000.0,
             "dur":step.end_ns.saturating_sub(step.start_ns) as f64 / 1000.0,
-            "args":{"step":step.id,"lanes":step.lanes,"positions":step.positions}}),
+            "args":{"step":step.id,"lanes":step.lanes,"positions":step.positions,"device":step.device,
+                "sessions":step.sessions,"sequences":step.sequences,"end_layer":step.end_layer}}),
         );
     }
     for event in &state.events {
-        trace.push(serde_json::json!({"name":event.name,"ph":"X","pid":1,"tid":if event.name == "recorder_lifetime" {2} else if event.name.starts_with("resident_producer_") {4} else if matches!(event.name, "cpu_miss_ffn_one" | "cpu_miss_ffn_two" | "cpu_miss_ffn_three" | "cpu_miss_gu" | "cpu_miss_down") {3} else {1},
+        let kind = if event.name == "recorder_lifetime" {
+            2
+        } else if event.name.starts_with("resident_producer_") {
+            4
+        } else if matches!(
+            event.name,
+            "cpu_miss_ffn_one"
+                | "cpu_miss_ffn_two"
+                | "cpu_miss_ffn_three"
+                | "cpu_miss_gu"
+                | "cpu_miss_down"
+        ) {
+            3
+        } else {
+            1
+        };
+        trace.push(serde_json::json!({"name":event.name,"ph":"X","pid":1,"tid":host_track(event.context.device, kind),
             "ts":event.start_ns.saturating_sub(origin) as f64 / 1000.0,
             "dur":event.end_ns.saturating_sub(event.start_ns) as f64 / 1000.0,
-            "args":{"step":event.context.step,"layer":event.context.layer,"submit":event.submit}}));
+            "args":{"step":event.context.step,"layer":event.context.layer,"lanes":event.context.lanes,"device":event.context.device,"submit":event.submit}}));
     }
     for event in &state.device {
-        if let Some(sample) = state
-            .clocks
-            .iter()
-            .min_by_key(|sample| sample.host_ns.abs_diff(event.host_submit_ns))
-        {
-            let start = map_tick(event.start_tick, event.valid_bits, *sample);
+        if let Some(sample) = calibration_for(&state.clocks, event.device, event.host_submit_ns) {
+            let start = map_tick(event.start_tick, event.valid_bits, sample);
             let duration = tick_duration(
                 event.start_tick,
                 event.end_tick,
                 event.valid_bits,
                 event.period_ns,
             );
-            trace.push(serde_json::json!({"name":event.name,"ph":"X","pid":2,
+            trace.push(serde_json::json!({"name":event.name,"ph":"X","pid":2 + event.device,
                 "tid":if event.queue != "main" {2} else if event.name == "queue_envelope" {1} else {3},
                 "ts":start.saturating_sub(origin) as f64 / 1000.0,"dur":duration as f64 / 1000.0,
-                "args":{"step":event.context.step,"layer":event.context.layer,"submit":event.submit,
+                "args":{"step":event.context.step,"layer":event.context.layer,"device":event.device,"submit":event.submit,
                     "wait":event.transfer_wait,"signal":event.transfer_signal,"bytes":event.bytes,
                     "dispatches":event.dispatches,"calibration_deviation_ns":sample.deviation_ns}}));
         }
@@ -579,9 +645,29 @@ pub fn flush() -> std::io::Result<()> {
     trace.push(serde_json::json!({"name":"thread_name","ph":"M","pid":1,"tid":2,"args":{"name":"Recorder lifetimes"}}));
     trace.push(serde_json::json!({"name":"thread_name","ph":"M","pid":1,"tid":3,"args":{"name":"CPU miss worker phase envelopes"}}));
     trace.push(serde_json::json!({"name":"thread_name","ph":"M","pid":1,"tid":4,"args":{"name":"Resident notice producer phase envelopes (not GPU DMA)"}}));
-    trace.push(serde_json::json!({"name":"thread_name","ph":"M","pid":2,"tid":1,"args":{"name":"GPU main queue envelopes"}}));
-    trace.push(serde_json::json!({"name":"thread_name","ph":"M","pid":2,"tid":2,"args":{"name":"GPU dedicated DMA"}}));
-    trace.push(serde_json::json!({"name":"thread_name","ph":"M","pid":2,"tid":3,"args":{"name":"GPU completion milestones (not isolated kernel times)"}}));
+    let devices = state
+        .device
+        .iter()
+        .map(|event| event.device)
+        .chain(state.steps.iter().filter_map(|step| step.device))
+        .collect::<std::collections::BTreeSet<_>>();
+    for device in devices {
+        for (tid, name) in [
+            (1, "main queue envelopes"),
+            (2, "dedicated DMA"),
+            (3, "completion milestones (not isolated kernel times)"),
+        ] {
+            trace.push(serde_json::json!({"name":"thread_name","ph":"M","pid":2+device,"tid":tid,"args":{"name":format!("GPU{device} {name}")}}));
+        }
+        for (kind, name) in [
+            (1, "stage worker"),
+            (2, "recorder lifetimes"),
+            (3, "CPU miss worker"),
+            (4, "notice producer"),
+        ] {
+            trace.push(serde_json::json!({"name":"thread_name","ph":"M","pid":1,"tid":host_track(Some(device),kind),"args":{"name":format!("GPU{device} {name}")}}));
+        }
+    }
     let document = serde_json::json!({"traceEvents":trace,"displayTimeUnit":"ms",
         "origin_ns":origin,"steps":state.steps,"host_events":state.events,"device_events":state.device,
         "clock_samples":state.clocks,"dropped_events":state.dropped,
@@ -630,7 +716,7 @@ mod tests {
         let Ok(mode) = std::env::var(CHILD) else {
             // Each capture owns process-global OnceLocks. Keep this test isolated from
             // other profiler tests without resetting production globals or writing files.
-            for mode in ["host", "gpu_only", "filtered"] {
+            for mode in ["host", "gpu_only", "filtered", "stage"] {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -661,11 +747,25 @@ mod tests {
             ..Default::default()
         };
         configure(&cfg).unwrap();
-        drop(begin_step(&[32, 64]).expect("selected step"));
+        if mode == "stage" {
+            let mut step = begin_stage_step(&[32, 64], Some(3), 12).expect("selected stage");
+            step.stage_batch(24, [(11, 7), (12, 8)].into_iter());
+            assert_eq!(context().unwrap().device, Some(3));
+            assert_eq!(context().unwrap().layer, 12);
+            drop(step);
+        } else {
+            drop(begin_step(&[32, 64]).expect("selected step"));
+        }
         assert!(CONTEXT.with(Cell::get).is_none());
         let state = STATE.get().unwrap().lock().unwrap();
         assert_eq!(state.steps.len(), 1);
-        if mode != "host" {
+        if mode == "stage" {
+            assert_eq!(state.steps[0].device, Some(3));
+            assert_eq!(state.steps[0].sessions, [11, 12]);
+            assert_eq!(state.steps[0].sequences, [7, 8]);
+            assert_eq!(state.steps[0].end_layer, Some(24));
+        }
+        if !matches!(mode.as_str(), "host" | "stage") {
             assert!(state.events.is_empty());
             return;
         }
@@ -707,6 +807,7 @@ mod tests {
         {
             let _scope = scoped_context(Some(Context {
                 step: 91,
+                device: None,
                 lanes: 2,
                 layer: 7,
             }));
@@ -769,6 +870,7 @@ mod tests {
     #[test]
     fn timestamp_wrap_and_both_sides_of_calibration() {
         let sample = ClockSample {
+            device: 0,
             host_ns: 10000,
             device_tick: 250,
             period_ns: 2.0,
@@ -788,6 +890,28 @@ mod tests {
             ),
             9998
         );
+    }
+    #[test]
+    fn calibration_never_crosses_devices_even_when_other_clock_is_nearer() {
+        let a = ClockSample {
+            device: 0,
+            host_ns: 100,
+            device_tick: 1000,
+            period_ns: 1.0,
+            deviation_ns: 1,
+        };
+        let b = ClockSample {
+            device: 1,
+            host_ns: 110,
+            device_tick: 9000,
+            ..a
+        };
+        let samples = [a, b];
+        assert_eq!(calibration_for(&samples, 0, 110).unwrap().device_tick, 1000);
+        assert_eq!(calibration_for(&samples, 1, 100).unwrap().device_tick, 9000);
+        assert!(calibration_for(&samples, 2, 100).is_none());
+        assert_ne!(host_track(Some(0), 1), host_track(Some(1), 1));
+        assert_eq!(host_track(None, 1), 1);
     }
     #[test]
     fn blocking_profilers_and_invalid_windows_are_rejected() {

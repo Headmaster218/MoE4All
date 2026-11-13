@@ -498,6 +498,38 @@ impl StageExecutor for VulkanStageRunner {
     }
 
     fn execute_batch(&mut self, tasks: Vec<StageTask>) -> Vec<Result<StageResult>> {
+        // No positions allocation, TLS changes or GPU queries when trace is disabled.
+        let _timeline = infr_core::timeline::enabled().then(|| {
+            let positions = tasks
+                .iter()
+                .map(|task| task.work.start())
+                .collect::<Vec<_>>();
+            let mut step = infr_core::timeline::begin_stage_step(
+                &positions,
+                Some(self.backend.device_index()),
+                self.spec.layers.start as i32,
+            );
+            if let Some(step) = &mut step {
+                step.stage_batch(
+                    self.spec.layers.end,
+                    tasks.iter().map(|task| (task.session.0, task.sequence.0)),
+                );
+            }
+            step
+        });
+        let mut measure = super::profile::StageMeasure::new(
+            self.model.engine_cfg().prof.stages,
+            "stage_worker",
+            self.spec.layers.start,
+            self.spec.layers.end,
+            tasks.first().map_or(0, |task| task.work.start()),
+            if tasks.len() == 1 {
+                tasks[0].work.rows()
+            } else {
+                tasks.len()
+            },
+        );
+        measure.sessions(tasks.iter().map(|task| task.session.0));
         let _placement = crate::seam::PlacementScope::enter(self.pins.clone());
         if tasks.len() <= 1
             || tasks

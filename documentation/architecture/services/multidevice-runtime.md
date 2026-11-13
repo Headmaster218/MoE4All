@@ -30,6 +30,16 @@ LLM 通过 `multi.pipeline` 按设备顺序连续分层；`multi.pipeline_layers
 
 例如：`--set paging.resident_layers=0-7,24-31`。经典 CMD 可在额外 `--set` 中填写；目前不自动挑选常驻层。
 
+## 可选性能采集
+
+多设备沿用 `prof.timeline_path`，默认关闭。原有采样窗口、CPU-only、GPU-only 及标签过滤继续有效；多设备中一个 step 是一个卡上的执行批次，可按设备、会话、序列号和位置关联完整前向。Prefill 也产生阶段 step，设置 skip/stride 时需计入。
+
+trace 分别显示每卡的 IO／位置准备、激活输入、惩罚与 PLE 提交、图构建、绑定、后端执行、采样回读／激活发布及收尾。卡间 `activation_publish`／`activation_consume` 是包含完成等待的主机区间；GPU 队列、DMA 和 completion interval 仍由原有异步时间戳采集。每卡仅使用自己的校时样本，不混用不同 GPU 的原始 tick。completion interval 包含依赖和停顿，不等于纯计算忙碌时间。
+
+持久命令重放使用原有提交中的首尾时间戳记录 `replay_completion_interval`；不为了采集关闭重放，不改变分段或 chain 长度，也不增加提交或完成等待。这个区间代表整段，内部算子需另用 `prof.ops` 的静态路径对照；不能把静态路径耗时当作正常重放耗时。
+
+`prof.stages=true` 另输出阶段汇总，`prof.ops=true` 的算子表带 GPU 编号；这两个阻塞式 profiler 仍不能和 timeline 同时使用。关闭采集时不建立阶段采样数据、不读计时器、不分配查询池、不格式化统计，也不增加 GPU 同步。采集结果须与未采集速度对照，不能把测量成本算作正常推理耗时。
+
 ## 当前边界
 
 支持普通 Attention、Qwen3.5/3.6 和 Qwen3.8 的分层状态；其他需要额外边界状态的架构明确拒绝。多设备暂不支持 MTP、约束语法采样和 SSD 会话 KV 复用；普通采样、流式 API、多槽和图文输入走同一层段调度。

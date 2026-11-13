@@ -335,6 +335,13 @@ fn witnessed_parts(
             .checked_add(bytes)
             .ok_or_else(|| be("activation offset overflow"))?;
     }
+    let _phase = infr_core::timeline::device_enabled().then(|| {
+        infr_core::timeline::device_phase_scope(if publish {
+            "activation_publish_copy"
+        } else {
+            "activation_consume_copy"
+        })
+    });
     be_.one_shot(|cmd| unsafe {
         let before = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_WRITE)
@@ -406,6 +413,7 @@ impl ActivationSender {
         parts: &[(&dyn Buffer, usize, usize)],
         sequence: u64,
     ) -> Result<ActivationTicket> {
+        let _trace = infr_core::timeline::span("activation_publish");
         let bytes = validate_parts(be_, &self.0.producer, parts, self.0.capacity)?;
         let slot = self.0.book()?.reserve(sequence)?;
         let ticket = ActivationTicket(Arc::new(Lease {
@@ -441,6 +449,7 @@ impl ActivationReceiver {
         ticket: &ActivationTicket,
         parts: &[(&dyn Buffer, usize, usize)],
     ) -> Result<()> {
+        let _trace = infr_core::timeline::span("activation_consume");
         let lease = &ticket.0;
         if !Arc::ptr_eq(&self.0, &lease.ring) {
             return Err(be("ticket belongs to another activation link"));

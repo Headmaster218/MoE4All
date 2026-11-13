@@ -39,6 +39,18 @@ test('overlap does not double count adjacent or overlapping main intervals', () 
   assert.equal(length(intersection(main, [[0, 3], [8, 12]])), 3);
 });
 
+test('calibration is per GPU; a missing matching clock is an error', () => {
+  const raw = { device: 1, host_submit_ns: 110, start_tick: 9005, end_tick: 9010,
+    period_ns: 2, valid_bits: 64 };
+  const samples = [
+    { device: 0, host_ns: 110, device_tick: 25, period_ns: 2, deviation_ns: 1 },
+    { device: 1, host_ns: 100, device_tick: 9000, period_ns: 2, deviation_ns: 1 },
+  ];
+  assert.equal(deviceTime(raw, samples).start, 110);
+  assert.equal(deviceTime(raw, samples).end, 120);
+  assert.throws(() => deviceTime(raw, samples.slice(0, 1)), /GPU1/);
+});
+
 function layerFixture() {
   const step = { id: 1, start_ns: 0, end_ns: 50000 };
   const host = [], gpu = [{ context: { step: 1, layer: -1 }, queue: 'main',

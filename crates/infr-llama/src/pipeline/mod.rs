@@ -12,6 +12,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 mod placement;
+pub(crate) mod profile;
 mod scheduler;
 mod service;
 mod simulated;

@@ -9513,6 +9513,14 @@ fn generate_dense_backend_inner(
             "only Decode rows may be coalesced across stage sessions"
         );
         let rows = if lanes == 1 { stage.rows } else { lanes };
+        let mut stage_measure = crate::pipeline::profile::StageMeasure::new(
+            ec.prof.stages,
+            "stage_runner",
+            stage.first,
+            stage.end,
+            stage.start,
+            rows,
+        );
         let first = stage.first == 0;
         let last = stage.end == c.n_layer;
         let sample = last && stage.sample;
@@ -9627,6 +9635,7 @@ fn generate_dense_backend_inner(
             bytemuck::cast_slice(&position_values),
         )
         .map_err(|e| anyhow!("{e}"))?;
+        stage_measure.mark("stage_io_positions");
         let tokens = if independent {
             std::iter::once(*prompt.last().unwrap())
                 .chain(stage.peers.iter().map(|peer| *peer.history.last().unwrap()))
@@ -9717,6 +9726,7 @@ fn generate_dense_backend_inner(
                 row += frame.rows();
             }
         }
+        stage_measure.mark("stage_activation_input");
         // Submit CPU work before preparing or executing L0. Only its dependent stage waits.
         let mut ple_tickets = Vec::new();
         if io.ple.is_some() {
@@ -9771,6 +9781,7 @@ fn generate_dense_backend_inner(
             cached.next_positions = positions.iter().map(|position| position + 1).collect();
         }
         let split_ple = first && io.ple.is_some() && stage.end > 1;
+        stage_measure.mark("stage_penalties_ple_submit");
         let spans = independent.then(|| {
             positions
                 .iter()
@@ -9792,6 +9803,7 @@ fn generate_dense_backend_inner(
                     && prepared.penalize == stage_gpu_penalties
                     && prepared.plan.dynamic_positions()
             });
+        stage_measure.reused(reusable);
         if !reusable {
             io.prepared.take();
             let first_plan = if split_ple {
@@ -9851,6 +9863,7 @@ fn generate_dense_backend_inner(
             });
         }
         let prepared = io.prepared.as_mut().expect("stage plan prepared");
+        stage_measure.mark("stage_graph_compile");
         if stage_stochastic {
             let mut uniforms = vec![0f32; 64.max(lanes)];
             let slot = if prepared.plan.dynamic_positions() {
@@ -10000,6 +10013,7 @@ fn generate_dense_backend_inner(
             if let Some(buffer) = &io.ple {
                 let mut values = Vec::with_capacity(rows * row_len);
                 for ticket in ple_tickets.drain(..) {
+                    let wait_trace = infr_core::timeline::span("stage_PLE_wait");
                     let row = ticket
                         .wait()
                         .map_err(|e| infr_core::error::Error::Backend(e.to_string()))?;
@@ -10008,12 +10022,15 @@ fn generate_dense_backend_inner(
                             "invalid stage PLE row".into(),
                         ));
                     }
+                    drop(wait_trace);
                     values.extend_from_slice(row.as_slice());
                 }
+                let _upload = infr_core::timeline::span("stage_PLE_upload");
                 be.upload(buffer.as_ref(), bytemuck::cast_slice(&values))?;
             }
             Ok(())
         };
+        stage_measure.mark("stage_bindings");
         if let Some(((plan, _), bindings)) = prepared.first.as_ref().zip(first_bindings.as_ref()) {
             let stages = [
                 ExecutionStage::new(plan.as_ref(), bindings),
@@ -10036,6 +10053,7 @@ fn generate_dense_backend_inner(
                 .map_err(|e| anyhow!("stage execution: {e}"))?;
         }
         prepared.next_position = stage.start + stage.rows;
+        stage_measure.mark("stage_backend_execute");
         let mut outputs = Vec::with_capacity(lanes);
         if last && sample {
             let mut sampled_ids = vec![0u32; lanes];
@@ -10186,6 +10204,11 @@ fn generate_dense_backend_inner(
                 )?));
             }
         }
+        stage_measure.mark(if last && sample {
+            "stage_sampling_readback"
+        } else {
+            "stage_activation_publish"
+        });
         cached.truncate(stage.start);
         cached.extend_from_slice(&prompt[stage.start..]);
         for peer in stage.peers.iter_mut() {

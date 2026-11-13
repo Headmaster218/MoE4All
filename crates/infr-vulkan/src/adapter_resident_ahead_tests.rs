@@ -1858,6 +1858,7 @@ fn resident_notice_trace_preserves_shape_and_marks_compact_payload_absent() {
                     let trace = resident_notice_trace(
                         infr_core::timeline::Context {
                             step: 7,
+                            device: None,
                             lanes: rows,
                             layer: 9,
                         },
@@ -2059,6 +2060,7 @@ fn gpu_resident_cpu_miss_sparse_read_prototype_exact_fields_and_timing() {
                     );
                     let context = infr_core::timeline::Context {
                         step: 1,
+                        device: None,
                         lanes: rows,
                         layer: 0,
                     };

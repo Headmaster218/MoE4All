@@ -35,10 +35,15 @@ function intersection(a, b) {
 }
 function classify(name) {
   if (name.startsWith('trace_')) return [200, 'measurement'];
-  if (['queue_idle_wait', 'fence_wait', 'dma_slot_wait', 'dma_timeline_wait', 'PLE_wait',
+  if (name === 'stage_graph_compile') return [40, 'graph_compile'];
+  if (name === 'stage_bindings') return [40, 'bindings'];
+  if (name === 'stage_io_positions') return [40, 'io_positions'];
+  if (['activation_publish', 'activation_consume'].includes(name)) return [40, 'activation_transfer'];
+  if (name === 'stage_sampling_readback') return [40, 'sampling_readback'];
+  if (['queue_idle_wait', 'fence_wait', 'dma_slot_wait', 'dma_timeline_wait', 'PLE_wait', 'stage_PLE_wait', 'decode_replay_wait',
     'gpu_resident_notice_wait', 'gpu_resident_notice_producer_wait', 'resident_notice_ack_wait'].includes(name)) return [100, 'wait'];
   if (name === 'command_encode') return [90, 'command_encode'];
-  if (name === 'queue_submit' || name === 'dma_queue_submit') return [80, 'submit'];
+  if (name === 'queue_submit' || name === 'dma_queue_submit' || name === 'decode_replay_submit') return [80, 'submit'];
   if (name === 'dma_prepare_submit') return [70, 'dma_host_prepare'];
   if (name === 'expert_mapped_copy') return [75, 'expert_mapped_copy'];
   if (name === 'recorder_acquire') return [60, 'recorder_acquire'];
@@ -81,9 +86,12 @@ function partition(events, start, end) {
   return result;
 }
 function deviceTime(event, samples) {
-  const sample = samples.reduce((best, value) =>
+  // Legacy single-device captures have neither field. New multi-device captures must never
+  // borrow another GPU's tick origin, even when that sample is closer in host time.
+  const device = event.device ?? 0;
+  const sample = samples.filter(value => (value.device ?? 0) === device).reduce((best, value) =>
     !best || Math.abs(value.host_ns - event.host_submit_ns) < Math.abs(best.host_ns - event.host_submit_ns) ? value : best, null);
-  if (!sample) throw new Error('no calibrated clock samples');
+  if (!sample) throw new Error(`no calibrated clock samples for GPU${device}`);
   const modulus = 2 ** event.valid_bits;
   let delta = event.start_tick - sample.device_tick;
   if (event.valid_bits < 64) { delta = ((delta + modulus / 2) % modulus + modulus) % modulus - modulus / 2; }

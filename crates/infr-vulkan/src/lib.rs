@@ -8650,13 +8650,36 @@ impl VulkanBackend {
         }
         .map_err(|e| be(format!("begin_command_buffer: {e}")))?;
 
+        // Only explicitly labelled transfers opt into timestamps. Reuse the normal completion
+        // witness below; tracing must not add a submit, fence, or queue-idle wait.
+        let mut timeline_query = if infr_core::timeline::device_enabled()
+            && infr_core::timeline::device_phase().is_some()
+        {
+            crate::timeline::Query::new(
+                &self.shared,
+                cmd,
+                "main",
+                self.shared.submit_timestamp_valid_bits,
+            )?
+        } else {
+            None
+        };
+        if let Some(query) = &mut timeline_query {
+            query.mark("one_shot_transfer");
+        }
         f(cmd);
+        if let Some(query) = &mut timeline_query {
+            query.close(0, 0, 0, 0);
+        }
 
         unsafe { device.end_command_buffer(cmd) }
             .map_err(|e| be(format!("end_command_buffer: {e}")))?;
 
         let cmds = [cmd];
         let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+        if let Some(query) = &mut timeline_query {
+            query.submitted();
+        }
         self.shared
             .queue_submit_recovering(&[submit], vk::Fence::null(), None, "one-shot queue_submit")
             .map_err(|e| be(format!("queue_submit: {e}")))?;
@@ -8664,6 +8687,10 @@ impl VulkanBackend {
         self.shared
             .queue_wait_idle_serialized()
             .map_err(|e| be(format!("queue_wait_idle: {e}")))?;
+
+        if let Some(query) = timeline_query {
+            query.resolve();
+        }
 
         Ok(())
     }

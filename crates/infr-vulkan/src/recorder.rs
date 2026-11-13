@@ -17284,7 +17284,7 @@ impl<'a> Recorder<'a> {
         let mut p = infr_core::prof::OpProf::new("vulkan", infr_core::prof::Unit::Device);
         for i in 0..n {
             let us = (ticks[i + 1].wrapping_sub(ticks[i]) as f64) * period as f64 / 1000.0;
-            p.add(labels[i], us);
+            p.add(format!("GPU{}::{}", self.be.device_index(), labels[i]), us);
         }
         p.flush();
     }
@@ -17397,9 +17397,18 @@ impl RecordedCmd {
             }
             return Ok(());
         };
-        let cmds = vec![seg.cmd; n];
+        let mut cmds = vec![seg.cmd; n];
+        let mut timeline = crate::timeline::ReplayTrace::new(&self.shared, seg.dispatches * n)?;
+        if let Some(trace) = &timeline {
+            cmds.insert(0, trace.prefix());
+            cmds.push(trace.suffix());
+        }
         let prof = pager_profile::active();
         let submits = [vk::SubmitInfo::default().command_buffers(&cmds)];
+        let submit_trace = infr_core::timeline::span("decode_replay_submit");
+        if let Some(trace) = &mut timeline {
+            trace.submitted();
+        }
         let submit = self.shared.queue_submit_recovering(
             &submits,
             vk::Fence::null(),
@@ -17407,12 +17416,18 @@ impl RecordedCmd {
             "decode replay_n queue_submit",
         );
         submit.map_err(|e| be(format!("replay_n submit: {e}")))?;
+        drop(submit_trace);
+        let wait_trace = infr_core::timeline::span("decode_replay_wait");
         let wait_t0 = prof.then(std::time::Instant::now);
         let wait = self.shared.queue_wait_idle_serialized();
         if let Some(t0) = wait_t0 {
             pager_profile::record_sync_wait(pager_profile::SyncKind::QueueIdle, t0.elapsed());
         }
         wait.map_err(|e| be(format!("replay_n wait: {e}")))?;
+        drop(wait_trace);
+        if let Some(trace) = timeline {
+            trace.complete();
+        }
         Ok(())
     }
 
@@ -17425,9 +17440,28 @@ impl RecordedCmd {
     /// single submit + wait — byte-identical to the record-once fast path.
     pub fn replay(&self) -> Result<()> {
         let prof = pager_profile::active();
-        for seg in &self.segments {
-            let submits =
-                [vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&seg.cmd))];
+        let mut timeline = crate::timeline::ReplayTrace::new(&self.shared, self.dispatches)?;
+        let submit_trace = infr_core::timeline::span("decode_replay_submit");
+        for (index, seg) in self.segments.iter().enumerate() {
+            let mut stamped = Vec::new();
+            let commands = if let Some(trace) = &timeline {
+                if index == 0 {
+                    stamped.push(trace.prefix());
+                }
+                stamped.push(seg.cmd);
+                if index + 1 == self.segments.len() {
+                    stamped.push(trace.suffix());
+                }
+                stamped.as_slice()
+            } else {
+                std::slice::from_ref(&seg.cmd)
+            };
+            let submits = [vk::SubmitInfo::default().command_buffers(commands)];
+            if index == 0 {
+                if let Some(trace) = &mut timeline {
+                    trace.submitted();
+                }
+            }
             let submit = self.shared.queue_submit_recovering(
                 &submits,
                 vk::Fence::null(),
@@ -17436,12 +17470,18 @@ impl RecordedCmd {
             );
             submit.map_err(|e| be(format!("replay submit: {e}")))?;
         }
+        drop(submit_trace);
+        let wait_trace = infr_core::timeline::span("decode_replay_wait");
         let wait_t0 = prof.then(std::time::Instant::now);
         let wait = self.shared.queue_wait_idle_serialized();
         if let Some(t0) = wait_t0 {
             pager_profile::record_sync_wait(pager_profile::SyncKind::QueueIdle, t0.elapsed());
         }
         wait.map_err(|e| be(format!("replay wait: {e}")))?;
+        drop(wait_trace);
+        if let Some(trace) = timeline {
+            trace.complete();
+        }
         Ok(())
     }
 }
