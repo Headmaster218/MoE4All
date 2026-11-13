@@ -9537,6 +9537,46 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    pub(crate) fn gqa4_decode_enabled(&self) -> bool {
+        self.vk().q8_decode_gqa4
+    }
+
+    pub(crate) fn segmented_decode_fast_shape(
+        &self,
+        batched: bool,
+        rows: usize,
+        canvas_lo: Option<usize>,
+        k_q8: bool,
+        v_q8: bool,
+        hd: usize,
+        nkv: usize,
+        nh: usize,
+        window: usize,
+        chunk: usize,
+    ) -> bool {
+        !self.portable_subgroup_reductions()
+            && !batched
+            && rows == 1
+            && canvas_lo.is_none()
+            && k_q8
+            && v_q8
+            && hd == 256
+            && nkv == 2
+            && matches!(nh, 16 | 32)
+            && window == 0
+            && chunk <= 1024
+            && (chunk <= 512 || self.vk().q8_decode_chunk1024)
+            && self.vk().q8_decode_segmented
+            && self.be.prefers_segmented_q8_decode()
+            && self.be.max_shared_memory_bytes() >= 32768
+            && self.vk().q8_decode_d8
+            && self.vk().q8_decode_ls256
+            && self.vk().q8_qk_f16
+            && self.vk().q8_pv_f16
+            && !crate::gemm::attn_decode_disabled(self.vk())
+            && !crate::gemm::attn_hd_spec_disabled(self.vk())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attention_kv_split_impl(
         &self,
@@ -9706,28 +9746,10 @@ impl<'a> Recorder<'a> {
         // garbage rather than a crash. `window > 0` needs no such check: those builds carry the
         // modulo, which is the identity when the cache happens to be full-context.
         let ring_safe = segmented || window > 0 || cap == 0 || pos < cap / (nkv * hd);
-        let segmented_fast = !portable
-            && segmented
-            && !batched
-            && rows == 1
-            && canvas_lo.is_none()
-            && k_q8
-            && v_q8
-            && hd == 256
-            && nkv == 2
-            && matches!(nh, 16 | 32)
-            && window == 0
-            && chunk <= 1024
-            && (chunk <= 512 || self.vk().q8_decode_chunk1024)
-            && self.vk().q8_decode_segmented
-            && self.be.prefers_segmented_q8_decode()
-            && self.be.max_shared_memory_bytes() >= 32768
-            && self.vk().q8_decode_d8
-            && self.vk().q8_decode_ls256
-            && self.vk().q8_qk_f16
-            && self.vk().q8_pv_f16
-            && !crate::gemm::attn_decode_disabled(self.vk())
-            && !crate::gemm::attn_hd_spec_disabled(self.vk());
+        let segmented_fast = segmented
+            && self.segmented_decode_fast_shape(
+                batched, rows, canvas_lo, k_q8, v_q8, hd, nkv, nh, window, chunk,
+            );
         let fast = if segmented_fast {
             Some(crate::gemm::attn_decode_segmented_kernel(
                 self.vk().q8_decode_gqa4 && (nh / nkv).is_multiple_of(4),

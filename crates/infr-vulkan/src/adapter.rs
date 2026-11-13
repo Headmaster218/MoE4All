@@ -59,6 +59,9 @@ mod resident_shared_tests;
 #[path = "adapter_row1_quant_memo_tests.rs"]
 mod row1_quant_memo_tests;
 #[cfg(test)]
+#[path = "adapter_segment_prefix_tests.rs"]
+mod segment_prefix_tests;
+#[cfg(test)]
 pub(crate) use resident_ahead_tests::promotion_isolation_tests::note as promotion_isolation_note;
 #[cfg(test)]
 #[path = "adapter_owned_role_pipeline_tests.rs"]
@@ -246,6 +249,50 @@ fn segmented_kv_view(buffer: &dyn Buffer) -> Option<(&dyn Buffer, u32)> {
     let elements = segmented.spec().segment_elements;
     debug_assert!(elements.is_power_of_two());
     Some((segmented.table_buffer(), elements.trailing_zeros()))
+}
+
+/// A segmented Q8 cache prefix contained in one physical segment is already a flat planar buffer.
+/// Keep the table as the descriptor/hazard identity; only its physical data address changes.
+fn single_segment_decode_view(
+    rec: &Recorder<'_>,
+    k: &dyn Buffer,
+    v: &dyn Buffer,
+    rows: usize,
+    kv_len: usize,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    chunk: usize,
+    window: usize,
+    canvas: Option<usize>,
+    k_q8: bool,
+    v_q8: bool,
+) -> Option<(u64, u64, usize)> {
+    if !rec.segmented_decode_fast_shape(false, rows, canvas, k_q8, v_q8, hd, nkv, nh, window, chunk)
+        || !rec.gqa4_decode_enabled()
+    {
+        return None;
+    }
+    let used = kv_len.checked_mul(nkv)?.checked_mul(hd)?;
+    let prefix = |buffer: &dyn Buffer| {
+        let segmented = crate::as_segmented_kv(buffer)?;
+        let spec = segmented.spec();
+        if used == 0
+            || used > spec.segment_elements
+            || used.checked_add(used / 16)? > spec.logical_bytes
+            || spec
+                .segment_elements
+                .checked_add(spec.segment_elements / 16)?
+                != spec.segment_bytes
+        {
+            return None;
+        }
+        let address = segmented.segments.lock().ok()?.first()?.device_addr()?;
+        Some((address, spec.segment_elements))
+    };
+    let (ka, kc) = prefix(k)?;
+    let (va, vc) = prefix(v)?;
+    (kc == vc).then_some((ka, va, kc))
 }
 
 /// Register-O FlashAttention consumes K/V in whole 64-row cooperative-matrix tiles. Transient
@@ -7103,30 +7150,73 @@ fn lower_op(
                     let vb = v_rows[lane];
                     match (segmented_kv_view(kb), segmented_kv_view(vb)) {
                         (Some((kt, ks)), Some((vt, vs))) if ks == vs => {
-                            rec.attention_kv_split_segmented_off(
-                                r(*q)?,
-                                row * q_row_bytes,
-                                kt,
-                                vt,
-                                r(*dst)?,
-                                row * o_row_bytes,
-                                pool[&pm].as_ref(),
-                                pool[&pl].as_ref(),
-                                pool[&pacc].as_ref(),
+                            if let Some((ka, va, cap)) = single_segment_decode_view(
+                                rec,
+                                kb,
+                                vb,
                                 sequence_rows,
-                                sequence_pos,
                                 sequence_kv_len,
                                 nh,
                                 nkv,
                                 hd,
                                 chunk,
-                                n_chunks,
-                                *scale,
                                 window,
+                                None,
                                 k_q8,
                                 v_q8,
-                                ks,
-                            );
+                            ) {
+                                rec.attention_kv_split_at_off(
+                                    r(*q)?,
+                                    row * q_row_bytes,
+                                    kt,
+                                    vt,
+                                    ka,
+                                    va,
+                                    r(*dst)?,
+                                    row * o_row_bytes,
+                                    pool[&pm].as_ref(),
+                                    pool[&pl].as_ref(),
+                                    pool[&pacc].as_ref(),
+                                    sequence_rows,
+                                    sequence_pos,
+                                    sequence_kv_len,
+                                    nh,
+                                    nkv,
+                                    hd,
+                                    chunk,
+                                    n_chunks,
+                                    *scale,
+                                    window,
+                                    k_q8,
+                                    v_q8,
+                                    cap,
+                                );
+                            } else {
+                                rec.attention_kv_split_segmented_off(
+                                    r(*q)?,
+                                    row * q_row_bytes,
+                                    kt,
+                                    vt,
+                                    r(*dst)?,
+                                    row * o_row_bytes,
+                                    pool[&pm].as_ref(),
+                                    pool[&pl].as_ref(),
+                                    pool[&pacc].as_ref(),
+                                    sequence_rows,
+                                    sequence_pos,
+                                    sequence_kv_len,
+                                    nh,
+                                    nkv,
+                                    hd,
+                                    chunk,
+                                    n_chunks,
+                                    *scale,
+                                    window,
+                                    k_q8,
+                                    v_q8,
+                                    ks,
+                                );
+                            }
                         }
                         (Some(_), Some(_)) => {
                             return Err(be(
@@ -8108,29 +8198,64 @@ fn lower_op(
                     let kv_ml = if decode_inline { Some(kdt) } else { None };
                     match (segmented_kv_view(kcb), segmented_kv_view(vcb)) {
                         (Some((kt, ks)), Some((vt, vs))) if ks == vs => {
-                            rec.attention_kv_split_segmented_canvas(
-                                r(*q)?,
-                                kt,
-                                vt,
-                                r(*dst)?,
-                                pool[&pm].as_ref(),
-                                pool[&pl].as_ref(),
-                                pool[&pacc].as_ref(),
-                                rows,
-                                pos,
-                                kv_len,
-                                nh,
-                                nkv,
-                                hd,
-                                chunk,
-                                n_chunks,
-                                *scale,
-                                window,
-                                canvas_lo,
-                                k_q8_eff,
-                                v_q8_eff,
-                                ks | if ring_past { SEGMENTED_KV_RING_FLAG } else { 0 },
-                            );
+                            if let Some((ka, va, cap)) = single_segment_decode_view(
+                                rec, kcb, vcb, rows, kv_len, nh, nkv, hd, chunk, window, canvas_lo,
+                                k_q8_eff, v_q8_eff,
+                            )
+                            .filter(|_| !ring_past)
+                            {
+                                rec.attention_kv_split_at(
+                                    r(*q)?,
+                                    kt,
+                                    vt,
+                                    ka,
+                                    va,
+                                    r(*dst)?,
+                                    pool[&pm].as_ref(),
+                                    pool[&pl].as_ref(),
+                                    pool[&pacc].as_ref(),
+                                    rows,
+                                    pos,
+                                    kv_len,
+                                    nh,
+                                    nkv,
+                                    hd,
+                                    chunk,
+                                    n_chunks,
+                                    *scale,
+                                    window,
+                                    canvas_lo,
+                                    k_q8_eff,
+                                    v_q8_eff,
+                                    cap,
+                                    false,
+                                    None,
+                                );
+                            } else {
+                                rec.attention_kv_split_segmented_canvas(
+                                    r(*q)?,
+                                    kt,
+                                    vt,
+                                    r(*dst)?,
+                                    pool[&pm].as_ref(),
+                                    pool[&pl].as_ref(),
+                                    pool[&pacc].as_ref(),
+                                    rows,
+                                    pos,
+                                    kv_len,
+                                    nh,
+                                    nkv,
+                                    hd,
+                                    chunk,
+                                    n_chunks,
+                                    *scale,
+                                    window,
+                                    canvas_lo,
+                                    k_q8_eff,
+                                    v_q8_eff,
+                                    ks | if ring_past { SEGMENTED_KV_RING_FLAG } else { 0 },
+                                );
+                            }
                         }
                         (Some(_), Some(_)) => {
                             return Err(be(
