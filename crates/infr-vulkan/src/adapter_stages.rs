@@ -758,6 +758,11 @@ fn execute_inner(
         // Other graphs keep the generic staged contract under the same execution lease.
         let retain_decode = be_.unified_client.is_none()
             && !be_.dense_paged()
+            // Flat immutable banks may already have a params-driven replay. Retaining a static
+            // workspace must not replace that recorded tape with per-token static lowering.
+            // Pageable banks always use static continuation, even if the graph's shape alone
+            // would otherwise qualify for replay.
+            && (be_.moe_paged() || plans.iter().all(|plan| !plan.eligible))
             && plans.iter().all(|plan| {
                 !plan.graph.mtp_verify
                     && paged_static_phase(&plan.graph) == Some(RuntimePhase::Decode)

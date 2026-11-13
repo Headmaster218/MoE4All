@@ -262,6 +262,126 @@ fn unified_prefill_mmq_matches_cpu_reference() {
 }
 
 #[test]
+#[ignore = "requires Vulkan0; staged immutable MoE must keep params-driven replay"]
+fn staged_resident_moe_preserves_existing_replay() -> Result<()> {
+    use infr_core::backend::ExecutionStage;
+    let be = VulkanBackend::new_on(0)?;
+    let mut f = SharedGraph::new(1, DType::Q5K);
+    f.graph.ops.truncate(1);
+    let Op::MoeFfn { dst, .. } = &mut f.graph.ops[0] else {
+        unreachable!()
+    };
+    *dst = f.out;
+    let positions = f.graph.input(TensorDesc::new(vec![1], DType::I32));
+    let query = f.graph.internal(TensorDesc::new(vec![K], DType::F16));
+    let key = f.graph.input(TensorDesc::new(vec![8 * K], DType::F16));
+    let value = f.graph.input(TensorDesc::new(vec![8 * K], DType::F16));
+    let output = f.graph.output(TensorDesc::new(vec![K], DType::F32));
+    f.graph.push(Op::Rope {
+        x: f.out,
+        positions,
+        dst: query,
+        rows: 1,
+        n_head: 1,
+        head_dim: K as u32,
+        rope_dim: K as u32,
+        theta: 10000.,
+        freq_factors: None,
+        x_stride: 0,
+        neox: false,
+        backward: false,
+    });
+    f.graph.push(Op::Attention {
+        q: query,
+        k_cache: key,
+        v_cache: value,
+        dst: output,
+        rows: 1,
+        kv_len: 1,
+        n_head: 1,
+        n_kv: 1,
+        head_dim: K as u32,
+        scale: 1. / (K as f32).sqrt(),
+        mask: AttnMask::Causal,
+        pos: 0,
+        sinks: None,
+    });
+    let mut buffers = Vec::new();
+    for (index, tensor) in f.graph.tensors.iter().enumerate() {
+        if tensor.kind == TensorKind::Internal {
+            continue;
+        }
+        let id = TensorId(index as u32);
+        let (usage, bytes) = if tensor.kind == TensorKind::Weight {
+            (
+                BufferUsage::Weights,
+                infr_testkit::synth_weight(
+                    tensor.desc.dtype,
+                    tensor.desc.numel(),
+                    42 + index as u32,
+                ),
+            )
+        } else if id == positions {
+            (BufferUsage::Staging, vec![0u8; 4])
+        } else if tensor.desc.dtype == DType::F16 {
+            (
+                BufferUsage::Activations,
+                bytemuck::cast_slice(&vec![
+                    half::f16::from_f32(0.25).to_bits();
+                    tensor.desc.numel()
+                ])
+                .to_vec(),
+            )
+        } else {
+            (
+                BufferUsage::Activations,
+                bytemuck::cast_slice(&vec![0.00001f32; tensor.desc.numel()]).to_vec(),
+            )
+        };
+        let buffer = be.alloc(bytes.len(), usage)?;
+        be.upload(buffer.as_ref(), &bytes)?;
+        buffers.push((id, buffer));
+    }
+    let mut bindings = Bindings::new();
+    for (id, buffer) in &buffers {
+        bindings.bind(*id, buffer.as_ref());
+    }
+    let plan = be.compile(&f.graph)?;
+    let compiled = plan.as_any().downcast_ref::<VkDecodePlan>().unwrap();
+    assert!(
+        compiled.eligible,
+        "fixture must exercise the actual replay family"
+    );
+    assert!(compiled.replay.lock().unwrap().is_none());
+    for position in [0i32, 1] {
+        be.upload(
+            bindings.get(positions).unwrap(),
+            bytemuck::bytes_of(&position),
+        )?;
+        be.execute_staged(
+            &[ExecutionStage::new(plan.as_ref(), &bindings)],
+            &mut |_| Ok(()),
+            None,
+        )?;
+        assert!(
+            compiled.replay.lock().unwrap().is_some(),
+            "staged execution discarded the eligible replay family"
+        );
+        let mut actual = vec![0f32; K];
+        be.download(
+            bindings.get(output).unwrap(),
+            bytemuck::cast_slice_mut(&mut actual),
+        )?;
+        assert!(
+            actual.iter().all(|v| (*v - 0.25).abs() < 1e-4),
+            "position={position}, output={:?}",
+            &actual[..8]
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn resident_shared_declines_exposed_intermediates() {
     let mut f = SharedGraph::new(1, DType::Q5K);
     assert_eq!(paged_moe_shared_candidates(&f.graph, false).count(), 1);
