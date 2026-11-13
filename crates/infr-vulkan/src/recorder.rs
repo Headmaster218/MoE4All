@@ -17464,6 +17464,8 @@ pub struct RecordedCmd {
     /// `n` copies of a single-segment recording into one submit, so this is what bounds a chain
     /// against the GPU hang watchdog — see `Self::max_chain`.
     dispatches: usize,
+    #[cfg(test)]
+    completion_fence: std::sync::Mutex<Option<vk::Fence>>,
 }
 
 impl RecordedCmd {
@@ -17476,6 +17478,8 @@ impl RecordedCmd {
             shared,
             segments,
             dispatches,
+            #[cfg(test)]
+            completion_fence: std::sync::Mutex::new(None),
         }
     }
 
@@ -17612,11 +17616,114 @@ impl RecordedCmd {
             submit.map_err(|e| be(format!("replay submit: {e}")))?;
         }
         drop(submit_trace);
+        #[cfg(test)]
+        REPLAY_SUBMIT_RETURN.with(|value| value.set(infr_core::timeline::clock_ns()));
         let wait_trace = infr_core::timeline::span("decode_replay_wait");
         let wait_t0 = prof.then(std::time::Instant::now);
         let wait = self.shared.queue_wait_idle_serialized();
         if let Some(t0) = wait_t0 {
             pager_profile::record_sync_wait(pager_profile::SyncKind::QueueIdle, t0.elapsed());
+        }
+        wait.map_err(|e| be(format!("replay wait: {e}")))?;
+        drop(wait_trace);
+        if let Some(trace) = timeline {
+            trace.complete();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn replay_completion(&self, fence_completion: bool) -> Result<()> {
+        if !fence_completion {
+            return self.replay();
+        }
+        let mut completion = fence_completion.then(|| self.completion_fence.lock().unwrap());
+        let fence = if let Some(guard) = completion.as_mut() {
+            if let Some(fence) = **guard {
+                unsafe { self.shared.device.reset_fences(&[fence]) }
+                    .map_err(|e| be(format!("reset replay fence: {e}")))?;
+                fence
+            } else {
+                let fence = unsafe {
+                    self.shared
+                        .device
+                        .create_fence(&vk::FenceCreateInfo::default(), None)
+                }
+                .map_err(|e| be(format!("create replay fence: {e}")))?;
+                **guard = Some(fence);
+                fence
+            }
+        } else {
+            vk::Fence::null()
+        };
+        let prof = pager_profile::active();
+        let mut timeline = crate::timeline::ReplayTrace::new(&self.shared, self.dispatches)?;
+        let submit_trace = infr_core::timeline::span("decode_replay_submit");
+        for (index, seg) in self.segments.iter().enumerate() {
+            if index + 1 == self.segments.len() {
+                crate::execution_edges::finish(&self.shared);
+            }
+            let (prefix, suffix) = crate::execution_edges::take(&self.shared);
+            let mut commands = [vk::CommandBuffer::null(); 5];
+            let mut count = 0;
+            let trace_prefix = if index == 0 {
+                timeline.as_ref().map(|t| t.prefix())
+            } else {
+                None
+            };
+            let trace_suffix = if index + 1 == self.segments.len() {
+                timeline.as_ref().map(|t| t.suffix())
+            } else {
+                None
+            };
+            for command in [prefix, trace_prefix, Some(seg.cmd), trace_suffix, suffix]
+                .into_iter()
+                .flatten()
+            {
+                commands[count] = command;
+                count += 1;
+            }
+            let commands = &commands[..count];
+            let submits = [vk::SubmitInfo::default().command_buffers(commands)];
+            if index == 0 {
+                if let Some(trace) = &mut timeline {
+                    trace.submitted();
+                }
+            }
+            let submit = self.shared.queue_submit_recovering(
+                &submits,
+                if index + 1 == self.segments.len() {
+                    fence
+                } else {
+                    vk::Fence::null()
+                },
+                Some(seg.dispatches),
+                "decode replay queue_submit",
+            );
+            if let Err(error) = submit {
+                let _ = self.shared.queue_wait_idle_serialized();
+                return Err(be(format!("replay submit: {error}")));
+            }
+        }
+        drop(submit_trace);
+        #[cfg(test)]
+        REPLAY_SUBMIT_RETURN.with(|value| value.set(infr_core::timeline::clock_ns()));
+        let wait_trace = infr_core::timeline::span("decode_replay_wait");
+        let wait_t0 = prof.then(std::time::Instant::now);
+        let wait = if fence_completion {
+            unsafe { self.shared.device.wait_for_fences(&[fence], true, u64::MAX) }
+        } else {
+            self.shared.queue_wait_idle_serialized()
+        };
+        if let Some(t0) = wait_t0 {
+            pager_profile::record_sync_wait(
+                if fence_completion {
+                    pager_profile::SyncKind::Fence
+                } else {
+                    pager_profile::SyncKind::QueueIdle
+                },
+                t0.elapsed(),
+            );
         }
         wait.map_err(|e| be(format!("replay wait: {e}")))?;
         drop(wait_trace);
@@ -17631,6 +17738,10 @@ impl RecordedCmd {
 impl Drop for RecordedCmd {
     fn drop(&mut self) {
         let _ = self.shared.queue_wait_idle_serialized();
+        #[cfg(test)]
+        if let Some(fence) = self.completion_fence.get_mut().unwrap().take() {
+            unsafe { self.shared.device.destroy_fence(fence, None) };
+        }
         for seg in &self.segments {
             self.shared.recorder_cmds.lock().unwrap().push(seg.cmd);
             self.shared
@@ -24890,3 +25001,10 @@ pub(crate) fn with_segmented_reference<T>(reference: bool, f: impl FnOnce() -> T
     drop(restore);
     value
 }
+
+#[cfg(test)]
+thread_local! { static REPLAY_SUBMIT_RETURN: std::cell::Cell<u64> = const {std::cell::Cell::new(0)}; }
+
+#[cfg(test)]
+#[path = "recorder_completion_tests.rs"]
+mod completion_tests;

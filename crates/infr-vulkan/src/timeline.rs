@@ -62,6 +62,13 @@ impl Clock {
             return;
         }
         let _span = timeline::span("trace_clock_calibration");
+        if let Some(sample) = self.snapshot(period, device) {
+            timeline::record_clock(sample);
+        }
+    }
+
+    /// Also usable by isolated startup/qualification probes without enabling application trace.
+    pub(crate) fn snapshot(&self, period: f32, device: usize) -> Option<timeline::ClockSample> {
         let info = [
             vk::CalibratedTimestampInfoEXT::default().time_domain(vk::TimeDomainEXT::DEVICE),
             vk::CalibratedTimestampInfoEXT::default().time_domain(self.domain),
@@ -85,9 +92,7 @@ impl Clock {
                 }
             }
         }
-        if let Some(sample) = best {
-            timeline::record_clock(sample);
-        }
+        best
     }
 }
 
