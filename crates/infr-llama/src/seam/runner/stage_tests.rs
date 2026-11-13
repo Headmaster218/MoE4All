@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::*;
 use infr_cpu::CpuBackend;
@@ -42,6 +42,136 @@ fn stage_batches_keep_one_to_eight_independent_frontiers_and_recurrent_states() 
         Some(std::env::var("MOE4ALL_TEST_PIPELINE_DEVICE")?.parse()?),
         &[1, 2, 4, 8],
     )
+}
+
+#[test]
+#[ignore = "explicit Vulkan device; validates mixed fixed/paged expert boundaries"]
+fn fixed_and_paged_expert_layers_match_full_resident_gpu() -> AResult<()> {
+    use crate::seam::{layer_scope::LayerScope, vulkan_moe_binder_scoped};
+    let device = std::env::var("MOE4ALL_TEST_PIPELINE_DEVICE")?.parse()?;
+    for (qwen35, flash) in [(true, false), (false, true)] {
+        let (file, c) = fixture_width(qwen35, flash, 128);
+        let g = Gguf::open(file.path())?;
+        let embedding = OnceLock::new();
+        for pinned in ["0", "1", "all"] {
+            let mut ec = EngineConfig::default();
+            ec.device.ubatch = Some(8);
+            ec.device.ram_budget = Some(infr_core::SizeSpec::Bytes(128 * 1024 * 1024));
+            ec.paging.cache = Some(infr_core::SizeSpec::Bytes(8 * 1024 * 1024));
+            ec.paging.host_dma = false;
+            ec.paging.resident_layers = pinned.to_owned();
+            ec.kv.dynamic = false;
+            ec.kv.type_k = Some(DType::F16);
+            ec.kv.type_v = Some(DType::F16);
+            ec.sampling.temp = 0.;
+            ec.sampling.seed = Some(1);
+            let reference = infr_vulkan::VulkanBackend::new_on_with(device, Arc::new(ec.clone()))?;
+            let mixed = infr_vulkan::VulkanBackend::new_on_with(device, Arc::new(ec.clone()))?;
+            let mut ref_session = StageSession::new(&ec);
+            let mut mixed_session = StageSession::new(&ec);
+            let mut history = vec![2, 7, 11];
+            for step in 0..8 {
+                let start = if step == 0 { 0 } else { history.len() - 1 };
+                let rows = history.len() - start;
+                let raw_bind = BindWeight::new(|_name, bytes, dtype, _numel| {
+                    let bytes = bytes.materialize();
+                    let buffer = reference.alloc(bytes.len().max(4), BufferUsage::Weights)?;
+                    reference.upload(buffer.as_ref(), &bytes)?;
+                    Ok((buffer, dtype))
+                });
+                let want = generate_dense_backend_stage(
+                    &reference,
+                    &raw_bind,
+                    None,
+                    &g,
+                    &c,
+                    &ec,
+                    TokenEmbd::new(&embedding, &g),
+                    None,
+                    &history,
+                    None,
+                    None,
+                    &mut ref_session,
+                    64,
+                    0..2,
+                    start,
+                    rows,
+                    true,
+                    &mut [],
+                    &mut Vec::new(),
+                    None,
+                    None,
+                )?;
+                let (bind, finish) = vulkan_moe_binder_scoped(
+                    &mixed,
+                    &g,
+                    &c,
+                    &ec,
+                    step == 0,
+                    64,
+                    Some(LayerScope {
+                        layers: 0..2,
+                        total_layers: 2,
+                    }),
+                )?;
+                let got = generate_dense_backend_stage(
+                    &mixed,
+                    &bind,
+                    finish.as_deref(),
+                    &g,
+                    &c,
+                    &ec,
+                    TokenEmbd::new(&embedding, &g),
+                    None,
+                    &history,
+                    None,
+                    None,
+                    &mut mixed_session,
+                    64,
+                    0..2,
+                    start,
+                    rows,
+                    true,
+                    &mut [],
+                    &mut Vec::new(),
+                    None,
+                    None,
+                )?;
+                let (StagePayload::Token(want), StagePayload::Token(got)) = (want, got) else {
+                    panic!("expected sampled tokens")
+                };
+                assert_eq!(
+                    got, want,
+                    "qwen35={qwen35}, flash={flash}, pinned={pinned}, step={step}"
+                );
+                if step == 0 {
+                    let plan = cold_weight_plan(&g, &c, &mixed.capabilities(), &ec)?;
+                    let weights = &mixed_session.state.as_ref().unwrap().weights.wbufs;
+                    assert_eq!(plan.specs.len(), weights.len());
+                    let mut fixed_banks = 0;
+                    let mut paged_banks = 0;
+                    for (spec, buffer) in plan.specs.iter().zip(weights) {
+                        if let Some(layer) = crate::seam::exps_layer(&spec.name)
+                            .filter(|_| crate::seam::moe_role_of(&spec.name).is_some())
+                        {
+                            if pinned == "all" || layer.to_string() == pinned {
+                                assert_eq!(buffer.len_bytes(), spec.bytes.next_multiple_of(4));
+                                fixed_banks += 1;
+                            } else {
+                                assert_eq!(buffer.len_bytes(), 4);
+                                paged_banks += 1;
+                            }
+                        }
+                    }
+                    assert!(fixed_banks > 0);
+                    assert_eq!(paged_banks > 0, pinned != "all");
+                    assert_eq!(mixed.moe_paged(), pinned != "all");
+                }
+                history.push(want);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_stage_batches(device: Option<usize>, lane_counts: &[usize]) -> AResult<()> {
@@ -297,8 +427,8 @@ fn check_stage_batches(device: Option<usize>, lane_counts: &[usize]) -> AResult<
                                         .fold(0f32, f32::max);
                                     eprintln!(
                                         "logits mismatch max_abs={max_error} split={:?} whole={:?}",
-                                        top(&got),
-                                        top(&want)
+                                        top(got),
+                                        top(want)
                                     );
                                 }
                                 assert_eq!(token, expected[lane][step],
@@ -624,7 +754,7 @@ fn check_runner(qwen35: bool, flashnext: bool) -> AResult<()> {
         let bind = crate::seam::cpu_upload_bind(&baseline);
         let (reference, _) = generate_dense_backend(
             &baseline,
-            &*bind,
+            &bind,
             &g,
             &c,
             &ec,
@@ -683,7 +813,7 @@ fn check_runner(qwen35: bool, flashnext: bool) -> AResult<()> {
                         }));
                     let result = generate_dense_backend_stage(
                         &backends[stage],
-                        &*bind,
+                        &bind,
                         None,
                         &g,
                         &c,
@@ -728,7 +858,7 @@ fn check_runner(qwen35: bool, flashnext: bool) -> AResult<()> {
             let bind = crate::seam::cpu_upload_bind(&backends[0]);
             let error = generate_dense_backend_stage(
                 &backends[0],
-                &*bind,
+                &bind,
                 None,
                 &g,
                 &c,
@@ -769,7 +899,7 @@ fn check_runner(qwen35: bool, flashnext: bool) -> AResult<()> {
                 let bind = crate::seam::cpu_upload_bind(&backends[stage]);
                 match generate_dense_backend_stage(
                     &backends[stage],
-                    &*bind,
+                    &bind,
                     None,
                     &g,
                     &c,

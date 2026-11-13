@@ -20,6 +20,16 @@ LLM 通过 `multi.pipeline` 按设备顺序连续分层；`multi.pipeline_layers
 - `placement.embedding=inherit|cpu|VulkanN` 与 `placement.vision=inherit|VulkanN` 将整个辅助模块放在指定设备。继承为 LLM 第一张卡；同卡模块共享统一显存。CPU 转录/语音合成路径不变。
 - 全驻留仍有加载缓冲、CPU 控制元数据；FlashNext 的 PLE 仍需 CPU 查表。系统 RAM 预算不等于各卡可以各自复制一整套专家。
 
+## 固定专家层与分页层混合
+
+`paging.resident_layers="0-3,12,24-27"` 指定全局从零计数的层号，范围两端均包含；`"all"` 表示全部层，留空保留原来的自动策略。各卡只加载本卡层段内的交集，因此同一份配置可跨多个层段使用。
+
+指定层的完整 routed 专家作为固定权重先申请，不进入统一池 LRU，也不建立对应 RAM 专家副本。其余层仍使用原来的统一显存池、GPU 持有 LRU、Host DMA／CPU 上传及 SSD 回退。RAM 专家预算与 Host DMA 导入只覆盖这些分页层。
+
+该选项是固定驻留承诺，不是可回收的热度提示。它会减少统一池空间；预先扣除固定权重、KV、runtime 及分页最低空间后若放不下，启动会报错，不会静默丢掉指定层或修改 RAM 目标。`paging.cache` 仍控制剩余分页层的缓存，不能把已指定的固定层重新变成分页层。未指定层在整段都能全驻留时仍可走原有全驻留路径。
+
+例如：`--set paging.resident_layers=0-7,24-31`。经典 CMD 可在额外 `--set` 中填写；目前不自动挑选常驻层。
+
 ## 当前边界
 
 支持普通 Attention、Qwen3.5/3.6 和 Qwen3.8 的分层状态；其他需要额外边界状态的架构明确拒绝。多设备暂不支持 MTP、约束语法采样和 SSD 会话 KV 复用；普通采样、流式 API、多槽和图文输入走同一层段调度。

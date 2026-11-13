@@ -253,6 +253,11 @@ cfg_struct! {
     PagingCfg / PartialPagingCfg {
         /// `INFR_CACHE`: paged expert-cache budget.
         cache: Option<SizeSpec> = None,
+        /// Permanently resident complete expert layers (global zero-based indices), e.g.
+        /// "0-3,12,24-27" or "all". Empty preserves automatic all-resident/all-paged placement.
+        /// Layer stages intersect this list with their ownership; only remaining layers enter
+        /// the GPU LRU and RAM/SSD expert tier. These fixed weights are priced before the arena.
+        resident_layers: String = String::new(),
         /// `INFR_PAGER_RING`: upload staging ring. `None` = the budget-fraction policy.
         ring: Option<SizeSpec> = None,
         /// `INFR_PAGER_RING_SLOTS`: number of independently fenced regions in the upload ring.

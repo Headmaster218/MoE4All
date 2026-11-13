@@ -2194,3 +2194,12 @@ fn migrated_keys_are_exactly_the_landed_slices() {
          list it here in the SAME commit"
     );
 }
+#[test]
+fn resident_expert_layer_selection_survives_configuration_merges() {
+    assert!(Config::default().paging.resident_layers.is_empty());
+    let cfg = Config::load_from_layers(&[
+        file_layer("[paging]\nresident_layers='0-3'\n"),
+        cli_layer(&["paging.resident_layers=0-3,12,24-27"]),
+    ]);
+    assert_eq!(cfg.paging.resident_layers, "0-3,12,24-27");
+}

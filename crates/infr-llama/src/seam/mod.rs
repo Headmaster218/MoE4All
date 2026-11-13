@@ -20,6 +20,7 @@ use infr_gguf::{Gguf, TensorBytes};
 const MIB_F64: f64 = (1u64 << 20) as f64;
 const GIB_F64: f64 = (1u64 << 30) as f64;
 
+mod expert_placement;
 mod layer_scope;
 pub mod model;
 mod ple;
@@ -3036,13 +3037,21 @@ fn moe_role_index(name: &str) -> Option<usize> {
 /// Keeping this outside the binder lets the default-context preflight reserve the exact one-layer
 /// floor before any Vulkan allocation exists.
 fn moe_logical_pools(g: &Gguf, cfg: &Config, n_paged: usize) -> Vec<(usize, usize, [usize; 3])> {
+    moe_logical_pools_for_layers(g, cfg, |layer| layer < n_paged)
+}
+
+fn moe_logical_pools_for_layers(
+    g: &Gguf,
+    cfg: &Config,
+    is_paged: impl Fn(usize) -> bool,
+) -> Vec<(usize, usize, [usize; 3])> {
     let Some(moe) = cfg.moe.as_ref() else {
         return Vec::new();
     };
     let n_expert = moe.n_expert.max(1);
     let mut by_size = std::collections::BTreeMap::<usize, (usize, [usize; 3])>::new();
     for t in g.tensors() {
-        let Some(_layer) = moe_expert_layer(&t.name).filter(|&l| l < n_paged) else {
+        let Some(_layer) = moe_expert_layer(&t.name).filter(|&l| is_paged(l)) else {
             continue;
         };
         let Some(role) = moe_role_index(&t.name) else {
@@ -3111,13 +3120,25 @@ pub(crate) fn moe_prefill_floor_bytes(g: &Gguf, cfg: &Config) -> u64 {
     moe_pool_floor_bytes(&pools, moe.n_expert.max(1)).unwrap_or(u64::MAX)
 }
 
+fn moe_prefill_floor_for_layers(g: &Gguf, cfg: &Config, layers: &[bool]) -> u64 {
+    let Some(moe) = cfg.moe.as_ref() else {
+        return 0;
+    };
+    let pools = moe_logical_pools_for_layers(g, cfg, |l| layers.get(l).copied().unwrap_or(false));
+    if pools.is_empty() {
+        return 0;
+    }
+    moe_pool_floor_bytes(&pools, moe.n_expert.max(1)).unwrap_or(u64::MAX)
+}
+
 /// Exact minimum whole-layer Prefill lane: one maximum bank for each role position used by any
 /// paged layer. This mirrors the pager's one-lane layout without multiplying mutually exclusive
 /// size classes into the Decode dispatch floor.
-fn moe_prefill_min_lane_bytes(g: &Gguf, cfg: &Config) -> u64 {
+fn moe_prefill_min_lane_for_layers(g: &Gguf, cfg: &Config, layers: &[bool]) -> u64 {
     let mut role_max = [0u64; 3];
     for tensor in g.tensors() {
-        let Some(_layer) = moe_expert_layer(&tensor.name).filter(|&layer| layer < cfg.n_layer)
+        let Some(_layer) = moe_expert_layer(&tensor.name)
+            .filter(|&layer| layer < cfg.n_layer && layers.get(layer).copied().unwrap_or(false))
         else {
             continue;
         };
@@ -3202,6 +3223,36 @@ fn moe_pool_slot_counts(
 }
 
 const AUTO_MOE_ARENA_SHRINK_MIN: u64 = 256 * 1024 * 1024;
+
+/// Expert slots also back elastic runtime/KV corridors. With very few paged layers, capping the
+/// arena at the source payload leaves no room beyond the protected complete-layer floor. Add
+/// anonymous physical capacity only when that cap cannot hold the required elastic reserve;
+/// source counts, IDs, host classes and cache registrations remain the original logical pools.
+fn moe_arena_slot_counts(
+    pools: &[(usize, usize, [usize; 3])],
+    budget: u64,
+    n_expert: usize,
+    size_bias: f64,
+    elastic_reserve: u64,
+) -> Option<Vec<usize>> {
+    let required = moe_pool_physical_floor_bytes(pools, n_expert)?.checked_add(elastic_reserve)?;
+    if budget < required {
+        return None;
+    }
+    let mut physical_pools = pools.to_vec();
+    let source_cap = pools.iter().try_fold(0u64, |sum, &(bytes, blocks, _)| {
+        sum.checked_add((bytes as u64).checked_mul(blocks.checked_add(1)? as u64)?)
+    })?;
+    if source_cap < required {
+        let (index, &(bytes, _, _)) = pools
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (bytes, ..))| *bytes)?;
+        let extra = usize::try_from((required - source_cap).div_ceil(bytes as u64)).ok()?;
+        physical_pools[index].1 = physical_pools[index].1.checked_add(extra)?;
+    }
+    moe_pool_slot_counts(&physical_pools, budget, n_expert, size_bias)
+}
 const AUTO_MOE_ARENA_MAX_ATTEMPTS: usize = 16;
 const AUTO_MOE_ARENA_STEP_ALIGN: u64 = 64 * 1024 * 1024;
 
@@ -3894,8 +3945,26 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
     // share capacity while mixed-dtype layouts still receive the distinct geometries they need.
     let cache_override = ec.paging.cache;
     let caps = vk.capabilities();
+    // Warm sessions never bind weights again. In particular, do not rescan tensor metadata or
+    // re-parse placement policy on every Decode token.
+    let resident_layers = expert_placement::ResidentLayers::parse(
+        if first_load {
+            &ec.paging.resident_layers
+        } else {
+            ""
+        },
+        cfg.n_layer,
+    )?;
+    if first_load {
+        resident_layers.validate_model(g, cfg)?;
+    }
+    let eligible_paged_layers =
+        expert_placement::pageable_layers(cfg.n_layer, scope.as_ref(), &resident_layers);
+    let mut paged_layers = vec![false; cfg.n_layer];
 
-    let mut n_paged = 0usize; // paged layer-count (0 = fully resident, or all = cfg.n_layer)
+    // Keep the global layer-ID stride for source IDs/LUT addressing. The mask, not this stride,
+    // decides which layers are paged; sparse selections must never renumber the remaining IDs.
+    let mut n_paged = 0usize;
     let mut expert_cache_target_bytes = 0u64;
     let mut pager_budget_bytes = 0u64;
     let mut pager_memory_plan = None;
@@ -3931,7 +4000,8 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
         // These are clean GGUF mapping pages used only as the source of fixed GPU uploads. The
         // bounded Expert arena is populated after those uploads finish, so they are load-time
         // working set, not a persistent owner of the process RAM budget.
-        reclaimable_fixed_host_source_bytes = fp.dense;
+        reclaimable_fixed_host_source_bytes =
+            fp.dense.saturating_add(weight_plan.pinned_expert_payload);
         let vram = vk.vram();
         // Usually this binder is the backend's first owner, making `planned_vram_room`'s
         // tracked_used=0 assumption exact. A detached MTP head is intentionally resident before
@@ -4042,7 +4112,7 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
             }
             None => None,
         };
-        let prefill_floor = moe_prefill_floor_bytes(g, cfg);
+        let prefill_floor = moe_prefill_floor_for_layers(g, cfg, &eligible_paged_layers);
         let paged_target = paged_target_at(plan);
         if paged_target.is_some_and(|bytes| bytes < prefill_floor) {
             for candidate in moe_ubatch_fallback_candidates(ec).into_iter().skip(1) {
@@ -4113,6 +4183,17 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
                 expert_cache_target_bytes = auto_budget;
             }
             None => {}
+        }
+        if !eligible_paged_layers.iter().any(|&paged| paged) {
+            n_paged = 0;
+        }
+        if n_paged > 0 {
+            paged_layers.clone_from(&eligible_paged_layers);
+        }
+        if weight_plan.pinned_expert_payload != 0 {
+            tracing::info!(resident_expert_bytes=weight_plan.pinned_expert_payload,
+                paged_layers=paged_layers.iter().filter(|&&v| v).count(),
+                "expert placement: complete selected layers are fixed VRAM weights, excluded from RAM/SSD cache");
         }
         if n_paged == 0 && selected_ubatch != initial_ubatch {
             // A marginal MoE can become fully resident only after the provisional viability
@@ -4187,9 +4268,9 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
         let mut pool_blocks: Vec<(Role, usize, usize)> = Vec::new();
         let mut host_banks: Vec<(usize, Role, usize)> = Vec::new();
         for t in g.tensors() {
-            let Some(layer) = exps_layer(&t.name).filter(|&l| {
-                l < n_paged && scope.as_ref().is_none_or(|scope| scope.layers.contains(&l))
-            }) else {
+            let Some(layer) =
+                exps_layer(&t.name).filter(|&l| paged_layers.get(l).copied().unwrap_or(false))
+            else {
                 continue; // not a paged layer's `_exps` tensor
             };
             let Some(role) = moe_role_of(&t.name) else {
@@ -4322,7 +4403,7 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
             let physical_pool_floors = moe_pool_slot_floors(&logical_pools, n_expert);
             let physical_pool_floor = moe_pool_physical_floor_bytes(&logical_pools, n_expert)
                 .ok_or_else(|| anyhow!("MoE physical pool floor size overflow"))?;
-            let prefill_min_lane_bytes = moe_prefill_min_lane_bytes(g, cfg);
+            let prefill_min_lane_bytes = moe_prefill_min_lane_for_layers(g, cfg, &paged_layers);
             let planned_pager_budget = pager_budget_bytes;
             let adaptive_arena = cache_override.is_none();
             // Resolve the Host tier only after the physical device arena exists. In particular,
@@ -4351,11 +4432,12 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
                 })
                 .collect();
             tracing::info!(
-                "MoE pager preflight: {n_paged}/{} expert layers PAGED ({}; {:.2} GiB provisional \
+                "MoE pager preflight: {}/{} expert layers PAGED ({}; {:.2} GiB provisional \
                  device arena at ubatch {provisional_moe_ubatch}; Decode size bias \
                  {size_cache_bias:+.2} ({size_cache_bias_source})); final ubatch, arena and host \
                  tier are deferred until every fixed Vulkan allocation is resident; ctx={want_ctx}",
-                cfg.n_layer,
+                paged_layers.iter().filter(|&&v| v).count(),
+                scope.as_ref().map_or(cfg.n_layer, |s| s.layers.len()),
                 class_desc.join(", "),
                 pager_budget_bytes as f64 / GIB_F64,
             );
@@ -4363,7 +4445,8 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
             // may lower that target to fit the Expert-cache share, but never spends the runtime
             // reserve priced for the selected Prefill chunk. Pure Attention models retain their
             // established all-layer target.
-            let prefill_target_lanes = moe_prefill_target_lanes(cfg, n_paged);
+            let prefill_target_lanes =
+                moe_prefill_target_lanes(cfg, paged_layers.iter().filter(|&&v| v).count());
             let pending = pending_moe_registrations.clone();
             let allow_process_trim = scope.is_none();
             finish_fixed_allocations = Some(Box::new(move || {
@@ -4398,11 +4481,12 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
                         if candidate_budget < hard_minimum_pager_budget {
                             return Ok(None);
                         }
-                        let Some(candidate_slots) = moe_pool_slot_counts(
+                        let Some(candidate_slots) = moe_arena_slot_counts(
                             &logical_pools,
                             candidate_budget,
                             n_expert,
                             size_cache_bias,
+                            elastic_reserve,
                         ) else {
                             return Ok(None);
                         };
@@ -4431,11 +4515,12 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
                                         candidate_budget,
                                         hard_minimum_pager_budget,
                                         |probe_budget| {
-                                            let Some(probe_slots) = moe_pool_slot_counts(
+                                            let Some(probe_slots) = moe_arena_slot_counts(
                                                 &logical_pools,
                                                 probe_budget,
                                                 n_expert,
                                                 size_cache_bias,
+                                                elastic_reserve,
                                             ) else {
                                                 return false;
                                             };
@@ -4480,11 +4565,12 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
                         let mut attempts = 0usize;
                         let allocation = loop {
                             attempts += 1;
-                            let Some(candidate_slots) = moe_pool_slot_counts(
+                            let Some(candidate_slots) = moe_arena_slot_counts(
                                 &logical_pools,
                                 candidate_budget,
                                 n_expert,
                                 size_cache_bias,
+                                elastic_reserve,
                             ) else {
                                 last_layout_error = Some(format!(
                                     "ubatch {rows}: MoE arena budget ({:.2} MiB) cannot hold one \
@@ -4773,7 +4859,7 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
                         host_classes.len(),
                     ),
                     MoeHostBacking::Full => tracing::info!(
-                        "MoE host plan: full layer-contiguous RAM store {:.2} GiB; RAM and commit budgets cover every routed expert, runtime SSD tier disabled",
+                        "MoE host plan: full layer-contiguous RAM store {:.2} GiB; RAM and commit budgets cover every paged routed expert, runtime SSD tier disabled",
                         host_bytes as f64 / GIB_F64,
                     ),
                 }
@@ -5336,6 +5422,7 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
     let pending_moe_registrations_for_bind = pending_moe_registrations.clone();
     let streamed_names: std::collections::HashSet<String> = dense_plan.keys().cloned().collect();
     let bind_scope = scope.clone();
+    let prepare_paged_layers = paged_layers.clone();
     let mut bind: Box<BindWeight<'a>> = Box::new(BindWeight::new(move |name, tb, dt, numel| {
         if bind_scope
             .as_ref()
@@ -5418,7 +5505,8 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
             .map_err(|e| anyhow!("{e}"))?;
             return Ok((placeholder, dt));
         }
-        if let Some(l) = exps_layer(name).filter(|&l| l < n_paged) {
+        if let Some(l) = exps_layer(name).filter(|&l| paged_layers.get(l).copied().unwrap_or(false))
+        {
             if let (WBytes::Mmap(bytes), Some(role)) = (&tb, moe_role_of(name)) {
                 let n_expert = cfg
                     .moe
@@ -5523,7 +5611,10 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
         Ok((buf, dt))
     }));
     bind.prepare = Some(Box::new(move |weights| {
-        let mut sizes = vulkan_fixed_allocation_sizes(weights, &streamed_names, n_paged)?;
+        let mut sizes =
+            vulkan_fixed_allocation_sizes_for_layers(weights, &streamed_names, |layer| {
+                prepare_paged_layers.get(layer).copied().unwrap_or(false)
+            })?;
         for (weight, size) in weights.iter().zip(&mut sizes) {
             if scope
                 .as_ref()
@@ -6599,6 +6690,7 @@ pub(super) struct VulkanWeightPlan {
     pub footprint: crate::weights::WeightFootprint,
     pub fixed_bytes: u64,
     pub resident_bytes: u64,
+    pub pinned_expert_payload: u64,
 }
 
 pub(crate) fn planned_weight_footprint(
@@ -6627,13 +6719,30 @@ fn vulkan_weight_plan_scoped(
     scope: Option<&layer_scope::LayerScope>,
 ) -> AResult<VulkanWeightPlan> {
     let mut plan = runner::cold_weight_plan(g, cfg, &vk.capabilities(), ec)?;
+    let resident_layers =
+        expert_placement::ResidentLayers::parse(&ec.paging.resident_layers, cfg.n_layer)?;
+    resident_layers.validate_model(g, cfg)?;
+    let paged_layers = expert_placement::pageable_layers(cfg.n_layer, scope, &resident_layers);
+    let pinned_expert_payload = plan
+        .specs
+        .iter()
+        .filter(|w| scope.is_none_or(|s| s.owns_weight(&w.name)))
+        .filter(|w| {
+            exps_layer(&w.name).is_some_and(|l| resident_layers.contains(l))
+                && moe_role_of(&w.name).is_some()
+        })
+        .map(|w| w.bytes as u64)
+        .sum();
     for weight in &mut plan.specs {
         if scope.is_some_and(|scope| !scope.owns_weight(&weight.name)) {
             weight.bytes = 4;
         }
     }
     let resident = vulkan_fixed_allocation_sizes(&plan.specs, &Default::default(), 0)?;
-    let fixed = vulkan_fixed_allocation_sizes(&plan.specs, &Default::default(), cfg.n_layer)?;
+    let fixed =
+        vulkan_fixed_allocation_sizes_for_layers(&plan.specs, &Default::default(), |layer| {
+            paged_layers.get(layer).copied().unwrap_or(false)
+        })?;
     // A monolithic expert bank can exceed the resident addressing/block limit while its paged
     // placeholder remains valid. Mark full residency impossible without rejecting that model.
     // Driver errors during an otherwise valid query still propagate, never become a silent zero.
@@ -6655,6 +6764,7 @@ fn vulkan_weight_plan_scoped(
         footprint: plan.footprint()?,
         fixed_bytes,
         resident_bytes,
+        pinned_expert_payload,
     })
 }
 
@@ -6663,6 +6773,14 @@ fn vulkan_fixed_allocation_sizes(
     streamed_names: &std::collections::HashSet<String>,
     n_paged: usize,
 ) -> AResult<Vec<usize>> {
+    vulkan_fixed_allocation_sizes_for_layers(weights, streamed_names, |layer| layer < n_paged)
+}
+
+fn vulkan_fixed_allocation_sizes_for_layers(
+    weights: &[WeightUploadSpec],
+    streamed_names: &std::collections::HashSet<String>,
+    is_paged: impl Fn(usize) -> bool,
+) -> AResult<Vec<usize>> {
     weights
         .iter()
         .map(|weight| {
@@ -6670,7 +6788,7 @@ fn vulkan_fixed_allocation_sizes(
             // and therefore must not be priced as a placeholder.
             if streamed_names.contains(&weight.name)
                 || (weight.direct_mmap
-                    && exps_layer(&weight.name).is_some_and(|layer| layer < n_paged)
+                    && exps_layer(&weight.name).is_some_and(&is_paged)
                     && moe_role_of(&weight.name).is_some())
             {
                 Ok(4)

@@ -103,6 +103,9 @@ gemm_warp = false    # NOT `no_gemm_warp` — INFR_NO_GEMM_WARP's field, inverte
 pipeline = [0, 1]    # or ["Vulkan0", "Vulkan1"]
 pipeline_layers = "24,16"  # optional: contiguous layer counts, sum must equal model layers
 
+  [paging]
+  resident_layers = "0-3,24-27" # optional: fixed complete expert layers, global zero-based inclusive ranges
+
 [serve]
 max_tokens_cap = 8192
 stats_interval_secs = 10  # throughput line every 10 s; 0 turns it off

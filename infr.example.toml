@@ -135,7 +135,10 @@ overflow = false
 # ── paging (MoE expert cache + dense layer streaming) ────────────────────────
 
 [paging]
-# Force every layer through the paged VRAM cache with this budget, regardless of
+# Optional fixed complete expert layers (global zero-based inclusive ranges).
+# These layers use VRAM directly and have no expert RAM copy; others retain the LRU.
+# resident_layers = "0-3,24-27"
+# Force every non-fixed expert layer through the paged VRAM cache with this budget, regardless of
 # whether the weights would have fit. Size grammar (19GiB / 80%).
 # Default: unset = resident when it fits, paged with the remaining VRAM if not.
 # cache = "8GiB"
