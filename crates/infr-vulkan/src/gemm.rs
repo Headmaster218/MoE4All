@@ -3402,6 +3402,29 @@ pub(crate) fn attn_decode_segmented_kernel(
         (true, true) => variant!("attn_decode_hd256_q8_seg_gqa4_c1024"),
     }
 }
+pub(crate) fn attn_decode_segmented_aligned_kernel(
+    gqa4: bool,
+    chunk1024: bool,
+) -> (&'static str, &'static [u32]) {
+    macro_rules! variant {
+        ($name:literal) => {{
+            static SPV: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                $name,
+                SPV.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            )
+        }};
+    }
+    match (gqa4, chunk1024) {
+        (false, false) => variant!("attn_decode_hd256_q8_seg_d8_aligned"),
+        (false, true) => variant!("attn_decode_hd256_q8_seg_d8_c1024_aligned"),
+        (true, false) => variant!("attn_decode_hd256_q8_seg_gqa4_aligned"),
+        (true, true) => variant!("attn_decode_hd256_q8_seg_gqa4_c1024_aligned"),
+    }
+}
 
 pub(crate) fn flash_pv_reuse_kernel(br128: bool) -> (&'static str, &'static [u32]) {
     macro_rules! variant {
@@ -6195,5 +6218,30 @@ mod tests {
                 flops / dt / 1e9
             );
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn attn_decode_segmented_reference_kernel(
+    gqa4: bool,
+    chunk1024: bool,
+) -> (&'static str, &'static [u32]) {
+    macro_rules! variant {
+        ($name:literal) => {{
+            static SPV: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                $name,
+                SPV.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            )
+        }};
+    }
+    match (gqa4, chunk1024) {
+        (false, false) => variant!("attn_decode_hd256_q8_seg_d8_reference"),
+        (false, true) => variant!("attn_decode_hd256_q8_seg_d8_c1024_reference"),
+        (true, false) => variant!("attn_decode_hd256_q8_seg_gqa4_reference"),
+        (true, true) => variant!("attn_decode_hd256_q8_seg_gqa4_c1024_reference"),
     }
 }

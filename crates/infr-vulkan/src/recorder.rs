@@ -9751,10 +9751,30 @@ impl<'a> Recorder<'a> {
                 batched, rows, canvas_lo, k_q8, v_q8, hd, nkv, nh, window, chunk,
             );
         let fast = if segmented_fast {
-            Some(crate::gemm::attn_decode_segmented_kernel(
-                self.vk().q8_decode_gqa4 && (nh / nkv).is_multiple_of(4),
-                chunk > 512,
-            ))
+            let gqa4 = self.vk().q8_decode_gqa4 && (nh / nkv).is_multiple_of(4);
+            let segment_rows =
+                (1usize << kv_segment_shift.expect("segmented fast path")) / (nkv * hd);
+            let aligned = chunk > 0 && segment_rows.is_multiple_of(chunk);
+            let candidate = || {
+                if aligned {
+                    crate::gemm::attn_decode_segmented_aligned_kernel(gqa4, chunk > 512)
+                } else {
+                    crate::gemm::attn_decode_segmented_kernel(gqa4, chunk > 512)
+                }
+            };
+            #[cfg(test)]
+            if SEGMENTED_REFERENCE.with(|v| v.get()) {
+                Some(crate::gemm::attn_decode_segmented_reference_kernel(
+                    gqa4,
+                    chunk > 512,
+                ))
+            } else {
+                Some(candidate())
+            }
+            #[cfg(not(test))]
+            {
+                Some(candidate())
+            }
         } else if !portable && !batched
             && !segmented
             && !crate::gemm::attn_decode_disabled(self.vk())
@@ -9817,6 +9837,10 @@ impl<'a> Recorder<'a> {
             "attn_decode_hd256_q8_gqa4"
                 | "attn_decode_hd256_q8_seg_gqa4"
                 | "attn_decode_hd256_q8_seg_gqa4_c1024"
+                | "attn_decode_hd256_q8_seg_gqa4_aligned"
+                | "attn_decode_hd256_q8_seg_gqa4_c1024_aligned"
+                | "attn_decode_hd256_q8_seg_gqa4_reference"
+                | "attn_decode_hd256_q8_seg_gqa4_c1024_reference"
         );
         // The -DKV_BDA push grows by k_lo/k_hi/v_lo/v_hi (uvec2 splits) → 60 bytes; the bound push is
         // the base 44. n_buf stays 6 (q, kc, vc, pm, pl, pacc): kc/vc are inert-but-bound under BDA.
@@ -17263,6 +17287,29 @@ impl<'a> Recorder<'a> {
             );
         }
         *self.barriers.borrow_mut() += 1;
+    }
+
+    /// External two-query envelope. The caller keeps the query pool alive until this recording
+    /// and every execution using it have drained; no timestamp work is added to ordinary runs.
+    pub(crate) fn timestamp_bookend(&self, pool: vk::QueryPool, begin: bool) {
+        unsafe {
+            if begin {
+                self.be
+                    .shared
+                    .device
+                    .cmd_reset_query_pool(self.cmd, pool, 0, 2);
+            }
+            self.be.shared.device.cmd_write_timestamp(
+                self.cmd,
+                if begin {
+                    vk::PipelineStageFlags::TOP_OF_PIPE
+                } else {
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE
+                },
+                pool,
+                if begin { 0 } else { 1 },
+            );
+        }
     }
 
     /// End recording WITHOUT submitting, returning ONE resubmittable [`RecordedSegment`] — the
@@ -24826,4 +24873,20 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+thread_local! { static SEGMENTED_REFERENCE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
+#[cfg(test)]
+pub(crate) fn with_segmented_reference<T>(reference: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SEGMENTED_REFERENCE.with(|v| v.set(self.0));
+        }
+    }
+    let restore = Restore(SEGMENTED_REFERENCE.with(|v| v.replace(reference)));
+    let value = f();
+    drop(restore);
+    value
 }

@@ -182,25 +182,45 @@ f16vec4 q8read4h(uint64_t addr, uint i4) {
 }
 #endif
 #ifdef KV_SEGMENTED
+// Aligned split-K chunks resolve their physical pointers once, like the flat kernel.
+// Other geometries retain the original per-vector lookup and numerical path.
+#ifdef KV_CHUNK_ALIGNED
+uint64_t k_chunk_base;
+uint64_t v_chunk_base;
+#endif
+uint64_t k_segment_address(uint elem) {
+#ifdef KV_CHUNK_ALIGNED
+    return k_chunk_base;
+#else
+    return kv_segment_base(k_segments[kv_segment(elem, SEGMENT_SHIFT)]);
+#endif
+}
+uint64_t v_segment_address(uint elem) {
+#ifdef KV_CHUNK_ALIGNED
+    return v_chunk_base;
+#else
+    return kv_segment_base(v_segments[kv_segment(elem, SEGMENT_SHIFT)]);
+#endif
+}
 vec4 kread4(uint i4) {
     uint elem = i4 << 2u;
-    return q8read4(kv_segment_base(k_segments[kv_segment(elem, SEGMENT_SHIFT)]),
+    return q8read4(k_segment_address(elem),
                    kv_segment_local(elem, SEGMENT_SHIFT) >> 2u);
 }
 vec4 vread4(uint i4) {
     uint elem = i4 << 2u;
-    return q8read4(kv_segment_base(v_segments[kv_segment(elem, SEGMENT_SHIFT)]),
+    return q8read4(v_segment_address(elem),
                    kv_segment_local(elem, SEGMENT_SHIFT) >> 2u);
 }
 #if defined(QK_F16) || defined(PV_F16)
 f16vec4 kread4h(uint i4) {
     uint elem = i4 << 2u;
-    return q8read4h(kv_segment_base(k_segments[kv_segment(elem, SEGMENT_SHIFT)]),
+    return q8read4h(k_segment_address(elem),
                     kv_segment_local(elem, SEGMENT_SHIFT) >> 2u);
 }
 f16vec4 vread4h(uint i4) {
     uint elem = i4 << 2u;
-    return q8read4h(kv_segment_base(v_segments[kv_segment(elem, SEGMENT_SHIFT)]),
+    return q8read4h(v_segment_address(elem),
                     kv_segment_local(elem, SEGMENT_SHIFT) >> 2u);
 }
 #endif
@@ -305,6 +325,14 @@ void main() {
 #ifdef KV_SEGMENTED
     uint rcap = ((pc.cap & 0x80000000u) != 0u) ? pc.window : 0u;
 #define RROW(j) ((rcap > 0u) ? ((j) % rcap) : (j))
+#ifdef KV_CHUNK_ALIGNED
+    if (j1 > j0) {
+        uint first = RROW(j0) * pc.nkv * hd + kvh * hd;
+        uint segment = kv_segment(first, SEGMENT_SHIFT);
+        k_chunk_base = kv_segment_base(k_segments[segment]);
+        v_chunk_base = kv_segment_base(v_segments[segment]);
+    }
+#endif
 #elif defined(RING)
     // SWA ring cache: row capacity = cap / row width (cap = total cache ELEMENTS, always pushed).
     // Key/value POSITION j lives at row j % rcap — the ring only ever recycles rows whose positions
