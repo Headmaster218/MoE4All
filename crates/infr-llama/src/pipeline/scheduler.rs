@@ -177,24 +177,54 @@ pub struct PipelineScheduler {
 }
 
 fn decode_batch_rows(active: usize, stages: usize, requested: usize, supported: usize) -> usize {
+    let active = active.max(1);
     let cap = if requested == 0 {
         active.div_ceil(stages.max(1))
     } else {
         requested
     };
-    cap.clamp(1, supported.clamp(1, 8))
+    let cap = cap.clamp(1, supported.clamp(1, 8));
+    if requested != 0 {
+        return cap;
+    }
+    // A ragged last microbatch alternates IO/plan row shapes on every round. Keep
+    // the same bounded target, but prefer full batches so cached plans stay warm.
+    (1..=cap)
+        .rev()
+        .find(|rows| active.is_multiple_of(*rows))
+        .unwrap_or(1)
 }
 
 #[test]
 fn pipeline_microbatch_rows_preserve_single_and_hardware_caps() {
     for active in 1..=8 {
-        assert_eq!(decode_batch_rows(active, 2, 0, 8), active.div_ceil(2));
+        assert_eq!(
+            decode_batch_rows(active, 2, 0, 8),
+            [1, 1, 1, 2, 1, 3, 1, 4][active - 1]
+        );
         assert_eq!(decode_batch_rows(active, 1, 0, 8), active);
         assert_eq!(decode_batch_rows(active, 2, 8, 8), 8);
         assert_eq!(decode_batch_rows(active, 2, 0, 1), 1);
     }
     assert_eq!(decode_batch_rows(0, 0, 0, 0), 1);
     assert_eq!(decode_batch_rows(8, 2, 2, 8), 2);
+    for active in 1usize..=8 {
+        for stages in 1usize..=8 {
+            for supported in 1usize..=8 {
+                let rows = decode_batch_rows(active, stages, 0, supported);
+                let cap = active.div_ceil(stages).min(supported);
+                assert!((1..=cap).contains(&rows));
+                assert!(active.is_multiple_of(rows));
+                assert!((rows + 1..=cap).all(|n| !active.is_multiple_of(n)));
+                for requested in 1usize..=8 {
+                    assert_eq!(
+                        decode_batch_rows(active, stages, requested, supported),
+                        requested.min(supported)
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl PipelineScheduler {
