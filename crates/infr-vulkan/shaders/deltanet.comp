@@ -23,6 +23,12 @@ layout(push_constant) uniform PC {
     uint vd;     // head_v_dim
     float eps;   // l2norm epsilon
     float qscale; // 1/sqrt(kd)
+    uint q_off;
+    uint k_off;
+    uint v_off;
+    uint blog_off;
+    uint alpha_off;
+    uint out_off;
 } pc;
 
 layout(binding = 0) readonly buffer QB  { float q[]; };       // [rows, nk*kd]
@@ -70,8 +76,8 @@ void main() {
         // ── L2-normalize q,k over kd into shared (all threads cooperate; 32 lanes) ──
         float qs = 0.0, ks = 0.0;
         for (uint i = t; i < pc.kd; i += 32u) {
-            float qv = q[qbase + i];
-            float kv = k[qbase + i];
+            float qv = q[pc.q_off + qbase + i];
+            float kv = k[pc.k_off + qbase + i];
             qn[i] = qv;
             kn[i] = kv;
             qs += qv * qv;
@@ -100,8 +106,8 @@ void main() {
         barrier();
 
         // ── per-head gates ──
-        float beta = 1.0 / (1.0 + exp(-blog[ga]));
-        float zsp = alpha[ga] + dtbias[h];
+        float beta = 1.0 / (1.0 + exp(-blog[pc.blog_off + ga]));
+        float zsp = alpha[pc.alpha_off + ga] + dtbias[h];
         float sp = max(zsp, 0.0) + log(1.0 + exp(-abs(zsp))); // softplus
         float decay = exp(acoef[h] * sp);
 
@@ -113,14 +119,14 @@ void main() {
                 ss[kk * COL_BLOCK + t] = sval;
                 kvv += kn[kk] * sval;
             }
-            float delta = (v[vbase + d] - kvv) * beta;
+            float delta = (v[pc.v_off + vbase + d] - kvv) * beta;
             float o = 0.0;
             for (uint kk = 0u; kk < pc.kd; kk++) {
                 float sval = ss[kk * COL_BLOCK + t] + kn[kk] * delta;
                 ss[kk * COL_BLOCK + t] = sval;
                 o += qn[kk] * sval;
             }
-            outp[vbase + d] = o;
+            outp[pc.out_off + vbase + d] = o;
         }
         barrier(); // finish reading qn/kn before the next token overwrites them
     }

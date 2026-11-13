@@ -11306,8 +11306,8 @@ impl<'a> Recorder<'a> {
             kd <= 128,
             "deltanet shared-state block assumes kd ≤ 128, got {kd}"
         );
-        let kern = self.kernel("deltanet", crate::gemm::deltanet_spv(), 9, 28);
-        let mut push = [0u8; 28];
+        let kern = self.kernel("deltanet", crate::gemm::deltanet_spv(), 9, 52);
+        let mut push = [0u8; 52];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(nv as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(nk as u32).to_ne_bytes());
@@ -11315,20 +11315,26 @@ impl<'a> Recorder<'a> {
         push[16..20].copy_from_slice(&(vd as u32).to_ne_bytes());
         push[20..24].copy_from_slice(&eps.to_ne_bytes());
         push[24..28].copy_from_slice(&(1.0f32 / (kd as f32).sqrt()).to_ne_bytes());
+        for (dst, offset) in push[28..]
+            .chunks_exact_mut(4)
+            .zip([q_off, k_off, v_off, blog_off, alpha_off, out_off])
+        {
+            dst.copy_from_slice(&(offset as u32).to_ne_bytes());
+        }
         // One workgroup per (value head, block of 32 state columns); local_size_x=32.
         let n_blk = vd.div_ceil(32);
         self.dispatch(
             kern,
             &[
-                Self::vkb_off(q, q_off),
-                Self::vkb_off(k, k_off),
-                Self::vkb_off(v, v_off),
-                Self::vkb_off(blog, blog_off),
-                Self::vkb_off(alpha, alpha_off),
+                Self::vkb(q),
+                Self::vkb(k),
+                Self::vkb(v),
+                Self::vkb(blog),
+                Self::vkb(alpha),
                 Self::vkb(acoef),
                 Self::vkb(dtbias),
                 Self::vkb(state),
-                Self::vkb_off(out, out_off),
+                Self::vkb(out),
             ],
             2, // state (in/out) + out
             &push,
