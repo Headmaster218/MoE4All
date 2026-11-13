@@ -259,7 +259,7 @@ impl SeamModel {
         )?;
         crate::seam::runner::generate_dense_backend_stage(
             backend,
-            &*binder,
+            &binder,
             finish.as_deref(),
             &self.gguf,
             &self.cfg,

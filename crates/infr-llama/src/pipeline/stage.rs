@@ -385,123 +385,6 @@ impl VulkanStageRunner {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::*;
-    use crate::pipeline::{StageId, StageTask};
-
-    fn decode_task(session: u64, sequence: u64, tokens: &[u32]) -> StageTask {
-        let position = tokens.len() - 1;
-        StageTask {
-            session: SessionId(session),
-            sequence: Sequence(sequence),
-            work: WorkKind::Decode {
-                position,
-                token: tokens[position],
-            },
-            sampling: None,
-            multimodal: None,
-            token_history: tokens.to_vec().into(),
-            input: None,
-        }
-    }
-
-    #[test]
-    fn resident_stage_order_is_append_only() {
-        let first = decode_task(7, 0, &[11]);
-        validate_stage_order(None, 8, 0, &first, 0, 11).unwrap();
-
-        let active = Some(ActiveSession {
-            id: SessionId(7),
-            next_sequence: Sequence(1),
-            next_position: 1,
-        });
-        let second = decode_task(7, 1, &[11, 12]);
-        validate_stage_order(active, 8, 0, &second, 1, 12).unwrap();
-        assert!(validate_stage_order(active, 8, 0, &first, 0, 11).is_err());
-        assert!(validate_stage_order(active, 8, 0, &decode_task(8, 0, &[9]), 0, 9).is_err());
-    }
-
-    #[test]
-    fn stage_order_advances_by_prefill_rows_and_checks_the_reserved_frontier() {
-        let task = StageTask {
-            session: SessionId(7),
-            sequence: Sequence(0),
-            work: WorkKind::Prefill {
-                start: 0,
-                tokens: Arc::from([11, 12, 13]),
-                sample: false,
-            },
-            sampling: None,
-            multimodal: None,
-            token_history: Arc::new(vec![11, 12, 13]),
-            input: None,
-        };
-        validate_stage_order(None, 8, 0, &task, 0, 11).unwrap();
-        let active = Some(ActiveSession {
-            id: SessionId(7),
-            next_sequence: Sequence(1),
-            next_position: 3,
-        });
-        let decode = decode_task(7, 1, &[11, 12, 13, 14]);
-        validate_stage_order(active, 8, 0, &decode, 3, 14).unwrap();
-        assert!(validate_stage_order(active, 4, 0, &decode, 3, 14).is_err());
-    }
-
-    /// Optional hardware oracle. Set `MOE4ALL_TEST_PIPELINE_DEVICE` explicitly and point
-    /// `MOE4ALL_TEST_PIPELINE_MODEL` at a small, fully resident GGUF
-    /// and run this ignored test to compare the new one-stage path with ordinary Vulkan greedy
-    /// generation. Large paged models are intentionally unsuitable for this resident-stage test.
-    #[test]
-    #[ignore = "requires Vulkan, MOE4ALL_TEST_PIPELINE_MODEL and MOE4ALL_TEST_PIPELINE_DEVICE"]
-    fn full_span_matches_normal_vulkan_greedy() -> Result<()> {
-        let path = std::env::var_os("MOE4ALL_TEST_PIPELINE_MODEL")
-            .ok_or_else(|| anyhow!("set MOE4ALL_TEST_PIPELINE_MODEL to a small GGUF"))?;
-        let device = std::env::var("MOE4ALL_TEST_PIPELINE_DEVICE")
-            .map_err(|_| {
-                anyhow!("set MOE4ALL_TEST_PIPELINE_DEVICE to the intended physical GPU index")
-            })?
-            .parse::<usize>()?;
-        let mut ec = crate::EngineConfig::default();
-        ec.device.dev = Some(format!("Vulkan{device}"));
-        ec.sampling.temp = 0.;
-        ec.sampling.ignore_eos = true;
-        let model = Arc::new(SeamModel::load_with(Path::new(&path), None, Arc::new(ec))?);
-        let prompt = model.encode("The next integer after one is")?;
-        let expected = model.generate_vulkan_ids(&prompt, 1, |_| {})?;
-        let expected = *expected
-            .first()
-            .ok_or_else(|| anyhow!("reference generation returned no token"))?;
-
-        let spec = StageSpec::new(0, 0..model.config().n_layer, model.config().n_layer)?;
-        let mut stage = model.vulkan_pipeline_stage(device, spec, prompt.len() + 2)?;
-        let mut actual = None;
-        for position in 0..prompt.len() {
-            let result = stage.execute(StageTask {
-                session: SessionId(1),
-                sequence: Sequence(position as u64),
-                work: WorkKind::Prefill {
-                    start: position,
-                    tokens: Arc::from(&prompt[position..=position]),
-                    sample: position + 1 == prompt.len(),
-                },
-                sampling: None,
-                multimodal: None,
-                token_history: prompt[..=position].to_vec().into(),
-                input: None,
-            })?;
-            if let StagePayload::Token(token) = result.payload {
-                actual = Some(token);
-            }
-        }
-        assert_eq!(actual, Some(expected));
-        assert_eq!(stage.spec().id, StageId(0));
-        Ok(())
-    }
-}
-
 impl StageExecutor for VulkanStageRunner {
     fn max_batch_rows(&self) -> usize {
         self.batch_rows
@@ -758,5 +641,122 @@ impl StageExecutor for VulkanStageRunner {
                 results.into_iter().map(|(_, result)| result).collect()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::pipeline::{StageId, StageTask};
+
+    fn decode_task(session: u64, sequence: u64, tokens: &[u32]) -> StageTask {
+        let position = tokens.len() - 1;
+        StageTask {
+            session: SessionId(session),
+            sequence: Sequence(sequence),
+            work: WorkKind::Decode {
+                position,
+                token: tokens[position],
+            },
+            sampling: None,
+            multimodal: None,
+            token_history: tokens.to_vec().into(),
+            input: None,
+        }
+    }
+
+    #[test]
+    fn resident_stage_order_is_append_only() {
+        let first = decode_task(7, 0, &[11]);
+        validate_stage_order(None, 8, 0, &first, 0, 11).unwrap();
+
+        let active = Some(ActiveSession {
+            id: SessionId(7),
+            next_sequence: Sequence(1),
+            next_position: 1,
+        });
+        let second = decode_task(7, 1, &[11, 12]);
+        validate_stage_order(active, 8, 0, &second, 1, 12).unwrap();
+        assert!(validate_stage_order(active, 8, 0, &first, 0, 11).is_err());
+        assert!(validate_stage_order(active, 8, 0, &decode_task(8, 0, &[9]), 0, 9).is_err());
+    }
+
+    #[test]
+    fn stage_order_advances_by_prefill_rows_and_checks_the_reserved_frontier() {
+        let task = StageTask {
+            session: SessionId(7),
+            sequence: Sequence(0),
+            work: WorkKind::Prefill {
+                start: 0,
+                tokens: Arc::from([11, 12, 13]),
+                sample: false,
+            },
+            sampling: None,
+            multimodal: None,
+            token_history: Arc::new(vec![11, 12, 13]),
+            input: None,
+        };
+        validate_stage_order(None, 8, 0, &task, 0, 11).unwrap();
+        let active = Some(ActiveSession {
+            id: SessionId(7),
+            next_sequence: Sequence(1),
+            next_position: 3,
+        });
+        let decode = decode_task(7, 1, &[11, 12, 13, 14]);
+        validate_stage_order(active, 8, 0, &decode, 3, 14).unwrap();
+        assert!(validate_stage_order(active, 4, 0, &decode, 3, 14).is_err());
+    }
+
+    /// Optional hardware oracle. Set `MOE4ALL_TEST_PIPELINE_DEVICE` explicitly and point
+    /// `MOE4ALL_TEST_PIPELINE_MODEL` at a small, fully resident GGUF
+    /// and run this ignored test to compare the new one-stage path with ordinary Vulkan greedy
+    /// generation. Large paged models are intentionally unsuitable for this resident-stage test.
+    #[test]
+    #[ignore = "requires Vulkan, MOE4ALL_TEST_PIPELINE_MODEL and MOE4ALL_TEST_PIPELINE_DEVICE"]
+    fn full_span_matches_normal_vulkan_greedy() -> Result<()> {
+        let path = std::env::var_os("MOE4ALL_TEST_PIPELINE_MODEL")
+            .ok_or_else(|| anyhow!("set MOE4ALL_TEST_PIPELINE_MODEL to a small GGUF"))?;
+        let device = std::env::var("MOE4ALL_TEST_PIPELINE_DEVICE")
+            .map_err(|_| {
+                anyhow!("set MOE4ALL_TEST_PIPELINE_DEVICE to the intended physical GPU index")
+            })?
+            .parse::<usize>()?;
+        let mut ec = crate::EngineConfig::default();
+        ec.device.dev = Some(format!("Vulkan{device}"));
+        ec.sampling.temp = 0.;
+        ec.sampling.ignore_eos = true;
+        let model = Arc::new(SeamModel::load_with(Path::new(&path), None, Arc::new(ec))?);
+        let prompt = model.encode("The next integer after one is")?;
+        let expected = model.generate_vulkan_ids(&prompt, 1, |_| {})?;
+        let expected = *expected
+            .first()
+            .ok_or_else(|| anyhow!("reference generation returned no token"))?;
+
+        let spec = StageSpec::new(0, 0..model.config().n_layer, model.config().n_layer)?;
+        let mut stage = model.vulkan_pipeline_stage(device, spec, prompt.len() + 2)?;
+        let mut actual = None;
+        for position in 0..prompt.len() {
+            let result = stage.execute(StageTask {
+                session: SessionId(1),
+                sequence: Sequence(position as u64),
+                work: WorkKind::Prefill {
+                    start: position,
+                    tokens: Arc::from(&prompt[position..=position]),
+                    sample: position + 1 == prompt.len(),
+                },
+                sampling: None,
+                multimodal: None,
+                token_history: prompt[..=position].to_vec().into(),
+                input: None,
+            })?;
+            if let StagePayload::Token(token) = result.payload {
+                actual = Some(token);
+            }
+        }
+        assert_eq!(actual, Some(expected));
+        assert_eq!(stage.spec().id, StageId(0));
+        Ok(())
     }
 }

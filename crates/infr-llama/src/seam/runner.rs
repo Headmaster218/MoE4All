@@ -3310,7 +3310,7 @@ fn generate_dense_backend_inner(
     parallel_mtp_verify: Option<&mut ParallelMtpVerifyRequest<'_>>,
     prepared_single: Option<PreparedParallelPrompt>,
     mut mtp_prefill_sink: Option<&mut dyn MtpPrefillHiddenSink>,
-    mut stage_forward: Option<&mut StageForward<'_>>,
+    stage_forward: Option<&mut StageForward<'_>>,
 ) -> AResult<(Vec<u32>, GenStats)> {
     let c = cfg;
     let stage_span = stage_forward.as_ref().map(|s| s.first..s.end);
@@ -9502,7 +9502,7 @@ fn generate_dense_backend_inner(
         return Ok((Vec::new(), stats[0]));
     }
 
-    if let Some(stage) = stage_forward.as_deref_mut() {
+    if let Some(stage) = stage_forward {
         let lanes = stage.peers.len() + 1;
         anyhow::ensure!(
             (1..=8).contains(&lanes),

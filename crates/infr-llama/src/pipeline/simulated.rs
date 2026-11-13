@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn four_stage_wide_pipeline_matches_one_stage() {
         let sessions = vec![(1, vec![2, 3, 5]), (2, vec![7, 11, 13])];
-        let (reference, _) = run(&[0..8], 4, &sessions);
+        let (reference, _) = run(std::slice::from_ref(&(0..8)), 4, &sessions);
         let (split, rings) = run(&[0..2, 2..4, 4..6, 6..8], 4, &sessions);
         assert_eq!(split, reference);
         assert!(rings
@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn ordinary_residual_pipeline_matches_one_stage() {
         let sessions = vec![(3, vec![17, 19])];
-        let (reference, _) = run(&[0..6], 0, &sessions);
+        let (reference, _) = run(std::slice::from_ref(&(0..6)), 0, &sessions);
         let (split, _) = run(&[0..1, 1..4, 4..6], 0, &sessions);
         assert_eq!(split, reference);
     }
@@ -349,7 +349,7 @@ mod tests {
             (4, (0..37).collect()),
         ];
         for wide in [0, 4] {
-            let (reference, _) = run(&[0..8], wide, &sessions);
+            let (reference, _) = run(std::slice::from_ref(&(0..8)), wide, &sessions);
             for chunk in [1, 2, 4, 16, 64] {
                 let (split, rings) = run_chunked(&[0..1, 1..5, 5..8], wide, &sessions, chunk);
                 assert_eq!(split, reference, "wide={wide}, chunk={chunk}");
