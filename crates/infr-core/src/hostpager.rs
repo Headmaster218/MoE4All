@@ -31,6 +31,9 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+#[path = "hostpager_gpu_owner.rs"]
+mod gpu_owner;
+
 /// Stable, page-aligned host storage suitable for optional
 /// `VK_EXT_external_memory_host` import. The logical byte count remains the pager budget; only the
 /// final allocation page is rounded up. Allocation is lazy-zeroed by the operating system on the
@@ -420,6 +423,8 @@ struct InclusiveInner {
     /// One per-size-class read buffer. It is transient working memory, not a weight mirror: an
     /// SSD miss uses it only when every RAM slot is already pinned by another GPU shadow.
     scratch: Box<[u8]>,
+    /// A drained device domain owns slot selection until its explicit handoff.
+    gpu_generation: Option<u64>,
 }
 
 /// Temporary, non-touching borrows held while a Prefill bank is assembled from the inclusive
@@ -577,6 +582,7 @@ impl InclusiveHostCache {
                 descs: HashMap::new(),
                 shadows: HashSet::new(),
                 scratch: vec![0u8; slot_bytes].into_boxed_slice(),
+                gpu_generation: None,
             }),
             ready: Condvar::new(),
             arena: Arena::new(n_slots, slot_bytes)?,
@@ -603,7 +609,9 @@ impl InclusiveHostCache {
                 desc.id, self.slot_bytes
             )));
         }
-        self.inner.lock().unwrap().descs.insert(desc.id, desc);
+        let mut inner = self.inner.lock().unwrap();
+        Self::require_cpu_owner(&inner)?;
+        inner.descs.insert(desc.id, desc);
         Ok(())
     }
 
@@ -619,6 +627,7 @@ impl InclusiveHostCache {
     /// Inspect one registered block without touching its RAM LRU position.
     pub fn block_state(&self, id: BlockId) -> Result<InclusiveBlockState> {
         let inner = self.inner.lock().unwrap();
+        Self::require_cpu_owner(&inner)?;
         if !inner.descs.contains_key(&id) {
             return Err(Error::backend(format!(
                 "inclusive host cache: block {id} was never registered"
@@ -641,6 +650,9 @@ impl InclusiveHostCache {
         let prof = pager_profile::active();
         let (slot, desc, host_evicted) = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.gpu_generation.is_some() {
+                return Ok(false);
+            }
             let desc = inner.descs.get(&id).cloned().ok_or_else(|| {
                 Error::backend(format!(
                     "inclusive host cache: block {id} was never registered"
@@ -766,6 +778,7 @@ impl InclusiveHostCache {
         on_block: &dyn Fn(usize),
     ) -> Result<(usize, usize)> {
         let mut inner = self.inner.lock().unwrap();
+        Self::require_cpu_owner(&inner)?;
         if inner.pager.is_none() || ids.is_empty() {
             return Ok((0, 0));
         }
@@ -842,6 +855,7 @@ impl InclusiveHostCache {
     {
         let prof = pager_profile::active();
         let mut inner = self.inner.lock().unwrap();
+        Self::require_cpu_owner(&inner)?;
         while inner.state.get(&requested) == Some(&SlotState::Loading) {
             let wait_t0 = prof.then(std::time::Instant::now);
             inner = self.ready.wait(inner).unwrap();
@@ -1013,6 +1027,7 @@ impl InclusiveHostCache {
         }
         let prof = pager_profile::active();
         let mut inner = self.inner.lock().unwrap();
+        Self::require_cpu_owner(&inner)?;
         let mut unique = HashSet::with_capacity(requests.len());
         for &(requested, _, _) in requests {
             if !unique.insert(requested) {
@@ -1229,6 +1244,11 @@ impl InclusiveHostCache {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
+        if inner.gpu_generation.is_some() {
+            // Owned uploads never create CPU shadow pins; a late release has no authority.
+            debug_assert!(inner.shadows.is_empty());
+            return;
+        }
         let mut released = 0u64;
         for &id in ids {
             released += u64::from(Self::release_shadow_locked(&mut inner, id));
@@ -1316,6 +1336,7 @@ impl InclusiveHostCache {
         }
 
         let mut inner = self.inner.lock().unwrap();
+        Self::require_cpu_owner(&inner)?;
         for &id in &ids {
             let desc = inner.descs.get(&id).ok_or_else(|| {
                 Error::backend(format!(
