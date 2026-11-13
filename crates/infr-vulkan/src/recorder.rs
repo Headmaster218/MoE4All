@@ -14727,7 +14727,16 @@ impl<'a> Recorder<'a> {
             } else {
                 "gpu_owned_linked"
             };
-            let kernel = self.kernel(
+            // Generic preparation uses subgroup IDs/widths rather than wave32 lane
+            // arithmetic. Preserve the qualified wave32 pipeline where available;
+            // native-wave64/16 devices must not inherit kernel()'s fixed32 default.
+            let make_kernel = if self.portable_subgroup_reductions() {
+                VulkanBackend::kernel_native
+            } else {
+                VulkanBackend::kernel
+            };
+            let kernel = make_kernel(
+                self.be,
                 name,
                 crate::gemm::gpu_owned_linked_spv(0, overlap),
                 buffers.len(),
