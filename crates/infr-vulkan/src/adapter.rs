@@ -16194,33 +16194,11 @@ impl ResidentChunk {
         };
         let ordinary_owner = resident_copy_owned_allowed(be_.cfg().spec.mtp, graph);
         let legacy_limit = cfg.decode_gpu_resident_layers.clamp(1, 16);
-        // An owner can be shared by a one-layer PLE prefix and its full tail. Provision the
-        // bounded protocol once so neither stage replaces an active owner's job directory.
+        // The same owner spans a short PLE prefix and a larger tail. Execution ordinals include
+        // immutable banks too, so the count of pageable source layers is not a protocol bound.
+        // Provision all sidecars once at the existing ABI limit before ownership can start.
         let capacity = if ordinary_owner {
-            retained
-                .as_ref()
-                .filter(|buffers| {
-                    buffers.capacity >= resident_layouts.len()
-                        && buffers
-                            .gpu_copy
-                            .as_ref()
-                            .is_some_and(|copy| copy.is_owned())
-                })
-                .map_or_else(
-                    || {
-                        be_.moe_pager()
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .map_or(resident_layouts.len(), |session| {
-                                session.gpu_decode_layer_capacity()
-                            })
-                    },
-                    |buffers| buffers.capacity,
-                )
-                .max(resident_layouts.len())
-                .max(legacy_limit)
-                .min(crate::recorder::RESIDENT_MAX_LAYERS)
+            crate::recorder::RESIDENT_MAX_LAYERS
         } else {
             legacy_limit
         };

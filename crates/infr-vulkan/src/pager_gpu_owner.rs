@@ -789,14 +789,6 @@ pub(crate) fn seed(session: &MoePagerSession, generation: u64) -> Result<OwnedSe
 }
 
 impl MoePagerSession {
-    pub(crate) fn gpu_decode_layer_capacity(&self) -> usize {
-        self.sources
-            .values()
-            .map(|(_, _, source)| source.layer_base)
-            .collect::<HashSet<_>>()
-            .len()
-    }
-
     /// Call only at an execution boundary, before changing any expert addresses or arena owners.
     pub(crate) fn handoff_gpu_decode(&mut self, backend: &VulkanBackend) -> Result<()> {
         let Some(copy) = self.gpu_decode_owner.clone() else {
