@@ -3144,28 +3144,6 @@ fn moe_prefill_min_lane_for_layers(g: &Gguf, cfg: &Config, layers: &[bool]) -> u
         .unwrap_or(u64::MAX)
 }
 
-/// Whole-layer Prefill ring depth from the model's actual mixer topology. A recurrent run gives
-/// the uploader that many fast layers in which to prepare the next slow Attention/MLA layer; the
-/// extra lane is the layer currently being consumed. Models without recurrent mixers keep the
-/// established all-layer target and let physical cache capacity cap it.
-fn moe_prefill_target_lanes(cfg: &Config, n_paged: usize) -> usize {
-    let mut current_run = 0usize;
-    let mut longest_run = 0usize;
-    for layer in 0..cfg.n_layer {
-        if cfg.is_recurrent_layer(layer) {
-            current_run = current_run.saturating_add(1);
-            longest_run = longest_run.max(current_run);
-        } else {
-            current_run = 0;
-        }
-    }
-    if longest_run == 0 {
-        n_paged.max(1)
-    } else {
-        longest_run.saturating_add(1).min(n_paged.max(1))
-    }
-}
-
 /// Split the MoE arena budget across slot-size pools without ever exceeding it. Each pool first
 /// receives enough slots for one worst-case Prefill layer; the remaining bytes are then assigned
 /// in weighted-fair order. Reserving the floors up front avoids the old `clamp(floor, nb)` corner
@@ -4433,8 +4411,7 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
             // may lower that target to fit the Expert-cache share, but never spends the runtime
             // reserve priced for the selected Prefill chunk. Pure Attention models retain their
             // established all-layer target.
-            let prefill_target_lanes =
-                moe_prefill_target_lanes(cfg, paged_layers.iter().filter(|&&v| v).count());
+            let prefill_target_lanes = expert_placement::prefill_target_lanes(&paged_layers);
             let pending = pending_moe_registrations.clone();
             let allow_process_trim = scope.is_none();
             finish_fixed_allocations = Some(Box::new(move || {
@@ -8286,40 +8263,6 @@ mod seam_helper_tests {
             ..Default::default()
         };
         assert!(!super::target_verify_supported(&cfg));
-    }
-
-    #[test]
-    fn moe_prefill_lanes_use_current_plus_longest_recurrent_run() {
-        let qwen35 = qwen35_hybrid_state();
-        assert_eq!(super::moe_prefill_target_lanes(&qwen35, 40), 4);
-
-        let qwen38 = Config {
-            qwen4exp: true,
-            n_layer: 48,
-            recurrent_layers: (0usize..48)
-                .map(|layer| !(layer + 1).is_multiple_of(4))
-                .collect(),
-            ..Default::default()
-        };
-        assert_eq!(super::moe_prefill_target_lanes(&qwen38, 48), 4);
-
-        let mut mla_layers = vec![false; 42];
-        for layer in [5, 11, 17, 23, 29, 35, 41] {
-            mla_layers[layer] = true;
-        }
-        let ling = Config {
-            bailingmoe3: true,
-            n_layer: 42,
-            bailing_mla_layers: mla_layers,
-            ..Default::default()
-        };
-        assert_eq!(super::moe_prefill_target_lanes(&ling, 42), 6);
-
-        let attention_only = Config {
-            n_layer: 24,
-            ..Default::default()
-        };
-        assert_eq!(super::moe_prefill_target_lanes(&attention_only, 24), 24);
     }
 
     #[test]

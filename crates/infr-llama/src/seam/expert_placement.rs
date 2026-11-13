@@ -95,9 +95,40 @@ pub(super) fn pageable_layers(
         .collect()
 }
 
+/// Only consecutive streamed layers need separate upload lanes. Resident layers break a run:
+/// their weights cannot be borrowed, but their computation gives the uploader time to catch up.
+/// The mask is already intersected with this device's scope, including both boundary runs.
+pub(super) fn prefill_target_lanes(pageable: &[bool]) -> usize {
+    let mut run = 0;
+    let mut longest = 0;
+    for &paged in pageable {
+        run = if paged { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    longest.min(3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lanes_follow_paged_runs_including_stage_boundaries() {
+        assert_eq!(prefill_target_lanes(&[]), 0);
+        assert_eq!(prefill_target_lanes(&[false; 40]), 0);
+        assert_eq!(prefill_target_lanes(&[true; 48]), 3);
+        assert_eq!(prefill_target_lanes(&[true, false, true, false, true]), 1);
+        assert_eq!(prefill_target_lanes(&[true, true, false, true]), 2);
+        assert_eq!(prefill_target_lanes(&[true, false, true, true]), 2);
+        let selected = ResidentLayers::parse("4,6", 12).unwrap();
+        let scope = super::super::layer_scope::LayerScope {
+            layers: 3..8,
+            total_layers: 12,
+        };
+        let mask = pageable_layers(12, Some(&scope), &selected);
+        assert_eq!(prefill_target_lanes(&mask), 1);
+        assert_eq!(prefill_target_lanes(&[true; 8]), 3);
+    }
 
     #[test]
     fn explicit_ranges_and_stage_intersections() {
