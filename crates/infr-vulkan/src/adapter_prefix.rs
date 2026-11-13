@@ -499,7 +499,8 @@ impl<'a> StageRecording<'a> {
         current: Option<&ResidentChunk>,
         retained: Option<&ResidentBuffers>,
     ) {
-        if self.resident.is_some()
+        if !be_.moe_paged()
+            || self.resident.is_some()
             || !self.next_token
             || !be_.cfg().device.decode_command_early_submit
             || !be_.cfg().device.decode_command_resident
@@ -531,7 +532,8 @@ impl<'a> StageRecording<'a> {
         snapshot: ResidentPreparationSnapshot,
         retained: &ResidentBuffers,
     ) -> bool {
-        if self.resident.is_some()
+        if !be_.moe_paged()
+            || self.resident.is_some()
             || !self.next_token
             || !be_.cfg().device.decode_command_early_submit
             || !be_.cfg().device.decode_command_resident
@@ -782,7 +784,6 @@ fn ack_positions_match(
 
 pub(crate) fn supported(be_: &VulkanBackend) -> bool {
     be_.cfg().device.decode_command_ahead
-        && be_.moe_paged()
         && !infr_core::pager_profile::active()
         && !be_.cfg().prof.ops
         && !be_.cfg().prof.stages

@@ -57,6 +57,9 @@ fn fixed_and_paged_expert_layers_match_full_resident_gpu() -> AResult<()> {
             let mut ec = EngineConfig::default();
             ec.device.ubatch = Some(8);
             ec.device.ram_budget = Some(infr_core::SizeSpec::Bytes(128 * 1024 * 1024));
+            // Keep both simultaneously live backends bounded now that resident MoE also owns
+            // an elastic arena; the fixture must not consume all physical room before its peer.
+            ec.device.vram_budget = Some(infr_core::SizeSpec::Bytes(6 * 1024 * 1024 * 1024));
             ec.paging.cache = Some(infr_core::SizeSpec::Bytes(8 * 1024 * 1024));
             ec.paging.host_dma = false;
             ec.paging.resident_layers = pinned.to_owned();
@@ -487,7 +490,9 @@ fn fixture_width(qwen35: bool, flashnext: bool, ne: usize) -> (tempfile::NamedTe
         compress_ratios: if flashnext { vec![0, 4] } else { vec![] },
         indexer_n_head: 1,
         indexer_head_size: 128,
-        indexer_top_k: 4,
+        // GPU independent-row descriptor views use a 256-byte-aligned index row.
+        // Sparse selection itself is covered by the QSA module tests.
+        indexer_top_k: if ne >= 128 { 64 } else { 4 },
         ple_conv_kernel: 2,
         ple_ngram_size: 2,
         ple_heads_per_ngram: 1,

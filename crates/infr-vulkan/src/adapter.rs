@@ -9969,7 +9969,9 @@ pub(crate) fn execute_with_lookahead(
             .downcast_ref::<VkDecodePlan>()
             .map(|plan| (plan, bindings, positions))
     });
-    if !be_.moe_paged() || !be_.cfg().device.decode_command_ahead {
+    // Dynamic replay owns its position updates. Static resident and pageable MoE can both
+    // prepare a shape/resource-validated prefix for the next acknowledged token.
+    if (current.eligible && !be_.moe_paged()) || !be_.cfg().device.decode_command_ahead {
         return execute(be_, plan, bindings);
     }
     execute_static_next(be_, current, bindings, next)
@@ -11121,7 +11123,7 @@ struct StageSetup {
     fused_add: HashMap<usize, (TensorId, TensorId)>,
     skip_op: HashSet<usize>,
     paged_moe_shared: HashMap<usize, PagedMoeShared>,
-    token_row_paged_moe: bool,
+    token_row_moe: bool,
 }
 
 impl StageSetup {
@@ -11294,7 +11296,7 @@ impl StageSetup {
         // sequences, so `decode_token_rows` intentionally reports one sequence. Its paged MoE ops
         // still carry one routed row per draft token and can use the same resident continuation
         // protocol once that exact row count is recognized here.
-        let token_row_paged_moe = be_.moe_paged() && analysis.token_rows_match;
+        let token_row_moe = analysis.token_rows_match;
         if deltanet_norm_enabled(be_) {
             skip_op.extend(analysis.delta.iter().map(|&i| i + 1));
         }
@@ -11315,7 +11317,7 @@ impl StageSetup {
             fused_add,
             skip_op,
             paged_moe_shared,
-            token_row_paged_moe,
+            token_row_moe,
         })
     }
 
@@ -12421,7 +12423,7 @@ fn execute_static_walk(
         fused_add,
         skip_op,
         paged_moe_shared,
-        token_row_paged_moe,
+        token_row_moe,
     } = setup;
     let fused_q8_kv_write = HashMap::new();
     // Transient buffers allocated inside the op loop (GEMM/attention/MoE scratch) must outlive the
@@ -12434,15 +12436,15 @@ fn execute_static_walk(
     // blocks (the small-m split's router readback) when residency actually demands it — see
     // `PagedStream`'s doc. Every non-paged graph (the overwhelming common case) never touches any
     // of this and records exactly like before — one recorder, one submit.
-    // A paged token-row graph already submits at its per-layer router/residency boundaries.
-    // On automatic discrete-GPU settings, do not inherit a prefill-calibrated splitter cap and
-    // subdivide those bounded decode segments again. This test is deliberately based on the MoE
+    // Ordinary token-row MoE is the same workload whether its expert addresses are fixed or
+    // pageable. On automatic discrete-GPU settings, do not inherit a prefill-calibrated cap.
+    // Explicit dispatch caps still apply. This test is deliberately based on the MoE
     // input shape rather than replay eligibility: QSA and other stateful decode ops correctly force
     // this graph down the static path. Independent decode carries one token row per sequence.
     // Automatic submit calibration owns one complete prefill/batched execute as a sample. Open it
     // before the first recorder so pager-driven recorder rotations are included in the same GPU-
-    // time round. Single-token paged decode intentionally does not consume a calibration round.
-    let submit_tune_round = be_.begin_submit_tune_round(token_row_paged_moe);
+    // time round. Ordinary token-row MoE does not consume a Prefill calibration round.
+    let submit_tune_round = be_.begin_submit_tune_round(token_row_moe);
     let cap = submit_tune_round.cap();
     let mut rec = Some(be_.recorder()?);
     if prepared_end != 0 {
@@ -12493,7 +12495,7 @@ fn execute_static_walk(
         None => {
             // The private unrolled head has token-row shapes too, but its banks are not paged.
             // Keep this proof separate from the shape flag used by submit calibration.
-            let resident_paged_moe = token_row_paged_moe && resident_banks_supported;
+            let resident_paged_moe = token_row_moe && be_.moe_paged() && resident_banks_supported;
             ResidentChunk::new(be_, graph, resident_paged_moe, resident_buffers)?
         }
     };
@@ -12659,7 +12661,7 @@ fn execute_static_walk(
         })
         .filter(|(plan, next_bindings, _)| {
             command_prefix::enabled(be_)
-                && token_row_paged_moe
+                && compiled.setup_analysis.token_rows_match
                 && command_prefix::compatible(graph, &plan.graph, scratch)
                 && command_prefix::cohort_bindings_match(
                     graph,
@@ -13653,7 +13655,7 @@ fn execute_static_walk(
                             && !crate::execution_edges::suffix_pending(&be_.shared)
                         {
                             last.discard()?;
-                        } else if token_row_paged_moe
+                        } else if compiled.setup_analysis.token_rows_match
                             && !graph.mtp_verify
                             && be_.cfg().kernels.vulkan.static_decode_tail_overlap
                         {
@@ -14368,6 +14370,7 @@ impl ResidentBuffers {
     ) -> Result<()> {
         let cfg = &be_.cfg().kernels.vulkan;
         let enabled = requested
+            && be_.moe_paged()
             && cfg.decode_gpu_resident_hit_first
             && !preparing_commands()
             && self.notices.is_some()
