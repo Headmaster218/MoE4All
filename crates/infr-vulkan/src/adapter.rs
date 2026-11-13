@@ -12309,6 +12309,18 @@ fn activate_decode_prefix(
             if shutdown_requested() {
                 return Err(Error::Aborted);
             }
+            if prepared_end == graph.ops.len()
+                && prepared_parts.is_empty()
+                && prepared_resident
+                    .as_ref()
+                    .is_some_and(|chunk| chunk.self_service)
+            {
+                // This autonomous command also contains the graph's final output. Its fast
+                // completion discards the empty tail recorder, so publish the activation edge
+                // with this useful submission. The envelope suppresses finish on nonfinal PLE
+                // stages; CPU-serviced/partial packets still finish only after recovery.
+                crate::execution_edges::finish(&be_.shared);
+            }
             early_prefix_dispatches = prefix.dispatches();
             let mut pending = if prepared_layers != 0 {
                 prefix.submit(be_)?

@@ -260,6 +260,38 @@ fn gpu_rolling_admission_complete_prepared_forward_does_not_scan() {
 }
 
 #[test]
+#[ignore = "parent serial GPU only; complete prepared forwards must publish their activation edge"]
+fn gpu_complete_prepared_forward_publishes_activation_output() {
+    let fixture = Fixture::new_with_copy_policy(1, true, Some(true));
+    let (mut next, expected) = fixture.prepare(1, true);
+    next.phase_requests =
+        Some(stages::compiled_workspace_requests(&fixture.backend, &fixture.graph).unwrap());
+    let copied = fixture
+        .backend
+        .alloc(NE * 4, BufferUsage::Readback)
+        .unwrap();
+    let suffix = fixture.backend.recorder_persistent().unwrap();
+    suffix.copy(
+        fixture.buffer(*fixture.outputs.last().unwrap()),
+        0,
+        copied.as_ref(),
+        0,
+        NE * 4,
+    );
+    let suffix = suffix.finish_record().unwrap();
+    fixture.reset_frontend();
+    crate::execution_edges::run(
+        &fixture.backend.shared,
+        None,
+        Some(suffix.edge_command()),
+        || execute_static(&fixture.backend, &next, &fixture.bindings()),
+    )
+    .unwrap();
+    assert_close(&fixture.outputs(), &expected);
+    assert_eq!(fixture.read(copied.as_ref()), *expected.last().unwrap());
+}
+
+#[test]
 #[ignore = "parent serial GPU only; real CPU miss then guarded retirement and mapped-window re-certification"]
 fn gpu_rolling_mapped_run_recertifies_after_cpu_recovery_and_ack() {
     let (fixture, plan, expected) = ordinary_case(&[0, 1, 0, 0, 0, 0]);
