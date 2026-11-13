@@ -190,6 +190,67 @@ fn resident_shared_graph_rows_and_formats() {
 }
 
 #[test]
+#[ignore = "requires Vulkan device 0"]
+fn unified_prefill_mmq_matches_cpu_reference() {
+    let be = VulkanBackend::new_on(0).unwrap();
+    let cpu = infr_cpu::CpuBackend::new();
+    for rows in [32usize, 128] {
+        for dtype in [DType::Q4K, DType::Q6K, DType::Iq3S] {
+            let f = SharedGraph::new(rows, dtype);
+            let vals = |n: usize, scale: f32| {
+                (0..n)
+                    .map(|i| ((i * 17 % 131) as f32 - 65.0) * scale)
+                    .collect::<Vec<_>>()
+            };
+            let mut bound = vec![
+                (f.x, bytemuck::cast_slice(&vals(rows * K, 0.002)).to_vec()),
+                (
+                    f.routing,
+                    bytemuck::cast_slice(&vals(rows * K, 0.003)).to_vec(),
+                ),
+                (
+                    f.router,
+                    bytemuck::cast_slice(&vals(EXP * K, 0.001)).to_vec(),
+                ),
+                (f.scalar, bytemuck::cast_slice(&vals(K, 0.001)).to_vec()),
+            ];
+            for (index, id) in f.roles.iter().chain(&f.shared).enumerate() {
+                bound.push((
+                    *id,
+                    infr_testkit::synth_weight(
+                        f.graph.desc(*id).dtype,
+                        f.graph.desc(*id).numel(),
+                        42 + index as u32,
+                    ),
+                ));
+            }
+            assert!(paged_mmq_selected(
+                &f.graph,
+                &f.graph.ops[0],
+                moe_small_m_threshold(&be),
+                be.caps().i8_dot
+            ));
+            let got = infr_testkit::run_graph(&be, &f.graph, &bound, f.out, rows * K);
+            let expected = infr_testkit::run_graph(&cpu, &f.graph, &bound, f.out, rows * K);
+            // MMQ quantizes intermediate activations to Q8; the independent CPU reference does not.
+            let relative_l2 = (got
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>()
+                / expected.iter().map(|v| v * v).sum::<f32>().max(1e-12))
+            .sqrt();
+            assert!(got.iter().all(|v| v.is_finite()));
+            assert!(
+                relative_l2 < 0.04,
+                "rows={rows} dtype={dtype:?} relative_l2={relative_l2}"
+            );
+            println!("UNIFIED_MMQ rows={rows} dtype={dtype:?} relative_l2={relative_l2}");
+        }
+    }
+}
+
+#[test]
 fn resident_shared_declines_exposed_intermediates() {
     let mut f = SharedGraph::new(1, DType::Q5K);
     assert_eq!(paged_moe_shared_candidates(&f.graph, false).count(), 1);
