@@ -2,14 +2,99 @@
 
 //! Self-contained Recorder child; parent mounts with #[cfg(test)] only.
 //! No campaign modules, external SPVs, model files, environment probes, filesystem
-//! output, timing or additional dependencies. GPU tests are ignored and must run
+//! output or additional dependencies. GPU tests are ignored and must run
 //! serially on a device/driver accepted by the production exact-order selector.
 //! Full QA/DA/SA bits and guards are compared with the real split Recorder path.
 //! F16 DA/SA overflow in finite extreme inputs is compared bitwise, not sanitized.
 //! The graph contract is resident MMQ only, not a paged or end-to-end model proof.
+//! The separate ABBA test below measures only the activation/quantization module.
 
 use super::{Recorder, VulkanBackend};
 use infr_core::{Backend, Bindings, Buffer, BufferUsage, DType, Graph, Op, TensorDesc};
+
+#[test]
+#[ignore = "serial Vulkan0 module timing, not an end-to-end performance assertion"]
+fn silu_quant_module_abba() {
+    use ash::vk;
+    let be = backend(true);
+    let device = &be.shared.device;
+    let pool = unsafe {
+        device.create_query_pool(
+            &vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2),
+            None,
+        )
+    }
+    .unwrap();
+    for (rows, k) in [
+        (32, 512),
+        (512, 640),
+        (4096, 1024),
+        (32768, 512),
+        (40960, 1024),
+    ] {
+        for combined in [false, true] {
+            let host = input(rows, k, Recipe::Signed);
+            let source = Projection::source(&be, &host, rows, k, combined);
+            let y = guarded(&be, rows * k * 4, BufferUsage::Activations);
+            let out = Quantized::new(&be, rows * k);
+            let record = |fused| {
+                let r = be.recorder_persistent().unwrap();
+                r.timestamp_bookend(pool, true);
+                for _ in 0..8 {
+                    if fused {
+                        source.fused(&r, &out, None);
+                    } else {
+                        source.split(&r, y.as_ref(), &out, None);
+                    }
+                }
+                r.timestamp_bookend(pool, false);
+                r.finish_record().unwrap()
+            };
+            let split = record(false);
+            let fused = record(true);
+            split.replay().unwrap();
+            let expected = out.read(&be, "split");
+            fused.replay().unwrap();
+            assert_eq!(out.read(&be, "fused"), expected);
+            source.guards(&be, "input");
+            guard(&be, y.as_ref(), "activation");
+            let mut samples = [Vec::new(), Vec::new()];
+            for arm in [0, 1, 1, 0, 0, 1, 1, 0] {
+                if arm == 0 {
+                    split.replay().unwrap();
+                } else {
+                    fused.replay().unwrap();
+                }
+                let mut ticks = [0u64; 2];
+                unsafe {
+                    device.get_query_pool_results(
+                        pool,
+                        0,
+                        &mut ticks,
+                        vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                    )
+                }
+                .unwrap();
+                samples[arm].push(
+                    (ticks[1] - ticks[0]) as f64 * be.shared.submit_timestamp_period_ns as f64
+                        / 8000.,
+                );
+            }
+            for s in &mut samples {
+                s.sort_by(f64::total_cmp);
+            }
+            println!(
+                "SILU_QUANT rows={rows} width={k} combined={combined} split_us={} fused_us={} saved_scratch_bytes={} exact=true",
+                (samples[0][1] + samples[0][2]) / 2.,
+                (samples[1][1] + samples[1][2]) / 2.,
+                rows * k * 4
+            );
+        }
+    }
+    unsafe { device.destroy_query_pool(pool, None) };
+}
 
 const GUARD: usize = 64;
 const CANARY: u8 = 0xa5;
@@ -750,5 +835,154 @@ fn swiglu_quant_recipe_and_geometry_contract() {
     ] {
         let values = input(3, 512, recipe);
         assert!(values.gate.iter().chain(&values.up).all(|x| x.is_finite()));
+    }
+}
+
+#[test]
+#[ignore = "serial Vulkan0, common MMQ module GPU bookends and config-on/off ABBA"]
+fn silu_quant_moe_module_abba() {
+    use ash::vk;
+    let backends = [backend(false), backend(true)];
+    for (rows, k) in [(256usize, 640usize), (2048, 1024), (16384, 512)] {
+        for combined in [false, true] {
+            let (ne, experts, used) = (256usize, 4usize, 2usize);
+            let mut graph = Graph::new();
+            let x = graph.input(TensorDesc::new([rows, ne], DType::F32));
+            let router = graph.weight(TensorDesc::new([experts, ne], DType::F32));
+            let gate = graph.weight(TensorDesc::new(
+                [experts, k * if combined { 2 } else { 1 }, ne],
+                DType::Q8_0,
+            ));
+            let up = if combined {
+                gate
+            } else {
+                graph.weight(TensorDesc::new([experts, k, ne], DType::Q8_0))
+            };
+            let down = graph.weight(TensorDesc::new([experts, ne, k], DType::Q8_0));
+            let out = graph.output(TensorDesc::new([rows, ne], DType::F32));
+            graph.push(Op::MoeFfn {
+                x,
+                router_x: x,
+                router,
+                gate_exps: gate,
+                up_exps: up,
+                down_exps: down,
+                down_scale: None,
+                fused_gate_up: combined,
+                dst: out,
+                ne: ne as u32,
+                n_expert: experts as u32,
+                n_used: used as u32,
+                n_ff_exp: k as u32,
+                scale: 0.875,
+                act: infr_core::graph::Activation::Silu,
+                swiglu_clamp: None,
+                gating: infr_core::graph::MoeGating::Softmax,
+                norm_w: true,
+                weight_before: false,
+                ep_band: None,
+                exp_probs_b: None,
+                n_expert_groups: 0,
+                n_expert_groups_used: 0,
+                expert_ids: None,
+            });
+            let rv = (0..experts * ne)
+                .map(|i| ((i * 17 % 29) as f32 - 14.) / 64.)
+                .collect::<Vec<_>>();
+            let mut banks = vec![
+                (router, bytemuck::cast_slice(&rv).to_vec()),
+                (
+                    gate,
+                    q8_bank(experts * k * ne * if combined { 2 } else { 1 }, 1),
+                ),
+                (down, q8_bank(experts * ne * k, 3)),
+            ];
+            if !combined {
+                banks.push((up, q8_bank(experts * k * ne, 2)));
+            }
+            let values = (0..rows * ne)
+                .map(|i| ((i * 37 % 97) as f32 / 16. - 3.) * 4.)
+                .collect::<Vec<_>>();
+            let mut fixtures = Vec::new();
+            for be in &backends {
+                let plan = be.compile(&graph).unwrap();
+                plan.prepare().unwrap();
+                let weights = banks
+                    .iter()
+                    .map(|(id, b)| (*id, upload_bytes(be, b, BufferUsage::Weights)))
+                    .collect::<Vec<_>>();
+                let xb = upload_bytes(be, bytemuck::cast_slice(&values), BufferUsage::Activations);
+                let yb = guarded(be, rows * ne * 4, BufferUsage::Readback);
+                let pool = unsafe {
+                    be.shared.device.create_query_pool(
+                        &vk::QueryPoolCreateInfo::default()
+                            .query_type(vk::QueryType::TIMESTAMP)
+                            .query_count(2),
+                        None,
+                    )
+                }
+                .unwrap();
+                let prefix = be.recorder_persistent().unwrap();
+                prefix.timestamp_bookend(pool, true);
+                let prefix = prefix.finish_record().unwrap();
+                let suffix = be.recorder_persistent().unwrap();
+                suffix.timestamp_bookend(pool, false);
+                let suffix = suffix.finish_record().unwrap();
+                fixtures.push((plan, weights, xb, yb, prefix, suffix, pool));
+            }
+            let mut samples = [Vec::new(), Vec::new()];
+            let mut expected = None;
+            for (iteration, arm) in [0, 1, 0, 1, 1, 0, 0, 1, 1, 0].into_iter().enumerate() {
+                let be = &backends[arm];
+                let (plan, weights, xb, yb, prefix, suffix, pool) = &fixtures[arm];
+                let mut bindings = Bindings::new();
+                bindings.bind(x, xb.as_ref());
+                bindings.bind(out, yb.as_ref());
+                for (id, b) in weights {
+                    bindings.bind(*id, b.as_ref());
+                }
+                crate::execution_edges::run(
+                    &be.shared,
+                    Some(prefix.edge_command()),
+                    Some(suffix.edge_command()),
+                    || be.execute(plan.as_ref(), &bindings),
+                )
+                .unwrap();
+                let mut ticks = [0u64; 2];
+                unsafe {
+                    be.shared.device.get_query_pool_results(
+                        *pool,
+                        0,
+                        &mut ticks,
+                        vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                    )
+                }
+                .unwrap();
+                if iteration >= 2 {
+                    samples[arm].push(
+                        (ticks[1] - ticks[0]) as f64 * be.shared.submit_timestamp_period_ns as f64
+                            / 1000.,
+                    );
+                }
+                let got = read(be, yb.as_ref(), "module output");
+                if let Some(ref expected) = expected {
+                    assert_eq!(&got, expected);
+                } else {
+                    expected = Some(got);
+                }
+            }
+            for s in &mut samples {
+                s.sort_by(f64::total_cmp);
+            }
+            println!(
+                "SILU_MOE rows={rows} assignments={} width={k} combined={combined} split_us={} fused_us={} exact=true",
+                rows * used,
+                (samples[0][1] + samples[0][2]) / 2.,
+                (samples[1][1] + samples[1][2]) / 2.
+            );
+            for (be, fixture) in backends.iter().zip(&fixtures) {
+                unsafe { be.shared.device.destroy_query_pool(fixture.6, None) };
+            }
+        }
     }
 }
