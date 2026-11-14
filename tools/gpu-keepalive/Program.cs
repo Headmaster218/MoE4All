@@ -99,7 +99,7 @@ internal static class GpuKeepalive
     private sealed class Worker : IDisposable
     {
         private const string Source = @"
-__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((reqd_work_group_size(WG_SIZE, 1, 1)))
 __kernel void keepalive(__global uint *out, uint rounds) {
     uint id = get_global_id(0), x = id + 1;
     for (uint i = 0; i < rounds; ++i) {
@@ -111,21 +111,23 @@ __kernel void keepalive(__global uint *out, uint rounds) {
         public uint Rounds;
         public double CalibrationUs;
         public long Jobs;
+        public long IntervalTicks, IntervalCount;
         public Exception Error;
         private IntPtr context, queue, program, kernel, buffer;
-        private readonly UIntPtr[] shape = { (UIntPtr)64 };
+        private readonly UIntPtr[] shape;
         private Thread thread;
         private readonly int sleepMs;
 
-        public Worker(Device device, double targetUs, int interval)
+        public Worker(Device device, double targetUs, int interval, int threads, int forcedRounds)
         {
             Device = device; sleepMs = interval;
+            shape = new[] { (UIntPtr)threads };
             try
             {
                 int rc; IntPtr[] devices = { device.Id };
                 context = clCreateContext(IntPtr.Zero, 1, devices, IntPtr.Zero, IntPtr.Zero, out rc); Check(rc, "create context");
                 queue = clCreateCommandQueue(context, device.Id, 2, out rc); Check(rc, "create queue");
-                IntPtr source = Marshal.StringToHGlobalAnsi(Source);
+                IntPtr source = Marshal.StringToHGlobalAnsi(Source.Replace("WG_SIZE", threads.ToString(System.Globalization.CultureInfo.InvariantCulture)));
                 try { program = clCreateProgramWithSource(context, 1, new[] { source }, IntPtr.Zero, out rc); Check(rc, "create program"); }
                 finally { Marshal.FreeHGlobal(source); }
                 rc = clBuildProgram(program, 1, devices, "-cl-std=CL1.2", IntPtr.Zero, IntPtr.Zero);
@@ -138,11 +140,15 @@ __kernel void keepalive(__global uint *out, uint rounds) {
                 kernel = clCreateKernel(program, "keepalive", out rc); Check(rc, "create kernel");
                 buffer = clCreateBuffer(context, 1, (UIntPtr)256, IntPtr.Zero, out rc); Check(rc, "create buffer");
                 Check(BufferArg(kernel, 0, (UIntPtr)IntPtr.Size, ref buffer), "bind buffer");
-                SetRounds(8192);
                 List<double> times = new List<double>();
-                for (int i = 0; i < 6; ++i) { double us = Profile(); if (i >= 3) times.Add(us); }
-                times.Sort();
-                SetRounds((uint)Math.Max(64, Math.Min(131072, 8192 * targetUs / Math.Max(1, times[1]))));
+                if (forcedRounds >= 0) SetRounds((uint)forcedRounds);
+                else
+                {
+                    SetRounds(8192);
+                    for (int i = 0; i < 6; ++i) { double us = Profile(); if (i >= 3) times.Add(us); }
+                    times.Sort();
+                    SetRounds((uint)Math.Max(1, Math.Min(131072, 8192 * targetUs / Math.Max(1, times[1]))));
+                }
                 times.Clear();
                 for (int i = 0; i < 5; ++i) times.Add(Profile());
                 times.Sort(); CalibrationUs = times[2];
@@ -178,15 +184,19 @@ __kernel void keepalive(__global uint *out, uint rounds) {
             {
                 try
                 {
+                    long previous = 0;
                     while (!stopping)
                     {
-                        if (paused) { stopEvent.WaitOne(20); continue; }
+                        if (paused) { previous = 0; stopEvent.WaitOne(20); continue; }
+                        long now = Stopwatch.GetTimestamp();
+                        if (previous != 0) { IntervalTicks += now - previous; ++IntervalCount; }
+                        previous = now;
                         // At most one tiny job in flight per GPU. No unbounded queue, busy polling,
                         // runtime profiling, readback, or large/global-memory workload.
                         Check(clEnqueueNDRangeKernel(queue, kernel, 1, IntPtr.Zero, shape, shape, 0, IntPtr.Zero, null), "pulse enqueue");
                         Check(clFinish(queue), "pulse finish");
                         Interlocked.Increment(ref Jobs);
-                        stopEvent.WaitOne(sleepMs);
+                        if (sleepMs > 0) stopEvent.WaitOne(sleepMs);
                     }
                 }
                 catch (Exception error) { Error = error; Stop(); }
@@ -215,7 +225,7 @@ __kernel void keepalive(__global uint *out, uint rounds) {
         List<Worker> workers = new List<Worker>();
         try
         {
-            double pulse = 10, seconds = 0; int interval = 2;
+            double pulse = 10, seconds = 0; int interval = 2, threads = 64, forcedRounds = -1;
             bool list = false, startPaused = false;
             string ids = null, control = null;
             for (int i = 0; i < args.Length; ++i)
@@ -226,8 +236,10 @@ __kernel void keepalive(__global uint *out, uint rounds) {
                     Console.WriteLine("MoE4All GPU Keepalive (experimental, Windows x64)\n" +
                         "--list                 List OpenCL GPUs (indices differ from Vulkan).\n" +
                         "--devices 0,1          Select GPU indices; default: RX 7900 XTX only.\n" +
-                        "--pulse-us 10          Startup GPU pulse target, 1..1000 us; one 64-thread workgroup.\n" +
-                        "--interval-ms 2        Sleep after each completed pulse, 1..1000 ms.\n" +
+                        "--pulse-us 10          Startup GPU pulse target, 1..1000 us.\n" +
+                        "--threads 64           Threads in the single workgroup, 1..64.\n" +
+                        "--iterations N         Optional exact integer loop count, 0..131072.\n" +
+                        "--interval-ms 2        Sleep after each pulse, 0..1000 ms; 0 submits continuously.\n" +
                         "--seconds 0            Run until stopped; positive values set a duration.\n" +
                         "--start-paused         Prepare without sending ongoing pulses.\n" +
                         "--control-file PATH    Optional local file: on, off, or stop.\n" +
@@ -242,12 +254,16 @@ __kernel void keepalive(__global uint *out, uint rounds) {
                 if (arg == "--devices") ids = value;
                 else if (arg == "--pulse-us") pulse = Double.Parse(value, System.Globalization.CultureInfo.InvariantCulture);
                 else if (arg == "--interval-ms") interval = Int32.Parse(value);
+                else if (arg == "--threads") threads = Int32.Parse(value);
+                else if (arg == "--iterations") forcedRounds = Int32.Parse(value);
                 else if (arg == "--seconds") seconds = Double.Parse(value, System.Globalization.CultureInfo.InvariantCulture);
                 else if (arg == "--control-file") control = System.IO.Path.GetFullPath(value);
                 else throw new ArgumentException("Unknown option: " + arg);
             }
-            if (Double.IsNaN(pulse) || pulse < 1 || pulse > 1000 || interval < 1 || interval > 1000 || Double.IsNaN(seconds) || seconds < 0 || Double.IsInfinity(seconds))
+            if (Double.IsNaN(pulse) || pulse < 1 || pulse > 1000 || interval < 0 || interval > 1000 || Double.IsNaN(seconds) || seconds < 0 || Double.IsInfinity(seconds))
                 throw new ArgumentException("Pulse, interval, or duration is out of range");
+            if (threads < 1 || threads > 64 || forcedRounds < -1 || forcedRounds > 131072)
+                throw new ArgumentException("Thread count or iteration count is out of range");
             List<Device> devices = Enumerate();
             foreach (Device device in devices) Console.WriteLine(device);
             if (list) return 0;
@@ -259,8 +275,8 @@ __kernel void keepalive(__global uint *out, uint rounds) {
             foreach (Device device in devices)
             {
                 if (ids == null ? !device.IsXtx : !selected.Contains(device.Index)) continue;
-                Worker worker = new Worker(device, pulse, interval); workers.Add(worker);
-                Console.WriteLine("GPU " + device.Index + ": one workgroup / 64 threads / " + worker.Rounds +
+                Worker worker = new Worker(device, pulse, interval, threads, forcedRounds); workers.Add(worker);
+                Console.WriteLine("GPU " + device.Index + ": one workgroup / " + threads + " threads / " + worker.Rounds +
                     " iterations / startup " + worker.CalibrationUs.ToString("F2") + " us / sleep " + interval + " ms");
             }
             if (workers.Count == 0) throw new InvalidOperationException("No selected RX 7900 XTX found; use --list and --devices explicitly");
@@ -298,6 +314,9 @@ __kernel void keepalive(__global uint *out, uint rounds) {
             {
                 worker.Dispose();
                 Console.WriteLine("STOPPED GPU " + worker.Device.Index + ": " + worker.Jobs + " pulses");
+                if (worker.IntervalCount > 0)
+                    Console.WriteLine("CADENCE GPU " + worker.Device.Index + ": " +
+                        (1000.0 * worker.IntervalTicks / Stopwatch.Frequency / worker.IntervalCount).ToString("F3") + " ms mean start-to-start");
                 if (worker.Error != null) throw worker.Error;
             }
             return 0;
