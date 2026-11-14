@@ -181,3 +181,36 @@ integration task, separate from this completed ordinary device-forward migration
 FlashNext same-layout baseline auto-selected a different Prefill geometry. Its
 29.52 vs 28.81 tok/s x1 and text difference are references, not an execution-only
 regression test. No complete same-geometry FlashNext before/after matrix is claimed.
+
+## Fixed-geometry FlashNext control and acceptance boundary
+
+The final executable (69579cb4e) and baseline used the same 18 permanent layers,
+real 30K input and explicitly fixed ubatch=1024 on both stages. This complements,
+not overwrites, the different-auto-geometry reference above.
+
+| Lanes | Baseline | Final unified | Exact generated text |
+| --- | --- | --- | --- |
+| 1 | 29.14 | 29.49 | True |
+
+All 768 generated tokens match. This control observes no regression, not a
+statistical speedup. The earlier complete matrix retains its measured build.
+
+The requested first-stage device-forward migration and real-model measurements
+are complete. This does not close the default full-import capacity failure, unify
+session prefix-cache managers, or implement automatic permanent-layer placement.
+Those are explicit remaining items, not silently completed acceptance boxes.
+
+### Resident RAM versus system commitment
+
+The aggressive RAM budget targets resident host RAM (WorkingSetSize), not Windows
+system commitment. Device-local allocations have independent budgets. Recorded
+private commitment peaks were 91.75 GiB with 47.17 GiB host experts and 74.04 GiB
+with 29.39 GiB host experts: both leave about 44.6 GiB after host payload subtraction.
+This is consistent with two-device allocations/driver backing, not byte-exact
+attribution of every driver allocation. System commit additionally includes other
+processes and does not equal resident physical RAM or actual pagefile I/O.
+
+Disk space can constrain pagefile-backed commitment. Available commit of about
+9 GiB at final-submit failure is not proof that driver residency should fit. The
+precise admission failure is still pending; neither RAM budget defaults nor OS
+settings were modified. Raw accounting is in capacity-accounting.json.
