@@ -112,3 +112,95 @@ fn completion_fence_submission_abba() -> Result<()> {
     unsafe { dev.destroy_query_pool(query, None) };
     Ok(())
 }
+
+#[test]
+#[ignore = "serial Vulkan0 controlled duty-cycle probe; no driver/power settings are changed"]
+fn decode_duty_cycle_gpu_probe() -> Result<()> {
+    let be_ = crate::VulkanBackend::new_on(0)?;
+    let (input_width, output_width) = (4096usize, 8192usize);
+    let bytes = input_width * output_width / 256 * 144;
+    let mut packed = vec![0u8; bytes];
+    for (i, b) in packed.chunks_exact_mut(144).enumerate() {
+        b[0..2].copy_from_slice(&0x2800u16.to_le_bytes());
+        b[2..4].copy_from_slice(&0x2400u16.to_le_bytes());
+        b[4..16].fill(0x21);
+        for (j, v) in b[16..].iter_mut().enumerate() {
+            *v = ((i * 7 + j * 13) % 256) as u8;
+        }
+    }
+    let weights = (0..8)
+        .map(|_| {
+            let w = be_.alloc(bytes, BufferUsage::Weights)?;
+            be_.upload(w.as_ref(), &packed)?;
+            Ok(w)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let x = be_.alloc(input_width * 4, BufferUsage::Activations)?;
+    let y = be_.alloc(output_width * 4, BufferUsage::Activations)?;
+    be_.upload(
+        x.as_ref(),
+        bytemuck::cast_slice(&vec![0.125f32; input_width]),
+    )?;
+    let device = &be_.shared.device;
+    let pool = unsafe {
+        device.create_query_pool(
+            &vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2),
+            None,
+        )
+    }
+    .map_err(|e| crate::be(e.to_string()))?;
+    let r = be_.recorder_persistent()?;
+    r.timestamp_bookend(pool, true);
+    for _ in 0..8 {
+        for w in &weights {
+            r.linear_native(
+                infr_core::DType::Q4K,
+                w.as_ref(),
+                0,
+                x.as_ref(),
+                y.as_ref(),
+                1,
+                input_width,
+                output_width,
+            );
+        }
+    }
+    r.timestamp_bookend(pool, false);
+    let tape = r.finish_record()?;
+    let mut samples = [Vec::new(), Vec::new()];
+    for arm in [0, 1, 1, 0, 0, 1, 1, 0] {
+        for _ in 0..12 {
+            if arm == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(6));
+            } else {
+                for _ in 0..3 {
+                    tape.replay()?;
+                }
+            }
+            tape.replay()?;
+            let mut ticks = [0u64; 2];
+            unsafe {
+                device.get_query_pool_results(
+                    pool,
+                    0,
+                    &mut ticks,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                )
+            }
+            .map_err(|e| crate::be(e.to_string()))?;
+            samples[arm].push(
+                (ticks[1] - ticks[0]) as f64 * be_.shared.submit_timestamp_period_ns as f64 / 1000.,
+            );
+        }
+    }
+    println!(
+        "DUTY_CYCLE same_tape=true working_weights_mib={} idle6ms_gpu_us={} continuous_gpu_us={}",
+        bytes * 8 / (1 << 20),
+        median(&samples[0]),
+        median(&samples[1])
+    );
+    unsafe { device.destroy_query_pool(pool, None) };
+    Ok(())
+}
