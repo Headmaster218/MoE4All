@@ -4919,6 +4919,24 @@ dyn_spv!(attn_partial_seg_nohd_spv, "attn_partial_seg_nohd");
 dyn_spv!(attn_partial_seg_kq8_spv, "attn_partial_seg_kq8");
 dyn_spv!(attn_partial_seg_vq8_spv, "attn_partial_seg_vq8");
 dyn_spv!(attn_partial_seg_q8_spv, "attn_partial_seg_q8");
+dyn_spv!(attn_partial_seg_aligned_spv, "attn_partial_seg_aligned");
+dyn_spv!(
+    attn_partial_seg_aligned_nohd_spv,
+    "attn_partial_seg_aligned_nohd"
+);
+dyn_spv!(
+    attn_partial_seg_aligned_kq8_spv,
+    "attn_partial_seg_aligned_kq8"
+);
+dyn_spv!(
+    attn_partial_seg_aligned_vq8_spv,
+    "attn_partial_seg_aligned_vq8"
+);
+dyn_spv!(
+    attn_partial_seg_aligned_q8_spv,
+    "attn_partial_seg_aligned_q8"
+);
+
 // A/B escape for the hd=256/512 attn_partial fast paths (INFR_NO_ATTN_HD=1): the same three f16
 // form-factors compiled with -DNO_HD_SPEC, so a regression on those shapes is diagnosable
 // against the general per-key loops.

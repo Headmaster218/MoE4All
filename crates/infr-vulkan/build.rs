@@ -178,6 +178,42 @@ fn main() {
             "attn_partial_seg_q8",
             &["-DKV_BDA", "-DKV_SEGMENTED", "-DKQ8", "-DVQ8"],
         ),
+        (
+            "attn_partial",
+            "attn_partial_seg_aligned",
+            &["-DKV_BDA", "-DKV_SEGMENTED", "-DKV_CHUNK_ALIGNED"],
+        ),
+        (
+            "attn_partial",
+            "attn_partial_seg_aligned_nohd",
+            &[
+                "-DKV_BDA",
+                "-DKV_SEGMENTED",
+                "-DKV_CHUNK_ALIGNED",
+                "-DNO_HD_SPEC",
+            ],
+        ),
+        (
+            "attn_partial",
+            "attn_partial_seg_aligned_kq8",
+            &["-DKV_BDA", "-DKV_SEGMENTED", "-DKV_CHUNK_ALIGNED", "-DKQ8"],
+        ),
+        (
+            "attn_partial",
+            "attn_partial_seg_aligned_vq8",
+            &["-DKV_BDA", "-DKV_SEGMENTED", "-DKV_CHUNK_ALIGNED", "-DVQ8"],
+        ),
+        (
+            "attn_partial",
+            "attn_partial_seg_aligned_q8",
+            &[
+                "-DKV_BDA",
+                "-DKV_SEGMENTED",
+                "-DKV_CHUNK_ALIGNED",
+                "-DKQ8",
+                "-DVQ8",
+            ],
+        ),
         // PROBE (B7 slice 1, tests/attn_ktile_probe.rs only — NOTHING in production dispatches
         // these): LDS-staged K-tile flash-decoding pass 1, one whole 128-dim dot per THREAD out of
         // shared memory, so attn_partial's per-key `subgroupAdd` disappears. Four configurations:

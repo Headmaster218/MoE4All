@@ -366,3 +366,190 @@ fn segmented_chunk_hoist_parity_and_abba() -> Result<()> {
     unsafe { dev.destroy_query_pool(pool, None) };
     Ok(())
 }
+
+#[test]
+#[ignore = "serial Vulkan0 generic segmented f32 reader qualification and ABBA"]
+fn generic_segmented_hoist_parity_and_abba() -> Result<()> {
+    use ash::vk;
+    for (hd, nkv, rows, kq, vq, len) in [
+        (128usize, 2usize, 1usize, false, false, 30720usize),
+        (128, 2, 2, true, true, 32767),
+        (128, 2, 2, true, true, 32768),
+        (128, 2, 2, true, true, 32769),
+        (256, 4, 4, true, false, 32769),
+        (256, 4, 4, false, true, 32769),
+        (512, 1, 8, true, true, 32769),
+        (128, 2, 8, true, true, 32769),
+        (256, 2, 8, true, true, 32769),
+        (256, 2, 1, false, false, 32769),
+        (128, 2, 1, false, false, 150528),
+    ] {
+        let be_ = VulkanBackend::new_on(0)?;
+        be_.init_unified_vram(1536 << 20)?;
+        let nh = nkv
+            * if rows == 8 || hd == 256 && rows == 1 {
+                8
+            } else {
+                4
+            };
+        let segment_rows = 32768usize;
+        let elements = segment_rows * nkv * hd;
+        let count = len.div_ceil(segment_rows);
+        let mut caches = Vec::new();
+        for layer in 0..3 {
+            let mut sides = Vec::new();
+            for (side, q8) in [kq, vq].into_iter().enumerate() {
+                let bytes = if q8 { elements * 17 / 16 } else { elements * 2 };
+                let spec = SegmentedKvSpec {
+                    logical_bytes: bytes * count,
+                    segment_bytes: bytes,
+                    segment_elements: elements,
+                    max_segments: count,
+                };
+                let cache = be_.alloc_segmented_kv(spec)?.unwrap();
+                be_.ensure_segmented_kv(cache.as_ref(), count)?;
+                for (seg, storage) in crate::as_segmented_kv(cache.as_ref())
+                    .unwrap()
+                    .segments
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                {
+                    let mut data = vec![0u8; bytes];
+                    if q8 {
+                        for (i, b) in data[..elements].iter_mut().enumerate() {
+                            *b = (((i * 17 + seg * 37 + side * 11 + layer * 7) % 63) as i8 - 31)
+                                as u8;
+                        }
+                        for s in data[elements..].chunks_exact_mut(2) {
+                            s.copy_from_slice(
+                                &half::f16::from_f32(0.015625).to_bits().to_ne_bytes(),
+                            );
+                        }
+                    } else {
+                        for (i, b) in data.chunks_exact_mut(2).enumerate() {
+                            b.copy_from_slice(
+                                &half::f16::from_f32(
+                                    ((i * 17 + seg * 37 + side * 11 + layer * 7) % 63) as f32
+                                        * 0.015625
+                                        - 0.5,
+                                )
+                                .to_bits()
+                                .to_ne_bytes(),
+                            );
+                        }
+                    }
+                    be_.upload(storage, &data)?;
+                }
+                sides.push(cache);
+            }
+            caches.push(sides);
+        }
+        let q = be_.alloc(rows * nh * hd * 2, BufferUsage::Activations)?;
+        let host = (0..rows * nh * hd)
+            .map(|i| half::f16::from_f32((i % 37) as f32 * 0.03125 - 0.5).to_bits())
+            .collect::<Vec<_>>();
+        be_.upload(q.as_ref(), bytemuck::cast_slice(&host))?;
+        let dev = &be_.shared.device;
+        let pool = unsafe {
+            dev.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2),
+                None,
+            )
+        }
+        .map_err(|e| be(format!("generic hoist pool: {e}")))?;
+        let chunk = 512usize;
+        let chunks = len.div_ceil(chunk);
+        let pm = be_.alloc(rows * nh * chunks * 4, BufferUsage::Activations)?;
+        let pl = be_.alloc(rows * nh * chunks * 4, BufferUsage::Activations)?;
+        let acc = be_.alloc(rows * nh * chunks * hd * 4, BufferUsage::Activations)?;
+        let outs = (0..3)
+            .map(|_| be_.alloc(rows * nh * hd * 4, BufferUsage::Readback))
+            .collect::<Result<Vec<_>>>()?;
+        let record = |reference| {
+            crate::recorder::with_segmented_reference(reference, || -> Result<_> {
+                let rec = be_.recorder_persistent()?;
+                rec.timestamp_bookend(pool, true);
+                for _ in 0..3 {
+                    for (sides, out) in caches.iter().zip(&outs) {
+                        let (kt, shift) = segmented_kv_view(sides[0].as_ref()).unwrap();
+                        let (vt, _) = segmented_kv_view(sides[1].as_ref()).unwrap();
+                        rec.attention_kv_split_segmented(
+                            q.as_ref(),
+                            kt,
+                            vt,
+                            out.as_ref(),
+                            pm.as_ref(),
+                            pl.as_ref(),
+                            acc.as_ref(),
+                            rows,
+                            len - rows,
+                            len,
+                            nh,
+                            nkv,
+                            hd,
+                            chunk,
+                            chunks,
+                            1. / (hd as f32).sqrt(),
+                            0,
+                            kq,
+                            vq,
+                            shift,
+                        );
+                    }
+                }
+                rec.timestamp_bookend(pool, false);
+                rec.finish_record()
+            })
+        };
+        let reference = record(true)?;
+        let candidate = record(false)?;
+        reference.replay()?;
+        let mut expected = Vec::new();
+        for out in &outs {
+            let mut v = vec![0u32; rows * nh * hd];
+            be_.download(out.as_ref(), bytemuck::cast_slice_mut(&mut v))?;
+            expected.push(v);
+        }
+        candidate.replay()?;
+        for (out, expected) in outs.iter().zip(expected) {
+            let mut v = vec![0u32; rows * nh * hd];
+            be_.download(out.as_ref(), bytemuck::cast_slice_mut(&mut v))?;
+            assert_eq!(v, expected, "hd={hd} rows={rows} kq={kq} vq={vq} len={len}");
+        }
+        let mut samples = [Vec::new(), Vec::new()];
+        for arm in [0, 1, 1, 0, 0, 1, 1, 0] {
+            if arm == 0 {
+                reference.replay()?;
+            } else {
+                candidate.replay()?;
+            }
+            let mut ticks = [0u64; 2];
+            unsafe {
+                dev.get_query_pool_results(
+                    pool,
+                    0,
+                    &mut ticks,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                )
+            }
+            .map_err(|e| be(format!("generic ticks: {e}")))?;
+            samples[arm].push(
+                (ticks[1] - ticks[0]) as f64 * be_.shared.submit_timestamp_period_ns as f64 / 9000.,
+            );
+        }
+        for s in &mut samples {
+            s.sort_by(f64::total_cmp);
+        }
+        println!(
+            "GENERIC_HOIST hd={hd} nkv={nkv} rows={rows} kq={kq} vq={vq} len={len} old_us={} new_us={} bit_exact=true",
+            (samples[0][1] + samples[0][2]) / 2.,
+            (samples[1][1] + samples[1][2]) / 2.
+        );
+        unsafe { dev.destroy_query_pool(pool, None) };
+    }
+    Ok(())
+}

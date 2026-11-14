@@ -9633,9 +9633,50 @@ impl<'a> Recorder<'a> {
         let segmented = kv_segment_shift.is_some();
         debug_assert!(!(segmented && (kv_addr.is_some() || kv_ml.is_some() || batched)));
         let bda = kv_addr.is_some() || segmented;
+        // The generic segmented family also benefits from hoisting its table reads. Unlike
+        // the hd256 fast family this preserves the original f32 arithmetic for every dtype.
+        // SWA/rings/canvas and chunks crossing a segment retain their general reader.
+        let aligned_segments = kv_segment_shift.is_some_and(|shift| {
+            let elements = 1usize << shift;
+            let stride = nkv * hd;
+            stride > 0
+                && elements.is_multiple_of(stride)
+                && chunk > 0
+                && (elements / stride).is_multiple_of(chunk)
+        }) && window == 0
+            && canvas_lo.is_none()
+            && !portable
+            && matches!(hd, 128 | 256)
+            && rows <= 8
+            && self.be.prefers_segmented_q8_decode();
+        #[cfg(test)]
+        let aligned_segments = aligned_segments && !SEGMENTED_REFERENCE.with(|v| v.get());
         // pass 1: per-chunk partials (subgroup-reduction QK; needs requiredSubgroupSize=32). Each
         // f16 variant has a `_bda` twin selected when `kv_addr` is Some (device-address K/V reads).
-        let (p1name, p1spv) = if segmented {
+        let (p1name, p1spv) = if aligned_segments {
+            match (k_q8, v_q8) {
+                (false, false) if crate::gemm::attn_hd_spec_disabled(self.vk()) => (
+                    "attn_partial_seg_aligned_nohd",
+                    crate::gemm::attn_partial_seg_aligned_nohd_spv(),
+                ),
+                (false, false) => (
+                    "attn_partial_seg_aligned",
+                    crate::gemm::attn_partial_seg_aligned_spv(),
+                ),
+                (true, false) => (
+                    "attn_partial_seg_aligned_kq8",
+                    crate::gemm::attn_partial_seg_aligned_kq8_spv(),
+                ),
+                (false, true) => (
+                    "attn_partial_seg_aligned_vq8",
+                    crate::gemm::attn_partial_seg_aligned_vq8_spv(),
+                ),
+                (true, true) => (
+                    "attn_partial_seg_aligned_q8",
+                    crate::gemm::attn_partial_seg_aligned_q8_spv(),
+                ),
+            }
+        } else if segmented {
             match (k_q8, v_q8) {
                 (false, false) if crate::gemm::attn_hd_spec_disabled(self.vk()) => (
                     "attn_partial_seg_nohd",

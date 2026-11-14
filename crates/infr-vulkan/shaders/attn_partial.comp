@@ -135,6 +135,16 @@ layout(binding = 1) readonly buffer KB { uvec2 k_segments[]; };
 layout(binding = 2) readonly buffer VB { uvec2 v_segments[]; };
 #define SEGMENT_SHIFT (pc.cap & 31u)
 #define SEGMENTED_RING ((pc.cap & 0x80000000u) != 0u)
+#ifdef KV_CHUNK_ALIGNED
+// Full-context, segment-aligned split-K chunks never cross a physical segment.
+// Resolve each side once at a wave-uniform point; keep the original f32 math.
+uint64_t k_chunk_base, v_chunk_base;
+#define KSEGBASE(elem) k_chunk_base
+#define VSEGBASE(elem) v_chunk_base
+#else
+#define KSEGBASE(elem) kv_segment_base(k_segments[kv_segment(elem, SEGMENT_SHIFT)])
+#define VSEGBASE(elem) kv_segment_base(v_segments[kv_segment(elem, SEGMENT_SHIFT)])
+#endif
 #endif
 // PLANAR Q8_0 KV cache (per-side): codes int8[cap] then scales f16[cap/32] (see store_q8), read as
 // `uint` words — each `f16vec4` load becomes ONE aligned u32 (4 codes) + one scale word shared by the
@@ -153,7 +163,7 @@ vec4 kvec4_ml(uint i4) { return dqv4(i4 << 2u); }
 vec4 kvec4(uint i4) {
     uint elem = i4 << 2u;
     uint local = kv_segment_local(elem, SEGMENT_SHIFT);
-    uint64_t base = kv_segment_base(k_segments[kv_segment(elem, SEGMENT_SHIFT)]);
+    uint64_t base = KSEGBASE(elem);
     int cw = int(kv_word(base, local >> 2u));
     uint bk = local >> 5u;
     uint seg_elems = 1u << SEGMENT_SHIFT;
@@ -190,7 +200,7 @@ vec4 kvec4(uint i4) {
 vec4 kread4(uint i4) {
     uint elem = i4 << 2u;
     uint local = kv_segment_local(elem, SEGMENT_SHIFT);
-    uint64_t base = kv_segment_base(k_segments[kv_segment(elem, SEGMENT_SHIFT)]);
+    uint64_t base = KSEGBASE(elem);
     uvec2 w = KV2(base, local >> 1u);
     return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
 }
@@ -220,7 +230,7 @@ vec4 vvec4_ml(uint i4) { return dqv4(i4 << 2u); }
 vec4 vvec4(uint i4) {
     uint elem = i4 << 2u;
     uint local = kv_segment_local(elem, SEGMENT_SHIFT);
-    uint64_t base = kv_segment_base(v_segments[kv_segment(elem, SEGMENT_SHIFT)]);
+    uint64_t base = VSEGBASE(elem);
     int cw = int(kv_word(base, local >> 2u));
     uint bk = local >> 5u;
     uint seg_elems = 1u << SEGMENT_SHIFT;
@@ -254,7 +264,7 @@ vec4 vvec4(uint i4) {
 vec4 vread4(uint i4) {
     uint elem = i4 << 2u;
     uint local = kv_segment_local(elem, SEGMENT_SHIFT);
-    uint64_t base = kv_segment_base(v_segments[kv_segment(elem, SEGMENT_SHIFT)]);
+    uint64_t base = VSEGBASE(elem);
     uvec2 w = KV2(base, local >> 1u);
     return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
 }
@@ -378,6 +388,16 @@ void main() {
     // range → zero-weight partial (m = -3e38, l = 0) the combine's `wexp != 0` test skips.
     uint j0 = max(base + c * pc.chunk, lo);
     uint j1 = min(base + c * pc.chunk + pc.chunk, qpos1);
+#endif
+
+#ifdef KV_CHUNK_ALIGNED
+    // Empty causal tail chunks still write neutral partials, without dereferencing
+    // a segment table entry that might not be committed yet.
+    if (j0 < j1) {
+        uint segment = kv_segment(j0 * pc.nkv * hd, SEGMENT_SHIFT);
+        k_chunk_base = kv_segment_base(k_segments[segment]);
+        v_chunk_base = kv_segment_base(v_segments[segment]);
+    }
 #endif
 
     // SWA ring cache: row capacity = cap / row width (cap = total cache ELEMENTS, always pushed).
