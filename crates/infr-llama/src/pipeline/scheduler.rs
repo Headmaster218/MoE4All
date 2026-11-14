@@ -71,9 +71,16 @@ struct SessionState {
 enum WorkerCommand {
     Execute(Vec<StageTask>),
     Release(SessionId),
+    Wake {
+        at: std::time::Instant,
+        expires: std::time::Instant,
+    },
 }
 
 enum WorkerReply {
+    /// Control hints occupy bounded queue slots too. Acknowledge consumption so pending
+    /// real work cannot be mistaken for a stalled pipeline when queue_depth is one.
+    WakeCompleted,
     Executed {
         stage: usize,
         results: Vec<(SessionId, Result<StageResult>)>,
@@ -88,6 +95,7 @@ enum WorkerReply {
 struct StageWorker {
     tx: Option<SyncSender<WorkerCommand>>,
     join: Option<JoinHandle<()>>,
+    wake_delay: Option<std::time::Duration>,
 }
 
 impl StageWorker {
@@ -98,10 +106,43 @@ impl StageWorker {
         replies: mpsc::Sender<WorkerReply>,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel(queue_depth);
+        let wake_delay = executor.decode_wake_delay();
         let join = std::thread::Builder::new()
             .name(format!("infr-stage-{stage}"))
             .spawn(move || {
+                let mut wake_disabled = false;
                 while let Ok(command) = rx.recv() {
+                    // A hint never advances a session. A consumption ACK preserves bounded
+                    // queue liveness without waiting for it before dispatching real work. Drain
+                    // ready real work first; a timed wait is interruptible by Execute/Release.
+                    let mut command = command;
+                    loop {
+                        let WorkerCommand::Wake { at, expires } = command else { break; };
+                        match rx.recv_timeout(at.saturating_duration_since(std::time::Instant::now())) {
+                            Ok(next) => {
+                                if replies.send(WorkerReply::WakeCompleted).is_err() { return; }
+                                command = next;
+                            },
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if !wake_disabled && std::time::Instant::now() < expires {
+                                    let wake = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                                        executor.decode_wake())).unwrap_or_else(|_|
+                                            Err(anyhow!("stage {stage} wake panicked")));
+                                    if let Err(error) = wake {
+                                        tracing::warn!(stage, %error, "optional Decode wake disabled");
+                                        wake_disabled = true;
+                                    }
+                                }
+                                if replies.send(WorkerReply::WakeCompleted).is_err() { return; }
+                                // Wait for real work without spinning or producing more pulses.
+                                match rx.recv() {
+                                    Ok(next) => command = next,
+                                    Err(_) => return,
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
                     let reply = match command {
                         WorkerCommand::Execute(tasks) => {
                             let sessions =
@@ -138,6 +179,7 @@ impl StageWorker {
                             }))
                             .unwrap_or_else(|_| Err(anyhow!("stage {stage} release panicked"))),
                         },
+                        WorkerCommand::Wake { .. } => unreachable!(),
                     };
                     if replies.send(reply).is_err() {
                         break;
@@ -148,6 +190,7 @@ impl StageWorker {
         Ok(Self {
             tx: Some(tx),
             join: Some(join),
+            wake_delay,
         })
     }
 }
@@ -193,6 +236,14 @@ fn decode_batch_rows(active: usize, stages: usize, requested: usize, supported: 
         .rev()
         .find(|rows| active.is_multiple_of(*rows))
         .unwrap_or(1)
+}
+
+fn wake_successor(stage: usize, stages: usize) -> Option<usize> {
+    (stages > 1).then(|| (stage + 1) % stages)
+}
+
+fn wake_has_pipeline_slack(active: usize, stages: usize, rows: usize) -> bool {
+    stages > 1 && active > 0 && active.div_ceil(rows.max(1)) < stages
 }
 
 #[test]
@@ -582,8 +633,56 @@ impl PipelineScheduler {
                         }
                     }
                 }
+                let decode = tasks
+                    .iter()
+                    .all(|task| matches!(task.work, WorkKind::Decode { .. }));
+                let rows = tasks.len();
                 match tx.try_send(WorkerCommand::Execute(tasks)) {
-                    Ok(()) => self.submitted += 1,
+                    Ok(()) => {
+                        self.submitted += 1;
+                        // Includes the last -> first next-token edge for any N. A single device
+                        // has no remote idle interval. Saturated workers skip hints in favor of
+                        // queued work. Backpressure must never wait for an optional wake.
+                        if let Some(next) = decode
+                            .then(|| wake_successor(stage, self.workers.len()))
+                            .flatten()
+                        {
+                            if let (Some(delay), Some(tx)) = (
+                                self.workers[next].wake_delay,
+                                self.workers[next].tx.as_ref(),
+                            ) {
+                                let busy = self.sessions.values().any(|state| {
+                                    state.flight.is_some_and(|flight| flight.stage == next)
+                                });
+                                // An empty queue between two already-available microbatches is
+                                // not a long dependency wait. Enough live batches to fill the
+                                // device pipeline keep it hot without synthetic work.
+                                let active = self
+                                    .sessions
+                                    .values()
+                                    .filter(|state| {
+                                        state.status == SessionStatus::Running
+                                            && !state.cancel_requested
+                                            && state.next_position >= state.prompt.len()
+                                    })
+                                    .count();
+                                if !busy
+                                    && wake_has_pipeline_slack(active, self.workers.len(), rows)
+                                {
+                                    let now = std::time::Instant::now();
+                                    if tx
+                                        .try_send(WorkerCommand::Wake {
+                                            at: now + delay,
+                                            expires: now + std::time::Duration::from_millis(25),
+                                        })
+                                        .is_ok()
+                                    {
+                                        self.submitted += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Err(TrySendError::Full(WorkerCommand::Execute(tasks))) => {
                         for task in tasks.into_iter().rev() {
                             self.pending[stage].push_front(task);
@@ -593,7 +692,9 @@ impl PipelineScheduler {
                     Err(TrySendError::Disconnected(_)) => {
                         return Err(anyhow!("stage {stage} worker disconnected"));
                     }
-                    Err(TrySendError::Full(WorkerCommand::Release(_))) => unreachable!(),
+                    Err(TrySendError::Full(
+                        WorkerCommand::Release(_) | WorkerCommand::Wake { .. },
+                    )) => unreachable!(),
                 }
             }
         }
@@ -765,6 +866,7 @@ impl PipelineScheduler {
             .recv()
             .map_err(|_| anyhow!("all pipeline workers disconnected"))?
         {
+            WorkerReply::WakeCompleted => self.submitted -= 1,
             WorkerReply::Executed { stage, results } => {
                 self.submitted -= 1;
                 for (session, result) in results {
@@ -879,6 +981,237 @@ mod tests {
 
     use super::*;
     use crate::pipeline::{ActivationFrame, StageId, StageRole};
+
+    fn receive_real_reply(rx: &Receiver<WorkerReply>) -> WorkerReply {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                WorkerReply::WakeCompleted => continue,
+                other => return other,
+            }
+        }
+    }
+
+    #[test]
+    fn wake_topology_handles_one_to_eight_devices_and_the_next_token_edge() {
+        assert_eq!(wake_successor(0, 1), None);
+        for count in 2..=8 {
+            for stage in 0..count {
+                assert_eq!(wake_successor(stage, count), Some((stage + 1) % count));
+            }
+        }
+    }
+
+    #[test]
+    fn wake_skips_full_pipelines_and_accounts_for_real_microbatch_rows() {
+        for devices in 1..=8 {
+            for active in 0usize..=8 {
+                for rows in 1..=8 {
+                    assert_eq!(
+                        wake_has_pipeline_slack(active, devices, rows),
+                        devices > 1 && active > 0 && active.div_ceil(rows) < devices
+                    );
+                }
+            }
+        }
+        assert!(!wake_has_pipeline_slack(2, 2, 1));
+        assert!(!wake_has_pipeline_slack(4, 2, 2));
+        assert!(wake_has_pipeline_slack(2, 2, 2));
+        assert!(wake_has_pipeline_slack(1, 2, 1));
+    }
+
+    struct WakeProbe {
+        spec: StageSpec,
+        wakes: Arc<AtomicUsize>,
+        panic_on_wake: bool,
+    }
+
+    impl StageExecutor for WakeProbe {
+        fn spec(&self) -> &StageSpec {
+            &self.spec
+        }
+        fn decode_wake_delay(&self) -> Option<Duration> {
+            Some(Duration::ZERO)
+        }
+        fn decode_wake(&mut self) -> Result<()> {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+            assert!(!self.panic_on_wake, "synthetic optional wake failure");
+            Ok(())
+        }
+        fn execute(&mut self, _: StageTask) -> Result<StageResult> {
+            unreachable!()
+        }
+        fn release_session(&mut self, _: SessionId) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn real_work_interrupts_future_wake_and_expired_hints_are_discarded() {
+        for expired in [false, true] {
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = mpsc::channel();
+            let mut worker = StageWorker::spawn(
+                0,
+                Box::new(WakeProbe {
+                    spec: StageSpec::new(0, 0..1, 1).unwrap(),
+                    wakes: wakes.clone(),
+                    panic_on_wake: false,
+                }),
+                2,
+                tx,
+            )
+            .unwrap();
+            let now = std::time::Instant::now();
+            worker
+                .tx
+                .as_ref()
+                .unwrap()
+                .send(WorkerCommand::Wake {
+                    at: if expired {
+                        now
+                    } else {
+                        now + Duration::from_secs(60)
+                    },
+                    expires: if expired {
+                        now
+                    } else {
+                        now + Duration::from_secs(61)
+                    },
+                })
+                .unwrap();
+            worker
+                .tx
+                .as_ref()
+                .unwrap()
+                .send(WorkerCommand::Release(SessionId(1)))
+                .unwrap();
+            assert!(matches!(
+                receive_real_reply(&rx),
+                WorkerReply::Released {
+                    session: SessionId(1),
+                    ..
+                }
+            ));
+            worker.tx.take();
+            worker.join.take().unwrap().join().unwrap();
+            assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn wake_hint_runs_once_then_waits_without_periodic_work() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let (tx, _rx) = mpsc::channel();
+        let mut worker = StageWorker::spawn(
+            0,
+            Box::new(WakeProbe {
+                spec: StageSpec::new(0, 0..1, 1).unwrap(),
+                wakes: wakes.clone(),
+                panic_on_wake: false,
+            }),
+            2,
+            tx,
+        )
+        .unwrap();
+        let now = std::time::Instant::now();
+        worker
+            .tx
+            .as_ref()
+            .unwrap()
+            .send(WorkerCommand::Wake {
+                at: now,
+                expires: now + Duration::from_secs(2),
+            })
+            .unwrap();
+        let deadline = now + Duration::from_secs(1);
+        while wakes.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        worker.tx.take();
+        worker.join.take().unwrap().join().unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn optional_wake_panic_does_not_kill_the_device_worker() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let mut worker = StageWorker::spawn(
+            0,
+            Box::new(WakeProbe {
+                spec: StageSpec::new(0, 0..1, 1).unwrap(),
+                wakes: wakes.clone(),
+                panic_on_wake: true,
+            }),
+            2,
+            tx,
+        )
+        .unwrap();
+        let now = std::time::Instant::now();
+        worker
+            .tx
+            .as_ref()
+            .unwrap()
+            .send(WorkerCommand::Wake {
+                at: now,
+                expires: now + Duration::from_secs(2),
+            })
+            .unwrap();
+        while wakes.load(Ordering::SeqCst) == 0 && now.elapsed() < Duration::from_secs(1) {
+            std::thread::yield_now();
+        }
+        worker
+            .tx
+            .as_ref()
+            .unwrap()
+            .send(WorkerCommand::Release(SessionId(1)))
+            .unwrap();
+        assert!(matches!(
+            receive_real_reply(&rx),
+            WorkerReply::Released { .. }
+        ));
+        worker.tx.take();
+        worker.join.take().unwrap().join().unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bounded_wake_queue_always_acknowledges_consumed_hints() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = StageWorker::spawn(
+            0,
+            Box::new(WakeProbe {
+                spec: StageSpec::new(0, 0..1, 1).unwrap(),
+                wakes: Arc::new(AtomicUsize::new(0)),
+                panic_on_wake: false,
+            }),
+            1,
+            tx,
+        )
+        .unwrap();
+        for expired in [false, true] {
+            let now = std::time::Instant::now();
+            worker
+                .tx
+                .as_ref()
+                .unwrap()
+                .send(WorkerCommand::Wake {
+                    at: now,
+                    expires: if expired {
+                        now
+                    } else {
+                        now + Duration::from_secs(1)
+                    },
+                })
+                .unwrap();
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                WorkerReply::WakeCompleted
+            ));
+        }
+        worker.tx.take();
+        worker.join.take().unwrap().join().unwrap();
+    }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct Call {

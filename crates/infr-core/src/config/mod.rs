@@ -151,6 +151,9 @@ cfg_struct! {
         /// `INFR_SUBMIT_DISPATCHES`: submit-splitter cap (`0` = never split). `None` = the
         /// measured `initial_submit_dispatch_cap(integrated)` default.
         submit_dispatches: Option<usize> = None,
+        /// Opt-in idle-device wake experiment. One private one-element dispatch is repeated
+        /// this many times before an expected Decode handoff. Zero leaves scheduling unchanged.
+        decode_prewake_dispatches: usize = 0,
         /// `INFR_SG`: subgroup-size preference, exactly 16 or 32. `None` = vendor-derived.
         subgroup_pref: Option<u32> = None,
         /// Worker threads. Sourced from the CLI's `-t`; still PUBLISHED as `RAYON_NUM_THREADS`

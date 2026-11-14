@@ -15,6 +15,19 @@ use super::{
     SetPathError,
 };
 
+#[test]
+fn decode_prewake_is_opt_in_and_shared_by_cli_and_file_configuration() {
+    let default = Config::default();
+    assert_eq!(default.device.decode_prewake_dispatches, 0);
+    for layer in [
+        cli_layer(&["device.decode_prewake_dispatches=16"]),
+        file_layer("[device]\ndecode_prewake_dispatches=16\n"),
+    ] {
+        let cfg = Config::load_from_layers(&[layer]);
+        assert_eq!(cfg.device.decode_prewake_dispatches, 16);
+    }
+}
+
 /// Drive the env layer with a synthetic environment. `recorder.rs`'s
 /// `gemv_knobs_resolve_matches_env_reads` is the working precedent for this shape.
 fn env_layer(pairs: &[(&str, &str)]) -> PartialConfig {

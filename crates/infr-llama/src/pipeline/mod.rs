@@ -18,8 +18,8 @@ mod service;
 mod simulated;
 mod stage;
 mod transport;
-pub use placement::{PipelinePlacement, PlacementGoal};
 pub(crate) use placement::StageEstimate;
+pub use placement::{PipelinePlacement, PlacementGoal};
 pub use scheduler::{PipelineEvent, PipelineScheduler, SessionStatus};
 pub use service::PipelineEngine;
 #[doc(hidden)]
@@ -467,6 +467,14 @@ pub struct StageResult {
 /// Long-lived execution endpoint owned by one physical device worker.
 pub trait StageExecutor: Send + 'static {
     fn spec(&self) -> &StageSpec;
+    /// Optional, bounded work on an idle successor before an expected Decode handoff.
+    /// CPU/reference devices retain the zero-cost default.
+    fn decode_wake_delay(&self) -> Option<std::time::Duration> {
+        None
+    }
+    fn decode_wake(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn execute(&mut self, task: StageTask) -> Result<StageResult>;
     /// Opt in only when one batch cannot block on its own retained output leases.
     fn max_batch_rows(&self) -> usize {

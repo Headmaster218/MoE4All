@@ -94,6 +94,7 @@ pub struct VulkanStageRunner {
     outbound: Option<HostActivationRing>,
     pins: Arc<crate::seam::PlacementPins>,
     transport: super::DeviceStageTransport,
+    wake: Option<infr_vulkan::DecodeWake>,
 }
 
 impl VulkanStageRunner {
@@ -113,6 +114,24 @@ impl VulkanStageRunner {
                 compute_units: caps.compute_units,
             },
         ));
+        // Record before device workers and auxiliary clients start. Recording lazily in a
+        // handoff could contend with an auxiliary recorder using the shared command pool.
+        let wake = if spec.role() != StageRole::Only
+            && model.engine_cfg().device.decode_prewake_dispatches > 0
+        {
+            match infr_vulkan::DecodeWake::new(
+                &backend,
+                model.engine_cfg().device.decode_prewake_dispatches,
+            ) {
+                Ok(wake) => Some(wake),
+                Err(error) => {
+                    tracing::warn!(stage=spec.id.0, %error, "optional Decode wake unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Self {
             model,
             backend,
@@ -126,6 +145,7 @@ impl VulkanStageRunner {
             outbound: None,
             pins,
             transport: Default::default(),
+            wake,
         }
     }
 
@@ -386,6 +406,16 @@ impl VulkanStageRunner {
 }
 
 impl StageExecutor for VulkanStageRunner {
+    fn decode_wake_delay(&self) -> Option<std::time::Duration> {
+        self.wake.as_ref().map(|_| std::time::Duration::ZERO)
+    }
+
+    fn decode_wake(&mut self) -> Result<()> {
+        if let Some(wake) = &mut self.wake {
+            wake.run(&self.backend)?;
+        }
+        Ok(())
+    }
     fn max_batch_rows(&self) -> usize {
         self.batch_rows
     }
