@@ -36,7 +36,7 @@ impl SeamModel {
         PipelinePlacement::balanced(devices.clone(), self.cfg.n_layer)?;
         let mut costs = HashMap::new();
         let activation_bytes = (self.cfg.n_embd as u64).saturating_mul(4).saturating_mul(
-            1 + if self.cfg.qwen4exp {
+            1 + if self.cfg.qwen4exp || self.cfg.deepseek4 {
                 self.cfg.hc_mult as u64
             } else {
                 0
@@ -85,6 +85,10 @@ impl SeamModel {
                     .collect::<HashSet<_>>();
             for first in 0..self.cfg.n_layer {
                 for end in first + 1..=self.cfg.n_layer {
+                    if !super::pipeline::stage_inputs_are_local(&self.cfg, &(first..end)) {
+                        costs.insert((device, first, end), None);
+                        continue;
+                    }
                     let scope = LayerScope {
                         layers: first..end,
                         total_layers: self.cfg.n_layer,

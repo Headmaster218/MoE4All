@@ -1930,10 +1930,12 @@ struct ParallelMtpVerifyRequest<'a> {
 }
 
 pub(crate) struct StageSession {
+    prefill_reserve: Option<u64>,
     checkpoint_boundaries: [Option<usize>; super::TURN_CHECKPOINT_COUNT],
     pub(crate) state: Option<SeamKv>,
     io: Option<StageIo>,
     pub(crate) sampler: crate::sampling::ParallelSampler,
+    pub(crate) host_selector: Option<std::sync::Arc<dyn crate::pipeline::HostTokenSelector>>,
     pub(crate) reasoning: Option<crate::sampling::Qwen4ReasoningEosGuard>,
     pub(crate) mrope_cache: Option<std::sync::Arc<StageMrope>>,
 }
@@ -2050,6 +2052,8 @@ impl StageSession {
 
     pub(crate) fn new(ec: &EngineConfig) -> Self {
         Self {
+            prefill_reserve: None,
+            host_selector: None,
             checkpoint_boundaries: [None; super::TURN_CHECKPOINT_COUNT],
             state: None,
             io: None,
@@ -2112,6 +2116,13 @@ impl StageSession {
         if request.reset {
             state.reset();
         }
+        if request.synthetic {
+            state.set_synthetic_cached(
+                be,
+                c,
+                request.prompt[..request.prompt.len() - 1].to_vec(),
+            )?;
+        }
         let prepared = prepare_parallel_prompt(
             be,
             c,
@@ -2124,12 +2135,14 @@ impl StageSession {
             )),
         )?;
         self.checkpoint_boundaries = prepared.checkpoint_boundaries;
+        self.host_selector = request.host_selector.clone();
         self.reasoning = Some(crate::sampling::Qwen4ReasoningEosGuard::from_prompt(
             c,
             &request.prompt,
         ));
         self.mrope_cache = None;
         Ok(crate::pipeline::PreparedSession {
+            prefill_rows: None,
             cached_tokens: prepared.start,
             checkpoint_boundaries: prepared
                 .checkpoint_boundaries
@@ -2137,6 +2150,52 @@ impl StageSession {
                 .flatten()
                 .collect(),
         })
+    }
+
+    pub(crate) fn plan_runtime_prefill(
+        &mut self,
+        be: &dyn Backend,
+        g: &Gguf,
+        c: &Config,
+        ec: &EngineConfig,
+        prompt: usize,
+        start: usize,
+        chosen: Option<usize>,
+    ) -> AResult<Option<usize>> {
+        let max_rows = chosen.unwrap_or(stage_prefill_rows(be, g, c, ec)?);
+        self.prefill_reserve = None;
+        if !be.moe_paged() || !prefill_uses_layer_ring(c, prompt.saturating_sub(start), max_rows) {
+            return Ok(None);
+        }
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| anyhow!("Prefill admission has no state"))?;
+        state.ensure_segmented_depth(be, c, prompt)?;
+        let candidates = prefill_runtime_candidates(
+            c,
+            ec,
+            &be.capabilities(),
+            state.max_ctx,
+            prompt,
+            state.kv_ring,
+            max_rows,
+            state.k_fmt,
+            state.v_fmt,
+        );
+        let selected = be
+            .prepare_prefill(&candidates)
+            .map_err(|error| anyhow!("device Prefill admission: {error}"))?;
+        self.prefill_reserve = selected.and_then(|rows| {
+            candidates
+                .iter()
+                .find_map(|&(candidate, reserve)| (candidate == rows).then_some(reserve))
+        });
+        Ok(Some(selected.unwrap_or(max_rows)))
+    }
+
+    pub(crate) fn release_execution_io(&mut self) {
+        self.io.take();
     }
 
     pub(crate) fn capture_runtime_checkpoints(&mut self, be: &dyn Backend) -> AResult<()> {
@@ -2160,7 +2219,9 @@ impl StageSession {
     }
 
     pub(crate) fn park_runtime_io(&mut self) {
-        self.io.take();
+        self.release_execution_io();
+        self.prefill_reserve = None;
+        self.host_selector = None;
         self.checkpoint_boundaries.fill(None);
     }
 
@@ -2196,6 +2257,7 @@ impl StageSession {
             state.reset();
         }
         self.sampler = Self::new(ec).sampler;
+        self.host_selector = None;
         self.reasoning = None;
         self.mrope_cache = None;
         Ok(())
@@ -2205,6 +2267,7 @@ impl StageSession {
 /// Borrowed device execution view. Session ownership and scheduling live above this boundary.
 /// A single device supplies 0..n_layer; a pipeline device supplies its owned interval.
 struct StageForward<'a> {
+    prefill_reserve: Option<u64>,
     first: usize,
     end: usize,
     start: usize,
@@ -2214,6 +2277,7 @@ struct StageForward<'a> {
     outbound: Option<&'a HostActivationRing>,
     io: &'a mut Option<StageIo>,
     sampler: &'a mut crate::sampling::ParallelSampler,
+    host_selector: Option<&'a dyn crate::pipeline::HostTokenSelector>,
     reasoning: &'a mut Option<crate::sampling::Qwen4ReasoningEosGuard>,
     output: &'a mut Option<StagePayload>,
     peers: &'a mut [DevicePeer<'a>],
@@ -2232,6 +2296,7 @@ pub(crate) struct StagePeer {
     pub history: std::sync::Arc<Vec<u32>>,
     pub input: Option<ActivationFrame>,
     pub sampler: crate::sampling::ParallelSampler,
+    pub host_selector: Option<std::sync::Arc<dyn crate::pipeline::HostTokenSelector>>,
     pub reasoning: Option<crate::sampling::Qwen4ReasoningEosGuard>,
     pub multimodal: Option<std::sync::Arc<crate::seam::MropePlan>>,
     pub mrope_cache: Option<std::sync::Arc<StageMrope>>,
@@ -2242,6 +2307,7 @@ struct DevicePeer<'a> {
     history: &'a [u32],
     input: Option<ActivationFrame>,
     sampler: &'a mut crate::sampling::ParallelSampler,
+    host_selector: Option<std::sync::Arc<dyn crate::pipeline::HostTokenSelector>>,
     reasoning: &'a mut Option<crate::sampling::Qwen4ReasoningEosGuard>,
     multimodal: Option<&'a crate::seam::MropePlan>,
     mrope_cache: Option<std::sync::Arc<StageMrope>>,
@@ -2335,6 +2401,7 @@ pub(crate) fn generate_dense_backend_stage(
             history: &peer.history,
             input: peer.input.take(),
             sampler: &mut peer.sampler,
+            host_selector: peer.host_selector.clone(),
             reasoning: &mut peer.reasoning,
             multimodal: peer.multimodal.as_deref(),
             mrope_cache: peer.mrope_cache.clone(),
@@ -2343,6 +2410,7 @@ pub(crate) fn generate_dense_backend_stage(
     let mut output = None;
     let has_mrope = mm.is_some() || peers.iter().any(|peer| peer.multimodal.is_some());
     let mut stage = StageForward {
+        prefill_reserve: session.prefill_reserve,
         first: layers.start,
         end: layers.end,
         start,
@@ -2352,6 +2420,7 @@ pub(crate) fn generate_dense_backend_stage(
         outbound,
         io: &mut session.io,
         sampler: &mut session.sampler,
+        host_selector: session.host_selector.as_deref(),
         reasoning: &mut session.reasoning,
         output: &mut output,
         peers: &mut peers,
@@ -5162,9 +5231,8 @@ fn generate_dense_backend_inner(
             && (logits_rows > 0 || stage_decode)
             && batch <= infr_core::backend::MAX_DECODE_ROWS
         {
-            let no_interlock_full_graph = use_ids
-                && l_first == 0
-                && l_end == c.n_layer
+            let no_interlock_full_graph = (stage_decode_template
+                || (use_ids && l_first == 0 && l_end == c.n_layer))
                 && matches!(
                     resident_full_graph_model(c),
                     Some(ResidentFullGraphModel::NoHostInterlock)
@@ -9810,6 +9878,8 @@ fn generate_dense_backend_inner(
                     && penalty.is_some_and(crate::sampling::Penalties::gpu_supported))
         };
         let stage_argmax = sample
+            && stage.host_selector.is_none()
+            && stage.peers.iter().all(|peer| peer.host_selector.is_none())
             && caps.argmax_rows
             && ec.spec.gpu_argmax
             && stage.sampler.can_gpu_argmax()
@@ -9819,6 +9889,8 @@ fn generate_dense_backend_inner(
                 .iter()
                 .all(|peer| peer.sampler.can_gpu_argmax() && penalty_ok(peer.sampler.penalties()));
         let stage_stochastic = sample
+            && stage.host_selector.is_none()
+            && stage.peers.iter().all(|peer| peer.host_selector.is_none())
             && !stage_argmax
             && caps.gpu_sample
             && (lanes == 1 || caps.sample_rows)
@@ -10155,7 +10227,7 @@ fn generate_dense_backend_inner(
             } else {
                 None
             };
-            let (graph, handles) = build(
+            let (mut graph, handles) = build(
                 rows,
                 positions[0],
                 if sample { lanes } else { 0 },
@@ -10171,6 +10243,9 @@ fn generate_dense_backend_inner(
                 spans.as_deref(),
                 Some(if split_ple { 1 } else { stage.first }..stage.end),
             );
+            if stage.rows > 1 {
+                graph.prefill_runtime_reserve_bytes = stage.prefill_reserve;
+            }
             let plan = be
                 .compile(&graph)
                 .map_err(|e| anyhow!("device compile: {e}"))?;
@@ -10583,12 +10658,13 @@ fn generate_dense_backend_inner(
                 .map_err(|e| anyhow!("stage tokens: {e}"))?;
             }
             for lane in 0..lanes {
-                let (history, position, sampler, reasoning) = if lane == 0 {
+                let (history, position, sampler, reasoning, host_selector) = if lane == 0 {
                     (
                         prompt,
                         stage.start,
                         &mut *stage.sampler,
                         &mut *stage.reasoning,
+                        stage.host_selector,
                     )
                 } else {
                     let peer = &mut stage.peers[lane - 1];
@@ -10597,6 +10673,7 @@ fn generate_dense_backend_inner(
                         positions[lane],
                         &mut *peer.sampler,
                         &mut *peer.reasoning,
+                        peer.host_selector.as_deref(),
                     )
                 };
                 let guard = reasoning.get_or_insert_with(|| {
@@ -10626,6 +10703,20 @@ fn generate_dense_backend_inner(
                     crate::sampling::ensure_finite_logits(&logits, "pipeline stage")?;
                     if !ec.sampling.ignore_eos {
                         guard.mask_eos(c, &mut logits);
+                    }
+                    if let Some(selector) = host_selector {
+                        if let Some(token) = selector.select(logits)? {
+                            let token = crate::sampling::ensure_sampled_token(
+                                token,
+                                c.vocab,
+                                "host token selection",
+                            )?;
+                            sampler.observe(token);
+                            outputs.push(StagePayload::Token(token));
+                        } else {
+                            outputs.push(StagePayload::Stopped);
+                        }
+                        continue;
                     }
                     token = if stage_gpu_penalties {
                         let token = sampler.sample_penalized(&logits);

@@ -192,6 +192,44 @@ pub fn merge(hardware: &mut Value, collected: &Value) {
     }
 }
 
+/// Keep the published fields truthful for an N-device run. Primary-only PCIe/probe readings
+/// remain available under primary_device; they must not describe a whole mixed-device fleet.
+pub fn apply_runtime_topology(hardware: &mut Value, configuration: &Value) {
+    let Some(stages) = configuration["runtime_stages"]
+        .as_array()
+        .filter(|stages| stages.len() > 1)
+    else {
+        return;
+    };
+    let names = stages
+        .iter()
+        .map(|stage| {
+            stage["driver"]["device_name"]
+                .as_str()
+                .unwrap_or("unknown GPU")
+        })
+        .collect::<Vec<_>>();
+    let name = if names.iter().all(|name| *name == names[0]) {
+        format!("{} x {}", stages.len(), names[0])
+    } else {
+        names.join(" + ")
+    };
+    let capacity = stages.iter().try_fold(0u64, |sum, stage| {
+        sum.checked_add(stage["physical_vram_total_bytes"].as_u64()?)
+    });
+    let available = stages.iter().try_fold(0u64, |sum, stage| {
+        sum.checked_add(stage["physical_vram_available_bytes"].as_u64()?)
+    });
+    let primary = hardware["gpu"].take();
+    hardware["gpu"] = json!({
+        "name": name, "type": "multi-device", "device_count": stages.len(),
+        "vram_total_bytes": capacity, "vram_available_after_bytes": available,
+        "vram_available_is_live_after": stages.iter().all(|stage| stage["physical_vram_available_is_live"] == true),
+        "pcie_generation": null, "pcie_width": null,
+        "primary_device": primary, "devices": stages,
+    });
+}
+
 pub fn size(value: Option<SizeSpec>) -> Value {
     match value {
         None => Value::Null,
@@ -449,5 +487,36 @@ mod tests {
         assert!(result["hardware"].is_object(), "{result}");
         assert!(result["hardware"]["cpu"]["name"].is_string(), "{result}");
         assert!(result["collection"].is_object(), "{result}");
+    }
+}
+
+#[cfg(test)]
+mod runtime_topology_tests {
+    use super::*;
+    #[test]
+    fn single_device_metadata_is_unchanged_and_fleets_do_not_claim_one_cards_capacity() {
+        let original = json!({"gpu":{"name":"AMD test","vram_total_bytes":24,"pcie_width":16}});
+        let mut hardware = original.clone();
+        apply_runtime_topology(&mut hardware, &json!({"runtime_stages":[{}]}));
+        assert_eq!(hardware, original);
+        let stage = json!({"driver":{"device_name":"AMD test"},"physical_vram_total_bytes":24,"physical_vram_available_bytes":6,"physical_vram_available_is_live":true});
+        apply_runtime_topology(
+            &mut hardware,
+            &json!({"runtime_stages":[stage.clone(),stage]}),
+        );
+        assert_eq!(hardware["gpu"]["name"], "2 x AMD test");
+        assert_eq!(hardware["gpu"]["vram_total_bytes"], 48);
+        assert!(hardware["gpu"]["pcie_width"].is_null());
+        assert_eq!(hardware["gpu"]["primary_device"]["pcie_width"], 16);
+    }
+    #[test]
+    fn heterogeneous_or_unknown_capacities_are_not_invented() {
+        let mut hardware = json!({"gpu":{"name":"first"}});
+        apply_runtime_topology(
+            &mut hardware,
+            &json!({"runtime_stages":[{"driver":{"device_name":"AMD"},"physical_vram_total_bytes":24},{"driver":{"device_name":"Intel"}}]}),
+        );
+        assert_eq!(hardware["gpu"]["name"], "AMD + Intel");
+        assert!(hardware["gpu"]["vram_total_bytes"].is_null());
     }
 }

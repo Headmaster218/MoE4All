@@ -59,8 +59,11 @@ struct Flight {
 }
 
 struct SessionState {
+    prefill_rows: usize,
     prefill_only: bool,
     cache_lane: Option<usize>,
+    host_selector: Option<Arc<dyn super::HostTokenSelector>>,
+    synthetic: bool,
     prompt: Vec<u32>,
     history: Arc<Vec<u32>>,
     generated: Vec<u32>,
@@ -131,6 +134,26 @@ enum WorkerReply {
     },
 }
 
+#[derive(Clone)]
+struct WorkerReplies {
+    tx: mpsc::Sender<WorkerReply>,
+    wake: Option<SyncSender<()>>,
+}
+impl From<mpsc::Sender<WorkerReply>> for WorkerReplies {
+    fn from(tx: mpsc::Sender<WorkerReply>) -> Self {
+        Self { tx, wake: None }
+    }
+}
+impl WorkerReplies {
+    fn send(&self, reply: WorkerReply) -> std::result::Result<(), mpsc::SendError<WorkerReply>> {
+        self.tx.send(reply)?;
+        if let Some(wake) = &self.wake {
+            let _ = wake.try_send(());
+        }
+        Ok(())
+    }
+}
+
 struct StageWorker {
     tx: Option<SyncSender<WorkerCommand>>,
     join: Option<JoinHandle<()>>,
@@ -143,8 +166,9 @@ impl StageWorker {
         stage: usize,
         mut executor: Box<dyn StageExecutor>,
         queue_depth: usize,
-        replies: mpsc::Sender<WorkerReply>,
+        replies: impl Into<WorkerReplies>,
     ) -> Result<Self> {
+        let replies = replies.into();
         let (tx, rx) = mpsc::sync_channel(queue_depth);
         let wake_delay = executor.decode_wake_delay();
         let session_cache = executor.supports_session_cache();
@@ -270,7 +294,11 @@ impl StageWorker {
 /// different workers concurrently. Worker queues are bounded, so a slow successor naturally
 /// propagates backpressure without a lock in any model hot path.
 pub struct PipelineScheduler {
+    last_prefill_rows: usize,
+    event_wake: SyncSender<()>,
+    event_ready: Receiver<()>,
     delivery_ack: bool,
+    delivery_batch_deadline: Option<std::time::Instant>,
     context_limit: Option<usize>,
     control_reply: Option<(usize, Result<super::RuntimeDeviceReply>)>,
     specs: Vec<StageSpec>,
@@ -392,19 +420,27 @@ impl PipelineScheduler {
             .map(|stage| stage.max_batch_rows().clamp(1, 8))
             .collect();
         let (reply_tx, replies) = mpsc::channel();
+        let (event_wake, event_ready) = mpsc::sync_channel(1);
         let mut workers = Vec::with_capacity(executors.len());
         for (stage, executor) in executors.into_iter().enumerate() {
             workers.push(StageWorker::spawn(
                 stage,
                 executor,
                 queue_depth,
-                reply_tx.clone(),
+                WorkerReplies {
+                    tx: reply_tx.clone(),
+                    wake: Some(event_wake.clone()),
+                },
             )?);
         }
         let cache_enabled = workers.iter().all(|worker| worker.session_cache);
         let stages = specs.len();
         Ok(Self {
+            event_wake,
+            event_ready,
             delivery_ack: false,
+            delivery_batch_deadline: None,
+            last_prefill_rows: prefill_chunk,
             context_limit: None,
             control_reply: None,
             pending: (0..workers.len()).map(|_| VecDeque::new()).collect(),
@@ -447,6 +483,13 @@ impl PipelineScheduler {
     }
     pub fn context_limit(&self) -> Option<usize> {
         self.context_limit
+    }
+
+    pub fn n_devices(&self) -> usize {
+        self.specs.len()
+    }
+    pub fn prefill_rows(&self) -> usize {
+        self.last_prefill_rows
     }
 
     pub fn device_control(
@@ -510,11 +553,21 @@ impl PipelineScheduler {
     }
 
     pub fn clear_benchmark_sessions(&mut self) -> Result<()> {
+        self.clear_sessions(true)
+    }
+
+    pub fn clear_sessions(&mut self, benchmark: bool) -> Result<()> {
         anyhow::ensure!(
             self.sessions.is_empty() && self.preparing.is_none(),
             "cannot reset benchmark state while requests are active"
         );
-        let ids = self.cache.clear_for_benchmark();
+        for stage in 0..self.workers.len() {
+            self.device_control(
+                stage,
+                super::RuntimeDeviceControl::BenchmarkPhase(benchmark),
+            )?;
+        }
+        let ids = self.cache.clear(benchmark);
         for &session in &ids {
             self.releasing.insert(session, self.workers.len());
             for queue in &mut self.pending_releases {
@@ -555,6 +608,63 @@ impl PipelineScheduler {
             self.cancel(session)?;
         }
         Ok(())
+    }
+
+    /// Token callbacks acknowledge independently. Allow a bounded join window for siblings
+    /// from the just-completed batch, instead of dispatching the first ACK as a scalar graph
+    /// and permanently alternating row shapes. Never wait for another GPU forward here.
+    pub(crate) fn delivery_batch_wait(&mut self) -> Option<std::time::Duration> {
+        let target = self.decode_rows(0);
+        let ready = self
+            .ready
+            .iter()
+            .filter(|id| {
+                self.sessions.get(id).is_some_and(|state| {
+                    state.status == SessionStatus::Running
+                        && state.prepared
+                        && !state.cancel_requested
+                        && !state.awaiting_ack
+                        && state.flight.is_none()
+                        && state.next_position >= state.prompt.len()
+                })
+            })
+            .count();
+        let waiting = self
+            .sessions
+            .values()
+            .filter(|state| {
+                state.status == SessionStatus::Running
+                    && state.awaiting_ack
+                    && !state.cancel_requested
+            })
+            .count();
+        let prefill = self.prefill_owner.is_some()
+            || self.preparing.is_some()
+            || self.sessions.values().any(|state| {
+                state.status == SessionStatus::Running
+                    && (!state.prepared || state.next_position < state.prompt_end())
+            });
+        if !self.delivery_ack
+            || prefill
+            || target <= 1
+            || ready == 0
+            || ready >= target
+            || waiting == 0
+        {
+            self.delivery_batch_deadline = None;
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let deadline = *self
+            .delivery_batch_deadline
+            .get_or_insert_with(|| now + std::time::Duration::from_micros(200));
+        match deadline.checked_duration_since(now) {
+            Some(remaining) if !remaining.is_zero() => Some(remaining),
+            _ => {
+                self.delivery_batch_deadline = None;
+                None
+            }
+        }
     }
 
     fn decode_rows(&self, stage: usize) -> usize {
@@ -634,6 +744,7 @@ impl PipelineScheduler {
             requested_checkpoints,
             false,
             None,
+            false,
         )
     }
 
@@ -667,6 +778,22 @@ impl PipelineScheduler {
             checkpoints,
             true,
             lane,
+            false,
+        )
+    }
+
+    pub fn admit_synthetic(&mut self, session: SessionId, prompt: Vec<u32>) -> Result<()> {
+        self.admit_work(
+            session,
+            prompt,
+            0,
+            vec![],
+            None,
+            None,
+            [None; 2],
+            true,
+            None,
+            true,
         )
     }
 
@@ -682,6 +809,7 @@ impl PipelineScheduler {
         requested_checkpoints: [Option<usize>; crate::seam::TURN_CHECKPOINT_COUNT],
         prefill_only: bool,
         cache_lane: Option<usize>,
+        synthetic: bool,
     ) -> Result<()> {
         anyhow::ensure!(
             cache_lane.is_none_or(|lane| self
@@ -730,8 +858,11 @@ impl PipelineScheduler {
         self.sessions.insert(
             session,
             SessionState {
+                prefill_rows: self.prefill_chunk,
                 prefill_only,
                 cache_lane,
+                host_selector: None,
+                synthetic,
                 sampling,
                 multimodal,
                 prepared: !self.cache_enabled,
@@ -787,6 +918,23 @@ impl PipelineScheduler {
         self.sessions.get(&session).map(|state| &state.status)
     }
 
+    pub fn set_host_selector(
+        &mut self,
+        session: SessionId,
+        selector: Option<Arc<dyn super::HostTokenSelector>>,
+    ) -> Result<()> {
+        let state = self
+            .sessions
+            .get_mut(&session)
+            .ok_or_else(|| anyhow!("unknown sampling session"))?;
+        anyhow::ensure!(
+            !state.prepared && state.flight.is_none(),
+            "sampling policy changed after execution began"
+        );
+        state.host_selector = selector;
+        Ok(())
+    }
+
     pub fn generated(&self, session: SessionId) -> Option<&[u32]> {
         self.sessions
             .get(&session)
@@ -815,7 +963,7 @@ impl PipelineScheduler {
             .sessions
             .get(&session)
             .ok_or_else(|| anyhow!("missing session"))?;
-        let request = self.cache.plan_with_lane(
+        let mut request = self.cache.plan_with_lane(
             session,
             Arc::new(state.prompt.clone()),
             self.sessions
@@ -826,6 +974,8 @@ impl PipelineScheduler {
             state.requested_checkpoints,
             state.cache_lane,
         );
+        request.host_selector = state.host_selector.clone();
+        request.synthetic = state.synthetic;
         self.queue_preparation(request);
         Ok(())
     }
@@ -875,15 +1025,43 @@ impl PipelineScheduler {
         };
         let prefix = prepared[0].cached_tokens;
         if prepared.iter().any(|state| state.cached_tokens != prefix) {
+            if transaction.request.synthetic {
+                self.fail_session(session, "synthetic device-shard frontiers disagree".into());
+                return Ok(());
+            }
             anyhow::ensure!(
                 !transaction.request.reset,
                 "device prefix reset did not converge"
             );
             let mut reset = transaction.request;
             reset.reset = true;
+            reset.prefill_rows = None;
             reset.source = None;
             reset.recycle = None;
             self.queue_preparation(reset);
+            return Ok(());
+        }
+        let rows = prepared
+            .iter()
+            .filter_map(|state| state.prefill_rows)
+            .min()
+            .map(|rows| rows.min(self.prefill_chunk))
+            .filter(|&rows| rows > 0);
+        let needs_selection = rows.is_some()
+            && prepared
+                .iter()
+                .any(|state| state.prefill_rows.is_some() && state.prefill_rows != rows);
+        if needs_selection && transaction.request.prefill_rows != rows {
+            let mut chosen = transaction.request;
+            chosen.prefill_rows = rows;
+            self.queue_preparation(chosen);
+            return Ok(());
+        }
+        if needs_selection {
+            self.fail_session(
+                session,
+                "device Prefill row selection did not converge".into(),
+            );
             return Ok(());
         }
         let state = self
@@ -898,6 +1076,8 @@ impl PipelineScheduler {
             "invalid prepared prefix frontier"
         );
         state.prepared = true;
+        state.prefill_rows = rows.unwrap_or(self.prefill_chunk);
+        self.last_prefill_rows = state.prefill_rows;
         state.cached_tokens = prefix;
         state.next_position = prefix;
         state.history = Arc::new(state.prompt[..=prefix].to_vec());
@@ -912,6 +1092,9 @@ impl PipelineScheduler {
             tokens: prefix,
         });
         if state.prefill_only && prefix == state.prompt_end() {
+            if self.prefill_owner == Some(session) {
+                self.prefill_owner = None;
+            }
             state.status = SessionStatus::Finished;
             self.events.push_back(PipelineEvent::Finished {
                 session,
@@ -944,6 +1127,9 @@ impl PipelineScheduler {
                 self.prefill_owner = Some(owner);
             }
         }
+        // Request threads may ACK a completed cohort in a different order. Stable logical
+        // lane order keeps primary/peer bindings and prepared recordings reusable.
+        self.ready.make_contiguous().sort_unstable();
         let ready = self.ready.len();
         for _ in 0..ready {
             let session = self.ready.pop_front().expect("bounded ready scan");
@@ -994,7 +1180,7 @@ impl PipelineScheduler {
             }
             let end = if position < state.prompt.len() {
                 let natural = position
-                    .saturating_add(self.prefill_chunk)
+                    .saturating_add(state.prefill_rows)
                     .min(state.prompt_end());
                 state
                     .checkpoint_boundaries
@@ -1286,6 +1472,9 @@ impl PipelineScheduler {
                 StagePayload::Prefilled => {
                     return Err(anyhow!("non-final stage returned prompt completion"))
                 }
+                StagePayload::Stopped => {
+                    return Err(anyhow!("non-final stage returned sampling completion"))
+                }
             };
             let next_stage = worker_stage + 1;
             state.flight = Some(Flight {
@@ -1317,6 +1506,7 @@ impl PipelineScheduler {
             return Ok(());
         }
 
+        let stopped = matches!(result.payload, StagePayload::Stopped);
         let token = match result.payload {
             StagePayload::Token(token) if flight.sample => Some(token),
             StagePayload::Prefilled if !flight.sample => None,
@@ -1325,6 +1515,10 @@ impl PipelineScheduler {
             }
             StagePayload::Activations(_) => {
                 return Err(anyhow!("final stage returned an activation frame"));
+            }
+            StagePayload::Stopped if flight.sample => None,
+            StagePayload::Stopped => {
+                return Err(anyhow!("headless work returned sampling completion"))
             }
         };
         state.flight = None;
@@ -1361,7 +1555,7 @@ impl PipelineScheduler {
             return Ok(());
         }
 
-        if state.prefill_only {
+        if state.prefill_only || stopped {
             if self.prefill_owner == Some(session) {
                 self.prefill_owner = None;
             }
@@ -1421,11 +1615,43 @@ impl PipelineScheduler {
             }
             return Ok(false);
         }
-        match self
+        let reply = self
             .replies
             .recv()
-            .map_err(|_| anyhow!("all pipeline workers disconnected"))?
-        {
+            .map_err(|_| anyhow!("all pipeline workers disconnected"))?;
+        self.process_worker_reply(reply)
+    }
+
+    pub(crate) fn wake_sender(&self) -> SyncSender<()> {
+        self.event_wake.clone()
+    }
+
+    pub(crate) fn wait_for_work(&self, timeout: std::time::Duration) {
+        let _ = self.event_ready.recv_timeout(timeout);
+    }
+
+    /// A request ACK/cancel may arrive while a different GPU is still running. The coordinator
+    /// must stay responsive rather than block inside recv() on that GPU's completion.
+    pub(crate) fn poll_step(&mut self) -> Result<bool> {
+        if infr_core::shutdown::shutdown_requested() {
+            for state in self.sessions.values_mut() {
+                if state.status == SessionStatus::Running {
+                    state.cancel_requested = true;
+                }
+            }
+        }
+        self.pump()?;
+        match self.replies.try_recv() {
+            Ok(reply) => self.process_worker_reply(reply),
+            Err(mpsc::TryRecvError::Empty) => Ok(false),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow!("all pipeline workers disconnected"))
+            }
+        }
+    }
+
+    fn process_worker_reply(&mut self, reply: WorkerReply) -> Result<bool> {
+        match reply {
             WorkerReply::Controlled { stage, result } => {
                 self.submitted -= 1;
                 self.control_reply = Some((stage, result));
@@ -2160,5 +2386,38 @@ mod tests {
             }) as Box<dyn StageExecutor>
         };
         assert!(PipelineScheduler::new(vec![make(0, 0..1), make(1, 2..3)], 1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod delivery_batch_tests {
+    use super::*;
+    use crate::pipeline::SimulatedStage;
+    #[test]
+    fn staggered_ack_can_rejoin_a_batch_but_a_slow_client_never_blocks_it_forever() -> Result<()> {
+        let stage = SimulatedStage::new(StageSpec::new(0, 0..2, 2)?, 8, 0, None)?;
+        let mut scheduler = PipelineScheduler::with_limits(vec![Box::new(stage)], 1, 2, 4)?;
+        scheduler.batch_rows[0] = 8;
+        scheduler.require_delivery_ack();
+        scheduler.admit(SessionId(1), vec![1; 8], 3, vec![])?;
+        scheduler.admit(SessionId(2), vec![3; 8], 3, vec![])?;
+        scheduler.run_until_idle()?;
+        scheduler.acknowledge(SessionId(1), 1, true)?;
+        assert!(scheduler.delivery_batch_wait().is_some());
+        scheduler.acknowledge(SessionId(2), 1, true)?;
+        assert!(scheduler.delivery_batch_wait().is_none());
+        scheduler.run_until_idle()?;
+        assert_eq!(scheduler.generated(SessionId(1)).unwrap().len(), 2);
+        assert_eq!(scheduler.generated(SessionId(2)).unwrap().len(), 2);
+        scheduler.acknowledge(SessionId(1), 2, true)?;
+        assert!(scheduler.delivery_batch_wait().is_some());
+        scheduler.delivery_batch_deadline = Some(std::time::Instant::now());
+        assert!(scheduler.delivery_batch_wait().is_none());
+        scheduler.run_until_idle()?;
+        assert_eq!(scheduler.generated(SessionId(1)).unwrap().len(), 3);
+        assert_eq!(scheduler.generated(SessionId(2)).unwrap().len(), 2);
+        scheduler.acknowledge(SessionId(2), 2, false)?;
+        scheduler.run_until_idle()?;
+        Ok(())
     }
 }

@@ -1,7 +1,6 @@
-//! Local-session adapter for the same device forward used by layer-pipeline workers.
-//!
-//! Session checkout, prefix/SSD recovery, batching and token ACK policy remain in ParallelSeam.
-//! This adapter borrows their state; it neither forks KV nor creates another scheduler.
+//! Borrowed-state adapter retained for dense and deferred speculative compatibility callers.
+//! Ordinary MoE frontends use MoERuntime directly; this adapter calls the same stage forward
+//! without creating a second backend executor or copying the borrowed KV state.
 
 use super::*;
 
@@ -166,6 +165,7 @@ pub(super) fn generate(
                             history,
                             input: None,
                             sampler,
+                            host_selector: None,
                             reasoning,
                             multimodal: parallel.mrope_plans[lane + 1],
                             mrope_cache: cohort.mrope[lane + 1].mrope_cache.clone(),
@@ -173,6 +173,7 @@ pub(super) fn generate(
                     )
                     .collect::<Vec<_>>();
                 let mut forward = StageForward {
+                    prefill_reserve: None,
                     first: 0,
                     end: cfg.n_layer,
                     start: positions[0],
@@ -182,6 +183,7 @@ pub(super) fn generate(
                     outbound: None,
                     io: &mut cohort.io,
                     sampler,
+                    host_selector: None,
                     reasoning: guard,
                     output: &mut output,
                     peers: &mut peers,

@@ -1,11 +1,11 @@
 //! Benchmark attribution, deliberately outside the scheduler and inference paths.
 
-use super::ParallelSeam;
+use super::CompatibilityEngine;
 use crate::Config;
 use infr_core::{tensor::DType, SizeSpec};
 use serde_json::{json, Value};
 
-impl ParallelSeam {
+impl CompatibilityEngine {
     /// Snapshot the initialized engine after a benchmark suite, with no GPU work.
     ///
     /// Call after requests have returned their slots, outside a private Rayon pool. The pool

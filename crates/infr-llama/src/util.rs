@@ -63,6 +63,7 @@ pub(crate) const LLAMA4_PRE_RE: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p
 /// enough to native-upload to VRAM like any other weight (see `wload`/`wpush` in `seam.rs`)
 /// and the projection + RMSNorm now run as GPU graph ops instead of a host GEMV. Shared by the GPU
 /// and CPU loaders.
+#[derive(Clone, Copy)]
 pub(crate) struct PerLayerEmbd {
     pub(crate) npl: usize,                       // per-layer embedding width (256)
     pub(crate) n_layer: usize,                   // number of layers (35)

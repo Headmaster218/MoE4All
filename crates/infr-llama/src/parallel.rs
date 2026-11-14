@@ -1,39 +1,15 @@
-//! [`ParallelSeam`] — the N-slot concurrent generation engine behind `infr serve --parallel N`.
+//! Source-compatible parallel frontend. Ordinary Vulkan MoE requests delegate to the common
+//! N-device runtime (including N=1); see `parallel_runtime.rs`.
 //!
-//! # What this is (and what it is not)
-//!
-//! Every sequence owns one KV slot. Supported Qwen hybrid text requests register with one persistent compute
-//! worker before tokenization, then enqueue their prepared task and remain under that scheduler
-//! through completion; no request thread doubles as the cohort leader. Decode rows run
-//! layer-synchronously. Up to 96 uncached prompt tokens advance as teacher-forced rows in the same
-//! Decode-LRU graphs; longer prompts share the configured ubatch in one exclusive Prefill-ring
-//! phase before decode resumes. Stateless work and paged expert traffic are shared while every
-//! sequence retains independent positions, KV/recurrent state and sampling. Qwen3.8 dense/sparse
-//! QSA rows form compatible subgroups but never fall back to independent request loops. Other architectures
-//! and constrained generation retain the established interleaved path through
-//! [`crate::sampling::StepGate`].
-//!
-//! # VRAM: how `-np` interacts with `--ctx`
-//!
-//! N slots means N independent KV/recurrent states. The fit solver prices all N states plus one
-//! shared runtime workspace and returns the maximum per-slot context, so raising `-np` cannot OOM
-//! a device that `-np 1` fit. (It is NOT the same footprint — when the trained window is below the
-//! fit, `-np 4` may allocate more total state than `-np 1`; what it cannot do is exceed the budget.
-//! The visible cost can be a smaller per-request window.) An
-//! explicit `--ctx C` is used verbatim per slot, and the Vulkan alloc-time budget guard is left to
-//! fail it cleanly if `N * C` truly doesn't fit.
-//!
-//! Slots are forked EAGERLY at startup (weights are shared through `Arc<SeamWeights>`; a fork costs
-//! only its own KV + IO buffers). That means a VRAM refusal happens at boot with a clear message,
-//! never halfway through serving.
-//!
-//! When `kv.session_cache_dir` is explicitly set, a background worker streams idle dynamic Q8 KV
-//! state to checksummed files and releases its physical 32K segments. A later prefix match restores
-//! that state into any free resident slot. This extends the number of retained conversations; it
-//! does not alter the scheduler policy described above.
+//! The private compatibility engine below retains dense execution and the separately deferred
+//! MTP/Lookup strategies. It rejects ordinary MoE construction. Its slot pool, StepGate and
+//! speculative helpers are not an alternate ordinary-MoE admission or generation path.
 
 #[path = "parallel_report.rs"]
 pub(crate) mod parallel_report;
+#[path = "parallel_runtime.rs"]
+mod runtime;
+pub use runtime::ParallelSeam;
 
 use crate::sampling::{ParallelSampler, RequestCtx, RequestSampling, StepGate};
 use crate::seam::token_delivery::{self, ParallelTokenCallback, TokenDelivery};
@@ -1015,7 +991,7 @@ struct BatchChannels {
 }
 
 struct BatchTokenDelivery<'a> {
-    engine: &'a ParallelSeam,
+    engine: &'a CompatibilityEngine,
     channels: &'a [Option<BatchChannels>],
     progress_bases: &'a [(usize, usize, usize)],
     streamed: &'a mut [usize],
@@ -1061,12 +1037,12 @@ struct DecodeBatchQueue {
 }
 
 struct BatchRegistration<'a> {
-    engine: &'a ParallelSeam,
+    engine: &'a CompatibilityEngine,
     active: bool,
 }
 
 impl<'a> BatchRegistration<'a> {
-    fn new(engine: &'a ParallelSeam) -> Self {
+    fn new(engine: &'a CompatibilityEngine) -> Self {
         engine
             .decode_batch
             .lock()
@@ -1101,7 +1077,7 @@ impl Drop for BatchRegistration<'_> {
 }
 
 struct SlotGuard<'a> {
-    engine: &'a ParallelSeam,
+    engine: &'a CompatibilityEngine,
     idx: usize,
     kv: Option<SeamKv>,
     detached: bool,
@@ -1341,7 +1317,7 @@ fn cold_session_worker(
 
 /// The concurrent seam engine. Request threads own tokenization, streaming and one checked-out
 /// session; a persistent worker exclusively owns batched compute scheduling.
-pub struct ParallelSeam {
+pub(crate) struct CompatibilityEngine {
     /// Declared first so `Drop` joins both workers before model/backend fields drop.
     scheduler_worker: Option<SchedulerWorker>,
     cold_worker: Option<ColdWorker>,
@@ -1373,7 +1349,7 @@ pub struct ParallelSeam {
     mtp_heads: Option<Arc<Mutex<Vec<MtpSlotState>>>>,
 }
 
-impl ParallelSeam {
+impl CompatibilityEngine {
     fn batch_decode_progress(
         &self,
         prompt_tokens: usize,
@@ -1392,30 +1368,21 @@ impl ParallelSeam {
         }
     }
 
-    /// Build an N-slot engine: upload the weights once (via a warmup generation on slot 0, which is
-    /// also what compiles every lazily-built pipeline), then fork N-1 sibling slots off it.
-    ///
-    /// `want_ctx` is the `--ctx` / `INFR_CTX` spec (token count or `%` of the free-VRAM KV
-    /// capacity); `None` derives the per-slot window. See [`SeamModel::vulkan_slot_ctx`].
-    pub fn new(
-        model: SeamModel,
-        n_slots: usize,
-        want_ctx: Option<infr_core::SizeSpec>,
-    ) -> Result<Self> {
-        Self::new_on(None, model, n_slots, want_ctx)
-    }
-
-    /// [`new`](Self::new) pinned to physical device `dev`: `Some(idx)` binds `VulkanN`
-    /// ([`infr_vulkan::VulkanBackend::new_on_with`], bypassing `device.dev`/the discrete-default
-    /// rule), `None` is the default device (byte-identical to `new`). This is what lets `infr multi` host
-    /// several concurrent-slot engines side by side, each on its own GPU: the whole engine (weights,
-    /// N KV slots, recorder) lives on the ONE backend this constructs, so nothing crosses devices.
+    /// Dense/speculative compatibility engine pinned to one device. Ordinary MoE callers
+    /// are routed to the shared runtime by the public ParallelSeam facade.
+    /// Weights upload once and sibling slots share their immutable storage.
     pub fn new_on(
         dev: Option<usize>,
         model: SeamModel,
         n_slots: usize,
         want_ctx: Option<infr_core::SizeSpec>,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            model.config().moe.is_none()
+                || model.engine_cfg().spec.mtp
+                || model.engine_cfg().spec.lookup,
+            "ordinary MoE must use the shared N-device runtime"
+        );
         let n_slots = n_slots.max(1);
         let ecfg = model.cfg().clone();
         let vk = match dev {
@@ -5047,23 +5014,9 @@ impl ParallelSeam {
         }
     }
 
-    pub fn render_chat_messages(&self, messages: &[(&str, &str)]) -> Result<String> {
-        self.model.render_chat_messages(messages)
-    }
-
     /// Generate one sequence: check out a slot, enqueue its work, stream scheduler events, and
     /// return the slot as soon as this request completes.
-    pub fn generate(
-        &self,
-        prompt: &str,
-        max_new: usize,
-        constraint: Option<&mut crate::grammar::Constraint>,
-        req: &RequestCtx,
-        on_piece: impl FnMut(&str),
-    ) -> Result<GenStats> {
-        self.generate_turn(prompt, None, max_new, constraint, req, on_piece)
-    }
-
+    ///
     /// Generate one turn through the authoritative Qwen3.8 scheduler. Eligible requests register
     /// before tokenization, then stay owned by the dedicated worker from KV reconciliation through
     /// their final decode token; they never fall back to the legacy per-request StepGate path.

@@ -26,6 +26,9 @@ fn real_device_cache_clone_matches_fresh_independent_lanes() -> anyhow::Result<(
     if let Ok(counts) = std::env::var("MOE4ALL_TEST_RUNTIME_LAYERS") {
         cfg.multi.pipeline_layers = counts;
     }
+    if let Ok(layers) = std::env::var("MOE4ALL_TEST_RUNTIME_RESIDENT_LAYERS") {
+        cfg.paging.resident_layers = layers;
+    }
     cfg.device.ubatch = Some(2048);
     let model = Arc::new(SeamModel::load_with(
         std::path::Path::new(&model_path),

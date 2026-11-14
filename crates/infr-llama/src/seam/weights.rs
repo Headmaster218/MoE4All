@@ -1388,7 +1388,7 @@ impl SeamKv {
             let conv_zero = vec![0f32; conv_elems];
             let s_zero = vec![0f32; s_elems];
             for l in 0..cfg.n_layer {
-                if cfg.is_recurrent_layer(l) {
+                if self.owns_layer(l) && cfg.is_recurrent_layer(l) {
                     be.upload(self.kbufs[l].as_ref(), bytemuck::cast_slice(&conv_zero))
                         .map_err(|e| anyhow!("{e}"))?;
                     be.upload(self.vbufs[l].as_ref(), bytemuck::cast_slice(&s_zero))

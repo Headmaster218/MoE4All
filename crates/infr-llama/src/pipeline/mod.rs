@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
+pub(crate) mod benchmark;
+mod host_sampling;
 mod placement;
 pub(crate) mod profile;
 #[cfg(test)]
@@ -29,6 +31,11 @@ pub use scheduler::{PipelineEvent, PipelineScheduler, SessionStatus};
 pub use service::MoERuntime;
 /// Source-compatible name for integrations; it is the same runtime for any device count.
 pub type PipelineEngine = MoERuntime;
+
+/// Optional host policy (grammar/tool constraints), using the same forward and delivery path.
+pub trait HostTokenSelector: fmt::Debug + Send + Sync {
+    fn select(&self, logits: Vec<f32>) -> Result<Option<u32>>;
+}
 pub use session::{PreparedSession, SessionPreparation};
 #[doc(hidden)]
 pub use simulated::SimulatedStage;
@@ -46,6 +53,7 @@ pub struct PipelineModuleBackends {
 /// They never borrow another worker's queue or create a second LLM backend.
 #[doc(hidden)]
 pub enum RuntimeDeviceControl {
+    BenchmarkPhase(bool),
     Snapshot,
     Embedding,
     Vision,
@@ -62,8 +70,9 @@ pub struct RuntimeDeviceSnapshot {
 
 #[doc(hidden)]
 pub enum RuntimeDeviceReply {
-    Snapshot(RuntimeDeviceSnapshot),
-    Module(infr_vulkan::VulkanBackend),
+    Acknowledged,
+    Snapshot(Box<RuntimeDeviceSnapshot>),
+    Module(Box<infr_vulkan::VulkanBackend>),
 }
 
 /// Stable identity of one conversation across every pipeline stage.
@@ -486,6 +495,8 @@ pub enum StagePayload {
     Token(u32),
     /// A headless prompt chunk completed at the final stage.
     Prefilled,
+    /// A host sampling policy completed without another output token.
+    Stopped,
 }
 
 #[derive(Debug, PartialEq)]
@@ -499,6 +510,9 @@ pub struct StageResult {
 /// Long-lived execution endpoint owned by one physical device worker.
 pub trait StageExecutor: Send + 'static {
     fn device_control(&mut self, _request: RuntimeDeviceControl) -> Result<RuntimeDeviceReply> {
+        if matches!(_request, RuntimeDeviceControl::BenchmarkPhase(_)) {
+            return Ok(RuntimeDeviceReply::Acknowledged);
+        }
         anyhow::bail!("device endpoint does not expose Vulkan telemetry or auxiliary clients")
     }
     /// Runs only after every active logical session has drained its device state.

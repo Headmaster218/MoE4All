@@ -21,6 +21,8 @@ enum Command {
         checkpoints: [Option<usize>; crate::seam::TURN_CHECKPOINT_COUNT],
         prefill_only: bool,
         cache_lane: Option<usize>,
+        host_selector: Option<Arc<dyn super::HostTokenSelector>>,
+        synthetic: bool,
         replies: mpsc::Sender<Reply>,
     },
     Cancel(SessionId),
@@ -29,7 +31,10 @@ enum Command {
         generated: usize,
         keep_going: bool,
     },
-    ClearBenchmark(mpsc::Sender<Result<()>>),
+    ClearSessions {
+        benchmark: bool,
+        reply: mpsc::Sender<Result<()>>,
+    },
     DeviceControl {
         stage: usize,
         request: super::RuntimeDeviceControl,
@@ -38,7 +43,32 @@ enum Command {
     Shutdown,
 }
 
-enum Reply {
+struct CommandSender {
+    tx: mpsc::SyncSender<Command>,
+    wake: mpsc::SyncSender<()>,
+}
+impl CommandSender {
+    fn send(&self, command: Command) -> Result<()> {
+        self.tx
+            .send(command)
+            .map_err(|_| anyhow!("runtime command queue closed"))?;
+        let _ = self.wake.try_send(());
+        Ok(())
+    }
+    fn try_send(&self, command: Command) -> Result<()> {
+        self.tx
+            .try_send(command)
+            .map_err(|_| anyhow!("runtime command queue unavailable"))?;
+        let _ = self.wake.try_send(());
+        Ok(())
+    }
+}
+
+pub(super) enum Reply {
+    Sample {
+        logits: Vec<f32>,
+        selected: mpsc::SyncSender<Result<Option<u32>>>,
+    },
     Cached(usize),
     Prefill(usize, usize),
     Token(u32),
@@ -60,15 +90,37 @@ fn decode_budget(prompt: usize, requested: usize, context: usize) -> Result<usiz
     Ok(requested.min(context.saturating_sub(prompt + 1)))
 }
 
+fn runtime_devices(
+    configured: Option<&[usize]>,
+    selected: Option<usize>,
+    default: impl FnOnce() -> Result<usize>,
+) -> Result<Vec<usize>> {
+    if let Some(devices) = configured {
+        ensure!(!devices.is_empty(), "runtime requires at least one device");
+        ensure!(
+            selected.is_none_or(|index| devices[0] == index),
+            "preopened/selected device differs from the first configured runtime device"
+        );
+        Ok(devices.to_vec())
+    } else {
+        Ok(vec![match selected {
+            Some(index) => index,
+            None => default()?,
+        }])
+    }
+}
+
 /// A persistent multi-device service. At most eight active KV slots; excess requests queue without
 /// allocating KV or uploading model weights again. One coordinator owns admission/cancellation.
 pub struct MoERuntime {
     model: Arc<SeamModel>,
-    tx: mpsc::SyncSender<Command>,
+    tx: CommandSender,
     worker: Option<JoinHandle<()>>,
     next_id: std::sync::atomic::AtomicU64,
     max_ctx: usize,
     slots: usize,
+    devices: usize,
+    prefill_rows: usize,
 }
 
 impl MoERuntime {
@@ -90,26 +142,78 @@ impl MoERuntime {
         embedding_device: Option<usize>,
         vision_device: Option<usize>,
     ) -> Result<(Self, super::PipelineModuleBackends)> {
+        Self::open_selected(
+            model,
+            slots,
+            want_ctx,
+            embedding_device,
+            vision_device,
+            None,
+            None,
+        )
+    }
+
+    pub fn open_on(
+        model: SeamModel,
+        device: Option<usize>,
+        slots: usize,
+        want_ctx: Option<infr_core::SizeSpec>,
+    ) -> Result<Self> {
+        Self::open_selected(Arc::new(model), slots, want_ctx, None, None, device, None)
+            .map(|(runtime, _)| runtime)
+    }
+
+    pub fn open_with_backend(
+        model: SeamModel,
+        slots: usize,
+        want_ctx: Option<infr_core::SizeSpec>,
+        backend: infr_vulkan::VulkanBackend,
+    ) -> Result<Self> {
+        Self::open_selected(
+            Arc::new(model),
+            slots,
+            want_ctx,
+            None,
+            None,
+            None,
+            Some(backend),
+        )
+        .map(|(runtime, _)| runtime)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_selected(
+        model: Arc<SeamModel>,
+        slots: usize,
+        want_ctx: Option<infr_core::SizeSpec>,
+        embedding_device: Option<usize>,
+        vision_device: Option<usize>,
+        device: Option<usize>,
+        opened: Option<infr_vulkan::VulkanBackend>,
+    ) -> Result<(Self, super::PipelineModuleBackends)> {
         use infr_core::backend::Backend;
         ensure!(
             (1..=8).contains(&slots),
             "runtime supports 1..=8 active sessions"
         );
         let ec = model.engine_cfg();
-        let devices = match &ec.multi.pipeline {
-            Some(devices) => devices.clone(),
-            None => vec![
-                infr_vulkan::VulkanBackend::enumerate_devices(ec)?
-                    .into_iter()
-                    .find(|device| device.is_default_pick)
-                    .ok_or_else(|| anyhow!("no selected Vulkan device"))?
-                    .index,
-            ],
-        };
-        ensure!(!devices.is_empty(), "runtime requires at least one device");
+        let selected = opened
+            .as_ref()
+            .map(|backend| backend.device_index())
+            .or(device);
+        let devices = runtime_devices(ec.multi.pipeline.as_deref(), selected, || {
+            infr_vulkan::VulkanBackend::enumerate_devices(ec)?
+                .into_iter()
+                .find(|device| device.is_default_pick)
+                .map(|device| device.index)
+                .ok_or_else(|| anyhow!("no selected Vulkan device"))
+        })?;
         let (max_ctx, opened) = if devices.len() == 1 {
-            let backend = infr_vulkan::VulkanBackend::new_on_with(devices[0], ec.clone())
-                .map_err(|error| anyhow!("open runtime device: {error}"))?;
+            let backend = match opened {
+                Some(backend) => backend,
+                None => infr_vulkan::VulkanBackend::new_on_with(devices[0], ec.clone())
+                    .map_err(|error| anyhow!("open runtime device: {error}"))?,
+            };
             let caps = backend.capabilities();
             let pins = Arc::new(crate::seam::PlacementPins::for_device_slots(
                 slots,
@@ -125,7 +229,18 @@ impl MoERuntime {
             let context = want_ctx
                 .map(|size| size.resolve(model.config().n_ctx_train as u64) as usize)
                 .unwrap_or_else(|| model.config().n_ctx_train.min(32 * 1024));
-            (context, None)
+            let opened = opened.map(|backend| {
+                let caps = backend.capabilities();
+                let pins = Arc::new(crate::seam::PlacementPins::for_device_slots(
+                    slots,
+                    infr_vulkan::DeviceClass {
+                        integrated: caps.integrated,
+                        compute_units: caps.compute_units,
+                    },
+                ));
+                (backend, pins)
+            });
+            (context, opened)
         };
         let placement = model.plan_vulkan_pipeline(devices, max_ctx, slots)?;
         let (scheduler, modules) = model.vulkan_pipeline_with_preopened(
@@ -182,8 +297,14 @@ impl MoERuntime {
         max_ctx: usize,
     ) -> Result<(Self, super::PipelineModuleBackends)> {
         let max_ctx = scheduler.context_limit().unwrap_or(max_ctx);
+        let devices = scheduler.n_devices();
+        let prefill_rows = scheduler.prefill_rows();
         scheduler.require_delivery_ack();
         let (tx, rx) = mpsc::sync_channel(64);
+        let tx = CommandSender {
+            tx,
+            wake: scheduler.wake_sender(),
+        };
         let eos = if model.engine_cfg().sampling.ignore_eos {
             Vec::new()
         } else {
@@ -202,6 +323,8 @@ impl MoERuntime {
                 next_id: std::sync::atomic::AtomicU64::new(0),
                 max_ctx,
                 slots,
+                devices,
+                prefill_rows,
             },
             modules,
         ))
@@ -217,10 +340,21 @@ impl MoERuntime {
         self.slots
     }
 
+    pub fn n_devices(&self) -> usize {
+        self.devices
+    }
+    pub fn prefill_rows(&self) -> usize {
+        self.prefill_rows
+    }
+
     pub fn clear_benchmark_slots(&self) -> Result<()> {
+        self.reset_sessions(true)
+    }
+
+    pub fn reset_sessions(&self, benchmark: bool) -> Result<()> {
         let (reply, result) = mpsc::channel();
         self.tx
-            .send(Command::ClearBenchmark(reply))
+            .send(Command::ClearSessions { benchmark, reply })
             .map_err(|_| anyhow!("runtime coordinator stopped"))?;
         result
             .recv()
@@ -247,9 +381,41 @@ impl MoERuntime {
 
     pub fn device_snapshot(&self, stage: usize) -> Result<super::RuntimeDeviceSnapshot> {
         match self.device_control(stage, super::RuntimeDeviceControl::Snapshot)? {
-            super::RuntimeDeviceReply::Snapshot(snapshot) => Ok(snapshot),
+            super::RuntimeDeviceReply::Snapshot(snapshot) => Ok(*snapshot),
             _ => Err(anyhow!("invalid device snapshot response")),
         }
+    }
+
+    pub fn benchmark_configuration(&self) -> Result<serde_json::Value> {
+        let mut stages = (0..self.devices)
+            .map(|stage| {
+                self.device_snapshot(stage).map(|snapshot| {
+                    let mut configuration = snapshot.configuration;
+                    configuration["physical_vram_total_bytes"] = snapshot.vram.total.into();
+                    configuration["physical_vram_available_bytes"] = snapshot.vram.available.into();
+                    configuration["physical_vram_available_is_live"] = snapshot.vram.live.into();
+                    configuration["unified_memory"] = snapshot.vram.uma.into();
+                    configuration
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut primary = stages[0].clone();
+        if stages.len() > 1 {
+            let budget = stages.iter().try_fold(0u64, |sum, config| {
+                sum.checked_add(config["actual_vram_budget_bytes"].as_u64()?)
+            });
+            primary["actual_vram_budget_bytes"] = serde_json::json!(budget);
+            primary["actual_vram_budget_scope"] = "sum_backend_allocation_ceilings".into();
+            for key in ["kv_type_k", "kv_type_v", "kv_layout"] {
+                if stages.iter().any(|config| config[key] != primary[key]) {
+                    primary[key] = serde_json::Value::Null;
+                    primary["kv_unknown_reason"] = "device_shard_layouts_differ".into();
+                }
+            }
+        }
+        primary["runtime_device_count"] = self.devices.into();
+        primary["runtime_stages"] = serde_json::Value::Array(std::mem::take(&mut stages));
+        Ok(primary)
     }
 
     pub fn fork_module_backend(
@@ -265,7 +431,7 @@ impl MoERuntime {
                 super::RuntimeDeviceControl::Embedding
             },
         )? {
-            super::RuntimeDeviceReply::Module(backend) => Ok(backend),
+            super::RuntimeDeviceReply::Module(backend) => Ok(*backend),
             _ => Err(anyhow!("invalid module backend response")),
         }
     }
@@ -288,6 +454,18 @@ impl MoERuntime {
         request: &RequestCtx,
         on_piece: impl FnMut(&str),
     ) -> Result<GenStats> {
+        self.generate_turn_constrained(prompt, prefixes, max_new, None, request, on_piece)
+    }
+
+    pub fn generate_turn_constrained(
+        &self,
+        prompt: &str,
+        prefixes: crate::seam::TurnCheckpointPrefixes<'_>,
+        max_new: usize,
+        constraint: Option<&mut crate::grammar::Constraint>,
+        request: &RequestCtx,
+        on_piece: impl FnMut(&str),
+    ) -> Result<GenStats> {
         let tokens = self.model.encode(prompt)?;
         let checkpoints = self
             .model
@@ -303,6 +481,9 @@ impl MoERuntime {
             request,
             on_piece,
             true,
+            false,
+            None,
+            constraint,
             false,
             None,
         )
@@ -335,12 +516,38 @@ impl MoERuntime {
             false,
             false,
             None,
+            None,
+            false,
+            None,
         )
         .map(|(_, stats)| stats)
     }
 
     /// Token-level frontend uses exactly the same admission, cache, sampling and delivery
     /// acknowledgements as API/conversation, without paying for streaming text decoding.
+    pub(crate) fn generate_ids_stream(
+        &self,
+        tokens: Vec<u32>,
+        max_new: usize,
+        request: &RequestCtx,
+        mut on_id: impl FnMut(u32),
+    ) -> Result<(Vec<u32>, GenStats)> {
+        self.generate_tokens(
+            tokens,
+            None,
+            [None; 2],
+            max_new,
+            request,
+            |_| {},
+            false,
+            false,
+            None,
+            None,
+            false,
+            Some(&mut on_id),
+        )
+    }
+
     pub fn generate_ids(
         &self,
         tokens: Vec<u32>,
@@ -368,12 +575,34 @@ impl MoERuntime {
             false,
             false,
             None,
+            None,
+            false,
+            None,
         )
     }
 
     pub fn prefill_ids(&self, tokens: Vec<u32>, request: &RequestCtx) -> Result<GenStats> {
         let checkpoint = tokens.len().checked_sub(1).filter(|&position| position > 0);
         self.prefill_ids_with_lane(tokens, [checkpoint, None], None, request)
+    }
+
+    pub fn seed_benchmark_tokens(&self, mut tokens: Vec<u32>) -> Result<()> {
+        tokens.push(0); // one deliberately unfed frontier; no sampling/forward is requested
+        self.generate_tokens(
+            tokens,
+            None,
+            [None; 2],
+            0,
+            &RequestCtx::new(Default::default()),
+            |_| {},
+            false,
+            true,
+            None,
+            None,
+            true,
+            None,
+        )
+        .map(|_| ())
     }
 
     pub fn prepare_benchmark_slots(
@@ -463,6 +692,9 @@ impl MoERuntime {
             false,
             true,
             lane,
+            None,
+            false,
+            None,
         )
         .map(|(_, stats)| stats)
     }
@@ -475,31 +707,77 @@ impl MoERuntime {
         request: &RequestCtx,
         on_piece: impl FnMut(&str),
     ) -> Result<GenStats> {
+        self.generate_multimodal_turn(prompt, None, images, max_new, request, on_piece)
+    }
+
+    pub fn generate_multimodal_turn(
+        &self,
+        prompt: &str,
+        stable_prefix: Option<&str>,
+        images: Vec<crate::parallel::MultimodalEmbedding>,
+        max_new: usize,
+        request: &RequestCtx,
+        on_piece: impl FnMut(&str),
+    ) -> Result<GenStats> {
+        if images.is_empty() {
+            return self.generate_turn_with_checkpoints(
+                prompt,
+                crate::seam::TurnCheckpointPrefixes::edit(stable_prefix),
+                max_new,
+                request,
+                on_piece,
+            );
+        }
         let image_pad = self
             .model
             .tokenizer()
             .token_to_id("<|image_pad|>")
             .ok_or_else(|| anyhow!("model tokenizer has no image marker"))?;
+        let raw = self.model.encode(prompt)?;
+        let checkpoints = self
+            .model
+            .turn_checkpoints(
+                &raw,
+                crate::seam::TurnCheckpointPrefixes::edit(stable_prefix),
+            )?
+            .map_or([None; 2], |checkpoint| checkpoint.boundaries());
         let (tokens, plan) = crate::parallel::expand_multimodal_prompt(
-            &self.model.encode(prompt)?,
+            &raw,
             image_pad,
             images,
             self.model.config().n_embd,
         )?;
+        let checkpoints = checkpoints.map(|boundary| {
+            boundary.map(|boundary| {
+                let mut extra = 0;
+                for span in &plan.spans {
+                    let raw_position = span.start - extra;
+                    if raw_position >= boundary {
+                        break;
+                    }
+                    extra += span.n_tokens - 1;
+                }
+                boundary + extra
+            })
+        });
         self.generate_tokens(
             tokens,
             Some(Arc::new(plan)),
-            [None; crate::seam::TURN_CHECKPOINT_COUNT],
+            checkpoints,
             max_new,
             request,
             on_piece,
             true,
             false,
             None,
+            None,
+            false,
+            None,
         )
         .map(|(_, stats)| stats)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn generate_tokens(
         &self,
         tokens: Vec<u32>,
@@ -511,6 +789,9 @@ impl MoERuntime {
         stream_text: bool,
         prefill_only: bool,
         cache_lane: Option<usize>,
+        constraint: Option<&mut crate::grammar::Constraint>,
+        synthetic: bool,
+        mut on_id: Option<&mut dyn FnMut(u32)>,
     ) -> Result<(Vec<u32>, GenStats)> {
         let max_new = decode_budget(tokens.len(), max_new, self.max_ctx)?;
         let n_prompt = tokens.len();
@@ -527,6 +808,17 @@ impl MoERuntime {
             .map(SessionId)
             .map_err(|_| anyhow!("multi-device request ID exhausted"))?;
         let (replies, rx) = mpsc::channel();
+        let mut grammar = constraint.map(|constraint| {
+            super::host_sampling::ConstrainedSampling::new(
+                constraint,
+                request,
+                &self.model.engine_cfg().sampling,
+            )
+        });
+        let host_selector = grammar.as_ref().map(|_| {
+            Arc::new(super::host_sampling::ChannelSelector(replies.clone()))
+                as Arc<dyn super::HostTokenSelector>
+        });
         self.tx
             .send(Command::Submit {
                 id,
@@ -537,11 +829,13 @@ impl MoERuntime {
                 checkpoints,
                 prefill_only,
                 cache_lane,
+                host_selector,
+                synthetic,
                 replies,
             })
             .map_err(|_| anyhow!("multi-device coordinator stopped"))?;
         struct CancelOnDrop<'a> {
-            tx: &'a mpsc::SyncSender<Command>,
+            tx: &'a CommandSender,
             id: SessionId,
             done: bool,
         }
@@ -557,8 +851,14 @@ impl MoERuntime {
             id,
             done: false,
         };
+        let mut grammar_eos = self.model.config().eos_ids.clone();
+        if !grammar_eos.contains(&self.model.config().eos) {
+            grammar_eos.push(self.model.config().eos);
+        }
         let mut ids = Vec::new();
         let mut emitted = String::new();
+        let mut decode_pending = Vec::new();
+        let mut decode_printed = 0;
         let mut cached_tokens = 0usize;
         let completed_stats;
         // Optional aggregate only. The default path performs no per-token clock reads.
@@ -568,6 +868,15 @@ impl MoERuntime {
                 let _ = self.tx.try_send(Command::Cancel(id));
             }
             match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Reply::Sample { logits, selected }) => {
+                    let choice = grammar
+                        .as_mut()
+                        .ok_or_else(|| anyhow!("unexpected host sampling request"))
+                        .and_then(|grammar| grammar.select(logits, &grammar_eos));
+                    selected
+                        .send(choice)
+                        .map_err(|_| anyhow!("device sampling request was withdrawn"))?;
+                }
                 Ok(Reply::Cached(tokens)) => cached_tokens = tokens,
                 Ok(Reply::Prefill(completed, total)) => {
                     request.report_progress(infr_core::GenerationProgress {
@@ -582,6 +891,9 @@ impl MoERuntime {
                 }
                 Ok(Reply::Token(token)) => {
                     ids.push(token);
+                    if let Some(callback) = on_id.as_mut() {
+                        callback(token);
+                    }
                     request.report_progress(infr_core::GenerationProgress {
                         phase: infr_core::GenerationPhase::Decode,
                         prompt_tokens: n_prompt as u64,
@@ -594,22 +906,29 @@ impl MoERuntime {
                     let profile_start = frontend_profile
                         .as_ref()
                         .map(|_| infr_core::timeline::clock_ns());
-                    let text = stream_text.then(|| self.model.decode(&ids)).transpose()?;
-                    let profile_decoded = profile_start.map(|_| infr_core::timeline::clock_ns());
-                    if let Some(suffix) = text.as_ref().and_then(|text| text.strip_prefix(&emitted))
-                    {
-                        // Token decoders can end on an incomplete UTF-8 scalar. Wait for its next
-                        // token instead of exposing a replacement character then retracting it.
-                        if !suffix.ends_with('\u{fffd}') {
-                            on_piece(suffix);
-                            emitted = text.clone().unwrap();
-                        }
+                    let mut callback_ns = 0u64;
+                    if stream_text {
+                        crate::util::stream_token(
+                            self.model.tokenizer(),
+                            &mut decode_pending,
+                            &mut decode_printed,
+                            token,
+                            &mut |piece| {
+                                let start = profile_start.map(|_| infr_core::timeline::clock_ns());
+                                on_piece(piece);
+                                emitted.push_str(piece);
+                                if let Some(start) = start {
+                                    callback_ns +=
+                                        infr_core::timeline::clock_ns().saturating_sub(start);
+                                }
+                            },
+                        );
                     }
-                    if let (Some(totals), Some(start), Some(decoded)) =
-                        (&mut frontend_profile, profile_start, profile_decoded)
-                    {
-                        totals[0] += decoded.saturating_sub(start);
-                        totals[1] += infr_core::timeline::clock_ns().saturating_sub(decoded);
+                    if let (Some(totals), Some(start)) = (&mut frontend_profile, profile_start) {
+                        totals[0] += infr_core::timeline::clock_ns()
+                            .saturating_sub(start)
+                            .saturating_sub(callback_ns);
+                        totals[1] += callback_ns;
                     }
                     self.tx
                         .send(Command::Acknowledge {
@@ -690,15 +1009,24 @@ fn coordinate(
         while let Some(command) = pending.pop_front() {
             match command {
                 Command::Shutdown => shutdown = true,
-                Command::ClearBenchmark(reply) => {
-                    let _ = reply.send(scheduler.clear_benchmark_sessions());
+                Command::ClearSessions { benchmark, reply } => {
+                    let _ = reply.send(scheduler.clear_sessions(benchmark));
                 }
                 Command::DeviceControl {
                     stage,
                     request,
                     reply,
                 } => {
-                    let _ = reply.send(scheduler.device_control(stage, request));
+                    let result = scheduler
+                        .device_control(stage, request)
+                        .map(|mut response| {
+                            if let super::RuntimeDeviceReply::Snapshot(snapshot) = &mut response {
+                                snapshot.configuration["actual_ubatch"] =
+                                    scheduler.prefill_rows().into();
+                            }
+                            response
+                        });
+                    let _ = reply.send(result);
                 }
                 Command::Cancel(id) => {
                     let _ = scheduler.cancel(id);
@@ -738,9 +1066,13 @@ fn coordinate(
                     checkpoints,
                     prefill_only,
                     cache_lane,
+                    host_selector,
+                    synthetic,
                     replies,
                 } if clients.len() < slots && !shutdown => {
-                    let admission = if prefill_only {
+                    let mut admission = if synthetic {
+                        scheduler.admit_synthetic(id, tokens)
+                    } else if prefill_only {
                         scheduler.admit_prefill_with_lane(id, tokens, checkpoints, cache_lane)
                     } else {
                         scheduler.admit_context_with_checkpoints(
@@ -753,6 +1085,9 @@ fn coordinate(
                             checkpoints,
                         )
                     };
+                    if admission.is_ok() && host_selector.is_some() {
+                        admission = scheduler.set_host_selector(id, host_selector);
+                    }
                     match admission {
                         Ok(()) => {
                             clients.insert(id, Client { replies });
@@ -784,7 +1119,11 @@ fn coordinate(
         if clients.is_empty() {
             continue;
         }
-        let advanced = scheduler.step();
+        if let Some(wait) = scheduler.delivery_batch_wait() {
+            scheduler.wait_for_work(wait);
+            continue;
+        }
+        let advanced = scheduler.poll_step();
         if let Err(error) = &advanced {
             let message = format!("multi-device execution failed: {error:#}");
             for (_, client) in clients.drain() {
@@ -846,11 +1185,7 @@ fn coordinate(
         // All device work may be waiting for client ACK. Block on a command instead of
         // spinning, without preventing a new request or cancellation from waking us.
         if matches!(advanced, Ok(false)) && !clients.is_empty() {
-            match commands.recv_timeout(Duration::from_millis(50)) {
-                Ok(command) => pending.push_back(command),
-                Err(mpsc::RecvTimeoutError::Disconnected) => shutdown = true,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
+            scheduler.wait_for_work(Duration::from_millis(50));
         }
     }
 }
@@ -859,6 +1194,22 @@ fn coordinate(
 mod tests {
     use super::*;
     use crate::pipeline::{SimulatedStage, StageExecutor, StageResult, StageSpec, StageTask};
+
+    #[test]
+    fn a_preopened_primary_never_collapses_the_configured_device_list() -> Result<()> {
+        assert_eq!(runtime_devices(None, None, || Ok(3))?, vec![3]);
+        assert_eq!(
+            runtime_devices(Some(&[3]), Some(3), || panic!("default was queried"))?,
+            vec![3]
+        );
+        assert_eq!(
+            runtime_devices(Some(&[3, 7]), Some(3), || panic!("default was queried"))?,
+            vec![3, 7]
+        );
+        assert!(runtime_devices(Some(&[3, 7]), Some(7), || Ok(0)).is_err());
+        assert!(runtime_devices(Some(&[]), None, || Ok(0)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn reply_budget_uses_remaining_context_without_overflow() {
@@ -913,6 +1264,8 @@ mod tests {
                 checkpoints: [None; crate::seam::TURN_CHECKPOINT_COUNT],
                 prefill_only: false,
                 cache_lane: None,
+                host_selector: None,
+                synthetic: false,
                 replies,
             })
             .unwrap();
@@ -936,12 +1289,132 @@ mod tests {
                     Reply::Done(_) => break,
                     Reply::Failed(error) => panic!("{error}"),
                     Reply::Prefill(..) | Reply::Cached(_) => {}
+                    Reply::Sample { .. } => panic!("unexpected host sampling request"),
                 }
             }
             assert_eq!(tokens, 3);
         }
         tx.send(Command::Shutdown)?;
         worker.join().unwrap();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod multiplex_tests {
+    use super::*;
+    use crate::pipeline::{
+        Sequence, SimulatedStage, StageExecutor, StageResult, StageSpec, StageTask,
+    };
+    struct ObservedStage {
+        inner: SimulatedStage,
+        gate: Option<mpsc::Receiver<()>>,
+        busy: mpsc::Sender<()>,
+        early: mpsc::Sender<()>,
+    }
+    impl StageExecutor for ObservedStage {
+        fn spec(&self) -> &StageSpec {
+            self.inner.spec()
+        }
+        fn execute(&mut self, task: StageTask) -> Result<StageResult> {
+            if self.spec().id.0 == 1 && task.session == SessionId(2) && task.sequence == Sequence(1)
+            {
+                self.busy.send(())?;
+                self.gate
+                    .take()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))?;
+            }
+            if self.spec().id.0 == 0 && task.session == SessionId(1) && task.sequence == Sequence(2)
+            {
+                self.early.send(())?;
+            }
+            self.inner.execute(task)
+        }
+        fn release_session(&mut self, session: SessionId) -> Result<()> {
+            self.inner.release_session(session)
+        }
+    }
+    fn next_token(rx: &mpsc::Receiver<Reply>) -> Result<()> {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5))? {
+                Reply::Token(_) => return Ok(()),
+                Reply::Failed(error) => return Err(anyhow!(error)),
+                Reply::Done(_) => return Err(anyhow!("finished before expected token")),
+                _ => {}
+            }
+        }
+    }
+    #[test]
+    fn delivered_token_ack_dispatches_on_a_free_device_while_another_is_still_busy() -> Result<()> {
+        let (release, gate) = mpsc::channel();
+        let (busy, entered) = mpsc::channel();
+        let (early, dispatched) = mpsc::channel();
+        let first = ObservedStage {
+            inner: SimulatedStage::new(StageSpec::new(0, 0..1, 2)?, 8, 0, None)?,
+            gate: None,
+            busy: busy.clone(),
+            early: early.clone(),
+        };
+        let second = ObservedStage {
+            inner: SimulatedStage::new(StageSpec::new(1, 1..2, 2)?, 8, 0, None)?,
+            gate: Some(gate),
+            busy,
+            early,
+        };
+        let mut scheduler =
+            PipelineScheduler::with_limits(vec![Box::new(first), Box::new(second)], 1, 2, 4)?;
+        scheduler.require_delivery_ack();
+        let (tx, commands) = mpsc::sync_channel(64);
+        let tx = CommandSender {
+            tx,
+            wake: scheduler.wake_sender(),
+        };
+        let worker = std::thread::spawn(move || coordinate(scheduler, commands, 2, Vec::new()));
+        let submit = |id| {
+            let (replies, rx) = mpsc::channel();
+            tx.send(Command::Submit {
+                id: SessionId(id),
+                tokens: vec![1],
+                max_new: 3,
+                sampling: Arc::new(RequestSampling::default()),
+                multimodal: None,
+                checkpoints: [None; 2],
+                prefill_only: false,
+                cache_lane: None,
+                host_selector: None,
+                synthetic: false,
+                replies,
+            })
+            .unwrap();
+            rx
+        };
+        let a = submit(1);
+        let b = submit(2);
+        next_token(&a)?;
+        next_token(&b)?;
+        let ack = |session, generated| {
+            tx.send(Command::Acknowledge {
+                session: SessionId(session),
+                generated,
+                keep_going: true,
+            })
+            .unwrap()
+        };
+        ack(1, 1);
+        ack(2, 1);
+        next_token(&a)?;
+        entered.recv_timeout(Duration::from_secs(2))?;
+        ack(1, 2);
+        let was_early = dispatched.recv_timeout(Duration::from_secs(1));
+        release.send(())?;
+        was_early.map_err(|_| anyhow!("ACK was blocked behind the unrelated busy device"))?;
+        next_token(&b)?;
+        ack(2, 2);
+        next_token(&a)?;
+        next_token(&b)?;
+        tx.send(Command::Shutdown).unwrap();
+        worker.join().expect("coordinator panicked");
         Ok(())
     }
 }

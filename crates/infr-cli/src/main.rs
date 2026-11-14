@@ -2488,32 +2488,12 @@ fn cmd_run(
         2048
     };
 
-    // Multi-GPU PIPELINE (layer-split): `INFR_PIPELINE=Vulkan0,Vulkan1` splits ONE model's layers
-    // across the listed devices (weights + KV per-layer resident on their device, the residual
-    // handed across the boundary). This one-shot frontend and multi-slot serve use the same
-    // per-device stage runner for dense and supported hybrid/MoE models.
-    if let Some(devices) = infr_llama::seam::pipeline_devices(cfg).map(<[usize]>::to_vec) {
-        let Some(msg) = message else {
-            anyhow::bail!(
-                "INFR_PIPELINE runs one-shot: pass a message, e.g. \
-                 INFR_PIPELINE=Vulkan0,Vulkan1 infr run {model} \"your prompt\""
-            );
-        };
-        if is_dg || !matches!(selected_backend(cfg)?, Backend::Vulkan(_)) {
-            anyhow::bail!("INFR_PIPELINE requires Vulkan and an autoregressive model");
-        }
-        let cfg = apply_model_sampling_defaults(cfg, specified, &gguf);
-        let loaded = Arc::new(infr_llama::SeamModel::load_with(
-            &gguf,
-            tok.as_deref(),
-            cfg,
-        )?);
-        let rendered = loaded.render_chat(msg)?;
-        diagnostics::mark_runtime();
-        let out = loaded.generate_stage_pipeline(devices, &rendered, max_new)?;
-        // print-ok: program OUTPUT — the one-shot generated text, the point of the command.
-        println!("{out}");
-        return Ok(());
+    // Layer placement is handled by the persistent chat runtime for N=1 and N>1.
+    // Interactive and one-shot chat therefore share state, checkpoint and cancellation policy.
+    if cfg.multi.pipeline.is_some()
+        && (is_dg || !matches!(selected_backend(cfg)?, Backend::Vulkan(_)))
+    {
+        anyhow::bail!("layer placement requires Vulkan and an autoregressive model");
     }
 
     // Multi-GPU TENSOR PARALLELISM: `INFR_TENSOR_PARALLEL=Vulkan0,Vulkan1` SHARDS each layer's weight
@@ -3081,102 +3061,6 @@ struct ParallelGenerator {
     renderer: infr_llama::chat::OaiRenderer,
     watch: infr_llama::WeightWatch,
     default_presence_penalty: f32,
-}
-
-struct PipelineGenerator {
-    engine: infr_llama::pipeline::PipelineEngine,
-    vision: Option<Arc<infr_vision::NativeVisionEngine>>,
-    renderer: infr_llama::chat::OaiRenderer,
-    watch: infr_llama::WeightWatch,
-    default_presence_penalty: f32,
-}
-
-impl GenBackend for PipelineGenerator {
-    fn renderer(&self) -> &infr_llama::chat::OaiRenderer {
-        &self.renderer
-    }
-    fn weights(&self) -> &infr_llama::WeightWatch {
-        &self.watch
-    }
-    fn default_presence_penalty(&self) -> f32 {
-        self.default_presence_penalty
-    }
-    fn request_ctx(
-        &self,
-        sampling: infr_llama::sampling::RequestSampling,
-    ) -> infr_llama::sampling::RequestCtx {
-        infr_llama::sampling::RequestCtx::new(sampling)
-    }
-    fn generate(
-        &self,
-        prompt: &str,
-        prefixes: infr_llama::seam::TurnCheckpointPrefixes<'_>,
-        max_new: usize,
-        constraint: Option<&mut infr_llama::grammar::Constraint>,
-        request: &infr_llama::sampling::RequestCtx,
-        on_piece: &mut dyn FnMut(&str),
-    ) -> anyhow::Result<infr_llama::GenStats> {
-        anyhow::ensure!(
-            constraint.is_none(),
-            "multi-device stages do not yet support constrained grammar decoding"
-        );
-        self.engine
-            .generate_turn_with_checkpoints(prompt, prefixes, max_new, request, on_piece)
-    }
-    fn generate_multimodal(
-        &self,
-        prompt: &str,
-        _prefixes: infr_llama::seam::TurnCheckpointPrefixes<'_>,
-        images: &[String],
-        max_new: usize,
-        request: &infr_llama::sampling::RequestCtx,
-        on_piece: &mut dyn FnMut(&str),
-    ) -> anyhow::Result<infr_llama::GenStats> {
-        let vision = self
-            .vision
-            .as_ref()
-            .context("multi-device server was not started with --mmproj")?;
-        let image_bytes = images
-            .iter()
-            .map(|image| infr_vision::decode_image_input(image))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let images = vision
-            .encode_images(&image_bytes)?
-            .into_iter()
-            .map(|image| infr_llama::parallel::MultimodalEmbedding {
-                values: image.values,
-                grid_nx: image.grid_nx,
-                grid_ny: image.grid_ny,
-                fingerprint: image.fingerprint,
-            })
-            .collect();
-        self.engine
-            .generate_multimodal(prompt, images, max_new, request, on_piece)
-    }
-}
-
-impl infr_server::ChatGenerator for PipelineGenerator {
-    fn chat(
-        &self,
-        messages: &[infr_engine::ChatMessage],
-        tools: Option<&serde_json::Value>,
-        tool_choice: Option<&str>,
-        params: &infr_server::GenParams,
-        cancel: &Arc<std::sync::atomic::AtomicBool>,
-        progress: Option<infr_core::GenerationProgressCallback>,
-        on_delta: &mut dyn FnMut(infr_engine::Delta),
-    ) -> anyhow::Result<infr_server::ChatOutcome> {
-        run_chat(
-            self,
-            messages,
-            tools,
-            tool_choice,
-            params,
-            cancel,
-            progress,
-            on_delta,
-        )
-    }
 }
 
 struct EmbeddingGeneratorAdapter {
@@ -3794,22 +3678,31 @@ struct SuiteResult {
 
 fn selected_benchmark_device(cfg: &Config) -> anyhow::Result<infr_vulkan::DeviceInfo> {
     let devices = infr_vulkan::VulkanBackend::enumerate_devices(cfg)?;
-    let selected_index = match selected_backend(cfg)? {
-        Backend::Vulkan(Some(spec)) => {
-            let lower = spec.trim().to_ascii_lowercase();
-            let suffix = lower.strip_prefix("vulkan").unwrap_or_default();
-            if suffix.is_empty() {
-                None
-            } else {
-                Some(
-                    suffix
-                        .parse::<usize>()
-                        .with_context(|| format!("invalid Vulkan device `{spec}`"))?,
-                )
+    let selected_index = if let Some(&first) = cfg
+        .multi
+        .pipeline
+        .as_ref()
+        .and_then(|devices| devices.first())
+    {
+        Some(first)
+    } else {
+        match selected_backend(cfg)? {
+            Backend::Vulkan(Some(spec)) => {
+                let lower = spec.trim().to_ascii_lowercase();
+                let suffix = lower.strip_prefix("vulkan").unwrap_or_default();
+                if suffix.is_empty() {
+                    None
+                } else {
+                    Some(
+                        suffix
+                            .parse::<usize>()
+                            .with_context(|| format!("invalid Vulkan device `{spec}`"))?,
+                    )
+                }
             }
+            Backend::Vulkan(None) => None,
+            Backend::Metal | Backend::Cpu => None,
         }
-        Backend::Vulkan(None) => None,
-        Backend::Metal | Backend::Cpu => None,
     };
     let selected = if let Some(index) = selected_index {
         devices
@@ -4706,8 +4599,6 @@ fn cmd_bench_suite(
     ngl: usize,
     cfg: &Arc<Config>,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(cfg.multi.pipeline.is_none(),
-        "multi-device benchmark reporting is not wired yet; use multi-device serve to validate performance");
     if cfg.spec.mtp {
         // print-ok: the suite contract is ordinary Decode, independent of saved chat settings.
         println!("Automatic benchmark suites disable MTP for this run.");
@@ -5014,6 +4905,7 @@ fn cmd_bench_suite(
             });
             benchmark_hardware::merge(&mut hardware, &collected_hardware);
             hardware["collection"] = collected_hardware["collection"].clone();
+            benchmark_hardware::apply_runtime_topology(&mut hardware, &actual_configuration);
             hardware
         },
         configuration: {
@@ -5136,8 +5028,6 @@ fn cmd_bench(
     json: bool,
     cfg: &Arc<Config>,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(cfg.multi.pipeline.is_none(),
-        "multi-device benchmark reporting is not wired yet; use multi-device serve to validate performance");
     // `--dev`/`-u`/`-t` reached the engine before the model loads: `--dev` through this `cfg`
     // (which `VulkanBackend::new_with` reads its device pick off since S5a), `-u` through
     // INFR_UBATCH, `-t` through RAYON_NUM_THREADS. So `--dev metal`/`--dev cpu` route here exactly
@@ -5314,8 +5204,19 @@ fn cmd_bench(
         gguf.file_name().and_then(|n| n.to_str()).unwrap_or("model"),
         model_storage_bytes(&gguf),
     );
-    let (samples, placement) =
-        model.bench_vulkan(n_prompt, n_gen, depth, synthetic_depth, pg, reps)?;
+    let (samples, placement, actual_configuration) =
+        model.bench_vulkan_with_configuration(n_prompt, n_gen, depth, synthetic_depth, pg, reps)?;
+    if let Some(actual) = actual_configuration {
+        if let Some(configuration) = metadata["configuration"].as_object_mut() {
+            configuration.extend(
+                actual
+                    .as_object()
+                    .expect("runtime configuration object")
+                    .clone(),
+            );
+        }
+        benchmark_hardware::apply_runtime_topology(&mut metadata["hardware"], &actual);
+    }
     let reported_depth = synthetic_depth.unwrap_or(depth);
     let label = if let Some((p, g)) = pg {
         format!("pg{p}+{g}")
@@ -7406,20 +7307,14 @@ fn cmd_serve(
             tok.as_deref(),
             stage_cfg.clone(),
         )?);
-        let max_ctx = stage_cfg
-            .device
-            .ctx
-            .map(|spec| spec.resolve(loaded.config().n_ctx_train as u64) as usize)
-            .unwrap_or_else(|| loaded.config().n_ctx_train.min(32 * 1024));
-        let placement = loaded.plan_vulkan_pipeline(devices, max_ctx, parallel)?;
-        let (engine, mut modules) = infr_llama::pipeline::PipelineEngine::with_modules(
+        let (engine, mut modules) = infr_llama::pipeline::MoERuntime::open_with_modules(
             loaded,
-            placement,
             parallel,
-            max_ctx,
+            stage_cfg.device.ctx,
             embedding_device,
             vision_device,
         )?;
+        let max_ctx = engine.max_ctx();
         let vision = if let Some(path) = mmproj {
             let backend = if let Some(backend) = modules.vision.take() {
                 backend
@@ -7466,13 +7361,12 @@ fn cmd_serve(
         } else {
             None
         };
-        let generator = Arc::new(PipelineGenerator {
-            engine,
+        let generator = Arc::new(ParallelGenerator::new(
+            &gguf,
+            infr_llama::parallel::ParallelSeam::from_runtime(engine),
             vision,
-            renderer: infr_llama::chat::OaiRenderer::open(&gguf, stage_cfg.clone())?,
-            watch: infr_llama::WeightWatch::open(&gguf)?,
-            default_presence_penalty: model_default_presence_penalty(&gguf),
-        });
+            stage_cfg.clone(),
+        )?);
         let mut state =
             infr_server::AppState::new(generator, model_id, parallel, stage_cfg.clone());
         if let Some((id, embedding)) = embedding {

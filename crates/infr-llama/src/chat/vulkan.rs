@@ -18,7 +18,8 @@ use anyhow::Result;
 /// `wants_mtp` is always false, `mtp_head` stays `None` forever, and `generate` takes the EXACT
 /// same `session` path it always has — zero risk to non-MTP models/GGUFs.
 pub struct DenseSeamChat {
-    model: SeamModel,
+    model: std::sync::Arc<SeamModel>,
+    runtime: Option<crate::pipeline::MoERuntime>,
     session: Option<crate::seam::model::DenseVulkanSession>,
     mtp_head: Option<crate::mtp::MtpHeadWeights>,
     mtp_checked: bool,
@@ -43,7 +44,8 @@ pub struct DenseSeamChat {
 impl DenseSeamChat {
     pub fn new(model: SeamModel) -> Self {
         Self {
-            model,
+            model: std::sync::Arc::new(model),
+            runtime: None,
             session: None,
             mtp_head: None,
             mtp_checked: false,
@@ -58,7 +60,8 @@ impl DenseSeamChat {
     /// device) is unchanged.
     pub fn new_on(model: SeamModel, idx: usize) -> Self {
         Self {
-            model,
+            model: std::sync::Arc::new(model),
+            runtime: None,
             session: None,
             mtp_head: None,
             mtp_checked: false,
@@ -66,6 +69,54 @@ impl DenseSeamChat {
             qwen4_mtp: None,
             dev: Some(idx),
         }
+    }
+
+    fn ensure_runtime(&mut self) -> Result<bool> {
+        let config = self.model.engine_cfg();
+        if (self.model.config().moe.is_none() && config.multi.pipeline.is_none())
+            || config.spec.mtp
+            || config.spec.lookup
+        {
+            return Ok(false);
+        }
+        if self.runtime.is_none() {
+            self.runtime = Some(
+                crate::pipeline::MoERuntime::open_selected(
+                    self.model.clone(),
+                    1,
+                    config.device.ctx,
+                    None,
+                    None,
+                    self.dev,
+                    None,
+                )?
+                .0,
+            );
+        }
+        Ok(true)
+    }
+
+    fn generate_runtime(
+        &self,
+        prompt: &str,
+        prefixes: crate::seam::TurnCheckpointPrefixes<'_>,
+        max_new: usize,
+        constraint: Option<&mut crate::grammar::Constraint>,
+        request: Option<&crate::sampling::RequestCtx>,
+        on_piece: &mut dyn FnMut(&str),
+    ) -> Result<GenStats> {
+        let fallback = crate::sampling::RequestCtx::new(Default::default());
+        self.runtime
+            .as_ref()
+            .expect("ensure_runtime initialized it")
+            .generate_turn_constrained(
+                prompt,
+                prefixes,
+                max_new,
+                constraint,
+                request.unwrap_or(&fallback),
+                on_piece,
+            )
     }
 
     /// MTP mode is opt-in (`INFR_MTP=1`) and Vulkan-only this phase (the invariant test + the
@@ -181,6 +232,16 @@ impl DenseSeamChat {
         req: Option<&crate::sampling::RequestCtx>,
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<GenStats> {
+        if self.ensure_runtime()? {
+            return self.generate_runtime(
+                prompt,
+                checkpoint_prefixes,
+                max_new,
+                None,
+                req,
+                on_piece,
+            );
+        }
         if self.wants_qwen4_mtp(req)? {
             self.ensure_qwen4_mtp()?;
             let vk = self.mtp_vk.as_ref().expect("ensure_qwen4_mtp set it");
@@ -225,6 +286,16 @@ impl DenseSeamChat {
         req: Option<&crate::sampling::RequestCtx>,
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<GenStats> {
+        if self.ensure_runtime()? {
+            return self.generate_runtime(
+                prompt,
+                checkpoint_prefixes,
+                max_new,
+                constraint,
+                req,
+                on_piece,
+            );
+        }
         if let Some(constraint) = constraint {
             self.ensure_session()?;
             return self
@@ -254,6 +325,12 @@ impl ChatModel for DenseSeamChat {
     }
 
     fn reset_kv(&mut self) {
+        if let Some(runtime) = &self.runtime {
+            if let Err(error) = runtime.reset_sessions(false) {
+                tracing::warn!(%error, "runtime reset failed; rebuilding before the next turn");
+                self.runtime.take();
+            }
+        }
         super::reset_session(&mut self.session);
         if let Some(runtime) = self.qwen4_mtp.as_mut() {
             runtime.reset();
@@ -261,6 +338,9 @@ impl ChatModel for DenseSeamChat {
     }
 
     fn warmup(&mut self) -> Result<()> {
+        if self.ensure_runtime()? {
+            return Ok(());
+        }
         // The shared session warmup (throwaway generate + reset so the first real prompt prefills
         // clean slots from row 0), wrapped in the INFR_PROF_OPS suppression the Vulkan recorders need.
         crate::with_profiling_suppressed(|| {
@@ -319,6 +399,16 @@ impl ChatModel for DenseSeamChat {
         req: Option<&crate::sampling::RequestCtx>,
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<GenStats> {
+        if self.ensure_runtime()? {
+            return self.generate_runtime(
+                prompt,
+                crate::seam::TurnCheckpointPrefixes::edit(stable_prefix),
+                max_new,
+                Some(constraint),
+                req,
+                on_piece,
+            );
+        }
         self.ensure_session()?;
         self.model
             .generate_vulkan_session_turn_with_checkpoints_constrained(

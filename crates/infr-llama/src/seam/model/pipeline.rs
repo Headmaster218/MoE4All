@@ -17,47 +17,19 @@ impl SeamModel {
         prompt: &str,
         max_new: usize,
     ) -> Result<String> {
-        use crate::pipeline::{SessionId, SessionStatus};
-        let tokens = self.encode(prompt)?;
-        let required = tokens
-            .len()
-            .checked_add(max_new)
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| anyhow!("pipeline context size overflow"))?;
-        let max_ctx = self
-            .ecfg
-            .device
-            .ctx
-            .map(|s| s.resolve(self.cfg.n_ctx_train as u64) as usize)
-            .unwrap_or(required);
-        ensure!(
-            tokens.len() < max_ctx.saturating_sub(1),
-            "prompt exceeds pipeline context {max_ctx}"
-        );
-        let max_new = max_new.min(max_ctx.saturating_sub(tokens.len() + 1));
-        if max_new == 0 {
-            return Ok(String::new());
-        }
-        let placement = self.plan_vulkan_pipeline(devices, max_ctx, 1)?;
-        let chunk = crate::seam::ubatch_rows(&self.ecfg);
-        let mut scheduler = self.vulkan_pipeline(placement, max_ctx, 1, chunk)?;
-        let eos = if self.ecfg.sampling.ignore_eos {
-            vec![]
-        } else {
-            let mut eos = self.cfg.eos_ids.clone();
-            eos.push(self.cfg.eos);
-            eos
-        };
-        scheduler.admit(SessionId(0), tokens, max_new, eos)?;
-        scheduler.run_until_idle()?;
-        if let Some(SessionStatus::Failed(error)) = scheduler.status(SessionId(0)) {
-            return Err(anyhow!("pipeline generation: {error}"));
-        }
-        self.decode(
-            scheduler
-                .generated(SessionId(0))
-                .ok_or_else(|| anyhow!("pipeline session missing"))?,
-        )
+        let mut model = self.as_ref().clone();
+        let mut config = (**self.engine_cfg()).clone();
+        config.multi.pipeline = Some(devices);
+        model.ecfg = Arc::new(config);
+        let runtime = crate::pipeline::MoERuntime::open(model, 1, self.ecfg.device.ctx)?;
+        let mut output = String::new();
+        runtime.generate(
+            prompt,
+            max_new,
+            &crate::sampling::RequestCtx::new(Default::default()),
+            |piece| output.push_str(piece),
+        )?;
+        Ok(output)
     }
 
     /// Open a persistent resident layer stage with up to eight independent conversations.
@@ -91,18 +63,15 @@ impl SeamModel {
             !self.cfg.diffusion_gemma,
             "diffusion generation uses a canvas instead of the autoregressive runtime"
         );
-        ensure!(
-            spec.role() == crate::pipeline::StageRole::Only || self.cfg.n_embd_per_layer == 0,
-            "this layer boundary also needs per-layer embedding inputs"
-        );
-        ensure!(
-            spec.role() == crate::pipeline::StageRole::Only
-                || self.cfg.n_layer_kv_from_start == self.cfg.n_layer,
-            "stage execution does not yet transfer cross-layer shared KV"
-        );
+        ensure!(stage_inputs_are_local(&self.cfg, &spec.layers),
+            "layer boundary requires per-layer embedding inputs or shared KV owned by another device");
         ensure!(
             !self.ecfg.spec.mtp,
             "multi-GPU stages do not yet support MTP"
+        );
+        ensure!(
+            !self.ecfg.spec.lookup,
+            "Lookup strategy has not yet been connected to staged execution"
         );
         ensure!(
             self.ecfg.multi.tensor_parallel.is_none() && self.ecfg.multi.expert_parallel.is_none(),
@@ -256,7 +225,8 @@ impl SeamModel {
         // Warmup publications are synthetic READY tickets: dropping their results retires
         // them safely, and no downstream worker needs to execute or acknowledge them.
         for runner in &mut runners {
-            measured_chunk = measured_chunk.min(runner.warmup()?);
+            measured_chunk =
+                measured_chunk.min(crate::with_profiling_suppressed(|| runner.warmup())?);
             let device = runner.device_index();
             if embedding_device == Some(device) {
                 modules.embedding = Some(runner.module_backend(false)?);
@@ -336,5 +306,31 @@ impl SeamModel {
                 link: transport,
             }),
         )
+    }
+}
+
+/// A partition may retain shared-KV layers when their producer stays on this same device.
+/// No global architecture prohibition is needed for N=1 or for a valid shared tail.
+pub(super) fn stage_inputs_are_local(c: &crate::Config, layers: &std::ops::Range<usize>) -> bool {
+    (layers.start == 0 || c.n_embd_per_layer == 0)
+        && layers
+            .clone()
+            .all(|layer| c.has_own_kv(layer) || layers.contains(&c.kv_src_layer(layer)))
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    #[test]
+    fn shared_kv_tail_is_valid_only_with_its_producers_on_the_same_device() {
+        let c = crate::Config {
+            n_layer: 8,
+            n_layer_kv_from_start: 6,
+            ..Default::default()
+        };
+        assert!(stage_inputs_are_local(&c, &(0..8)));
+        assert!(stage_inputs_are_local(&c, &(0..4)));
+        assert!(stage_inputs_are_local(&c, &(4..8)));
+        assert!(!stage_inputs_are_local(&c, &(6..8)));
     }
 }

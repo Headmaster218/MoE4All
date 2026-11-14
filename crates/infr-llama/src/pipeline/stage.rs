@@ -492,6 +492,10 @@ impl StageExecutor for VulkanStageRunner {
     ) -> Result<super::RuntimeDeviceReply> {
         let _placement = crate::seam::PlacementScope::enter(self.pins.clone());
         match request {
+            super::RuntimeDeviceControl::BenchmarkPhase(benchmark) => {
+                self.benchmark_mode = benchmark;
+                Ok(super::RuntimeDeviceReply::Acknowledged)
+            }
             super::RuntimeDeviceControl::Snapshot => {
                 let formats = self
                     .runtime
@@ -500,7 +504,7 @@ impl StageExecutor for VulkanStageRunner {
                     .chain(self.idle.iter())
                     .map(|slot| slot.state.as_ref().map(crate::seam::SeamKv::kv_formats))
                     .collect();
-                Ok(super::RuntimeDeviceReply::Snapshot(
+                Ok(super::RuntimeDeviceReply::Snapshot(Box::new(
                     super::RuntimeDeviceSnapshot {
                         name: self.device_name(),
                         vram: self.backend.vram(),
@@ -518,14 +522,14 @@ impl StageExecutor for VulkanStageRunner {
                         ),
                         unified: self.backend.unified_vram().map(|pool| pool.stats()),
                     },
-                ))
+                )))
             }
             super::RuntimeDeviceControl::Embedding => self
                 .module_backend(false)
-                .map(super::RuntimeDeviceReply::Module),
+                .map(|backend| super::RuntimeDeviceReply::Module(Box::new(backend))),
             super::RuntimeDeviceControl::Vision => self
                 .module_backend(true)
-                .map(super::RuntimeDeviceReply::Module),
+                .map(|backend| super::RuntimeDeviceReply::Module(Box::new(backend))),
         }
     }
     fn maintain_idle(&mut self) -> Result<()> {
@@ -569,8 +573,13 @@ impl StageExecutor for VulkanStageRunner {
         request: super::SessionPreparation,
     ) -> Result<super::PreparedSession> {
         let _placement = crate::seam::PlacementScope::enter(self.pins.clone());
+        // Admission happens after complete Decode forwards drain. Retire only prepared IO;
+        // each request's sampler/grammar and authoritative KV remain owned by its session.
+        for slot in self.runtime.values_mut() {
+            slot.release_execution_io();
+        }
         self.benchmark_mode |= !request.allow_cold;
-        if request.allow_cold && !request.reset && request.copy_source {
+        if request.allow_cold && !request.synthetic && !request.reset && request.copy_source {
             if let Some(source) = request.source.filter(|id| self.cold_released.remove(id)) {
                 if let Some(slot) = self.cached.get_mut(&source) {
                     restore_cold_slot(
@@ -601,7 +610,7 @@ impl StageExecutor for VulkanStageRunner {
                 )
             })?;
         let result = (|| {
-            if !request.reset && request.copy_source {
+            if !request.synthetic && !request.reset && request.copy_source {
                 let source = self
                     .cached
                     .get(
@@ -626,6 +635,7 @@ impl StageExecutor for VulkanStageRunner {
                 )?;
             }
             if request.allow_cold
+                && !request.synthetic
                 && !request.reset
                 && request.multimodal.is_none()
                 && (released || request.source.is_none())
@@ -638,12 +648,22 @@ impl StageExecutor for VulkanStageRunner {
                     &request.prompt,
                 )?;
             }
-            target.prepare_runtime_session(
+            let mut prepared = target.prepare_runtime_session(
                 &self.backend,
                 self.model.config(),
                 self.model.engine_cfg(),
                 &request,
-            )
+            )?;
+            prepared.prefill_rows = target.plan_runtime_prefill(
+                &self.backend,
+                self.model.gguf(),
+                self.model.config(),
+                self.model.engine_cfg(),
+                request.prompt.len(),
+                prepared.cached_tokens,
+                request.prefill_rows,
+            )?;
+            Ok(prepared)
         })();
         if let Ok(prepared) = &result {
             self.active.insert(
@@ -759,6 +779,7 @@ impl StageExecutor for VulkanStageRunner {
         );
         match (self.spec.role(), &payload) {
             (StageRole::Last | StageRole::Only, StagePayload::Token(_)) => {}
+            (StageRole::Last | StageRole::Only, StagePayload::Stopped) if sample => {}
             (StageRole::Last | StageRole::Only, StagePayload::Prefilled) if !sample => {}
             (StageRole::First | StageRole::Middle, StagePayload::Activations(_)) => {}
             (role, payload) => {
@@ -786,6 +807,11 @@ impl StageExecutor for VulkanStageRunner {
             .remove(&session)
             .or_else(|| self.cached.remove(&session))
         {
+            if self.benchmark_mode {
+                if let Some(state) = runtime.state.as_mut() {
+                    state.reset_benchmark_session_state(&self.backend, self.model.config())?;
+                }
+            }
             runtime.reset(
                 &self.backend,
                 self.model.config(),
@@ -909,6 +935,7 @@ impl StageExecutor for VulkanStageRunner {
                 history: task.token_history,
                 input: task.input,
                 sampler: std::mem::replace(&mut slot.sampler, fresh.sampler),
+                host_selector: slot.host_selector.clone(),
                 reasoning: slot.reasoning.take(),
                 multimodal: task.multimodal,
                 mrope_cache: slot.mrope_cache.clone(),

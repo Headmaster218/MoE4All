@@ -8,6 +8,7 @@ use infr_core::{DType, WeightSource};
 use infr_cpu::CpuBackend;
 use infr_gguf::Gguf;
 use std::path::Path;
+use std::sync::Arc;
 use tokenizers::Tokenizer;
 
 #[cfg(test)]
@@ -49,7 +50,7 @@ pub struct BenchPlacement {
 /// graph shape; measured repetitions use prompts 1, 2 and 3 in order. This keeps shader/pipeline
 /// creation out of the timed window without preloading the expert cache with the exact token route
 /// that is about to be measured.
-const VULKAN_BENCH_PROMPTS: [&str; 4] = [
+pub(crate) const VULKAN_BENCH_PROMPTS: [&str; 4] = [
     "Solve x squared minus five x plus six equals zero and explain each algebraic step.",
     "Differentiate x cubed minus four x squared plus seven and explain each calculus step.",
     "Compute the sum of the first fifty odd integers and justify the result carefully.",
@@ -62,8 +63,9 @@ const VULKAN_BENCH_PROMPTS: [&str; 4] = [
 /// no weight upload: the projection weights are streamed straight from the kept-open GGUF mmap at
 /// forward time. Dense Qwen3/Llama, Gemma 3, Gemma 4 (dense + E2B), qwen3moe, and qwen35
 /// (`MixerW::DeltaNet`) all drive this same struct.
+#[derive(Clone)]
 pub struct SeamModel {
-    gguf: Gguf,
+    gguf: std::sync::Arc<Gguf>,
     cfg: Config,
     /// The ENGINE configuration every seam path this model drives reads its knobs from —
     /// `kv.*`, `spec.*`, `sampling.*`, `multi.*`, `device.ubatch*`, `paging.cache`, the seam's
@@ -83,9 +85,9 @@ pub struct SeamModel {
     /// those upload `token_embd.weight` to the device in its NATIVE dtype and gather on-device.
     /// Only the host-gather consumers (MTP heads, the DiffusionGemma SC soft-embed, the CPU
     /// runner) touch it, so they now pay for it — and only on first use.
-    token_embd: std::sync::OnceLock<Vec<f32>>,
+    token_embd: std::sync::Arc<std::sync::OnceLock<Vec<f32>>>,
     per_layer_embd: Option<PerLayerEmbd>,
-    tokenizer: Tokenizer,
+    tokenizer: std::sync::Arc<Tokenizer>,
 }
 
 /// The conversation SLOTS a persistent GPU seam session owns: up to `INFR_KV_SLOTS` (default 4)
@@ -454,12 +456,12 @@ impl SeamModel {
         // the lazy path below.
         let per_layer_embd = build_per_layer_embd(&g, &cfg)?;
         Ok(Self {
-            gguf: g,
+            gguf: std::sync::Arc::new(g),
             cfg,
             ecfg,
-            token_embd: std::sync::OnceLock::new(),
+            token_embd: std::sync::Arc::new(std::sync::OnceLock::new()),
             per_layer_embd,
-            tokenizer,
+            tokenizer: std::sync::Arc::new(tokenizer),
         })
     }
 
@@ -1222,6 +1224,18 @@ impl SeamModel {
     /// compiled + executed by `VulkanBackend`; greedy tokens are detokenized. Same graph, two
     /// backends — this is the end-to-end dense CPU↔GPU parity path.
     pub fn generate_dense_vulkan(&self, prompt: &str, max_new: usize) -> Result<String> {
+        if self.cfg.moe.is_some() && !self.ecfg.spec.mtp && !self.ecfg.spec.lookup {
+            let runtime = crate::pipeline::MoERuntime::open(self.clone(), 1, self.ecfg.device.ctx)?;
+            let mut output = String::new();
+            runtime.generate(
+                prompt,
+                max_new,
+                &crate::sampling::RequestCtx::new(Default::default()),
+                |piece| output.push_str(piece),
+            )?;
+            return Ok(output);
+        }
+
         let prompt_tokens: Vec<u32> = self.encode(prompt)?;
         let vk = infr_vulkan::VulkanBackend::new_with(self.ecfg.clone())
             .map_err(|e| anyhow!("vulkan init: {e}"))?;
@@ -1255,6 +1269,16 @@ impl SeamModel {
         max_new: usize,
         on_id: impl FnMut(u32),
     ) -> Result<Vec<u32>> {
+        if self.cfg.moe.is_some() && !self.ecfg.spec.mtp && !self.ecfg.spec.lookup {
+            return crate::pipeline::MoERuntime::open(self.clone(), 1, self.ecfg.device.ctx)?
+                .generate_ids_stream(
+                    prompt_tokens.to_vec(),
+                    max_new,
+                    &crate::sampling::RequestCtx::new(Default::default()),
+                    on_id,
+                )
+                .map(|(ids, _)| ids);
+        }
         let vk = infr_vulkan::VulkanBackend::new_with(self.ecfg.clone())
             .map_err(|e| anyhow!("vulkan init: {e}"))?;
         let (generated, _stats) = crate::seam::generate_dense_vulkan(
@@ -1281,6 +1305,14 @@ impl SeamModel {
         prompt: &str,
         max_new: usize,
     ) -> Result<String> {
+        if self.cfg.moe.is_some() && !self.ecfg.spec.mtp && !self.ecfg.spec.lookup {
+            return self.decode(&self.generate_pipeline_ids(
+                devices,
+                &self.encode(prompt)?,
+                max_new,
+                |_| {},
+            )?);
+        }
         let prompt_tokens: Vec<u32> = self.encode(prompt)?;
         let (generated, _stats) = crate::seam::generate_dense_vulkan_pipeline(
             devices,
@@ -1307,6 +1339,20 @@ impl SeamModel {
         max_new: usize,
         on_id: impl FnMut(u32),
     ) -> Result<Vec<u32>> {
+        if self.cfg.moe.is_some() && !self.ecfg.spec.mtp && !self.ecfg.spec.lookup {
+            let mut model = self.clone();
+            let mut config = (*self.ecfg).clone();
+            config.multi.pipeline = Some(devices.to_vec());
+            model.ecfg = Arc::new(config);
+            return crate::pipeline::MoERuntime::open(model, 1, self.ecfg.device.ctx)?
+                .generate_ids_stream(
+                    prompt_tokens.to_vec(),
+                    max_new,
+                    &crate::sampling::RequestCtx::new(Default::default()),
+                    on_id,
+                )
+                .map(|(ids, _)| ids);
+        }
         let (generated, _stats) = crate::seam::generate_dense_vulkan_pipeline(
             devices,
             &self.gguf,
@@ -1430,6 +1476,37 @@ impl SeamModel {
     /// `n_gen > 0` = decode at depth, else prefill of `n_prompt` at depth. Returns the per-rep
     /// tokens/sec samples AND the [`BenchPlacement`] the run actually used, so the number can be
     /// attributed after the fact instead of being an unlabelled throughput figure.
+    /// Detailed attribution for the same benchmark execution; the legacy pair-returning API
+    /// remains source-compatible. Ordinary N-device MoE reports every actual device owner.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bench_vulkan_with_configuration(
+        &self,
+        n_prompt: usize,
+        n_gen: usize,
+        depth: usize,
+        synthetic_depth: Option<usize>,
+        pg: Option<(usize, usize)>,
+        reps: usize,
+    ) -> Result<(Vec<f64>, BenchPlacement, Option<serde_json::Value>)> {
+        if (self.cfg.moe.is_some() || self.ecfg.multi.pipeline.is_some())
+            && !self.ecfg.spec.mtp
+            && !self.ecfg.spec.lookup
+        {
+            return crate::pipeline::benchmark::benchmark_model(
+                self,
+                n_prompt,
+                n_gen,
+                depth,
+                synthetic_depth,
+                pg,
+                reps,
+            )
+            .map(|(samples, placement, configuration)| (samples, placement, Some(configuration)));
+        }
+        self.bench_vulkan(n_prompt, n_gen, depth, synthetic_depth, pg, reps)
+            .map(|(samples, placement)| (samples, placement, None))
+    }
+
     pub fn bench_vulkan(
         &self,
         n_prompt: usize,
@@ -1439,6 +1516,21 @@ impl SeamModel {
         pg: Option<(usize, usize)>,
         reps: usize,
     ) -> Result<(Vec<f64>, BenchPlacement)> {
+        if (self.cfg.moe.is_some() || self.ecfg.multi.pipeline.is_some())
+            && !self.ecfg.spec.mtp
+            && !self.ecfg.spec.lookup
+        {
+            return crate::pipeline::benchmark::benchmark_model(
+                self,
+                n_prompt,
+                n_gen,
+                depth,
+                synthetic_depth,
+                pg,
+                reps,
+            )
+            .map(|(samples, placement, _)| (samples, placement));
+        }
         let vk = infr_vulkan::VulkanBackend::new_with(self.ecfg.clone())
             .map_err(|e| anyhow!("vulkan init: {e}"))?;
         let (p_eff, g_eff) = pg.unwrap_or((n_prompt, n_gen));

@@ -308,6 +308,75 @@ fn device_sampling_uses_request_parameters_after_plan_reuse() -> AResult<()> {
 }
 
 #[test]
+fn host_sampling_policy_and_completion_use_the_same_device_forward() -> AResult<()> {
+    #[derive(Debug)]
+    struct Select(std::sync::atomic::AtomicUsize);
+    impl crate::pipeline::HostTokenSelector for Select {
+        fn select(&self, logits: Vec<f32>) -> AResult<Option<u32>> {
+            assert_eq!(logits.len(), 64);
+            assert!(logits.iter().any(|value| value.is_finite()));
+            Ok(
+                match self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                    0 => Some(5),
+                    1 => Some(9),
+                    _ => None,
+                },
+            )
+        }
+    }
+    for (qwen35, flashnext) in [(false, false), (true, false), (false, true)] {
+        let (file, cfg) = fixture(qwen35, flashnext);
+        let g = Gguf::open(file.path())?;
+        let embedding = OnceLock::new();
+        let mut ec = EngineConfig::default();
+        ec.kv.dynamic = false;
+        ec.kv.type_k = Some(DType::F16);
+        ec.kv.type_v = Some(DType::F16);
+        ec.sampling.ignore_eos = true;
+        let backend = CpuBackend::new();
+        let bind = crate::seam::cpu_upload_bind(&backend);
+        let mut slot = StageSession::new(&ec);
+        slot.host_selector = Some(Arc::new(Select(std::sync::atomic::AtomicUsize::new(0))));
+        let mut history = vec![2, 7, 11];
+        for (step, expected) in [Some(5), Some(9), None].into_iter().enumerate() {
+            let start = if step == 0 { 0 } else { history.len() - 1 };
+            let payload = generate_dense_backend_stage(
+                &backend,
+                &bind,
+                None,
+                &g,
+                &cfg,
+                &ec,
+                TokenEmbd::new(&embedding, &g),
+                None,
+                &history,
+                None,
+                None,
+                &mut slot,
+                64,
+                0..2,
+                start,
+                history.len() - start,
+                true,
+                &mut [],
+                &mut Vec::new(),
+                None,
+                None,
+            )?;
+            match expected {
+                Some(token) => {
+                    assert_eq!(payload, StagePayload::Token(token));
+                    history.push(token);
+                }
+                None => assert_eq!(payload, StagePayload::Stopped),
+            }
+        }
+        assert_eq!(slot.state.as_ref().unwrap().cached.len(), history.len());
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "explicit Vulkan device; checks GPU sampling with request-local overrides"]
 fn device_gpu_sampling_keeps_overrides_after_plan_reuse() -> AResult<()> {
     check_device_sampling(Some(
@@ -917,6 +986,7 @@ fn check_stage_batches(device: Option<usize>, lane_counts: &[usize]) -> AResult<
                         .iter_mut()
                         .enumerate()
                         .map(|(i, slot)| StagePeer {
+                            host_selector: None,
                             state: slot.state.take().unwrap(),
                             history: histories[i + 1].clone(),
                             input: inputs[i + 1].take(),
@@ -1024,6 +1094,15 @@ fn fixture(qwen35: bool, flashnext: bool) -> (tempfile::NamedTempFile, Config) {
 }
 
 fn fixture_width(qwen35: bool, flashnext: bool, ne: usize) -> (tempfile::NamedTempFile, Config) {
+    fixture_moe_width(qwen35, flashnext, ne, qwen35 || flashnext)
+}
+
+fn fixture_moe_width(
+    qwen35: bool,
+    flashnext: bool,
+    ne: usize,
+    moe: bool,
+) -> (tempfile::NamedTempFile, Config) {
     let nff = ne * 2;
     let hc = ne * 4;
     let c = Config {
@@ -1068,7 +1147,7 @@ fn fixture_width(qwen35: bool, flashnext: bool, ne: usize) -> (tempfile::NamedTe
         ssm_d_inner: ne,
         ssm_n_group: 1,
         ssm_dt_rank: 1,
-        moe: (qwen35 || flashnext).then_some(crate::MoeConfig {
+        moe: moe.then_some(crate::MoeConfig {
             n_expert: 4,
             n_used: 2,
             n_ff_exp: nff,
@@ -1192,7 +1271,7 @@ fn fixture_width(qwen35: bool, flashnext: bool, ne: usize) -> (tempfile::NamedTe
                 }
             }
         }
-        if qwen35 || flashnext {
+        if moe {
             add(
                 format!("blk.{layer}.ffn_gate_inp.weight"),
                 vec![ne, 4],
@@ -1295,8 +1374,19 @@ fn actual_hc_qsa_boundary_and_recurrent_slots_match_unsplit_cpu() -> AResult<()>
     check_runner(false, true)
 }
 
+#[test]
+fn actual_classic_moe_stages_and_chunked_prefill_match_unsplit_cpu() -> AResult<()> {
+    check_runner_fixture(fixture_moe_width(false, false, 32, true), false)
+}
+
 fn check_runner(qwen35: bool, flashnext: bool) -> AResult<()> {
-    let (file, c) = fixture(qwen35, flashnext);
+    check_runner_fixture(fixture(qwen35, flashnext), flashnext)
+}
+
+fn check_runner_fixture(
+    (file, c): (tempfile::NamedTempFile, Config),
+    flashnext: bool,
+) -> AResult<()> {
     let g = Gguf::open(file.path())?;
     let embedding = OnceLock::new();
     let prompt = vec![2, 7, 11, 19, 23, 31, 37];
@@ -1409,6 +1499,7 @@ fn check_runner(qwen35: bool, flashnext: bool) -> AResult<()> {
                             history.push(token);
                         }
                         StagePayload::Prefilled => {}
+                        StagePayload::Stopped => panic!("unconstrained fixture stopped sampling"),
                     }
                     if sample && end - start > 1 {
                         assert!(
@@ -1498,7 +1589,9 @@ fn check_runner(qwen35: bool, flashnext: bool) -> AResult<()> {
                     StagePayload::Token(token) => {
                         assert_eq!(token, reference[0], "reused stage slot")
                     }
-                    StagePayload::Prefilled => panic!("expected a sample after slot reset"),
+                    StagePayload::Prefilled | StagePayload::Stopped => {
+                        panic!("expected a sample after slot reset")
+                    }
                 }
             }
         }

@@ -5,12 +5,14 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct Observations {
+    rows: Vec<usize>,
     starts: Vec<(usize, SessionId, usize)>,
     resets: usize,
     releases: usize,
 }
 
 struct CacheStage {
+    row_cap: Option<usize>,
     spec: StageSpec,
     states: HashMap<SessionId, Vec<u32>>,
     observations: Arc<Mutex<Observations>>,
@@ -40,6 +42,9 @@ impl StageExecutor for CacheStage {
         if request.reset || request.source.is_none() {
             state.clear();
         }
+        if request.synthetic {
+            state = request.prompt[..request.prompt.len() - 1].to_vec();
+        }
         if request.reset {
             self.observations.lock().unwrap().resets += 1;
         }
@@ -56,6 +61,9 @@ impl StageExecutor for CacheStage {
         state.truncate(prefix);
         self.states.insert(request.session, state);
         Ok(PreparedSession {
+            prefill_rows: self
+                .row_cap
+                .map(|cap| cap.min(request.prefill_rows.unwrap_or(cap))),
             cached_tokens: prefix,
             checkpoint_boundaries: request
                 .checkpoint_boundaries
@@ -65,6 +73,11 @@ impl StageExecutor for CacheStage {
         })
     }
     fn execute(&mut self, task: StageTask) -> anyhow::Result<StageResult> {
+        self.observations
+            .lock()
+            .unwrap()
+            .rows
+            .push(task.work.rows());
         task.validate_for(&self.spec)?;
         let state = self.states.get_mut(&task.session).unwrap();
         anyhow::ensure!(
@@ -122,6 +135,7 @@ fn scheduler(
     let executors = (0..devices)
         .map(|stage| {
             Box::new(CacheStage {
+                row_cap: None,
                 spec: StageSpec::new(stage, stage..stage + 1, devices).unwrap(),
                 states: HashMap::new(),
                 observations: observations.clone(),
@@ -138,7 +152,7 @@ fn scheduler(
 
 #[test]
 fn idle_frontier_is_seeded_once_per_device_for_one_to_eight_lanes() -> anyhow::Result<()> {
-    for devices in [1, 2, 4] {
+    for devices in [1, 2, 4, 8] {
         for slots in [1, 2, 4, 8] {
             let (mut scheduler, observations) = scheduler(devices, slots, false, false)?;
             let base = vec![1; 32];
@@ -275,5 +289,48 @@ fn pure_prefill_keeps_an_unfed_frontier_without_sampling_or_decode() -> anyhow::
         );
         assert_eq!(scheduler.statistics(SessionId(2)).unwrap().n_prompt, 0);
     }
+    Ok(())
+}
+
+#[test]
+fn prefill_rows_negotiate_before_execution_when_device_admission_differs() -> anyhow::Result<()> {
+    let observed = Arc::new(Mutex::new(Observations::default()));
+    let stages = [7, 3]
+        .into_iter()
+        .enumerate()
+        .map(|(stage, cap)| {
+            Box::new(CacheStage {
+                row_cap: Some(cap),
+                spec: StageSpec::new(stage, stage..stage + 1, 2).unwrap(),
+                states: HashMap::new(),
+                observations: observed.clone(),
+                disagree_once: false,
+                fail_prepare: false,
+            }) as Box<dyn StageExecutor>
+        })
+        .collect();
+    let mut scheduler = PipelineScheduler::with_limits(stages, 1, 1, 7)?;
+    scheduler.admit(SessionId(0), vec![1; 32], 1, vec![])?;
+    scheduler.run_until_idle()?;
+    assert_eq!(scheduler.prefill_rows(), 3);
+    assert!(observed.lock().unwrap().rows.iter().all(|&rows| rows <= 3));
+    assert_eq!(
+        scheduler.status(SessionId(0)),
+        Some(&SessionStatus::Finished)
+    );
+    Ok(())
+}
+
+#[test]
+fn synthetic_depth_is_prepared_without_a_forward_on_every_shard() -> anyhow::Result<()> {
+    let (mut scheduler, observed) = scheduler(2, 1, false, false)?;
+    scheduler.admit_synthetic(SessionId(0), vec![1; 129])?;
+    scheduler.run_until_idle()?;
+    assert!(observed.lock().unwrap().starts.is_empty());
+    assert_eq!(scheduler.statistics(SessionId(0)).unwrap().n_cached, 128);
+    scheduler.remove_session(SessionId(0))?;
+    scheduler.admit(SessionId(1), vec![1; 130], 2, vec![])?;
+    scheduler.run_until_idle()?;
+    assert_eq!(scheduler.statistics(SessionId(1)).unwrap().n_cached, 128);
     Ok(())
 }

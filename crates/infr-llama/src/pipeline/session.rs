@@ -21,10 +21,14 @@ pub struct SessionPreparation {
     /// A failed/mismatched preparation can reset all shards before any forward runs.
     pub reset: bool,
     pub allow_cold: bool,
+    pub host_selector: Option<Arc<dyn super::HostTokenSelector>>,
+    pub synthetic: bool,
+    pub prefill_rows: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct PreparedSession {
+    pub prefill_rows: Option<usize>,
     pub cached_tokens: usize,
     pub checkpoint_boundaries: Vec<usize>,
 }
@@ -54,8 +58,8 @@ impl SessionCatalog {
         }
     }
 
-    pub fn clear_for_benchmark(&mut self) -> Vec<SessionId> {
-        self.allow_cold = false;
+    pub fn clear(&mut self, benchmark: bool) -> Vec<SessionId> {
+        self.allow_cold = !benchmark;
         self.pinned.clear();
         std::mem::take(&mut self.idle).into_keys().collect()
     }
@@ -129,7 +133,9 @@ impl SessionCatalog {
                     .count();
                 (id, score, state.used)
             })
-            .filter(|(_, score, _)| *score >= 16)
+            .filter(|(id, score, _)| {
+                *score >= 16 || (*score > 0 && self.idle[id].tokens.len() == *score)
+            })
             .max_by_key(|&(id, score, used)| (score, !pinned(id), used, id))
             .map(|(id, _, _)| id);
         let free = self.slots.saturating_sub(active + self.idle.len());
@@ -170,6 +176,9 @@ impl SessionCatalog {
             checkpoint_boundaries: checkpoints,
             reset: false,
             allow_cold: self.allow_cold,
+            host_selector: None,
+            synthetic: false,
+            prefill_rows: None,
         }
     }
 }
@@ -276,5 +285,26 @@ mod tests {
         let plan = cache.plan(SessionId(1), Arc::new(vec![7; 32]), 0, None, [None; 2]);
         assert_eq!(plan.recycle, Some(SessionId(0)));
         assert_eq!(plan.source, None);
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+    #[test]
+    fn returning_from_benchmark_restores_ordinary_cold_cache_policy() {
+        let mut catalog = SessionCatalog::new(2);
+        catalog.clear(true);
+        assert!(
+            !catalog
+                .plan(SessionId(1), Arc::new(vec![1; 32]), 0, None, [None; 2])
+                .allow_cold
+        );
+        catalog.clear(false);
+        assert!(
+            catalog
+                .plan(SessionId(2), Arc::new(vec![1; 32]), 0, None, [None; 2])
+                .allow_cold
+        );
     }
 }
