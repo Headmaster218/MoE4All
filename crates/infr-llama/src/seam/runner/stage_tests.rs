@@ -10,6 +10,7 @@ struct PreparingCpu {
     inner: CpuBackend,
     next_calls: std::sync::atomic::AtomicUsize,
     compile_calls: std::sync::atomic::AtomicUsize,
+    fail_after_execute: std::sync::atomic::AtomicBool,
     dynamic: bool,
 }
 
@@ -61,7 +62,16 @@ impl Backend for PreparingCpu {
         self.inner.compile(graph)
     }
     fn execute(&self, plan: &dyn Plan, bindings: &Bindings) -> infr_core::error::Result<()> {
-        self.inner.execute(plan, bindings)
+        self.inner.execute(plan, bindings)?;
+        if self
+            .fail_after_execute
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(infr_core::error::backend(
+                "injected failure after KV mutation",
+            ));
+        }
+        Ok(())
     }
     fn sync(&self) -> infr_core::error::Result<()> {
         self.inner.sync()
@@ -93,7 +103,7 @@ impl Backend for PreparingCpu {
             self.next_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.inner.execute(plan, bindings)
+        self.execute(plan, bindings)
     }
 }
 
@@ -138,6 +148,7 @@ fn local_session_device_adapter_matches_existing_token_policy() -> AResult<()> {
             inner: CpuBackend::new(),
             next_calls: Default::default(),
             compile_calls: Default::default(),
+            fail_after_execute: Default::default(),
             dynamic: false,
         };
         let bind = BindWeight::new(|_name, bytes, dtype, _numel| {
@@ -423,6 +434,74 @@ fn check_device_sampling(device: Option<usize>) -> AResult<()> {
 }
 
 #[test]
+fn failed_device_forward_invalidates_kv_and_can_prefill_again() -> AResult<()> {
+    let (file, cfg) = fixture(true, false);
+    let g = Gguf::open(file.path())?;
+    let embedding = OnceLock::new();
+    let backend = PreparingCpu {
+        inner: CpuBackend::new(),
+        next_calls: Default::default(),
+        compile_calls: Default::default(),
+        fail_after_execute: Default::default(),
+        dynamic: false,
+    };
+    let bind = crate::seam::cpu_upload_bind(&backend.inner);
+    let mut ec = EngineConfig::default();
+    ec.kv.dynamic = false;
+    ec.kv.type_k = Some(DType::F16);
+    ec.kv.type_v = Some(DType::F16);
+    ec.sampling.temp = 0.;
+    let mut session = StageSession::new(&ec);
+    let run = |session: &mut StageSession, history: &[u32], start, sample| {
+        generate_dense_backend_stage(
+            &backend,
+            &bind,
+            None,
+            &g,
+            &cfg,
+            &ec,
+            TokenEmbd::new(&embedding, &g),
+            None,
+            history,
+            None,
+            None,
+            session,
+            64,
+            0..2,
+            start,
+            history.len() - start,
+            sample,
+            &mut [],
+            &mut Vec::new(),
+            None,
+            None,
+        )
+    };
+    let history = [2, 7, 11, 13];
+    run(&mut session, &history[..3], 0, false)?;
+    assert_eq!(session.state.as_ref().unwrap().cached, history[..3]);
+    // Execute the real recurrent graph, then report an error before the logical frontier commits.
+    // Retaining the old prefix would let another turn reuse recurrent state one token ahead.
+    backend
+        .fail_after_execute
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let error = run(&mut session, &history, 3, true).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("injected failure after KV mutation"));
+    assert!(session.state.as_ref().unwrap().cached.is_empty());
+    let StagePayload::Token(retried) = run(&mut session, &history, 0, true)? else {
+        panic!("expected retry token");
+    };
+    let StagePayload::Token(fresh) = run(&mut StageSession::new(&ec), &history, 0, true)? else {
+        panic!("expected reference token");
+    };
+    assert_eq!(retried, fresh);
+    assert_eq!(session.state.as_ref().unwrap().cached, history);
+    Ok(())
+}
+
+#[test]
 fn dynamic_device_recording_rebuilds_after_bound_buffer_replacement() -> AResult<()> {
     let (file, cfg) = fixture(true, false);
     let g = Gguf::open(file.path())?;
@@ -431,6 +510,7 @@ fn dynamic_device_recording_rebuilds_after_bound_buffer_replacement() -> AResult
         inner: CpuBackend::new(),
         next_calls: Default::default(),
         compile_calls: Default::default(),
+        fail_after_execute: Default::default(),
         dynamic: true,
     };
     let bind = BindWeight::new(|_name, bytes, dtype, _numel| {

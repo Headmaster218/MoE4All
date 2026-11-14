@@ -2250,7 +2250,7 @@ fn execute_device_forward(
     stage: &mut StageForward<'_>,
 ) -> AResult<()> {
     let start = stage.start;
-    generate_dense_backend_inner(
+    let result = generate_dense_backend_inner(
         be,
         bind,
         g,
@@ -2281,8 +2281,19 @@ fn execute_device_forward(
             checkpoint_boundaries: [None; super::TURN_CHECKPOINT_COUNT],
         }),
         None,
-        Some(stage),
-    )?;
+        Some(&mut *stage),
+    );
+    if result.is_err() {
+        // A split forward can mutate L0/recurrent state before a later input, transfer or
+        // readback fails. Do not return the old logical prefix as reusable GPU state.
+        if let Some(state) = state.as_mut() {
+            state.reset();
+        }
+        for peer in stage.peers.iter_mut() {
+            peer.state.reset();
+        }
+    }
+    result?;
     Ok(())
 }
 
