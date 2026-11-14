@@ -638,10 +638,16 @@ fn check_stage_batches(device: Option<usize>, lane_counts: &[usize]) -> AResult<
                     reference.push(token);
                     reference_history.push(token);
                     let mut values = vec![0f32; c.vocab];
-                    reference_be.download(
-                        reference_session.io.as_ref().unwrap().logits.as_ref(),
-                        bytemuck::cast_slice_mut(&mut values),
-                    )?;
+                    if step > 0 {
+                        reference_be.download(
+                            reference_session.io.as_ref().unwrap().logits.as_ref(),
+                            bytemuck::cast_slice_mut(&mut values),
+                        )?;
+                    } else {
+                        // The Prefill frontier token is compared directly below. Its large IO
+                        // must already be retired; only later Decode rows need debug logits.
+                        assert!(reference_session.io.is_none());
+                    }
                     logits.push(values);
                 }
                 expected_logits.push(logits);
@@ -1192,6 +1198,12 @@ fn check_runner(qwen35: bool, flashnext: bool) -> AResult<()> {
                             history.push(token);
                         }
                         StagePayload::Prefilled => {}
+                    }
+                    if sample && end - start > 1 {
+                        assert!(
+                            sessions[stage].io.is_none(),
+                            "completed Prefill must not retain its large IO while peers prefill"
+                        );
                     }
                 }
                 if actual.len() == 4 {

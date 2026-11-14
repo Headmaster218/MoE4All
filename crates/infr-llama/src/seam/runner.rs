@@ -9671,6 +9671,9 @@ fn generate_dense_backend_inner(
             .as_ref()
             .is_none_or(|io| io.rows != rows || io.gpu_logits != gpu_logits)
         {
+            // Previous execution is drained. Retire its recordings and IO before requesting
+            // the replacement, rather than transiently keeping two Prefill-sized sets live.
+            stage.io.take();
             let alloc = |bytes, usage| be.alloc(bytes, usage).map_err(|e| anyhow!("stage IO: {e}"));
             *stage.io = Some(StageIo {
                 rows,
@@ -10540,6 +10543,13 @@ fn generate_dense_backend_inner(
         let mut outputs = outputs.into_iter();
         *stage.output = outputs.next();
         stage.peer_outputs.extend(outputs);
+        if stage.rows > 1 && stage.sample {
+            // The final Prefill chunk has published its host activation frame or sampled ID.
+            // Other sessions may still be prefilling before Decode is admitted. Keep their KV,
+            // not large per-session HC/PLE IO and its recordings, throughout that wait.
+            stage.io.take();
+            stage_measure.mark("stage_prefill_io_retire");
+        }
         return Ok((Vec::new(), GenStats::default()));
     }
 
