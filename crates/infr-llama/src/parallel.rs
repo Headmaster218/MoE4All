@@ -1378,9 +1378,7 @@ impl CompatibilityEngine {
         want_ctx: Option<infr_core::SizeSpec>,
     ) -> Result<Self> {
         anyhow::ensure!(
-            model.config().moe.is_none()
-                || model.engine_cfg().spec.mtp
-                || model.engine_cfg().spec.lookup,
+            !runtime::common_runtime(&model),
             "ordinary MoE must use the shared N-device runtime"
         );
         let n_slots = n_slots.max(1);
@@ -1394,15 +1392,18 @@ impl CompatibilityEngine {
         Self::new_with_backend(model, n_slots, want_ctx, vk)
     }
 
-    /// Build on a caller-owned Vulkan backend. Used by the unified service path so auxiliary
-    /// engines can later derive clients from the exact device and elastic arena initialized by
-    /// this LLM warmup.
+    /// Dense/speculative compatibility on a caller-owned backend. Ordinary MoE must use the
+    /// runtime even when its device is already open; the public facade performs that routing.
     pub fn new_with_backend(
         model: SeamModel,
         n_slots: usize,
         want_ctx: Option<infr_core::SizeSpec>,
         vk: infr_vulkan::VulkanBackend,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            !runtime::common_runtime(&model),
+            "ordinary MoE must use the shared N-device runtime"
+        );
         let n_slots = n_slots.max(1);
         let detached_mtp = crate::seam::detached_mtp_enabled(model.config(), model.engine_cfg());
         if detached_mtp && n_slots > 2 {

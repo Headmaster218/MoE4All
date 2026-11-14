@@ -18,7 +18,7 @@ pub struct ParallelSeam {
     engine: Engine,
 }
 
-fn common_runtime(model: &SeamModel) -> bool {
+pub(super) fn common_runtime(model: &SeamModel) -> bool {
     let config = model.engine_cfg();
     model.config().moe.is_some() && !config.spec.mtp && !config.spec.lookup
 }
