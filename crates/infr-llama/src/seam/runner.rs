@@ -1949,6 +1949,7 @@ struct StagePrepared {
     sample: bool,
     argmax: bool,
     stochastic: bool,
+    sampling: Option<(u32, usize, u32)>,
     penalize: bool,
     plan: Box<dyn Plan>,
     handles: DecodeHandles,
@@ -4777,7 +4778,10 @@ fn generate_dense_backend_inner(
     // Sampling: greedy unless INFR_TEMP is set (the CLI sets chat defaults for run/serve; the
     // golden/parity tests pin INFR_TEMP=0 or leave it unset). Defined BEFORE `build` — the
     // GPU-sampling ops bake the sampler config into the graph.
-    let sampler = crate::sampling::Sampler::resolve(req, &ec.sampling);
+    let sampler = stage_forward.as_ref().map_or_else(
+        || crate::sampling::Sampler::resolve(req, &ec.sampling),
+        |stage| stage.sampler.parameters(),
+    );
     let mut rng = crate::sampling::resolve_seed(req, &ec.sampling);
     // Repetition penalties (`infr serve`'s presence/frequency/repeat request fields). `None` for
     // every non-serve caller AND for any request that leaves them at their neutral defaults — see
@@ -9663,6 +9667,11 @@ fn generate_dense_backend_inner(
                 peer.sampler.can_gpu_sample_with(sampler) && penalty_ok(peer.sampler.penalties())
             });
         let stage_gpu_penalties = gpu_penalty_graph && (stage_argmax || stage_stochastic);
+        let stage_sampling = stage_stochastic.then_some((
+            sampler.temp.to_bits(),
+            sampler.top_k,
+            sampler.top_p.to_bits(),
+        ));
         // GPU sampling consumes the complete vocabulary on the device. Keep only the
         // selected IDs host-visible; CPU sampling still uses directly readable logits.
         let gpu_logits = stage_argmax || stage_stochastic;
@@ -9935,6 +9944,7 @@ fn generate_dense_backend_inner(
             prepared.sample == sample
                 && prepared.argmax == stage_argmax
                 && prepared.stochastic == stage_stochastic
+                && prepared.sampling == stage_sampling
                 && prepared.penalize == stage_gpu_penalties
                 && prepared.first.is_some() == split_ple
         };
@@ -10003,6 +10013,7 @@ fn generate_dense_backend_inner(
                 sample,
                 argmax: stage_argmax,
                 stochastic: stage_stochastic,
+                sampling: stage_sampling,
                 penalize: stage_gpu_penalties,
                 plan,
                 handles,

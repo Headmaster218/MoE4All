@@ -292,6 +292,137 @@ fn local_session_device_adapter_matches_existing_token_policy() -> AResult<()> {
 }
 
 #[test]
+fn device_sampling_uses_request_parameters_after_plan_reuse() -> AResult<()> {
+    check_device_sampling(None)
+}
+
+#[test]
+#[ignore = "explicit Vulkan device; checks GPU sampling with request-local overrides"]
+fn device_gpu_sampling_keeps_overrides_after_plan_reuse() -> AResult<()> {
+    check_device_sampling(Some(
+        std::env::var("MOE4ALL_TEST_PIPELINE_DEVICE")?.parse()?,
+    ))
+}
+
+fn check_device_sampling(device: Option<usize>) -> AResult<()> {
+    let (file, cfg) = fixture_width(true, false, if device.is_some() { 128 } else { 32 });
+    let g = Gguf::open(file.path())?;
+    let embedding = OnceLock::new();
+    let mut ec = EngineConfig::default();
+    ec.kv.dynamic = false;
+    ec.kv.type_k = Some(DType::F16);
+    ec.kv.type_v = Some(DType::F16);
+    ec.sampling.temp = 0.;
+    ec.sampling.ignore_eos = true;
+    let backend: Box<dyn Backend> = match device {
+        Some(device) => Box::new(infr_vulkan::VulkanBackend::new_on_with(
+            device,
+            Arc::new(ec.clone()),
+        )?),
+        None => Box::new(CpuBackend::new()),
+    };
+    let bind = BindWeight::new(|_name, bytes, dtype, _numel| {
+        let bytes = bytes.materialize();
+        let buffer = backend.alloc(bytes.len().max(4), BufferUsage::Weights)?;
+        backend.upload(buffer.as_ref(), &bytes)?;
+        Ok((buffer, dtype))
+    });
+    let reference_backend = CpuBackend::new();
+    let reference_bind = crate::seam::cpu_upload_bind(&reference_backend);
+    let mut session = StageSession::new(&ec);
+    let mut history = vec![2, 7, 11];
+    for (step, (temp, top_k, top_p)) in [(0.8, 7, 0.9), (0.8, 7, 0.9), (0.4, 5, 0.7)]
+        .into_iter()
+        .enumerate()
+    {
+        let request = crate::sampling::RequestCtx::new(crate::sampling::RequestSampling {
+            temp: Some(temp),
+            top_k: Some(top_k),
+            top_p: Some(top_p),
+            seed: Some(42),
+            ..Default::default()
+        });
+        let (reference, _) = generate_dense_backend(
+            &reference_backend,
+            &reference_bind,
+            &g,
+            &cfg,
+            &ec,
+            TokenEmbd::new(&embedding, &g),
+            None,
+            &history,
+            1,
+            |_| {},
+            &mut None,
+            64,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&request),
+            None,
+            None,
+        )?;
+        // Reset just the RNG here to compare against a fresh seeded request at each frontier.
+        // KV and the previous graph remain live, including when the sampling constants change.
+        session.sampler = crate::sampling::ParallelSampler::new(&request, &ec.sampling);
+        let start = if step == 0 { 0 } else { history.len() - 1 };
+        let StagePayload::Token(token) = generate_dense_backend_stage(
+            backend.as_ref(),
+            &bind,
+            None,
+            &g,
+            &cfg,
+            &ec,
+            TokenEmbd::new(&embedding, &g),
+            None,
+            &history,
+            None,
+            None,
+            &mut session,
+            64,
+            0..2,
+            start,
+            history.len() - start,
+            true,
+            &mut [],
+            &mut Vec::new(),
+            None,
+            None,
+        )?
+        else {
+            panic!("expected a token");
+        };
+        assert_eq!(token, reference[0], "request-local sampling at step {step}");
+        if step > 0 {
+            let io = session.io.as_ref().unwrap();
+            let prepared = io.prepared.as_ref().unwrap();
+            assert!(
+                prepared.stochastic,
+                "request overrides must keep GPU sampling"
+            );
+            assert!(io.gpu_logits, "do not read back the full vocabulary");
+            if let Some(plan) = prepared
+                .plan
+                .as_any()
+                .downcast_ref::<infr_core::backend::GraphPlan>()
+            {
+                assert!(plan.graph.ops.iter().any(|op| matches!(op,
+                    Op::Sample { temp: t, top_k: k, top_p: p, .. }
+                        if t.to_bits() == temp.to_bits() && *k as usize == top_k
+                            && p.to_bits() == top_p.to_bits()
+                )));
+            }
+        }
+        history.push(token);
+    }
+    Ok(())
+}
+
+#[test]
 fn dynamic_device_recording_rebuilds_after_bound_buffer_replacement() -> AResult<()> {
     let (file, cfg) = fixture(true, false);
     let g = Gguf::open(file.path())?;

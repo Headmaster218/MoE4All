@@ -623,8 +623,12 @@ impl ParallelSampler {
             && self.penalties.as_ref().is_none_or(Penalties::gpu_supported)
     }
 
+    pub(crate) fn parameters(&self) -> Sampler {
+        self.sampler
+    }
+
     /// Whether a one-row parallel graph may bake `graph_sampler` into `Op::Sample`. The graph is
-    /// built from the scheduler driver's `RequestCtx`, so a surviving peer with request-local
+    /// built from the primary lane's effective parameters. A peer with different request-local
     /// overrides must fall back to host sampling unless its effective parameters are identical.
     pub(crate) fn can_gpu_sample_with(&self, graph_sampler: Sampler) -> bool {
         self.sampler.temp > 0.0
