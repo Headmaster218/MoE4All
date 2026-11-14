@@ -1,4 +1,115 @@
-# Unified device execution
+# Unified N-device MoE runtime — authoritative objective
+
+Updated 2026-11-15 after the original integration was incorrectly narrowed to
+sharing an ordinary Decode helper. This section is the completion contract.
+The historical partial implementation and measurements below do not replace it.
+
+## Complete objective
+
+All supported ordinary MoE inference uses **one runtime**. Its device list has
+length N; a single device is N=1, with zero cross-device activation edges.
+Device count changes placement, microbatch sizing and edges, never selects a
+second request manager, session cache, scheduler or generation loop.
+
+The runtime shares request admission, logical sessions, phase scheduling,
+Prefill, Decode, checkpoint/prefix/SSD recovery, cancellation, token ACK and
+sampling controls. Device executors own their layer ranges and state shards.
+Backend capabilities and model boundary-state adapters supply genuine differences
+(Attention/MLA/recurrent state, HC residuals, optional PLE, dtype and kernel
+support). A model-name whitelist must not decide whether an ordinary MoE enters
+the unified runtime. Choosing a different qualified kernel is not another runtime.
+
+Preserve the effective optimizations from both previous paths: GPU-owned expert
+residency/LRU, permanent and paged banks, GPU self-copy and exact CPU-assisted
+miss recovery, fast Prefill/MMQ, layer lanes, whole-stage recordings, CPU plan
+reuse, next-command preparation, resource-generation checks, KV growth, activation
+co-submission, independent-row batching and cross-device microbatch pipelines.
+Single-device execution must not acquire unnecessary transfer or wake work.
+
+API, conversation, direct generation and manual/automatic benchmark frontends
+use the same runtime construction and session operations. Existing backend and
+single-device UMA support must not regress. Device limitations are explicit
+capabilities, not implicit fallbacks to a separate ordinary-MoE engine.
+
+MTP/Lookup remain the previously agreed subsequent strategy work. Preserve their
+existing behavior and isolate their strategy interfaces; they do not justify
+retaining two ordinary-MoE runtimes. Automatic permanent-layer/host-import layout
+tuning is subsequent storage work, distinct from existing contiguous placement.
+
+## Implementation and completion ledger
+
+| Item | Required result | State |
+| --- | --- | --- |
+| R0 | Restore the full original objective and structural acceptance checks | documented |
+| R1 | One runtime builder for implicit N=1, explicit N=1 and N>1 | pending |
+| R2 | One admission/session/slot manager; device state is a session shard | pending |
+| R3 | One Prefill/Decode scheduler, retaining device batching and stage pipelines | pending |
+| R4 | Shared prefix seed, continuation, recurrent checkpoints and SSD recovery across all shards | pending |
+| R5 | Unified device execution/preparation/replay; preserve and qualify both paths' fast policies | partial helper only |
+| R6 | Capability-based boundary state for every supported ordinary MoE architecture | pending |
+| R7 | Route run/serve/conversation/manual and automatic benchmark through the runtime | pending |
+| R8 | Remove or delegate duplicate ordinary-MoE managers/loops; check feature parity | pending |
+| R9 | Structural/unit/module coverage, then 35B and FlashNext correctness/performance acceptance | pending |
+
+The implementation order may change to respect dependencies. Every step must
+update this ledger with actual code and evidence. A temporary adapter is a
+migration step, not permission to mark its remaining work as subsequent scope.
+Newly discovered issues do not replace the objective. Record a real architecture
+blocker explicitly and continue independent work; do not silently reduce scope.
+
+## Structural acceptance — required before declaring completion
+
+- [ ] Implicit one-device and explicit one-device configurations construct the
+  same runtime and exercise the same scheduling/cache policies.
+- [ ] There is no normal-MoE entry branch choosing ParallelSeam versus
+  PipelineEngine based on whether a device list was supplied.
+- [ ] Every supported ordinary MoE enters the runtime; state/operation capability
+  fallbacks stay inside it. N=1 must not inherit an unnecessary multi-device
+  architecture prohibition.
+- [ ] N=1/2/N placement shares admission, phase control, cancellation, ACK,
+  cleanup and per-lane sampling contracts. Interface/module coverage includes
+  1/2/4/8 lanes; hardware tests may use a smaller capacity-qualified set.
+- [ ] A common prefix is Prefilled once, cloned into each device's local KV and
+  recurrent-state shards, then extended with lane-specific suffixes. All shard
+  restore/seed results agree before Decode begins; no writable KV is shared
+  accidentally between lanes.
+- [ ] Short/long Prefill, scalar/batched Decode, KV-segment growth, slot reuse,
+  vision/embedding interruptions, request failure and cancellation preserve state
+  and release resources exactly once.
+- [ ] Whole-stage graph/preparation qualification uses owned layer ranges and
+  capabilities; qualified single-device optimizations are not excluded merely
+  because a stage owns less than the complete model.
+- [ ] Frontend statistics distinguish queue/Prefill/Decode and do not count
+  interrupted Decode time as active generation work.
+- [ ] Supported backend and model behavior remains available. Any real missing
+  boundary-state capability is implemented or explicitly unresolved, never
+  hidden by model-only routing to a second ordinary runtime.
+- [ ] Duplicate ordinary execution loops are removed/delegated; retaining the
+  two old managers behind a common forward function does not pass acceptance.
+
+## Validation and local commits
+
+Use existing caches and the workspace disk policy. Own D:/cpuandram.lock for
+compilation/tests or other work exceeding one CPU core or 512 MiB RAM; serialize
+GPU tests and preserve unrelated services. No subagents are requested.
+
+Start with structural and CPU/state fixtures, then GPU module parity for classic
+Attention, MLA, recurrent/hybrid and optional-HC/PLE families and relevant dtypes.
+Use **35B first**, including output/state correctness and untraced same-condition
+single/multi-lane performance. Then **FlashNext 4.27bpw, real 30K,
+x1/x2/x4/x8** where capacity allows. Inspect lower-level useful gains and require
+no end-to-end regression; investigate regressions instead of accepting a slower
+common path. Commit qualified useful changes separately, locally.
+
+Tests of 35B and FlashNext are validation samples, not the implementation scope.
+Equality against a previously slow pipeline is a regression check, not proof
+that the integration or optimization transfer is complete. Preserve failed
+experiments, parameters, executable identities and unresolved issues.
+
+## Historical partial implementation and measurements
+
+The following records describe the earlier helper migration and its limited
+validation. Their completed boxes do **not** mean R1–R9 above are complete.
 
 Baseline: `ca621c11d`, branch `feat/multidevice-runtime`.
 
