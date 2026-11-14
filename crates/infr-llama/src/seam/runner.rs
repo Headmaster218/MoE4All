@@ -10018,22 +10018,29 @@ fn generate_dense_backend_inner(
         }
         stage_measure.mark("stage_activation_input");
         // Submit CPU work before preparing or executing L0. Only its dependent stage waits.
-        let mut ple_tickets = Vec::new();
-        if io.ple.is_some() {
+        let mut ple_ticket = if io.ple.is_some() {
             let worker = ple_worker
                 .as_ref()
                 .ok_or_else(|| anyhow!("stage PLE worker missing"))?;
-            for position in stage.start..prompt.len() {
-                ple_tickets.push(worker.submit(prompt, position, c.ple_ngram_size)?);
-            }
-            for peer in stage.peers.iter() {
-                ple_tickets.push(worker.submit(
-                    peer.history,
-                    peer.history.len() - 1,
+            // Use the same source-sorted gather as normal Prefill and independent Decode.
+            // Per-token jobs serialize the worker channel before any device work can start,
+            // repeat table reads/dequantization and retain one output allocation per row.
+            Some(if independent {
+                worker.submit_batch(
+                    std::iter::once((prompt, stage.start)).chain(
+                        stage
+                            .peers
+                            .iter()
+                            .map(|peer| (peer.history, peer.history.len() - 1)),
+                    ),
                     c.ple_ngram_size,
-                )?);
-            }
-        }
+                )?
+            } else {
+                worker.submit_range(prompt, stage.start, stage.rows, c.ple_ngram_size)?
+            })
+        } else {
+            None
+        };
         if stage_gpu_penalties {
             let owners = std::iter::once(
                 kbufs[stage.first].as_ref() as *const dyn Buffer as *const () as usize
@@ -10441,22 +10448,22 @@ fn generate_dense_backend_inner(
         let row_len = c.ple_ngram_size.saturating_sub(1) * c.ple_heads_per_ngram * c.ple_head_dim;
         let mut upload_ple = || -> infr_core::error::Result<()> {
             if let Some(buffer) = &io.ple {
-                let mut values = Vec::with_capacity(rows * row_len);
-                for ticket in ple_tickets.drain(..) {
-                    let wait_trace = infr_core::timeline::span("stage_PLE_wait");
-                    let row = ticket
-                        .wait()
-                        .map_err(|e| infr_core::error::Error::Backend(e.to_string()))?;
-                    if row.len() != row_len {
-                        return Err(infr_core::error::Error::Backend(
-                            "invalid stage PLE row".into(),
-                        ));
-                    }
-                    drop(wait_trace);
-                    values.extend_from_slice(row.as_slice());
+                let wait_trace = infr_core::timeline::span("stage_PLE_wait");
+                let values = ple_ticket
+                    .take()
+                    .ok_or_else(|| {
+                        infr_core::error::Error::Backend("stage PLE input consumed twice".into())
+                    })?
+                    .wait()
+                    .map_err(|e| infr_core::error::Error::Backend(e.to_string()))?;
+                if values.len() != rows * row_len {
+                    return Err(infr_core::error::Error::Backend(
+                        "invalid stage PLE row batch".into(),
+                    ));
                 }
+                drop(wait_trace);
                 let _upload = infr_core::timeline::span("stage_PLE_upload");
-                be.upload(buffer.as_ref(), bytemuck::cast_slice(&values))?;
+                be.upload(buffer.as_ref(), bytemuck::cast_slice(values.as_slice()))?;
             }
             Ok(())
         };
