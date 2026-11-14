@@ -15,8 +15,10 @@ mod arena;
 pub mod benchmark_report;
 mod caps;
 mod cpu_miss;
+mod decode_wake;
 pub mod ep;
 mod execution_edges;
+pub use decode_wake::DecodeWake;
 mod gemm;
 #[cfg(test)]
 mod host_ready_combined_test_support;
@@ -1505,6 +1507,24 @@ fn retryable_allocation_error(error: &gpu_allocator::AllocationError) -> bool {
 }
 
 impl VulkanShared {
+    /// Private, optional work promises no pager copies. OOM must disable that work without
+    /// shedding host imports or poisoning the queue used by the real model.
+    pub(crate) fn queue_submit_optional(
+        &self,
+        submits: &[vk::SubmitInfo<'_>],
+    ) -> std::result::Result<(), vk::Result> {
+        let _queue = self.queue_access.lock().unwrap();
+        if let Some(error) = self.queue_submit_failure() {
+            return Err(error);
+        }
+        match self.queue_submit_once(submits, vk::Fence::null(), None) {
+            Err(error) if !retryable_queue_submit_error(error) => {
+                Err(self.make_queue_unusable(error, "optional device work"))
+            }
+            result => result,
+        }
+    }
+
     fn queue_submit_once(
         &self,
         submits: &[vk::SubmitInfo<'_>],

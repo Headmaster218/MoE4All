@@ -17613,6 +17613,22 @@ impl RecordedCmd {
         self.segments[0].cmd
     }
 
+    /// Private-buffer wake work must not consume model execution edges or pending prefixes.
+    pub(crate) fn replay_isolated(&self) -> Result<()> {
+        for seg in &self.segments {
+            let commands = [seg.cmd];
+            let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
+            if let Err(error) = self.shared.queue_submit_optional(&submit) {
+                // Earlier private segments, if any, still own live descriptors until drained.
+                let _ = self.shared.queue_wait_idle_serialized();
+                return Err(be(error.to_string()));
+            }
+        }
+        self.shared
+            .queue_wait_idle_serialized()
+            .map_err(|e| be(e.to_string()))
+    }
+
     pub fn replay(&self) -> Result<()> {
         let prof = pager_profile::active();
         let mut timeline = crate::timeline::ReplayTrace::new(&self.shared, self.dispatches)?;

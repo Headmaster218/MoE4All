@@ -116,6 +116,16 @@ fn completion_fence_submission_abba() -> Result<()> {
 #[test]
 #[ignore = "serial Vulkan0 controlled duty-cycle probe; no driver/power settings are changed"]
 fn decode_duty_cycle_gpu_probe() -> Result<()> {
+    decode_duty_cycle_probe(false)
+}
+
+#[test]
+#[ignore = "serial Vulkan0 predictive wake probe; no driver or timer settings are changed"]
+fn decode_predictive_wake_gpu_probe() -> Result<()> {
+    decode_duty_cycle_probe(true)
+}
+
+fn decode_duty_cycle_probe(predictive: bool) -> Result<()> {
     let be_ = crate::VulkanBackend::new_on(0)?;
     let (input_width, output_width) = (4096usize, 8192usize);
     let bytes = input_width * output_width / 256 * 144;
@@ -169,6 +179,77 @@ fn decode_duty_cycle_gpu_probe() -> Result<()> {
     }
     r.timestamp_bookend(pool, false);
     let tape = r.finish_record()?;
+    if predictive {
+        let cell = be_.alloc(4, BufferUsage::Activations)?;
+        be_.upload(cell.as_ref(), bytemuck::bytes_of(&1f32))?;
+        let mut pulses = Vec::new();
+        for dispatches in [1usize, 16, 128, 256, 320, 384, 512] {
+            let r = be_.recorder_persistent()?;
+            for _ in 0..dispatches {
+                r.scale(cell.as_ref(), 1., 1);
+            }
+            pulses.push((dispatches, r.finish_record()?));
+        }
+        // Keep the main tape's idle window constant. Busy waiting here is only a test clock:
+        // unlike Windows Sleep, it can place a sub-ms pulse without changing global timers.
+        let wait_until = |deadline: std::time::Instant| {
+            while std::time::Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+        };
+        for round in 0..4 {
+            let mut cases = vec![(None, 0u64)];
+            for pulse in 0..pulses.len() {
+                for lead in [0, 250, 500, 1000, 2000, 4000, 6000] {
+                    cases.push((Some(pulse), lead));
+                }
+            }
+            if round % 2 == 1 {
+                cases.reverse();
+            }
+            for (pulse, lead) in cases {
+                let mut gpu = Vec::new();
+                let mut wake = Vec::new();
+                let mut late = Vec::new();
+                for _ in 0..4 {
+                    tape.replay()?;
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_micros(6000);
+                    if let Some(index) = pulse {
+                        wait_until(deadline - std::time::Duration::from_micros(lead));
+                        let start = std::time::Instant::now();
+                        pulses[index].1.replay()?;
+                        wake.push(start.elapsed().as_secs_f64() * 1e6);
+                    }
+                    wait_until(deadline);
+                    late.push(deadline.elapsed().as_secs_f64() * 1e6);
+                    tape.replay()?;
+                    let mut ticks = [0u64; 2];
+                    unsafe {
+                        device.get_query_pool_results(
+                            pool,
+                            0,
+                            &mut ticks,
+                            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                        )
+                    }
+                    .map_err(|e| crate::be(e.to_string()))?;
+                    gpu.push(
+                        (ticks[1] - ticks[0]) as f64 * be_.shared.submit_timestamp_period_ns as f64
+                            / 1000.,
+                    );
+                }
+                println!("PREDICTIVE_WAKE round={round} dispatches={} lead_us={lead} gpu_us={} wake_host_us={} late_us={}",
+                    pulse.map_or(0, |index| pulses[index].0), median(&gpu),
+                    if wake.is_empty() { 0. } else { median(&wake) }, median(&late));
+            }
+        }
+        let mut actual = [0f32];
+        be_.download(cell.as_ref(), bytemuck::cast_slice_mut(&mut actual))?;
+        assert_eq!(actual, [1.]);
+        unsafe { device.destroy_query_pool(pool, None) };
+        return Ok(());
+    }
     let mut samples = [Vec::new(), Vec::new()];
     for arm in [0, 1, 1, 0, 0, 1, 1, 0] {
         for _ in 0..12 {
@@ -202,5 +283,52 @@ fn decode_duty_cycle_gpu_probe() -> Result<()> {
         median(&samples[1])
     );
     unsafe { device.destroy_query_pool(pool, None) };
+    Ok(())
+}
+
+#[test]
+#[ignore = "Vulkan0 isolated wake power/cadence probe, serial hardware qualification only"]
+fn decode_wake_idle_power_probe() -> Result<()> {
+    let get = |name: &str, default: u64| {
+        std::env::var(name)
+            .map(|v| v.parse::<u64>().unwrap())
+            .unwrap_or(default)
+    };
+    let dispatches = get("MOE4ALL_WAKE_DISPATCHES", 320) as usize;
+    let interval = std::time::Duration::from_micros(get("MOE4ALL_WAKE_INTERVAL_US", 8000));
+    assert!(!interval.is_zero());
+    let device = get("MOE4ALL_WAKE_DEVICE", 0) as usize;
+    let be = crate::VulkanBackend::new_on(device)?;
+    let mut pulse = crate::DecodeWake::new(&be, dispatches)?;
+    println!("WAKE_POWER off_before");
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    println!(
+        "WAKE_POWER on dispatches={dispatches} interval_us={}",
+        interval.as_micros()
+    );
+    let begin = std::time::Instant::now();
+    let mut next = begin;
+    let mut previous = None;
+    let mut cadence = Vec::new();
+    while begin.elapsed() < std::time::Duration::from_secs(10) {
+        let start = std::time::Instant::now();
+        if let Some(previous) = previous {
+            cadence.push(start.duration_since(previous).as_secs_f64() * 1e6);
+        }
+        previous = Some(start);
+        pulse.run(&be)?;
+        next += interval;
+        if next > std::time::Instant::now() {
+            std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
+        } else {
+            next = std::time::Instant::now();
+        }
+    }
+    println!(
+        "WAKE_POWER off_after mean_interval_us={} median_interval_us={}",
+        cadence.iter().sum::<f64>() / cadence.len().max(1) as f64,
+        median(&cadence)
+    );
+    std::thread::sleep(std::time::Duration::from_secs(8));
     Ok(())
 }
