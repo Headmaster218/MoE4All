@@ -475,7 +475,7 @@ pub trait Plan: Send + Sync {
         false
     }
 
-    /// Retarget an explicitly opted-in independent one-token graph after its previous execute
+    /// Retarget an explicitly opted-in one-token graph (scalar or independent rows) after its previous execute
     /// has drained. This changes CPU metadata only, never recorded GPU commands or bindings.
     /// Return false without mutation when topology or scratch geometry needs recompilation.
     fn retarget_independent_decode(&mut self, _positions: &[usize]) -> Result<bool> {

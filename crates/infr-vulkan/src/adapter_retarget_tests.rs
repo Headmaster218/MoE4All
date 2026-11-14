@@ -3,8 +3,9 @@ use super::*;
 fn attention_graph(positions: &[usize]) -> (Graph, TensorId, TensorId, TensorId, TensorId) {
     let rows = positions.len();
     let mut g = Graph::new();
-    g.independent_rows = true;
-    g.retarget_independent_decode = true;
+    g.independent_rows = rows > 1;
+    g.retarget_independent_decode = rows > 1;
+    g.retarget_single_decode = (rows == 1).then_some(positions[0] as u32);
     g.sequence_spans = positions
         .iter()
         .enumerate()
@@ -14,6 +15,9 @@ fn attention_graph(positions: &[usize]) -> (Graph, TensorId, TensorId, TensorId,
             start_pos: p as u32,
         })
         .collect();
+    if rows == 1 {
+        g.sequence_spans.clear();
+    }
     let q = g.input(infr_core::TensorDesc::new(
         [rows, 2, 64],
         infr_core::DType::F16,
@@ -93,11 +97,73 @@ fn retarget_static_plan_contract_and_geometry_boundary() -> Result<()> {
 }
 
 #[test]
+fn scalar_retarget_preserves_coordinates_metadata_and_rejects_layout_changes() -> Result<()> {
+    for dtype in [infr_core::DType::F16, infr_core::DType::Q8_0] {
+        for window in [None, Some(512)] {
+            let mut accepted = 0;
+            for position in [
+                0, 1, 63, 64, 511, 512, 1023, 1024, 8191, 8192, 15359, 15360, 30720, 30721, 32767,
+            ] {
+                let (mut graph, _, k, v, _) = attention_graph(&[position]);
+                graph.tensors[k.0 as usize].desc.dtype = dtype;
+                graph.tensors[v.0 as usize].desc.dtype = dtype;
+                if let Op::Attention { mask, .. } = &mut graph.ops[0] {
+                    *mask = window.map_or(AttnMask::Causal, AttnMask::SlidingWindow);
+                }
+                let mut plan = VkDecodePlan::new_cpu(&graph, false, true);
+                plan.prepare()?;
+                let address = plan.static_scratch_metadata()? as *const StaticScratchMetadata;
+                if plan.retarget_independent_decode(&[position + 1])? {
+                    accepted += 1;
+                    assert_eq!(plan.graph.retarget_single_decode, Some(position as u32 + 1));
+                    assert!(plan.graph.sequence_spans.is_empty());
+                    assert!(!plan.graph.independent_rows);
+                    assert_eq!(
+                        address,
+                        plan.static_scratch_metadata()? as *const StaticScratchMetadata
+                    );
+                    let fresh = StaticScratchMetadata::analyze(&plan.graph)?;
+                    assert_eq!(plan.static_scratch_metadata()?.layout, fresh.layout);
+                    assert_eq!(
+                        plan.static_scratch_metadata()?.reset_indices,
+                        fresh.reset_indices
+                    );
+                    match &plan.graph.ops[0] {
+                        Op::Attention { pos, kv_len, .. } => {
+                            assert_eq!(*pos, position as u32 + 1);
+                            assert_eq!(*kv_len, position as u32 + 2);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                let mut unsupported = graph.clone();
+                unsupported.retarget_single_decode = None;
+                assert!(retarget_independent_graph(&unsupported, &[position + 1])?.is_none());
+                unsupported = graph.clone();
+                unsupported.mtp_verify = true;
+                assert!(retarget_independent_graph(&unsupported, &[position + 1])?.is_none());
+                assert!(retarget_independent_graph(&graph, &[usize::MAX])?.is_none());
+                assert!(retarget_independent_graph(&graph, &[position, position])?.is_none());
+            }
+            assert!(accepted >= 4, "dtype={dtype:?}, window={window:?}");
+        }
+    }
+    let (mut graph, _, _, _, _) = attention_graph(&[30720]);
+    if let Op::Attention { sinks, .. } = &mut graph.ops[0] {
+        *sinks = Some(TensorId(0));
+    }
+    assert!(retarget_independent_graph(&graph, &[30721])?.is_none());
+    let (graph, _, _, _, _) = attention_graph(&[63]);
+    assert!(retarget_independent_graph(&graph, &[64])?.is_none());
+    Ok(())
+}
+
+#[test]
 #[ignore = "serial Vulkan0, cached static metadata versus newly compiled multi-session Attention"]
 fn retarget_static_plan_matches_fresh_gpu() -> Result<()> {
     use infr_core::{Backend, BufferUsage};
     let be_ = VulkanBackend::new_on(0)?;
-    for lanes in [2, 4, 8] {
+    for lanes in [1, 2, 4, 8] {
         let old = vec![30720; lanes];
         let new = (0..lanes).map(|i| 30721 + i * 3).collect::<Vec<_>>();
         let (graph, q, k, v, out) = attention_graph(&old);
@@ -129,8 +195,13 @@ fn retarget_static_plan_matches_fresh_gpu() -> Result<()> {
         let mut bindings = Bindings::new();
         bindings.bind(q, query.as_ref());
         bindings.bind(out, output.as_ref());
-        bindings.bind_rows(k, keys.iter().map(|b| b.as_ref()).collect());
-        bindings.bind_rows(v, values.iter().map(|b| b.as_ref()).collect());
+        if lanes == 1 {
+            bindings.bind(k, keys[0].as_ref());
+            bindings.bind(v, values[0].as_ref());
+        } else {
+            bindings.bind_rows(k, keys.iter().map(|b| b.as_ref()).collect());
+            bindings.bind_rows(v, values.iter().map(|b| b.as_ref()).collect());
+        }
         be_.execute(fresh.as_ref(), &bindings)?;
         let mut expected = vec![0u32; lanes * 2 * 64];
         be_.download(output.as_ref(), bytemuck::cast_slice_mut(&mut expected))?;

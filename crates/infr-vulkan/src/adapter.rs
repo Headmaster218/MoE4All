@@ -89,6 +89,9 @@ pub(crate) struct VkDecodePlan {
     /// [`decode_eligible`]). Computed once at compile time.
     eligible: bool,
     dynamic_positions: bool,
+    /// Paged MoE uses static recordings even when its arithmetic is replay-compatible.
+    /// Its CPU template may be retargeted only while no replay recording exists.
+    static_retarget: bool,
     /// Built on the first eligible `execute` and replayed on every one after (interior mutability so
     /// `execute` can stay `&dyn Plan`). `None` until then; always `None` for an ineligible graph.
     replay: Mutex<Option<DecodeReplay>>,
@@ -114,6 +117,7 @@ impl VkDecodePlan {
         );
         plan.dynamic_positions =
             plan.eligible && be_.unified_client.is_none() && !be_.moe_paged() && !be_.dense_paged();
+        plan.static_retarget |= be_.moe_paged();
         if plan.prepare_enabled && graph.ops.iter().any(|op| matches!(op, Op::MoeFfn { .. })) {
             // A non-paged caller may never need this sizing. Preserve execute-time validation
             // for failed estimates instead of rejecting a graph on an unused paging path.
@@ -132,6 +136,7 @@ impl VkDecodePlan {
             graph: graph.clone(),
             eligible,
             dynamic_positions: false,
+            static_retarget: !eligible,
             replay: Mutex::new(None),
             static_scratch: OnceLock::new(),
             prepare_enabled,
@@ -167,7 +172,7 @@ impl Plan for VkDecodePlan {
     }
 
     fn retarget_independent_decode(&mut self, positions: &[usize]) -> Result<bool> {
-        if self.eligible {
+        if !self.static_retarget || self.replay.get_mut().unwrap().is_some() {
             return Ok(false);
         }
         let Some(delta) = retarget_independent_delta(&self.graph, positions)? else {
@@ -192,12 +197,18 @@ impl Plan for VkDecodePlan {
 /// Reuse static CPU analysis, not a GPU tape. The explicit producer contract plus a conservative
 /// op set exclude indexer/gather graphs whose tensor shapes depend on context length.
 fn retarget_independent_delta(graph: &Graph, positions: &[usize]) -> Result<Option<i64>> {
-    if !graph.retarget_independent_decode
-        || !graph.independent_rows
+    let scalar = !graph.independent_rows && graph.retarget_single_decode.is_some();
+    let rows_match = if scalar {
+        positions.len() == 1 && graph.sequence_spans.is_empty()
+    } else {
+        graph.retarget_independent_decode
+            && graph.independent_rows
+            && (2..=8).contains(&positions.len())
+            && graph.sequence_spans.len() == positions.len()
+    };
+    if !rows_match
         || graph.mtp_verify
         || graph.prefill_target_tokens.is_some()
-        || !(2..=8).contains(&positions.len())
-        || graph.sequence_spans.len() != positions.len()
         || positions.iter().any(|&p| p >= u32::MAX as usize - 8)
         || graph
             .sequence_spans
@@ -207,7 +218,12 @@ fn retarget_independent_delta(graph: &Graph, positions: &[usize]) -> Result<Opti
     {
         return Ok(None);
     }
-    let delta = positions[0] as i64 - graph.sequence_spans[0].start_pos as i64;
+    let previous = if scalar {
+        graph.retarget_single_decode.unwrap()
+    } else {
+        graph.sequence_spans[0].start_pos
+    };
+    let delta = positions[0] as i64 - previous as i64;
     let shifted = |p: u32| u32::try_from(p as i64 + delta).ok();
     for op in &graph.ops {
         match op {
@@ -220,12 +236,15 @@ fn retarget_independent_delta(graph: &Graph, positions: &[usize]) -> Result<Opti
                 };
             }
             Op::Attention {
+                k_cache,
+                v_cache,
                 pos,
                 kv_len,
                 rows,
                 n_head,
                 head_dim,
                 mask,
+                sinks,
                 ..
             } => {
                 if *rows as usize != positions.len() {
@@ -242,7 +261,27 @@ fn retarget_independent_delta(graph: &Graph, positions: &[usize]) -> Result<Opti
                 };
                 // Cached runtime admission must still cover precisely the same scratch. Crossing
                 // an adaptive split-K geometry boundary simply recompiles normally once.
-                if independent_attention_scratch_bytes(
+                if scalar {
+                    if sinks.is_some()
+                        || ![graph.desc(*k_cache).dtype, graph.desc(*v_cache).dtype]
+                            .iter()
+                            .all(|dtype| {
+                                matches!(dtype, infr_core::DType::F16 | infr_core::DType::Q8_0)
+                            })
+                        || scalar_attention_scratch_bytes(
+                            graph, *pos, *kv_len, *n_head, *head_dim, mask,
+                        )? != scalar_attention_scratch_bytes(
+                            graph,
+                            shifted(*pos).unwrap(),
+                            shifted(*kv_len).unwrap(),
+                            *n_head,
+                            *head_dim,
+                            mask,
+                        )?
+                    {
+                        return Ok(None);
+                    }
+                } else if independent_attention_scratch_bytes(
                     graph,
                     *rows as usize,
                     *n_head as usize,
@@ -300,6 +339,9 @@ fn retarget_independent_delta(graph: &Graph, positions: &[usize]) -> Result<Opti
 }
 
 fn apply_independent_positions(graph: &mut Graph, positions: &[usize], delta: i64) {
+    if graph.retarget_single_decode.is_some() {
+        graph.retarget_single_decode = Some(positions[0] as u32);
+    }
     for (s, &p) in graph.sequence_spans.iter_mut().zip(positions) {
         s.start_pos = p as u32;
     }
@@ -313,6 +355,35 @@ fn apply_independent_positions(graph: &mut Graph, positions: &[usize], delta: i6
             _ => (),
         }
     }
+}
+
+fn scalar_attention_scratch_bytes(
+    graph: &Graph,
+    pos: u32,
+    kv_len: u32,
+    heads: u32,
+    head_dim: u32,
+    mask: &AttnMask,
+) -> Result<[usize; 3]> {
+    let window = match mask {
+        AttnMask::SlidingWindow(window) => *window,
+        _ => 0,
+    };
+    let begin = if window > 0 {
+        (pos as usize + 1).saturating_sub(window)
+    } else {
+        0
+    };
+    let span = (kv_len as usize).saturating_sub(begin).max(1);
+    let chunk = split_k_chunk_count_cap(span, ATTN_SPLIT.min_chunk);
+    attention_split_scratch_bytes(
+        1,
+        heads as usize,
+        head_dim as usize,
+        span,
+        span.div_ceil(chunk),
+        attention_scratch_decode(graph, 1),
+    )
 }
 
 #[cfg(test)]
@@ -21172,6 +21243,7 @@ mod tests {
             graph,
             eligible: false,
             dynamic_positions: false,
+            static_retarget: true,
             replay: Mutex::new(None),
             static_scratch: OnceLock::new(),
             prepare_enabled: true,

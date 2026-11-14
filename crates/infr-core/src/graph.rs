@@ -2068,6 +2068,10 @@ pub struct Graph {
     /// copy ranges, weights, and all other op parameters remain invariant. Backends must
     /// additionally qualify the op set and scratch geometry before reusing a static plan.
     pub retarget_independent_decode: bool,
+    /// Scalar counterpart of the independent-row template contract. Only explicit KV/Attention
+    /// coordinates may change; backends must revalidate the op set and scratch geometry. This
+    /// records CPU graph coordinates, never authorization to replay GPU commands.
+    pub retarget_single_decode: Option<u32>,
     /// Contiguous sequence ranges inside an independent activation batch. Decode has one row per
     /// span; concurrent prefill has several rows per span. Empty on ordinary single-sequence
     /// graphs. The ranges must partition every stateful op's row domain in ascending order.
