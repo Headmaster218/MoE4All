@@ -822,6 +822,28 @@ fn prepare_parallel_prompt_state(
     turn_checkpoint: Option<TurnCheckpoint>,
     req: Option<&crate::sampling::RequestCtx>,
 ) -> AResult<PreparedParallelPrompt> {
+    if c.deepseek4 {
+        // Packed compressor/indexer state has a live frontier, not an arbitrary rewindable
+        // token LCP. A changed prompt must rebuild it before using this same runtime slot.
+        let start = recurrent_extension_start(&kv.cached, prompt).unwrap_or(0);
+        if start == 0 {
+            let zeros = vec![0u8; 4 * 1024 * 1024];
+            for layer in (0..c.n_layer).filter(|&layer| kv.owns_layer(layer)) {
+                for buffer in [&kv.kbufs[layer], &kv.vbufs[layer]] {
+                    for offset in (0..buffer.len_bytes()).step_by(zeros.len()) {
+                        let bytes = zeros.len().min(buffer.len_bytes() - offset);
+                        be.upload_range(buffer.as_ref(), offset, &zeros[..bytes])
+                            .map_err(|error| anyhow!("reset packed runtime state: {error}"))?;
+                    }
+                }
+            }
+        }
+        kv.cached.truncate(start);
+        return Ok(PreparedParallelPrompt {
+            start,
+            checkpoint_boundaries: [None; super::TURN_CHECKPOINT_COUNT],
+        });
+    }
     let recurrent_model = c.qwen35 || c.qwen4exp || c.bailingmoe3;
     let live_turn_start = recurrent_model
         .then(|| recurrent_extension_start(&kv.cached, prompt))
@@ -836,16 +858,18 @@ fn prepare_parallel_prompt_state(
         if let Some(prefix) = live_turn_start.or(restored_turn_start) {
             prefix
         } else {
-            let conv_elems = (c.ssm_d_conv - 1) * c.recurrent_conv_channels();
-            let state_elems = c.recurrent_state_elems();
-            let conv_zero = vec![0f32; conv_elems];
-            let state_zero = vec![0f32; state_elems];
             for layer in 0..c.n_layer {
-                if c.is_recurrent_layer(layer) {
-                    be.upload(kv.kbufs[layer].as_ref(), bytemuck::cast_slice(&conv_zero))
-                        .map_err(|error| anyhow!("{error}"))?;
-                    be.upload(kv.vbufs[layer].as_ref(), bytemuck::cast_slice(&state_zero))
-                        .map_err(|error| anyhow!("{error}"))?;
+                if kv.owns_layer(layer) && c.is_recurrent_layer(layer) {
+                    be.upload(
+                        kv.kbufs[layer].as_ref(),
+                        &vec![0; kv.kbufs[layer].len_bytes()],
+                    )
+                    .map_err(|error| anyhow!("{error}"))?;
+                    be.upload(
+                        kv.vbufs[layer].as_ref(),
+                        &vec![0; kv.vbufs[layer].len_bytes()],
+                    )
+                    .map_err(|error| anyhow!("{error}"))?;
                 }
             }
             if let Some(state) = kv.ple_state_buf.as_ref() {
@@ -1906,6 +1930,7 @@ struct ParallelMtpVerifyRequest<'a> {
 }
 
 pub(crate) struct StageSession {
+    checkpoint_boundaries: [Option<usize>; super::TURN_CHECKPOINT_COUNT],
     pub(crate) state: Option<SeamKv>,
     io: Option<StageIo>,
     pub(crate) sampler: crate::sampling::ParallelSampler,
@@ -2025,6 +2050,7 @@ impl StageSession {
 
     pub(crate) fn new(ec: &EngineConfig) -> Self {
         Self {
+            checkpoint_boundaries: [None; super::TURN_CHECKPOINT_COUNT],
             state: None,
             io: None,
             reasoning: None,
@@ -2045,6 +2071,103 @@ impl StageSession {
                 .fork(be, c, ec)?,
         );
         Ok(fork)
+    }
+
+    pub(crate) fn clone_runtime_prefix(
+        &mut self,
+        be: &dyn Backend,
+        c: &Config,
+        ec: &EngineConfig,
+        source: &Self,
+        prompt: &[u32],
+    ) -> AResult<()> {
+        let source = source
+            .state
+            .as_ref()
+            .ok_or_else(|| anyhow!("prefix source has no state"))?;
+        let target = self
+            .state
+            .as_mut()
+            .ok_or_else(|| anyhow!("prefix target has no state"))?;
+        target.reset();
+        let prefix = source
+            .prefix_score(prompt)
+            .min(prompt.len().saturating_sub(1));
+        target.seed_runtime_from(be, c, ec, source, prefix)?;
+        Ok(())
+    }
+
+    pub(crate) fn prepare_runtime_session(
+        &mut self,
+        be: &dyn Backend,
+        c: &Config,
+        ec: &EngineConfig,
+        request: &crate::pipeline::SessionPreparation,
+    ) -> AResult<crate::pipeline::PreparedSession> {
+        self.park_runtime_io();
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| anyhow!("runtime slot was not initialized"))?;
+        if request.reset {
+            state.reset();
+        }
+        let prepared = prepare_parallel_prompt(
+            be,
+            c,
+            ec,
+            state,
+            &request.prompt,
+            Some(super::TurnCheckpoint::new(
+                request.checkpoint_boundaries[0],
+                request.checkpoint_boundaries[1],
+            )),
+        )?;
+        self.checkpoint_boundaries = prepared.checkpoint_boundaries;
+        self.reasoning = Some(crate::sampling::Qwen4ReasoningEosGuard::from_prompt(
+            c,
+            &request.prompt,
+        ));
+        self.mrope_cache = None;
+        Ok(crate::pipeline::PreparedSession {
+            cached_tokens: prepared.start,
+            checkpoint_boundaries: prepared
+                .checkpoint_boundaries
+                .into_iter()
+                .flatten()
+                .collect(),
+        })
+    }
+
+    pub(crate) fn capture_runtime_checkpoints(&mut self, be: &dyn Backend) -> AResult<()> {
+        let Some(state) = self.state.as_mut() else {
+            return Ok(());
+        };
+        for (index, boundary) in self.checkpoint_boundaries.iter_mut().enumerate() {
+            if *boundary == Some(state.cached.len()) {
+                if let Some(checkpoint) = state.turn_recurrent_ckpts[index].as_mut() {
+                    checkpoint.snapshot_all(
+                        be,
+                        &state.kbufs,
+                        &state.vbufs,
+                        state.ple_state_buf.as_deref(),
+                    )?;
+                }
+                *boundary = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn park_runtime_io(&mut self) {
+        self.io.take();
+        self.checkpoint_boundaries.fill(None);
+    }
+
+    pub(crate) fn runtime_has_images(&self) -> bool {
+        self.mrope_cache
+            .as_ref()
+            .is_some_and(|cache| cache.identity != 0)
     }
 
     pub(crate) fn reset(
@@ -2131,7 +2254,30 @@ pub(crate) fn stage_batch_supported(
     c: &Config,
     ec: &EngineConfig,
 ) -> AResult<bool> {
-    Ok(c.moe.is_none() || session_stable(be, g, c, ec)?.moe_batched_ok)
+    // Qualification concerns independent STATE rows, not whether the model may enter
+    // the runtime. MLA/KDA/packed compressed-state lowerings currently consume one state
+    // binding; the common worker executes those rows in order until row bindings exist.
+    Ok(!c.deepseek4
+        && !c.bailingmoe3
+        && !(0..c.n_layer).any(|layer| c.is_mla_layer(layer))
+        && (c.moe.is_none() || session_stable(be, g, c, ec)?.moe_batched_ok))
+}
+
+pub(crate) fn stage_prefill_rows(
+    be: &dyn Backend,
+    g: &Gguf,
+    c: &Config,
+    ec: &EngineConfig,
+) -> AResult<usize> {
+    // Sequence rows and independent conversations have different state semantics. An MLA
+    // device can retain batched Prefill even while independent Decode uses ordered rows.
+    Ok(
+        if !c.deepseek4 && (c.moe.is_none() || session_stable(be, g, c, ec)?.moe_batched_ok) {
+            crate::seam::ubatch_rows(ec)
+        } else {
+            1
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2228,6 +2374,7 @@ pub(crate) fn generate_dense_backend_stage(
         mm,
         &mut stage,
     )?;
+    session.capture_runtime_checkpoints(be)?;
     output.ok_or_else(|| anyhow!("stage produced no result"))
 }
 
@@ -4998,7 +5145,7 @@ fn generate_dense_backend_inner(
         // to hand the other `hc_mult - 1` streams over. `decode_start`'s batched-prefill gate keeps
         // V4 off that path entirely (see it); this is the backstop.
         assert!(
-            !c.deepseek4 || (l_first == 0 && l_end == c.n_layer),
+            !c.deepseek4 || stage_decode_template || (l_first == 0 && l_end == c.n_layer),
             "deepseek4 cannot be built as a partial layer span ({l_first}..{l_end} of {}): the \
              hyper-connection residual is hc_mult streams wide and a span hands over one",
             c.n_layer
@@ -5100,7 +5247,7 @@ fn generate_dense_backend_inner(
         // them on a `use_ids == false` span. `batched_prefill_ok` excludes V4 outright; this names
         // the reason at the point that depends on it.
         assert!(
-            !hash_gather || use_ids || span.is_none(),
+            !hash_gather || use_ids || span.is_none() || stage_decode_template,
             "a hash-routed deepseek4 layer span cannot be built without the token-id input"
         );
         // GPU embed gather: `hidden` becomes an Internal computed by the Op::EmbedGather pushed
@@ -5131,7 +5278,8 @@ fn generate_dense_backend_inner(
         let mrope_history = mrope_positions
             .as_ref()
             .map(|_| g.input(TensorDesc::new(vec![max_ctx, 4], DType::I32)));
-        let qwen_wide = c.qwen4exp.then(|| g.input(f32d(batch * c.hc_mult * ne)));
+        let qwen_wide = (c.qwen4exp || (c.deepseek4 && stage_decode_template))
+            .then(|| g.input(f32d(batch * c.hc_mult * ne)));
         let span_has_ple = c.qwen4exp && (l_first..l_end).any(|l| c.is_ple_layer(l));
         let ple_embd = span_has_ple.then(|| {
             let heads = (c.ple_ngram_size - 1) * c.ple_heads_per_ngram;
@@ -5863,7 +6011,7 @@ fn generate_dense_backend_inner(
         let (hcr, hc_normed) = if c.deepseek4 {
             (
                 [
-                    g.internal(f32d(batch * hcw.max(1))),
+                    qwen_wide.unwrap_or_else(|| g.internal(f32d(batch * hcw.max(1)))),
                     g.internal(f32d(batch * hcw.max(1))),
                 ],
                 g.internal(f32d(batch * hcw.max(1))),
@@ -6438,7 +6586,7 @@ fn generate_dense_backend_inner(
         // widened stream. Replicating the input across streams is what the hyper-connections
         // formulation calls for and what makes the head's collapse a partition of unity at depth 0;
         // it is recorded as unverified in `docs/backlog.md` § B-DSV4-HC.
-        if c.deepseek4 {
+        if c.deepseek4 && prologue {
             for h in 0..c.hc_mult {
                 g.push(Op::CopyStrided {
                     src: hidden,
@@ -8995,7 +9143,7 @@ fn generate_dense_backend_inner(
         // is `Op::HyperConnectMix { gates: None }` + `Op::HyperConnectPre` — its `output_hc_fn` is
         // `{hc_dim, hc}`, so its `mixes` IS the `pre` chunk, read at the same `scale[0]` /
         // `base[0..hc]` indices the wrapping form uses.
-        if let Some(t) = &hc_head {
+        if let Some(t) = hc_head.as_ref().filter(|_| l_end == c.n_layer) {
             let ones = hc_ones.expect("deepseek4 build always declares hc_ones");
             g.push(Op::RmsNorm {
                 x: hcr[0],
@@ -9702,8 +9850,7 @@ fn generate_dense_backend_inner(
                 positions: alloc(rows * 4, BufferUsage::Staging)?,
                 positions4: alloc(rows * 16, BufferUsage::Staging)?,
                 tokens: alloc(rows * 4, BufferUsage::Staging)?,
-                wide: c
-                    .qwen4exp
+                wide: (c.qwen4exp || c.deepseek4)
                     .then(|| alloc(rows * c.hc_mult * ne * 4, BufferUsage::Activations))
                     .transpose()?,
                 ple: handles_stage_ple(c, stage.first..stage.end)
@@ -10503,7 +10650,11 @@ fn generate_dense_backend_inner(
                 )?));
             }
         } else if let Some(ring) = stage.outbound.filter(|_| lanes == 1) {
-            let wide_len = if c.qwen4exp { rows * c.hc_mult * ne } else { 0 };
+            let wide_len = if c.qwen4exp || c.deepseek4 {
+                rows * c.hc_mult * ne
+            } else {
+                0
+            };
             let mut frame = ring.acquire_frame(rows, ne, wide_len)?;
             be.download(
                 io.hidden.as_ref(),

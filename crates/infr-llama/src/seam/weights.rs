@@ -1169,6 +1169,39 @@ type MtpSharedWeights<'a> = (MtpSharedWeight<'a>, MtpSharedWeight<'a>);
 
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 impl SeamKv {
+    pub(crate) fn owns_layer(&self, layer: usize) -> bool {
+        self.segmented_kv
+            .layers
+            .as_ref()
+            .is_none_or(|layers| layers.contains(&layer))
+    }
+
+    /// Runtime prefix cloning shares the same live/checkpoint rule for every recurrent
+    /// mixer. The legacy caller's narrower policy remains isolated until its migration.
+    pub(crate) fn seed_runtime_from(
+        &mut self,
+        be: &dyn Backend,
+        cfg: &Config,
+        ec: &crate::EngineConfig,
+        source: &SeamKv,
+        prefix: usize,
+    ) -> AResult<usize> {
+        anyhow::ensure!(
+            self.segmented_kv.layers == source.segmented_kv.layers,
+            "cannot clone different device layer ranges"
+        );
+        if cfg.qwen35 || cfg.qwen4exp || cfg.bailingmoe3 {
+            self.seed_qwen4_from(be, cfg, ec, source, prefix)
+        } else if cfg.deepseek4 {
+            if prefix == source.cached.len() {
+                self.seed_benchmark_from(be, cfg, ec, source)
+            } else {
+                Ok(0)
+            }
+        } else {
+            self.seed_from(be, cfg, ec, source, prefix)
+        }
+    }
     pub(crate) fn mtp_shared_weights(&self) -> MtpSharedWeights<'_> {
         let wi = &self.weights;
         let emb = wi.mtp_token_embd_index;
@@ -2039,6 +2072,9 @@ impl SeamKv {
         let mut copies = Vec::new();
         for l in 0..cfg.n_layer {
             // One prefix position is `k_row`/`v_row` elements per side — MLA's compressed row is
+            if !self.owns_layer(l) {
+                continue;
+            }
             // three times `n_kv * head_dim` wide and has no V side at all, so both widths come
             // from the shared `crate::seam::kv_row_elems` (docs/backlog.md B41).
             let (k_row, v_row) = crate::seam::kv_row_elems(cfg, l);
@@ -2143,6 +2179,9 @@ impl SeamKv {
         let mut copies: Vec<(&dyn Buffer, usize, &dyn Buffer, usize, usize)> = Vec::new();
         let mut kv_copies = Vec::new();
         for layer in 0..cfg.n_layer {
+            if !self.owns_layer(layer) {
+                continue;
+            }
             if cfg.is_recurrent_layer(layer) {
                 let (src_k, src_v) = if let Some(index) = recurrent_checkpoint {
                     let checkpoint = src.turn_recurrent_ckpts[index]

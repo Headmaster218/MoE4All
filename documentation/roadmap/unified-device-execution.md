@@ -51,6 +51,36 @@ tuning is subsequent storage work, distinct from existing contiguous placement.
 | R8 | Remove or delegate duplicate ordinary-MoE managers/loops; check feature parity | pending |
 | R9 | Structural/unit/module coverage, then 35B and FlashNext correctness/performance acceptance | pending |
 
+### Current integration work (2026-11-15)
+
+The common `MoERuntime` builder now represents implicit/explicit N=1 and N>1
+with the same coordinator and stage workers. Frontend migration is **not yet
+complete**; the legacy normal-MoE admission/generation routes must still delegate
+to it before R1/R7/R8 can pass. This is a foundation milestone, not completion.
+
+Implemented in that runtime: coordinated prefix selection/seed and recurrent
+checkpoint boundaries, disagreement reset before execution, idle slot retention,
+lane reservations for shared benchmark backgrounds, pure Prefill with an unfed
+frontier, request-local ACK/cancellation, active-forward timing, device-owner
+queries/auxiliary clients, and layer-namespaced cold-cache files under one root
+quota. These remain subject to full frontend/SSD/phase-change qualification.
+Independent Decode state-row support is distinct from sequential Prefill rows;
+unsupported row bindings stay as ordered tasks inside the same runtime.
+
+Validation so far: 461 library unit tests passed, 13 hardware tests ignored.
+35B GPU module tests passed for N=1 and N=2, two independent lanes: clone a
+6,143-token common frontier, Prefill 12 new tokens per lane, then compare 64
+generated token IDs with fresh Prefill at the **same chunk/checkpoint boundaries**.
+These debug-build module tests qualify correctness, not end-to-end throughput.
+An earlier comparison used different chunk boundaries and diverged after two
+tokens; its failed evidence is retained. Aligning the boundaries passed for both
+device counts without changing the state-copy implementation.
+
+Evidence: `local-work/evidence/infr/20261115-020000-all-moe-runtime-04c1/`.
+Next: complete the compatibility facade/frontends and grammar delivery, qualify
+owned-range Prefill/replay policies, then 35B performance and FlashNext. Do not
+advance the structural acceptance boxes merely because these module tests pass.
+
 The implementation order may change to respect dependencies. Every step must
 update this ledger with actual code and evidence. A temporary adapter is a
 migration step, not permission to mark its remaining work as subsequent scope.

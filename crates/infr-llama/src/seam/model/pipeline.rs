@@ -67,7 +67,7 @@ impl SeamModel {
         spec: StageSpec,
         max_ctx: usize,
     ) -> Result<VulkanStageRunner> {
-        self.vulkan_pipeline_stage_with_slots(device, spec, max_ctx, 8)
+        self.vulkan_pipeline_stage_with_slots(device, spec, max_ctx, 8, None)
     }
 
     fn vulkan_pipeline_stage_with_slots(
@@ -76,6 +76,7 @@ impl SeamModel {
         spec: StageSpec,
         max_ctx: usize,
         max_sessions: usize,
+        opened: Option<infr_vulkan::VulkanBackend>,
     ) -> Result<VulkanStageRunner> {
         ensure!(
             max_ctx > 1 && max_ctx <= i32::MAX as usize && max_sessions > 0,
@@ -86,11 +87,17 @@ impl SeamModel {
             "pipeline layer count differs from model"
         );
         let spec = StageSpec::new(spec.id.0, spec.layers, self.cfg.n_layer)?;
-        ensure!(!self.cfg.deepseek4 && !self.cfg.diffusion_gemma && self.cfg.n_embd_per_layer == 0
-            && !self.cfg.bailingmoe3 && !self.cfg.deepseek2,
-            "stage execution supports classic attention, Qwen3.5/3.6 and Qwen3.8; this architecture needs additional boundary state");
         ensure!(
-            self.cfg.n_layer_kv_from_start == self.cfg.n_layer,
+            !self.cfg.diffusion_gemma,
+            "diffusion generation uses a canvas instead of the autoregressive runtime"
+        );
+        ensure!(
+            spec.role() == crate::pipeline::StageRole::Only || self.cfg.n_embd_per_layer == 0,
+            "this layer boundary also needs per-layer embedding inputs"
+        );
+        ensure!(
+            spec.role() == crate::pipeline::StageRole::Only
+                || self.cfg.n_layer_kv_from_start == self.cfg.n_layer,
             "stage execution does not yet transfer cross-layer shared KV"
         );
         ensure!(
@@ -101,7 +108,10 @@ impl SeamModel {
             self.ecfg.multi.tensor_parallel.is_none() && self.ecfg.multi.expert_parallel.is_none(),
             "layer stages cannot be combined with tensor/expert parallel placement"
         );
-        let backend = open_backend(Some(device), self.ecfg.clone())?;
+        let backend = match opened {
+            Some(backend) => backend,
+            None => open_backend(Some(device), self.ecfg.clone())?,
+        };
         tracing::info!(
             device,
             first_layer = spec.layers.start,
@@ -155,6 +165,28 @@ impl SeamModel {
         embedding_device: Option<usize>,
         vision_device: Option<usize>,
     ) -> Result<(PipelineScheduler, crate::pipeline::PipelineModuleBackends)> {
+        self.vulkan_pipeline_with_preopened(
+            placement,
+            max_ctx,
+            max_sessions,
+            prefill_chunk,
+            embedding_device,
+            vision_device,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn vulkan_pipeline_with_preopened(
+        self: &Arc<Self>,
+        placement: PipelinePlacement,
+        max_ctx: usize,
+        max_sessions: usize,
+        prefill_chunk: usize,
+        embedding_device: Option<usize>,
+        vision_device: Option<usize>,
+        mut opened: Option<(infr_vulkan::VulkanBackend, Arc<crate::seam::PlacementPins>)>,
+    ) -> Result<(PipelineScheduler, crate::pipeline::PipelineModuleBackends)> {
         crate::pipeline::validate_stage_specs(&placement.stages, self.cfg.n_layer)?;
         ensure!(
             prefill_chunk > 0 && prefill_chunk <= crate::seam::ubatch_rows(&self.ecfg),
@@ -170,7 +202,7 @@ impl SeamModel {
             .checked_mul(self.cfg.n_embd)
             .and_then(|n| {
                 n.checked_mul(
-                    1 + if self.cfg.qwen4exp {
+                    1 + if self.cfg.qwen4exp || self.cfg.deepseek4 {
                         self.cfg.hc_mult
                     } else {
                         0
@@ -184,8 +216,27 @@ impl SeamModel {
         let multiple_devices = placement.devices.len() > 1;
         for (device, spec) in placement.devices.into_iter().zip(placement.stages) {
             let final_stage = spec.layers.end == self.cfg.n_layer;
-            let mut runner =
-                self.vulkan_pipeline_stage_with_slots(device, spec, max_ctx, max_sessions)?;
+            let initialized = opened.take();
+            let (backend, pins) = match initialized {
+                Some((backend, pins)) => {
+                    ensure!(
+                        backend.device_index() == device,
+                        "preopened device differs from placement"
+                    );
+                    (Some(backend), Some(pins))
+                }
+                None => (None, None),
+            };
+            let mut runner = self.vulkan_pipeline_stage_with_slots(
+                device,
+                spec,
+                max_ctx,
+                max_sessions,
+                backend,
+            )?;
+            if let Some(pins) = pins {
+                runner.use_placement_pins(pins);
+            }
             ensure!(!multiple_devices || !runner.unified_memory(),
                 "multi-GPU stage placement currently requires discrete GPUs; UMA needs one shared RAM allocator");
             if !final_stage {
@@ -214,6 +265,11 @@ impl SeamModel {
                 modules.vision = Some(runner.module_backend(true)?);
             }
         }
+        let actual_ctx = runners
+            .iter()
+            .map(VulkanStageRunner::max_ctx)
+            .min()
+            .unwrap_or(max_ctx);
         let executors = runners
             .into_iter()
             .map(|runner| Box::new(runner) as Box<dyn StageExecutor>)
@@ -221,6 +277,7 @@ impl SeamModel {
         let mut scheduler =
             PipelineScheduler::with_limits(executors, 1, max_sessions, measured_chunk)?;
         scheduler.set_decode_batch_rows(self.ecfg.multi.pipeline_batch_rows)?;
+        scheduler.set_context_limit(actual_ctx);
         Ok((scheduler, modules))
     }
 

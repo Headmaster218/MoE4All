@@ -3110,7 +3110,7 @@ impl GenBackend for PipelineGenerator {
     fn generate(
         &self,
         prompt: &str,
-        _prefixes: infr_llama::seam::TurnCheckpointPrefixes<'_>,
+        prefixes: infr_llama::seam::TurnCheckpointPrefixes<'_>,
         max_new: usize,
         constraint: Option<&mut infr_llama::grammar::Constraint>,
         request: &infr_llama::sampling::RequestCtx,
@@ -3120,7 +3120,8 @@ impl GenBackend for PipelineGenerator {
             constraint.is_none(),
             "multi-device stages do not yet support constrained grammar decoding"
         );
-        self.engine.generate(prompt, max_new, request, on_piece)
+        self.engine
+            .generate_turn_with_checkpoints(prompt, prefixes, max_new, request, on_piece)
     }
     fn generate_multimodal(
         &self,

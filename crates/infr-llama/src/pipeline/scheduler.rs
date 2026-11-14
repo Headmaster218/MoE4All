@@ -25,6 +25,10 @@ pub enum PipelineEvent {
         completed: usize,
         total: usize,
     },
+    Cached {
+        session: SessionId,
+        tokens: usize,
+    },
     Token {
         session: SessionId,
         token: u32,
@@ -51,9 +55,12 @@ struct Flight {
     rows: usize,
     prefill: bool,
     sample: bool,
+    started: Option<std::time::Instant>,
 }
 
 struct SessionState {
+    prefill_only: bool,
+    cache_lane: Option<usize>,
     prompt: Vec<u32>,
     history: Arc<Vec<u32>>,
     generated: Vec<u32>,
@@ -66,11 +73,30 @@ struct SessionState {
     status: SessionStatus,
     sampling: Option<Arc<crate::sampling::RequestSampling>>,
     multimodal: Option<Arc<crate::seam::MropePlan>>,
+    prepared: bool,
+    cached_tokens: usize,
+    checkpoint_boundaries: Vec<usize>,
+    requested_checkpoints: [Option<usize>; crate::seam::TURN_CHECKPOINT_COUNT],
+    awaiting_ack: bool,
+    prompt_secs: f64,
+    decode_secs: f64,
+}
+
+impl SessionState {
+    fn prompt_end(&self) -> usize {
+        self.prompt
+            .len()
+            .saturating_sub(usize::from(self.prefill_only))
+    }
 }
 
 enum WorkerCommand {
+    Control(super::RuntimeDeviceControl),
+    MaintainIdle,
     Execute(Vec<StageTask>),
     Release(SessionId),
+    Prepare(super::SessionPreparation),
+    Park(SessionId),
     Wake {
         at: std::time::Instant,
         expires: std::time::Instant,
@@ -78,9 +104,22 @@ enum WorkerCommand {
 }
 
 enum WorkerReply {
+    Controlled {
+        stage: usize,
+        result: Result<super::RuntimeDeviceReply>,
+    },
+    IdleMaintained {
+        stage: usize,
+        result: Result<()>,
+    },
     /// Control hints occupy bounded queue slots too. Acknowledge consumption so pending
     /// real work cannot be mistaken for a stalled pipeline when queue_depth is one.
     WakeCompleted,
+    Prepared {
+        stage: usize,
+        session: SessionId,
+        result: Result<super::PreparedSession>,
+    },
     Executed {
         stage: usize,
         results: Vec<(SessionId, Result<StageResult>)>,
@@ -96,6 +135,7 @@ struct StageWorker {
     tx: Option<SyncSender<WorkerCommand>>,
     join: Option<JoinHandle<()>>,
     wake_delay: Option<std::time::Duration>,
+    session_cache: bool,
 }
 
 impl StageWorker {
@@ -107,6 +147,7 @@ impl StageWorker {
     ) -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel(queue_depth);
         let wake_delay = executor.decode_wake_delay();
+        let session_cache = executor.supports_session_cache();
         let join = std::thread::Builder::new()
             .name(format!("infr-stage-{stage}"))
             .spawn(move || {
@@ -144,6 +185,18 @@ impl StageWorker {
                         }
                     }
                     let reply = match command {
+                        WorkerCommand::Control(request) => WorkerReply::Controlled {
+                            stage,
+                            result: std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                                executor.device_control(request)))
+                                .unwrap_or_else(|_| Err(anyhow!("stage {stage} control panicked"))),
+                        },
+                        WorkerCommand::MaintainIdle => WorkerReply::IdleMaintained {
+                            stage,
+                            result: std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                                executor.maintain_idle()))
+                                .unwrap_or_else(|_| Err(anyhow!("stage {stage} idle maintenance panicked"))),
+                        },
                         WorkerCommand::Execute(tasks) => {
                             let sessions =
                                 tasks.iter().map(|task| task.session).collect::<Vec<_>>();
@@ -179,6 +232,21 @@ impl StageWorker {
                             }))
                             .unwrap_or_else(|_| Err(anyhow!("stage {stage} release panicked"))),
                         },
+                        WorkerCommand::Park(session) => WorkerReply::Released {
+                            stage, session,
+                            result: std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                                executor.park_session(session)))
+                                .unwrap_or_else(|_| Err(anyhow!("stage {stage} park panicked"))),
+                        },
+                        WorkerCommand::Prepare(request) => {
+                            let session = request.session;
+                            WorkerReply::Prepared {
+                                stage, session,
+                                result: std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                                    executor.prepare_session(request)))
+                                    .unwrap_or_else(|_| Err(anyhow!("stage {stage} preparation panicked"))),
+                            }
+                        },
                         WorkerCommand::Wake { .. } => unreachable!(),
                     };
                     if replies.send(reply).is_err() {
@@ -191,6 +259,7 @@ impl StageWorker {
             tx: Some(tx),
             join: Some(join),
             wake_delay,
+            session_cache,
         })
     }
 }
@@ -201,6 +270,9 @@ impl StageWorker {
 /// different workers concurrently. Worker queues are bounded, so a slow successor naturally
 /// propagates backpressure without a lock in any model hot path.
 pub struct PipelineScheduler {
+    delivery_ack: bool,
+    context_limit: Option<usize>,
+    control_reply: Option<(usize, Result<super::RuntimeDeviceReply>)>,
     specs: Vec<StageSpec>,
     workers: Vec<StageWorker>,
     replies: Receiver<WorkerReply>,
@@ -217,6 +289,15 @@ pub struct PipelineScheduler {
     prefill_owner: Option<SessionId>,
     batch_rows: Vec<usize>,
     decode_batch_cap: usize,
+    cache: super::session::SessionCatalog,
+    cache_enabled: bool,
+    pending_prepares: Vec<VecDeque<super::SessionPreparation>>,
+    preparing: Option<SessionPreparationTransaction>,
+}
+
+struct SessionPreparationTransaction {
+    request: super::SessionPreparation,
+    replies: Vec<Option<Result<super::PreparedSession>>>,
 }
 
 fn decode_batch_rows(active: usize, stages: usize, requested: usize, supported: usize) -> usize {
@@ -320,7 +401,12 @@ impl PipelineScheduler {
                 reply_tx.clone(),
             )?);
         }
+        let cache_enabled = workers.iter().all(|worker| worker.session_cache);
+        let stages = specs.len();
         Ok(Self {
+            delivery_ack: false,
+            context_limit: None,
+            control_reply: None,
             pending: (0..workers.len()).map(|_| VecDeque::new()).collect(),
             pending_releases: (0..workers.len()).map(|_| VecDeque::new()).collect(),
             releasing: HashMap::new(),
@@ -337,12 +423,137 @@ impl PipelineScheduler {
             prefill_owner: None,
             batch_rows,
             decode_batch_cap: 0,
+            cache: super::session::SessionCatalog::new(max_sessions),
+            cache_enabled,
+            pending_prepares: (0..stages).map(|_| VecDeque::new()).collect(),
+            preparing: None,
         })
     }
 
     pub fn set_decode_batch_rows(&mut self, rows: usize) -> Result<()> {
         anyhow::ensure!(rows <= 8, "pipeline Decode batch rows must be 0..=8");
         self.decode_batch_cap = rows;
+        Ok(())
+    }
+
+    /// Frontends acknowledge delivery before another token may modify this session's KV.
+    /// Other sessions/devices remain runnable while a client handles its output.
+    pub fn require_delivery_ack(&mut self) {
+        self.delivery_ack = true;
+    }
+
+    pub(crate) fn set_context_limit(&mut self, limit: usize) {
+        self.context_limit = Some(limit);
+    }
+    pub fn context_limit(&self) -> Option<usize> {
+        self.context_limit
+    }
+
+    pub fn device_control(
+        &mut self,
+        stage: usize,
+        request: super::RuntimeDeviceControl,
+    ) -> Result<super::RuntimeDeviceReply> {
+        anyhow::ensure!(
+            stage < self.workers.len() && self.control_reply.is_none(),
+            "invalid or overlapping runtime device control"
+        );
+        let mut command = WorkerCommand::Control(request);
+        loop {
+            match self.workers[stage]
+                .tx
+                .as_ref()
+                .ok_or_else(|| anyhow!("stage stopped"))?
+                .try_send(command)
+            {
+                Ok(()) => {
+                    self.submitted += 1;
+                    break;
+                }
+                Err(TrySendError::Full(returned)) => {
+                    command = returned;
+                    self.step()?;
+                }
+                Err(TrySendError::Disconnected(_)) => anyhow::bail!("stage control channel closed"),
+            }
+        }
+        while self.control_reply.is_none() {
+            self.step()?;
+        }
+        let (owner, result) = self.control_reply.take().unwrap();
+        anyhow::ensure!(
+            owner == stage,
+            "device control response has the wrong owner"
+        );
+        result
+    }
+
+    pub fn maintain_idle(&mut self) -> Result<()> {
+        if !self.sessions.is_empty() || self.submitted != 0 {
+            return Ok(());
+        }
+        // All shards share one on-disk quota. Serialize writers rather than multiplying the
+        // quota or racing several individually valid size checks against the same root.
+        for stage in 0..self.workers.len() {
+            self.workers[stage]
+                .tx
+                .as_ref()
+                .ok_or_else(|| anyhow!("stage {stage} stopped"))?
+                .try_send(WorkerCommand::MaintainIdle)
+                .map_err(|_| anyhow!("idle stage {stage} control queue is unavailable"))?;
+            self.submitted += 1;
+            while self.submitted != 0 {
+                self.step()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn clear_benchmark_sessions(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            self.sessions.is_empty() && self.preparing.is_none(),
+            "cannot reset benchmark state while requests are active"
+        );
+        let ids = self.cache.clear_for_benchmark();
+        for &session in &ids {
+            self.releasing.insert(session, self.workers.len());
+            for queue in &mut self.pending_releases {
+                queue.push_back(session);
+            }
+        }
+        while !self.releasing.is_empty() {
+            self.step()?;
+        }
+        for id in ids {
+            if let Some(error) = self.release_failures.remove(&id) {
+                return Err(anyhow!(error));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn acknowledge(
+        &mut self,
+        session: SessionId,
+        generated: usize,
+        keep_going: bool,
+    ) -> Result<()> {
+        let Some(state) = self.sessions.get_mut(&session) else {
+            return Ok(());
+        };
+        if state.status != SessionStatus::Running {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            state.awaiting_ack && state.generated.len() == generated,
+            "stale or unsolicited token acknowledgement"
+        );
+        state.awaiting_ack = false;
+        if keep_going {
+            self.ready.push_back(session);
+        } else {
+            self.cancel(session)?;
+        }
         Ok(())
     }
 
@@ -391,6 +602,115 @@ impl PipelineScheduler {
         sampling: Option<Arc<crate::sampling::RequestSampling>>,
         multimodal: Option<Arc<crate::seam::MropePlan>>,
     ) -> Result<()> {
+        self.admit_context_with_checkpoints(
+            session,
+            prompt,
+            max_new,
+            eos,
+            sampling,
+            multimodal,
+            [None; crate::seam::TURN_CHECKPOINT_COUNT],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_context_with_checkpoints(
+        &mut self,
+        session: SessionId,
+        prompt: Vec<u32>,
+        max_new: usize,
+        eos: Vec<u32>,
+        sampling: Option<Arc<crate::sampling::RequestSampling>>,
+        multimodal: Option<Arc<crate::seam::MropePlan>>,
+        requested_checkpoints: [Option<usize>; crate::seam::TURN_CHECKPOINT_COUNT],
+    ) -> Result<()> {
+        self.admit_work(
+            session,
+            prompt,
+            max_new,
+            eos,
+            sampling,
+            multimodal,
+            requested_checkpoints,
+            false,
+            None,
+        )
+    }
+
+    pub fn admit_prefill(
+        &mut self,
+        session: SessionId,
+        prompt: Vec<u32>,
+        requested_checkpoints: [Option<usize>; crate::seam::TURN_CHECKPOINT_COUNT],
+    ) -> Result<()> {
+        self.admit_prefill_with_lane(session, prompt, requested_checkpoints, None)
+    }
+
+    pub fn admit_prefill_with_lane(
+        &mut self,
+        session: SessionId,
+        prompt: Vec<u32>,
+        checkpoints: [Option<usize>; 2],
+        lane: Option<usize>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            lane.is_none_or(|lane| lane < self.max_sessions),
+            "invalid logical cache lane"
+        );
+        self.admit_work(
+            session,
+            prompt,
+            0,
+            vec![],
+            None,
+            None,
+            checkpoints,
+            true,
+            lane,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_work(
+        &mut self,
+        session: SessionId,
+        prompt: Vec<u32>,
+        max_new: usize,
+        eos: Vec<u32>,
+        sampling: Option<Arc<crate::sampling::RequestSampling>>,
+        multimodal: Option<Arc<crate::seam::MropePlan>>,
+        requested_checkpoints: [Option<usize>; crate::seam::TURN_CHECKPOINT_COUNT],
+        prefill_only: bool,
+        cache_lane: Option<usize>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            cache_lane.is_none_or(|lane| self
+                .sessions
+                .values()
+                .all(|state| state.cache_lane != Some(lane))),
+            "logical cache lane is already active"
+        );
+        if let Some(plan) = &multimodal {
+            anyhow::ensure!(
+                prompt.len().checked_mul(4) == Some(plan.prompt_pos4.len())
+                    && plan.decode_base >= 0
+                    && plan.spans.iter().all(|span| span.n_tokens > 0
+                        && span
+                            .start
+                            .checked_add(span.n_tokens)
+                            .is_some_and(|end| end <= prompt.len())),
+                "invalid multimodal prompt positions or image bounds"
+            );
+        }
+        let max_new = if let Some(limit) = self.context_limit {
+            anyhow::ensure!(
+                prompt.len() < limit,
+                "prompt exceeds runtime context {limit}"
+            );
+            max_new.min(limit.saturating_sub(prompt.len().saturating_add(1)))
+        } else {
+            max_new
+        };
         if self.sessions.contains_key(&session) {
             return Err(anyhow!("pipeline session {} already exists", session.0));
         }
@@ -402,7 +722,7 @@ impl PipelineScheduler {
         let first = *prompt
             .first()
             .ok_or_else(|| anyhow!("pipeline session {} has an empty prompt", session.0))?;
-        let status = if max_new == 0 {
+        let status = if max_new == 0 && !prefill_only {
             SessionStatus::Finished
         } else {
             SessionStatus::Running
@@ -410,8 +730,17 @@ impl PipelineScheduler {
         self.sessions.insert(
             session,
             SessionState {
+                prefill_only,
+                cache_lane,
                 sampling,
                 multimodal,
+                prepared: !self.cache_enabled,
+                cached_tokens: 0,
+                checkpoint_boundaries: Vec::new(),
+                requested_checkpoints,
+                awaiting_ack: false,
+                prompt_secs: 0.,
+                decode_secs: 0.,
                 prompt,
                 history: Arc::new(vec![first]),
                 generated: Vec::new(),
@@ -464,8 +793,134 @@ impl PipelineScheduler {
             .map(|state| state.generated.as_slice())
     }
 
+    pub fn statistics(&self, session: SessionId) -> Option<crate::GenStats> {
+        self.sessions.get(&session).map(|state| crate::GenStats {
+            n_prompt: state
+                .next_position
+                .min(state.prompt.len())
+                .saturating_sub(state.cached_tokens),
+            n_cached: state.cached_tokens,
+            n_gen: state.generated.len(),
+            prompt_secs: state.prompt_secs,
+            decode_secs: state.decode_secs,
+        })
+    }
+
     pub fn drain_events(&mut self) -> impl Iterator<Item = PipelineEvent> + '_ {
         self.events.drain(..)
+    }
+
+    fn start_session_preparation(&mut self, session: SessionId) -> Result<()> {
+        let state = self
+            .sessions
+            .get(&session)
+            .ok_or_else(|| anyhow!("missing session"))?;
+        let request = self.cache.plan_with_lane(
+            session,
+            Arc::new(state.prompt.clone()),
+            self.sessions
+                .values()
+                .filter(|state| state.prepared)
+                .count(),
+            state.multimodal.clone(),
+            state.requested_checkpoints,
+            state.cache_lane,
+        );
+        self.queue_preparation(request);
+        Ok(())
+    }
+
+    fn queue_preparation(&mut self, request: super::SessionPreparation) {
+        for queue in &mut self.pending_prepares {
+            queue.push_back(request.clone());
+        }
+        self.preparing = Some(SessionPreparationTransaction {
+            request,
+            replies: (0..self.workers.len()).map(|_| None).collect(),
+        });
+    }
+
+    fn prepared_reply(
+        &mut self,
+        stage: usize,
+        session: SessionId,
+        result: Result<super::PreparedSession>,
+    ) -> Result<()> {
+        let transaction = self
+            .preparing
+            .as_mut()
+            .ok_or_else(|| anyhow!("unexpected preparation reply"))?;
+        anyhow::ensure!(
+            transaction.request.session == session
+                && stage < transaction.replies.len()
+                && transaction.replies[stage].is_none(),
+            "invalid preparation reply identity"
+        );
+        transaction.replies[stage] = Some(result);
+        if transaction.replies.iter().any(Option::is_none) {
+            return Ok(());
+        }
+        let transaction = self.preparing.take().unwrap();
+        let prepared = transaction
+            .replies
+            .into_iter()
+            .map(Option::unwrap)
+            .collect::<Result<Vec<_>>>();
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.fail_session(session, format!("session preparation failed: {error:#}"));
+                return Ok(());
+            }
+        };
+        let prefix = prepared[0].cached_tokens;
+        if prepared.iter().any(|state| state.cached_tokens != prefix) {
+            anyhow::ensure!(
+                !transaction.request.reset,
+                "device prefix reset did not converge"
+            );
+            let mut reset = transaction.request;
+            reset.reset = true;
+            reset.source = None;
+            reset.recycle = None;
+            self.queue_preparation(reset);
+            return Ok(());
+        }
+        let state = self
+            .sessions
+            .get_mut(&session)
+            .ok_or_else(|| anyhow!("prepared session disappeared"))?;
+        if state.status != SessionStatus::Running {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            prefix < state.prompt.len() && (!transaction.request.reset || prefix == 0),
+            "invalid prepared prefix frontier"
+        );
+        state.prepared = true;
+        state.cached_tokens = prefix;
+        state.next_position = prefix;
+        state.history = Arc::new(state.prompt[..=prefix].to_vec());
+        state.checkpoint_boundaries = prepared
+            .into_iter()
+            .flat_map(|state| state.checkpoint_boundaries)
+            .collect();
+        state.checkpoint_boundaries.sort_unstable();
+        state.checkpoint_boundaries.dedup();
+        self.events.push_back(PipelineEvent::Cached {
+            session,
+            tokens: prefix,
+        });
+        if state.prefill_only && prefix == state.prompt_end() {
+            state.status = SessionStatus::Finished;
+            self.events.push_back(PipelineEvent::Finished {
+                session,
+                tokens: Vec::new(),
+            });
+        } else {
+            self.ready.push_back(session);
+        }
+        Ok(())
     }
 
     fn enqueue_ready(&mut self) -> Result<()> {
@@ -492,6 +947,18 @@ impl PipelineScheduler {
         let ready = self.ready.len();
         for _ in 0..ready {
             let session = self.ready.pop_front().expect("bounded ready scan");
+            if self
+                .sessions
+                .get(&session)
+                .is_some_and(|state| !state.prepared && state.status == SessionStatus::Running)
+            {
+                if self.preparing.is_some() {
+                    self.ready.push_back(session);
+                } else {
+                    self.start_session_preparation(session)?;
+                }
+                continue;
+            }
             if self.prefill_owner.is_some_and(|owner| owner != session) {
                 self.ready.push_back(session);
                 continue;
@@ -499,7 +966,10 @@ impl PipelineScheduler {
             let Some(state) = self.sessions.get_mut(&session) else {
                 continue;
             };
-            if state.status != SessionStatus::Running || state.flight.is_some() {
+            if state.status != SessionStatus::Running
+                || state.flight.is_some()
+                || state.awaiting_ack
+            {
                 continue;
             }
             if state.cancel_requested {
@@ -511,10 +981,28 @@ impl PipelineScheduler {
                 continue;
             }
             let position = state.next_position;
+            if state.prefill_only && position == state.prompt_end() {
+                state.status = SessionStatus::Finished;
+                if self.prefill_owner == Some(session) {
+                    self.prefill_owner = None;
+                }
+                self.events.push_back(PipelineEvent::Finished {
+                    session,
+                    tokens: Vec::new(),
+                });
+                continue;
+            }
             let end = if position < state.prompt.len() {
-                position
+                let natural = position
                     .saturating_add(self.prefill_chunk)
-                    .min(state.prompt.len())
+                    .min(state.prompt_end());
+                state
+                    .checkpoint_boundaries
+                    .iter()
+                    .copied()
+                    .filter(|&boundary| position < boundary && boundary < natural)
+                    .min()
+                    .unwrap_or(natural)
             } else {
                 position + 1
             };
@@ -534,7 +1022,7 @@ impl PipelineScheduler {
                 WorkKind::Prefill {
                     start: position,
                     tokens: Arc::from(&state.prompt[position..end]),
-                    sample: end == state.prompt.len(),
+                    sample: !state.prefill_only && end == state.prompt.len(),
                 }
             } else {
                 WorkKind::Decode { position, token }
@@ -557,6 +1045,7 @@ impl PipelineScheduler {
                 rows,
                 prefill,
                 sample,
+                started: None,
             });
             self.pending[0].push_back(task);
         }
@@ -579,15 +1068,44 @@ impl PipelineScheduler {
     fn pump(&mut self) -> Result<()> {
         self.enqueue_ready()?;
         for stage in 0..self.pending.len() {
+            while let Some(request) = self.pending_prepares[stage].pop_front() {
+                let tx = self.workers[stage]
+                    .tx
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("stage {stage} worker is closed"))?;
+                match tx.try_send(WorkerCommand::Prepare(request)) {
+                    Ok(()) => self.submitted += 1,
+                    Err(TrySendError::Full(WorkerCommand::Prepare(request))) => {
+                        self.pending_prepares[stage].push_front(request);
+                        break;
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        return Err(anyhow!("stage {stage} worker disconnected"))
+                    }
+                    _ => unreachable!(),
+                }
+            }
             while let Some(session) = self.pending_releases[stage].pop_front() {
                 let tx = self.workers[stage]
                     .tx
                     .as_ref()
                     .ok_or_else(|| anyhow!("stage {stage} worker is closed"))?
                     .clone();
-                match tx.try_send(WorkerCommand::Release(session)) {
+                let retain = self.cache_enabled
+                    && self
+                        .sessions
+                        .get(&session)
+                        .is_some_and(|state| state.status == SessionStatus::Finished);
+                let command = if retain {
+                    WorkerCommand::Park(session)
+                } else {
+                    WorkerCommand::Release(session)
+                };
+                match tx.try_send(command) {
                     Ok(()) => self.submitted += 1,
-                    Err(TrySendError::Full(WorkerCommand::Release(session))) => {
+                    Err(TrySendError::Full(
+                        WorkerCommand::Release(session) | WorkerCommand::Park(session),
+                    )) => {
                         self.pending_releases[stage].push_front(session);
                         break;
                     }
@@ -637,8 +1155,21 @@ impl PipelineScheduler {
                     .iter()
                     .all(|task| matches!(task.work, WorkKind::Decode { .. }));
                 let rows = tasks.len();
+                let identities = tasks.iter().map(|task| task.session).collect::<Vec<_>>();
+                let started = (stage == 0).then(std::time::Instant::now);
                 match tx.try_send(WorkerCommand::Execute(tasks)) {
                     Ok(()) => {
+                        if let Some(started) = started {
+                            for session in identities {
+                                if let Some(flight) = self
+                                    .sessions
+                                    .get_mut(&session)
+                                    .and_then(|state| state.flight.as_mut())
+                                {
+                                    flight.started = Some(started);
+                                }
+                            }
+                        }
                         self.submitted += 1;
                         // Includes the last -> first next-token edge for any N. A single device
                         // has no remote idle interval. Saturated workers skip hints in favor of
@@ -693,7 +1224,12 @@ impl PipelineScheduler {
                         return Err(anyhow!("stage {stage} worker disconnected"));
                     }
                     Err(TrySendError::Full(
-                        WorkerCommand::Release(_) | WorkerCommand::Wake { .. },
+                        WorkerCommand::Release(_)
+                        | WorkerCommand::Park(_)
+                        | WorkerCommand::Prepare(_)
+                        | WorkerCommand::MaintainIdle
+                        | WorkerCommand::Control(_)
+                        | WorkerCommand::Wake { .. },
                     )) => unreachable!(),
                 }
             }
@@ -792,6 +1328,13 @@ impl PipelineScheduler {
             }
         };
         state.flight = None;
+        if let Some(started) = flight.started {
+            if flight.prefill {
+                state.prompt_secs += started.elapsed().as_secs_f64();
+            } else {
+                state.decode_secs += started.elapsed().as_secs_f64();
+            }
+        }
         state.next_position = flight
             .position
             .checked_add(flight.rows)
@@ -807,14 +1350,26 @@ impl PipelineScheduler {
             self.events.push_back(PipelineEvent::Prefill {
                 session,
                 completed: state.next_position,
-                total: state.prompt.len(),
+                total: state.prompt_end(),
             });
         }
 
-        if state.next_position < state.prompt.len() {
+        if state.next_position < state.prompt_end() {
             let next_prompt = state.prompt[state.next_position];
             Arc::make_mut(&mut state.history).push(next_prompt);
             self.ready.push_back(session);
+            return Ok(());
+        }
+
+        if state.prefill_only {
+            if self.prefill_owner == Some(session) {
+                self.prefill_owner = None;
+            }
+            state.status = SessionStatus::Finished;
+            self.events.push_back(PipelineEvent::Finished {
+                session,
+                tokens: Vec::new(),
+            });
             return Ok(());
         }
 
@@ -836,7 +1391,11 @@ impl PipelineScheduler {
                 tokens: state.generated.clone(),
             });
         } else {
-            self.ready.push_back(session);
+            if self.delivery_ack {
+                state.awaiting_ack = true;
+            } else {
+                self.ready.push_back(session);
+            }
         }
         Ok(())
     }
@@ -855,7 +1414,8 @@ impl PipelineScheduler {
         if self.submitted == 0 {
             let pending = !self.ready.is_empty()
                 || self.pending.iter().any(|queue| !queue.is_empty())
-                || self.pending_releases.iter().any(|queue| !queue.is_empty());
+                || self.pending_releases.iter().any(|queue| !queue.is_empty())
+                || self.pending_prepares.iter().any(|queue| !queue.is_empty());
             if pending {
                 return Err(anyhow!("pipeline has pending work but no live submission"));
             }
@@ -866,7 +1426,25 @@ impl PipelineScheduler {
             .recv()
             .map_err(|_| anyhow!("all pipeline workers disconnected"))?
         {
+            WorkerReply::Controlled { stage, result } => {
+                self.submitted -= 1;
+                self.control_reply = Some((stage, result));
+            }
+            WorkerReply::IdleMaintained { stage, result } => {
+                self.submitted -= 1;
+                if let Err(error) = result {
+                    tracing::warn!(stage, %error, "optional cold-session maintenance failed; live runtime remains available");
+                }
+            }
             WorkerReply::WakeCompleted => self.submitted -= 1,
+            WorkerReply::Prepared {
+                stage,
+                session,
+                result,
+            } => {
+                self.submitted -= 1;
+                self.prepared_reply(stage, session, result)?;
+            }
             WorkerReply::Executed { stage, results } => {
                 self.submitted -= 1;
                 for (session, result) in results {
@@ -903,7 +1481,21 @@ impl PipelineScheduler {
                 *remaining -= 1;
                 if *remaining == 0 {
                     self.releasing.remove(&session);
-                    self.sessions.remove(&session);
+                    if let Some(state) = self.sessions.remove(&session) {
+                        if self.cache_enabled
+                            && state.status == SessionStatus::Finished
+                            && !self.release_failures.contains_key(&session)
+                        {
+                            self.cache.park_multimodal(
+                                session,
+                                Arc::new(state.history[..state.next_position].to_vec()),
+                                state.multimodal.as_deref(),
+                            );
+                            if let Some(lane) = state.cache_lane {
+                                self.cache.pin(lane, session);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -917,6 +1509,13 @@ impl PipelineScheduler {
 
     /// Release a terminal session while other conversations continue to advance.
     pub fn remove_session(&mut self, session: SessionId) -> Result<()> {
+        while self
+            .preparing
+            .as_ref()
+            .is_some_and(|transaction| transaction.request.session == session)
+        {
+            anyhow::ensure!(self.step()?, "session preparation cleanup made no progress");
+        }
         let state = self
             .sessions
             .get(&session)

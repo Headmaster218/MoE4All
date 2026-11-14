@@ -109,6 +109,17 @@ impl SessionCache {
         gguf: &infr_gguf::Gguf,
         slot: &SessionStateMeta,
     ) -> Result<Option<Self>> {
+        Self::open_scoped(cfg, gguf, slot, None)
+    }
+
+    /// Device shards use separate immutable files but the SAME root quota/TTL. Device indices
+    /// are deliberately absent: moving the same layer interval to another adapter is valid.
+    pub(crate) fn open_scoped(
+        cfg: &EngineConfig,
+        gguf: &infr_gguf::Gguf,
+        slot: &SessionStateMeta,
+        layers: Option<std::ops::Range<usize>>,
+    ) -> Result<Option<Self>> {
         let Some(root) = cfg.kv.session_cache_dir.as_ref() else {
             return Ok(None);
         };
@@ -134,7 +145,15 @@ impl SessionCache {
             .then(|| Duration::from_secs(cfg.kv.session_cache_ttl_hours.saturating_mul(60 * 60)));
         gc_root(root, max_bytes, ttl)?;
 
-        let fingerprint = model_fingerprint(gguf)?;
+        let mut fingerprint = model_fingerprint(gguf)?;
+        if let Some(layers) = layers {
+            let mut hash = Sha256::new();
+            hash.update(b"MoE4All layer-shard KV v1\0");
+            hash.update(fingerprint);
+            hash.update((layers.start as u64).to_le_bytes());
+            hash.update((layers.end as u64).to_le_bytes());
+            fingerprint = hash.finalize().into();
+        }
         let model_dir = root.join(hex_digest(&fingerprint));
         fs::create_dir_all(&model_dir).with_context(|| {
             format!(

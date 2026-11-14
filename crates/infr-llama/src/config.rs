@@ -587,6 +587,10 @@ impl Config {
         self.qwen35 || self.qwen4exp
     }
 
+    pub(crate) fn stage_has_wide_residual(&self) -> bool {
+        self.qwen4exp || self.deepseek4
+    }
+
     pub fn recurrent_conv_channels(&self) -> usize {
         if self.bailingmoe3 {
             3 * self.n_head * self.kda_head_dim

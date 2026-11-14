@@ -13,15 +13,23 @@ use anyhow::Result;
 
 mod placement;
 pub(crate) mod profile;
+#[cfg(test)]
+mod runtime_tests;
 mod scheduler;
 mod service;
+mod session;
+#[cfg(test)]
+mod session_tests;
 mod simulated;
 mod stage;
 mod transport;
 pub(crate) use placement::StageEstimate;
 pub use placement::{PipelinePlacement, PlacementGoal};
 pub use scheduler::{PipelineEvent, PipelineScheduler, SessionStatus};
-pub use service::PipelineEngine;
+pub use service::MoERuntime;
+/// Source-compatible name for integrations; it is the same runtime for any device count.
+pub type PipelineEngine = MoERuntime;
+pub use session::{PreparedSession, SessionPreparation};
 #[doc(hidden)]
 pub use simulated::SimulatedStage;
 pub use stage::VulkanStageRunner;
@@ -32,6 +40,30 @@ pub use transport::{HostActivation, HostActivationLease, HostActivationRing};
 pub struct PipelineModuleBackends {
     pub embedding: Option<infr_vulkan::VulkanBackend>,
     pub vision: Option<infr_vulkan::VulkanBackend>,
+}
+
+/// Device queries and auxiliary clients are serviced by the same owner as model execution.
+/// They never borrow another worker's queue or create a second LLM backend.
+#[doc(hidden)]
+pub enum RuntimeDeviceControl {
+    Snapshot,
+    Embedding,
+    Vision,
+}
+
+#[doc(hidden)]
+pub struct RuntimeDeviceSnapshot {
+    pub name: String,
+    pub vram: infr_vulkan::VramInfo,
+    pub footprint: crate::WeightFootprint,
+    pub configuration: serde_json::Value,
+    pub unified: Option<infr_vulkan::unified::UnifiedVramStats>,
+}
+
+#[doc(hidden)]
+pub enum RuntimeDeviceReply {
+    Snapshot(RuntimeDeviceSnapshot),
+    Module(infr_vulkan::VulkanBackend),
 }
 
 /// Stable identity of one conversation across every pipeline stage.
@@ -466,7 +498,25 @@ pub struct StageResult {
 
 /// Long-lived execution endpoint owned by one physical device worker.
 pub trait StageExecutor: Send + 'static {
+    fn device_control(&mut self, _request: RuntimeDeviceControl) -> Result<RuntimeDeviceReply> {
+        anyhow::bail!("device endpoint does not expose Vulkan telemetry or auxiliary clients")
+    }
+    /// Runs only after every active logical session has drained its device state.
+    fn maintain_idle(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn spec(&self) -> &StageSpec;
+    fn supports_session_cache(&self) -> bool {
+        false
+    }
+    /// Prepare a logical session on this worker. Publication waits for every shard.
+    fn prepare_session(&mut self, _request: SessionPreparation) -> Result<PreparedSession> {
+        Ok(PreparedSession::default())
+    }
+    /// Keep an idle completed frontier available without retaining per-forward IO.
+    fn park_session(&mut self, session: SessionId) -> Result<()> {
+        self.release_session(session)
+    }
     /// Optional, bounded work on an idle successor before an expected Decode handoff.
     /// CPU/reference devices retain the zero-cost default.
     fn decode_wake_delay(&self) -> Option<std::time::Duration> {

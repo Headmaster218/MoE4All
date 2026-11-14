@@ -35,8 +35,8 @@ mod weight_upload;
 mod weights;
 
 pub(crate) use runner::{
-    generate_dense_backend, generate_dense_backend_mtp_prime, MtpPrefillHiddenSink,
-    PreparedParallelPrompt, StagePeer, StageSession,
+    generate_dense_backend, generate_dense_backend_mtp_prime, stage_prefill_rows,
+    MtpPrefillHiddenSink, PreparedParallelPrompt, StagePeer, StageSession,
 };
 pub(crate) use sc::DenoiseReq;
 pub use sc::{DenoiseOutcome, EbReduced};

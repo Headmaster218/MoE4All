@@ -12,7 +12,6 @@ impl ParallelSeam {
     /// read is nonblocking; checked-out slots are unknown rather than guessed from configuration.
     /// Memory budgets are targets/ceilings, never measured usage or cache-pool capacities.
     pub fn benchmark_configuration(&self) -> Value {
-        let ec = self.model.engine_cfg();
         let _scope = crate::seam::PlacementScope::enter(self.pins.clone());
         let (formats, slot_reason) = match self.pool.try_lock() {
             Ok(pool) => {
@@ -32,56 +31,66 @@ impl ParallelSeam {
             Err(std::sync::TryLockError::WouldBlock) => (Vec::new(), Some("slot_pool_busy")),
             Err(std::sync::TryLockError::Poisoned(_)) => (Vec::new(), Some("slot_pool_poisoned")),
         };
-        let slots: Vec<_> = formats
-            .into_iter()
-            .map(|formats| formats.map(|(k, v)| kv_snapshot(self.model.config(), k, v)))
-            .collect();
-        let mut snapshot = aggregate_slots(&slots, slot_reason);
-        let device = self.vk.benchmark_device_info();
-        let (ram, ram_source, ram_reason) = ram_target(
-            ec.device.ram_budget,
-            ec.paging.dram_bypass && !device.unified_memory,
-        );
-        let object = snapshot.as_object_mut().expect("snapshot object");
-        object.extend(
-            json!({
-                "backend": "vulkan",
-                "actual_ubatch": crate::seam::ubatch_rows(ec),
-                "actual_ubatch_scope": "placement_prefill_chunk",
-                "actual_ubatch_parallel": crate::seam::ubatch_rows(ec)
-                    .min(crate::seam::ubatch_rows_parallel(ec)),
-                "actual_threads": rayon::current_num_threads(),
-                "actual_threads_scope": "calling_rayon_pool",
-                "actual_ram_budget_bytes": ram,
-                "actual_ram_budget_scope": "process_resident_target",
-                "actual_ram_budget_source": ram_source,
-                "actual_ram_budget_unknown_reason": ram_reason,
-                "actual_vram_budget_bytes": device.vram_budget_bytes,
-                "actual_vram_budget_scope": "backend_allocation_ceiling",
-                "actual_vram_budget_source": device.vram_budget_source,
-                "actual_vram_budget_unknown_reason": device.vram_budget_unknown_reason,
-                "submit_dispatches": self.vk.submit_cap_now(),
-                "driver": {
-                    "device_name": device.name,
-                    "vendor_id": device.vendor_id,
-                    "device_id": device.device_id,
-                    "driver_id": device.driver_id,
-                    "driver_id_name": device.driver_id_name,
-                    "driver_name": device.driver_name,
-                    "driver_info": device.driver_info,
-                    "driver_version_raw": device.driver_version_raw,
-                    "driver_version_encoding": "vulkan_vendor_specific",
-                    "unknown_reason": device.driver_unknown_reason,
-                    "pci_bdf": device.pci_bdf,
-                    "pci_bdf_unknown_reason": device.pci_unknown_reason,
-                },
-            })
-            .as_object()
-            .expect("snapshot object")
-            .clone(),
-        );
-        snapshot
+        device_configuration(self.vk.as_ref(), &self.model, formats, slot_reason)
     }
+}
+
+pub(crate) fn device_configuration(
+    backend: &infr_vulkan::VulkanBackend,
+    model: &crate::SeamModel,
+    formats: Vec<Option<(DType, DType)>>,
+    slot_reason: Option<&str>,
+) -> Value {
+    let ec = model.engine_cfg();
+    let slots: Vec<_> = formats
+        .into_iter()
+        .map(|formats| formats.map(|(k, v)| kv_snapshot(model.config(), k, v)))
+        .collect();
+    let mut snapshot = aggregate_slots(&slots, slot_reason);
+    let device = backend.benchmark_device_info();
+    let (ram, ram_source, ram_reason) = ram_target(
+        ec.device.ram_budget,
+        ec.paging.dram_bypass && !device.unified_memory,
+    );
+    let object = snapshot.as_object_mut().expect("snapshot object");
+    object.extend(
+        json!({
+            "backend": "vulkan",
+            "actual_ubatch": crate::seam::ubatch_rows(ec),
+            "actual_ubatch_scope": "placement_prefill_chunk",
+            "actual_ubatch_parallel": crate::seam::ubatch_rows(ec)
+                .min(crate::seam::ubatch_rows_parallel(ec)),
+            "actual_threads": rayon::current_num_threads(),
+            "actual_threads_scope": "calling_rayon_pool",
+            "actual_ram_budget_bytes": ram,
+            "actual_ram_budget_scope": "process_resident_target",
+            "actual_ram_budget_source": ram_source,
+            "actual_ram_budget_unknown_reason": ram_reason,
+            "actual_vram_budget_bytes": device.vram_budget_bytes,
+            "actual_vram_budget_scope": "backend_allocation_ceiling",
+            "actual_vram_budget_source": device.vram_budget_source,
+            "actual_vram_budget_unknown_reason": device.vram_budget_unknown_reason,
+            "submit_dispatches": backend.submit_cap_now(),
+            "driver": {
+                "device_name": device.name,
+                "vendor_id": device.vendor_id,
+                "device_id": device.device_id,
+                "driver_id": device.driver_id,
+                "driver_id_name": device.driver_id_name,
+                "driver_name": device.driver_name,
+                "driver_info": device.driver_info,
+                "driver_version_raw": device.driver_version_raw,
+                "driver_version_encoding": "vulkan_vendor_specific",
+                "unknown_reason": device.driver_unknown_reason,
+                "pci_bdf": device.pci_bdf,
+                "pci_bdf_unknown_reason": device.pci_unknown_reason,
+            },
+        })
+        .as_object()
+        .expect("snapshot object")
+        .clone(),
+    );
+    snapshot
 }
 
 fn ram_target(

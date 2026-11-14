@@ -33,7 +33,7 @@
 //! does not alter the scheduler policy described above.
 
 #[path = "parallel_report.rs"]
-mod parallel_report;
+pub(crate) mod parallel_report;
 
 use crate::sampling::{ParallelSampler, RequestCtx, RequestSampling, StepGate};
 use crate::seam::token_delivery::{self, ParallelTokenCallback, TokenDelivery};

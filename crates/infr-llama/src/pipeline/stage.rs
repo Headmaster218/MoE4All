@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -14,6 +14,35 @@ struct ActiveSession {
     id: SessionId,
     next_sequence: Sequence,
     next_position: usize,
+}
+
+fn restore_cold_slot(
+    cache: &mut Option<crate::session_cache::SessionCache>,
+    slot: &mut crate::seam::StageSession,
+    backend: &infr_vulkan::VulkanBackend,
+    config: &crate::Config,
+    prompt: &[u32],
+) -> Result<()> {
+    let Some(cache) = cache.as_mut() else {
+        return Ok(());
+    };
+    let state = slot
+        .state
+        .as_mut()
+        .ok_or_else(|| anyhow!("cold restore target has no state"))?;
+    if cache.best_continuation_len(prompt) <= state.continuation_prefix_len(prompt).unwrap_or(0) {
+        return Ok(());
+    }
+    if let Some(entry) = cache.take_best_continuation(prompt) {
+        slot.park_runtime_io();
+        let state = slot.state.as_mut().unwrap();
+        if let Err(error) = cache.restore(entry, state, backend, config, None) {
+            // The codec clears incomplete state. Every shard will agree on a fresh frontier,
+            // or the coordinator will reset them together before executing model work.
+            tracing::warn!(%error, "cold device-shard restore failed; recomputing the prompt");
+        }
+    }
+    Ok(())
 }
 
 fn validate_stage_order(
@@ -89,6 +118,11 @@ pub struct VulkanStageRunner {
     runtime: HashMap<SessionId, crate::seam::StageSession>,
     active: HashMap<SessionId, ActiveSession>,
     idle: Vec<crate::seam::StageSession>,
+    cached: HashMap<SessionId, crate::seam::StageSession>,
+    idle_since: HashMap<SessionId, std::time::Instant>,
+    cold_released: HashSet<SessionId>,
+    cold: Option<crate::session_cache::SessionCache>,
+    benchmark_mode: bool,
     max_sessions: usize,
     batch_rows: usize,
     outbound: Option<HostActivationRing>,
@@ -98,6 +132,13 @@ pub struct VulkanStageRunner {
 }
 
 impl VulkanStageRunner {
+    pub(crate) fn use_placement_pins(&mut self, pins: Arc<crate::seam::PlacementPins>) {
+        self.pins = pins;
+    }
+
+    pub(crate) fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
     pub(crate) fn new(
         model: Arc<SeamModel>,
         backend: infr_vulkan::VulkanBackend,
@@ -140,6 +181,11 @@ impl VulkanStageRunner {
             runtime: HashMap::new(),
             active: HashMap::new(),
             idle: Vec::new(),
+            cached: HashMap::new(),
+            idle_since: HashMap::new(),
+            cold_released: HashSet::new(),
+            cold: None,
+            benchmark_mode: false,
             max_sessions,
             batch_rows,
             outbound: None,
@@ -168,7 +214,15 @@ impl VulkanStageRunner {
         let capacity = c
             .n_embd
             .checked_mul(4)
-            .and_then(|n| n.checked_mul(1 + if c.qwen4exp { c.hc_mult } else { 0 }))
+            .and_then(|n| {
+                n.checked_mul(
+                    1 + if c.qwen4exp || c.deepseek4 {
+                        c.hc_mult
+                    } else {
+                        0
+                    },
+                )
+            })
             .ok_or_else(|| anyhow!("activation link capacity overflow"))?;
         match infr_vulkan::activation_link::shared_activation_link(
             &self.backend,
@@ -204,9 +258,14 @@ impl VulkanStageRunner {
     /// are warmed with bounded work; the synthetic state is reset before entering the idle pool.
     pub(crate) fn warmup(&mut self) -> Result<usize> {
         let _placement = crate::seam::PlacementScope::enter(self.pins.clone());
-        let rows = crate::seam::ubatch_rows(self.model.engine_cfg())
+        let prefill_rows = crate::seam::stage_prefill_rows(
+            &self.backend,
+            self.model.gguf(),
+            self.model.config(),
+            self.model.engine_cfg(),
+        )?;
+        let rows = prefill_rows
             .min(256)
-            .min(if self.batch_rows == 1 { 1 } else { usize::MAX })
             .min(self.max_ctx.saturating_sub(2).max(1));
         let session = SessionId(u64::MAX);
         let tokens = Arc::new(vec![0u32; rows]);
@@ -218,7 +277,7 @@ impl VulkanStageRunner {
                 rows,
                 c.n_embd,
                 vec![0.; rows * c.n_embd],
-                c.qwen4exp.then(|| vec![0.; rows * c.hc_mult * c.n_embd]),
+                (c.qwen4exp || c.deepseek4).then(|| vec![0.; rows * c.hc_mult * c.n_embd]),
             )?)
         };
         self.execute(StageTask {
@@ -234,6 +293,12 @@ impl VulkanStageRunner {
             token_history: tokens,
             input,
         })?;
+        self.max_ctx = self
+            .runtime
+            .get(&session)
+            .and_then(|slot| slot.state.as_ref())
+            .ok_or_else(|| anyhow!("warmup left no primary state"))?
+            .max_ctx();
         if rows + 1 < self.max_ctx {
             let history = Arc::new(vec![0u32; rows + 1]);
             let c = self.model.config();
@@ -244,7 +309,7 @@ impl VulkanStageRunner {
                     1,
                     c.n_embd,
                     vec![0.; c.n_embd],
-                    c.qwen4exp.then(|| vec![0.; c.hc_mult * c.n_embd]),
+                    (c.qwen4exp || c.deepseek4).then(|| vec![0.; c.hc_mult * c.n_embd]),
                 )?)
             };
             self.execute(StageTask {
@@ -284,7 +349,8 @@ impl VulkanStageRunner {
                             rows,
                             c.n_embd,
                             vec![0.; rows * c.n_embd],
-                            c.qwen4exp.then(|| vec![0.; rows * c.hc_mult * c.n_embd]),
+                            (c.qwen4exp || c.deepseek4)
+                                .then(|| vec![0.; rows * c.hc_mult * c.n_embd]),
                         )
                     })
                     .transpose()?;
@@ -311,7 +377,7 @@ impl VulkanStageRunner {
                                 1,
                                 c.n_embd,
                                 vec![0.; c.n_embd],
-                                c.qwen4exp.then(|| vec![0.; c.hc_mult * c.n_embd]),
+                                (c.qwen4exp || c.deepseek4).then(|| vec![0.; c.hc_mult * c.n_embd]),
                             )
                         })
                         .transpose()?;
@@ -336,11 +402,25 @@ impl VulkanStageRunner {
                 self.release_session(SessionId(u64::MAX - lane as u64))?;
             }
         }
-        let rows = crate::seam::ubatch_rows(self.model.engine_cfg()).min(if self.batch_rows == 1 {
-            1
-        } else {
-            usize::MAX
-        });
+        let state = self
+            .idle
+            .first()
+            .and_then(|slot| slot.state.as_ref())
+            .ok_or_else(|| anyhow!("warmup left no device state"))?;
+        if state.can_release_session_state() {
+            self.cold = crate::session_cache::SessionCache::open_scoped(
+                self.model.engine_cfg(),
+                self.model.gguf(),
+                &state.session_state_meta(),
+                (self.spec.role() != StageRole::Only).then(|| self.spec.layers.clone()),
+            )?;
+        }
+        let rows = crate::seam::stage_prefill_rows(
+            &self.backend,
+            self.model.gguf(),
+            self.model.config(),
+            self.model.engine_cfg(),
+        )?;
         tracing::info!(device=%self.device_name(), first_layer=self.spec.layers.start,
             end_layer=self.spec.layers.end, rows, slots=self.max_sessions, "multi-GPU stage initialized");
         Ok(rows)
@@ -406,6 +486,190 @@ impl VulkanStageRunner {
 }
 
 impl StageExecutor for VulkanStageRunner {
+    fn device_control(
+        &mut self,
+        request: super::RuntimeDeviceControl,
+    ) -> Result<super::RuntimeDeviceReply> {
+        let _placement = crate::seam::PlacementScope::enter(self.pins.clone());
+        match request {
+            super::RuntimeDeviceControl::Snapshot => {
+                let formats = self
+                    .runtime
+                    .values()
+                    .chain(self.cached.values())
+                    .chain(self.idle.iter())
+                    .map(|slot| slot.state.as_ref().map(crate::seam::SeamKv::kv_formats))
+                    .collect();
+                Ok(super::RuntimeDeviceReply::Snapshot(
+                    super::RuntimeDeviceSnapshot {
+                        name: self.device_name(),
+                        vram: self.backend.vram(),
+                        footprint: crate::seam::planned_weight_footprint(
+                            &self.backend,
+                            self.model.gguf(),
+                            self.model.config(),
+                            self.model.engine_cfg(),
+                        )?,
+                        configuration: crate::parallel::parallel_report::device_configuration(
+                            &self.backend,
+                            &self.model,
+                            formats,
+                            None,
+                        ),
+                        unified: self.backend.unified_vram().map(|pool| pool.stats()),
+                    },
+                ))
+            }
+            super::RuntimeDeviceControl::Embedding => self
+                .module_backend(false)
+                .map(super::RuntimeDeviceReply::Module),
+            super::RuntimeDeviceControl::Vision => self
+                .module_backend(true)
+                .map(super::RuntimeDeviceReply::Module),
+        }
+    }
+    fn maintain_idle(&mut self) -> Result<()> {
+        if self.benchmark_mode {
+            return Ok(());
+        }
+        let _placement = crate::seam::PlacementScope::enter(self.pins.clone());
+        let Some(cache) = self.cold.as_mut() else {
+            return Ok(());
+        };
+        let idle = std::time::Duration::from_secs(self.model.engine_cfg().kv.session_idle_secs);
+        for (&id, slot) in &mut self.cached {
+            // The established file format has no projected-image identity. Keep visual
+            // prefixes in memory rather than publishing token-identical but unsafe files.
+            if slot.runtime_has_images()
+                || self.cold_released.contains(&id)
+                || self
+                    .idle_since
+                    .get(&id)
+                    .is_none_or(|since| since.elapsed() < idle)
+            {
+                continue;
+            }
+            if let Some(state) = slot.state.as_mut() {
+                if state.can_release_session_state()
+                    && cache.spill(state, &self.backend, self.model.config(), None)?
+                {
+                    self.cold_released.insert(id);
+                }
+            }
+        }
+        cache.gc()?;
+        Ok(())
+    }
+    fn supports_session_cache(&self) -> bool {
+        true
+    }
+
+    fn prepare_session(
+        &mut self,
+        request: super::SessionPreparation,
+    ) -> Result<super::PreparedSession> {
+        let _placement = crate::seam::PlacementScope::enter(self.pins.clone());
+        self.benchmark_mode |= !request.allow_cold;
+        if request.allow_cold && !request.reset && request.copy_source {
+            if let Some(source) = request.source.filter(|id| self.cold_released.remove(id)) {
+                if let Some(slot) = self.cached.get_mut(&source) {
+                    restore_cold_slot(
+                        &mut self.cold,
+                        slot,
+                        &self.backend,
+                        self.model.config(),
+                        &request.prompt,
+                    )?;
+                }
+            }
+        }
+        let released = request
+            .recycle
+            .is_some_and(|id| self.cold_released.remove(&id));
+        if let Some(id) = request.recycle {
+            self.idle_since.remove(&id);
+        }
+        let mut target = self
+            .runtime
+            .remove(&request.session)
+            .or_else(|| request.recycle.and_then(|id| self.cached.remove(&id)))
+            .or_else(|| self.idle.pop())
+            .ok_or_else(|| {
+                anyhow!(
+                    "no physical runtime slot available for session {}",
+                    request.session.0
+                )
+            })?;
+        let result = (|| {
+            if !request.reset && request.copy_source {
+                let source = self
+                    .cached
+                    .get(
+                        &request
+                            .source
+                            .ok_or_else(|| anyhow!("missing prefix source"))?,
+                    )
+                    .ok_or_else(|| anyhow!("prefix source is not idle"))?;
+                target.clone_runtime_prefix(
+                    &self.backend,
+                    self.model.config(),
+                    self.model.engine_cfg(),
+                    source,
+                    &request.prompt,
+                )?;
+            } else if !request.reset && request.source.is_none() {
+                target.reset(
+                    &self.backend,
+                    self.model.config(),
+                    self.spec.layers.clone(),
+                    self.model.engine_cfg(),
+                )?;
+            }
+            if request.allow_cold
+                && !request.reset
+                && request.multimodal.is_none()
+                && (released || request.source.is_none())
+            {
+                restore_cold_slot(
+                    &mut self.cold,
+                    &mut target,
+                    &self.backend,
+                    self.model.config(),
+                    &request.prompt,
+                )?;
+            }
+            target.prepare_runtime_session(
+                &self.backend,
+                self.model.config(),
+                self.model.engine_cfg(),
+                &request,
+            )
+        })();
+        if let Ok(prepared) = &result {
+            self.active.insert(
+                request.session,
+                ActiveSession {
+                    id: request.session,
+                    next_sequence: Sequence(0),
+                    next_position: prepared.cached_tokens,
+                },
+            );
+        }
+        // Retain ownership even after an error so the common release path can drain/reset it.
+        self.runtime.insert(request.session, target);
+        result
+    }
+
+    fn park_session(&mut self, session: SessionId) -> Result<()> {
+        self.active.remove(&session);
+        if let Some(mut runtime) = self.runtime.remove(&session) {
+            runtime.park_runtime_io();
+            self.cached.insert(session, runtime);
+            self.idle_since.insert(session, std::time::Instant::now());
+        }
+        Ok(())
+    }
+
     fn decode_wake_delay(&self) -> Option<std::time::Duration> {
         self.wake.as_ref().map(|_| std::time::Duration::ZERO)
     }
@@ -440,7 +704,7 @@ impl StageExecutor for VulkanStageRunner {
         let sample = task.work.samples();
         if let Some(input) = &task.input {
             anyhow::ensure!(input.hidden() == c.n_embd, "stage hidden width mismatch");
-            let wide = if c.qwen4exp {
+            let wide = if c.qwen4exp || c.deepseek4 {
                 Some(rows * c.hc_mult * c.n_embd)
             } else {
                 None
@@ -514,8 +778,14 @@ impl StageExecutor for VulkanStageRunner {
     }
 
     fn release_session(&mut self, session: SessionId) -> Result<()> {
+        self.idle_since.remove(&session);
+        self.cold_released.remove(&session);
         self.active.remove(&session);
-        if let Some(mut runtime) = self.runtime.remove(&session) {
+        if let Some(mut runtime) = self
+            .runtime
+            .remove(&session)
+            .or_else(|| self.cached.remove(&session))
+        {
             runtime.reset(
                 &self.backend,
                 self.model.config(),
@@ -562,6 +832,7 @@ impl StageExecutor for VulkanStageRunner {
         measure.sessions(tasks.iter().map(|task| task.session.0));
         let _placement = crate::seam::PlacementScope::enter(self.pins.clone());
         if tasks.len() <= 1
+            || self.batch_rows == 1
             || tasks
                 .iter()
                 .any(|task| !matches!(task.work, WorkKind::Decode { .. }))
@@ -601,7 +872,7 @@ impl StageExecutor for VulkanStageRunner {
                     let wide = self
                         .model
                         .config()
-                        .qwen4exp
+                        .stage_has_wide_residual()
                         .then_some(self.model.config().hc_mult * input.hidden());
                     anyhow::ensure!(input.wide_len() == wide, "stage HC sideband shape mismatch");
                 }
@@ -669,6 +940,28 @@ impl StageExecutor for VulkanStageRunner {
             slot.sampler = peer.sampler;
             slot.reasoning = peer.reasoning;
             self.runtime.insert(session, slot);
+        }
+        if output.is_ok() {
+            for session in &original_order {
+                if let Err(error) = self
+                    .runtime
+                    .get_mut(session)
+                    .unwrap()
+                    .capture_runtime_checkpoints(&self.backend)
+                {
+                    for session in &original_order {
+                        if let Some(state) = self
+                            .runtime
+                            .get_mut(session)
+                            .and_then(|slot| slot.state.as_mut())
+                        {
+                            state.reset();
+                        }
+                    }
+                    let message = format!("runtime checkpoint capture: {error:#}");
+                    return (0..count).map(|_| Err(anyhow!("{message}"))).collect();
+                }
+            }
         }
         match output {
             Err(error) => {

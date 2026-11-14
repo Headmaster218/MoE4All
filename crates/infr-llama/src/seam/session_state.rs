@@ -299,7 +299,11 @@ impl SeamKv {
         for checkpoint in self.turn_recurrent_ckpts.iter_mut().flatten() {
             checkpoint.invalidate();
         }
-        for plane in layout.planes {
+        for plane in layout
+            .planes
+            .into_iter()
+            .filter(|plane| self.owns_layer(plane.layer))
+        {
             let buffer: &dyn Buffer = match plane.kind {
                 PlaneKind::K => self.kbufs[plane.layer].as_ref(),
                 PlaneKind::V => self.vbufs[plane.layer].as_ref(),
@@ -332,7 +336,11 @@ impl SeamKv {
                 .ok_or_else(|| anyhow!("segmented KV enabled for a non-Qwen session"))?;
             self.segmented_kv.committed_tokens = 0;
             self.reset();
-            for plane in layout.planes {
+            for plane in layout
+                .planes
+                .into_iter()
+                .filter(|plane| self.owns_layer(plane.layer))
+            {
                 let buffer: &dyn Buffer = match plane.kind {
                     PlaneKind::K => self.kbufs[plane.layer].as_ref(),
                     PlaneKind::V => self.vbufs[plane.layer].as_ref(),

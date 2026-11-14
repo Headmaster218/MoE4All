@@ -23,6 +23,11 @@ impl SeamModel {
                 self.cfg.n_layer,
             );
         }
+        // N=1 is a partition with no cut to optimize. Do not run multi-device probes or
+        // reject UMA merely because the caller supplied an explicit one-element list.
+        if devices.len() == 1 {
+            return PipelinePlacement::balanced(devices, self.cfg.n_layer);
+        }
         ensure!(
             slots > 0 && max_ctx > 0,
             "automatic placement needs positive context and slots"
