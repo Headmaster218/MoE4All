@@ -300,6 +300,7 @@ impl MoERuntime {
         let devices = scheduler.n_devices();
         let prefill_rows = scheduler.prefill_rows();
         scheduler.require_delivery_ack();
+        scheduler.profile_cohorts(model.engine_cfg().prof.cohorts);
         let (tx, rx) = mpsc::sync_channel(64);
         let tx = CommandSender {
             tx,

@@ -294,6 +294,8 @@ impl StageWorker {
 /// different workers concurrently. Worker queues are bounded, so a slow successor naturally
 /// propagates backpressure without a lock in any model hot path.
 pub struct PipelineScheduler {
+    cohort_profile: Option<Vec<[u64; 9]>>,
+    executing_batches: Vec<usize>,
     last_prefill_rows: usize,
     event_wake: SyncSender<()>,
     event_ready: Receiver<()>,
@@ -436,6 +438,8 @@ impl PipelineScheduler {
         let cache_enabled = workers.iter().all(|worker| worker.session_cache);
         let stages = specs.len();
         Ok(Self {
+            cohort_profile: None,
+            executing_batches: vec![0; stages],
             event_wake,
             event_ready,
             delivery_ack: false,
@@ -628,7 +632,16 @@ impl PipelineScheduler {
                         && state.next_position >= state.prompt.len()
                 })
             })
-            .count();
+            .count()
+            + self.pending[0]
+                .iter()
+                .filter(|task| {
+                    matches!(task.work, WorkKind::Decode { .. })
+                        && self.sessions.get(&task.session).is_some_and(|state| {
+                            state.status == SessionStatus::Running && !state.cancel_requested
+                        })
+                })
+                .count();
         let waiting = self
             .sessions
             .values()
@@ -1341,10 +1354,31 @@ impl PipelineScheduler {
                     .iter()
                     .all(|task| matches!(task.work, WorkKind::Decode { .. }));
                 let rows = tasks.len();
+                if decode && rows < self.decode_rows(stage) && self.executing_batches[stage] > 0 {
+                    // A busy device gains nothing from an eagerly queued half cohort. Leave
+                    // these rows joinable until its current batch returns and gets ACKed.
+                    // Idle devices still dispatch partial batches after the bounded ACK window.
+                    for task in tasks.into_iter().rev() {
+                        self.pending[stage].push_front(task);
+                    }
+                    break;
+                }
+                if decode {
+                    // Sorting each incoming ACK wave is insufficient: separate waves may
+                    // already be in pending as [3,4,1,2]. Canonicalize the actual device cohort
+                    // so its primary/peer bindings and prepared commands remain reusable.
+                    tasks.sort_unstable_by_key(|task| task.session);
+                }
                 let identities = tasks.iter().map(|task| task.session).collect::<Vec<_>>();
                 let started = (stage == 0).then(std::time::Instant::now);
                 match tx.try_send(WorkerCommand::Execute(tasks)) {
                     Ok(()) => {
+                        self.executing_batches[stage] += 1;
+                        if decode {
+                            if let Some(profile) = &mut self.cohort_profile {
+                                profile[stage][rows] += 1;
+                            }
+                        }
                         if let Some(started) = started {
                             for session in identities {
                                 if let Some(flight) = self
@@ -1622,6 +1656,10 @@ impl PipelineScheduler {
         self.process_worker_reply(reply)
     }
 
+    pub(crate) fn profile_cohorts(&mut self, enabled: bool) {
+        self.cohort_profile = enabled.then(|| vec![[0; 9]; self.workers.len()]);
+    }
+
     pub(crate) fn wake_sender(&self) -> SyncSender<()> {
         self.event_wake.clone()
     }
@@ -1673,6 +1711,9 @@ impl PipelineScheduler {
             }
             WorkerReply::Executed { stage, results } => {
                 self.submitted -= 1;
+                self.executing_batches[stage] = self.executing_batches[stage]
+                    .checked_sub(1)
+                    .ok_or_else(|| anyhow!("stage {stage} returned an unsubmitted batch"))?;
                 for (session, result) in results {
                     match result {
                         Ok(result) => {
@@ -1769,6 +1810,14 @@ impl PipelineScheduler {
 
 impl Drop for PipelineScheduler {
     fn drop(&mut self) {
+        if let Some(profile) = &self.cohort_profile {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "[prof:cohorts] {}",
+                serde_json::json!({"decode_batches_by_rows": profile})
+            );
+        }
         // Release host-ring leases still waiting in the coordinator before joining workers. A
         // producer may be blocked acquiring the next slot while one of these pending tasks owns
         // the slot it needs.
@@ -2393,6 +2442,109 @@ mod tests {
 mod delivery_batch_tests {
     use super::*;
     use crate::pipeline::SimulatedStage;
+    struct OrderedStage {
+        inner: SimulatedStage,
+        batches: Arc<std::sync::Mutex<Vec<Vec<SessionId>>>>,
+    }
+    impl StageExecutor for OrderedStage {
+        fn spec(&self) -> &StageSpec {
+            self.inner.spec()
+        }
+        fn max_batch_rows(&self) -> usize {
+            8
+        }
+        fn execute(&mut self, task: StageTask) -> Result<StageResult> {
+            self.inner.execute(task)
+        }
+        fn execute_batch(&mut self, tasks: Vec<StageTask>) -> Vec<Result<StageResult>> {
+            if tasks
+                .iter()
+                .all(|task| matches!(task.work, WorkKind::Decode { .. }))
+            {
+                self.batches
+                    .lock()
+                    .unwrap()
+                    .push(tasks.iter().map(|task| task.session).collect());
+            }
+            self.inner.execute_batch(tasks)
+        }
+        fn release_session(&mut self, session: SessionId) -> Result<()> {
+            self.inner.release_session(session)
+        }
+    }
+    #[test]
+    fn pending_ack_waves_keep_one_canonical_primary_and_peer_order() -> Result<()> {
+        let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stage = OrderedStage {
+            inner: SimulatedStage::new(StageSpec::new(0, 0..2, 2)?, 8, 0, None)?,
+            batches: batches.clone(),
+        };
+        let mut scheduler = PipelineScheduler::with_limits(vec![Box::new(stage)], 1, 4, 4)?;
+        scheduler.require_delivery_ack();
+        for id in 1..=4 {
+            scheduler.admit(SessionId(id), vec![id as u32; 8], 4, vec![])?;
+        }
+        scheduler.run_until_idle()?;
+        // Separately sorted ACK waves must not become a [3,4,1,2] device cohort.
+        for ids in [[3, 4], [1, 2]] {
+            for id in ids {
+                scheduler.acknowledge(SessionId(id), 1, true)?;
+            }
+            scheduler.enqueue_ready()?;
+        }
+        scheduler.run_until_idle()?;
+        assert_eq!(
+            batches.lock().unwrap().last().unwrap(),
+            &vec![SessionId(1), SessionId(2), SessionId(3), SessionId(4)]
+        );
+        Ok(())
+    }
+    #[test]
+    fn partial_batches_do_not_stay_split_when_callbacks_arrive_during_device_work() -> Result<()> {
+        let stage = SimulatedStage::new(StageSpec::new(0, 0..2, 2)?, 8, 0, None)?;
+        let mut scheduler = PipelineScheduler::with_limits(vec![Box::new(stage)], 1, 4, 4)?;
+        scheduler.batch_rows[0] = 8;
+        scheduler.require_delivery_ack();
+        scheduler.profile_cohorts(true);
+        for id in 1..=4 {
+            scheduler.admit(SessionId(id), vec![id as u32; 8], 4, vec![])?;
+        }
+        scheduler.run_until_idle()?;
+        // A slow callback may initially require a partial batch. While it is running,
+        // the other callbacks arrive; do not permanently enqueue a second half batch.
+        for id in [1, 2] {
+            scheduler.acknowledge(SessionId(id), 1, true)?;
+        }
+        scheduler.pump()?;
+        for id in [3, 4] {
+            scheduler.acknowledge(SessionId(id), 1, true)?;
+        }
+        scheduler.pump()?;
+        assert_eq!(
+            scheduler.cohort_profile.as_ref().unwrap()[0][2],
+            1,
+            "a second partial batch was queued behind the first instead of rejoining"
+        );
+        assert_eq!(scheduler.pending[0].len(), 2);
+        scheduler.step()?;
+        assert!(
+            scheduler.delivery_batch_wait().is_some(),
+            "queued rows must count as ready"
+        );
+        for id in [1, 2] {
+            scheduler.acknowledge(SessionId(id), 2, true)?;
+        }
+        assert!(scheduler.delivery_batch_wait().is_none());
+        scheduler.run_until_idle()?;
+        assert_eq!(scheduler.cohort_profile.as_ref().unwrap()[0][4], 1);
+        for id in [1, 2] {
+            assert_eq!(scheduler.generated(SessionId(id)).unwrap().len(), 3);
+        }
+        for id in [3, 4] {
+            assert_eq!(scheduler.generated(SessionId(id)).unwrap().len(), 2);
+        }
+        Ok(())
+    }
     #[test]
     fn staggered_ack_can_rejoin_a_batch_but_a_slow_client_never_blocks_it_forever() -> Result<()> {
         let stage = SimulatedStage::new(StageSpec::new(0, 0..2, 2)?, 8, 0, None)?;
