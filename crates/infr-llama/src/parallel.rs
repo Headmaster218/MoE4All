@@ -450,9 +450,16 @@ fn scheduler_requested(
     n_slots: usize,
     heads_loaded: bool,
     lookup_enabled: bool,
+    ordinary_supported: bool,
     lookup_supported: impl FnOnce() -> bool,
 ) -> bool {
-    n_slots > 1 || heads_loaded || (lookup_enabled && lookup_supported())
+    n_slots > 1
+        || heads_loaded
+        || if lookup_enabled {
+            lookup_supported()
+        } else {
+            ordinary_supported
+        }
 }
 
 fn lookup_fallback_reason(
@@ -1494,6 +1501,7 @@ impl ParallelSeam {
             n_slots,
             mtp_heads.is_some(),
             model.engine_cfg().spec.lookup,
+            !model.engine_cfg().spec.mtp && model.config().supports_parallel_token_rows(),
             || {
                 lookup_scheduler_supported(
                     model.config(),
@@ -1508,6 +1516,13 @@ impl ParallelSeam {
                 )
             },
         );
+        if scheduler_enabled
+            && n_slots == 1
+            && !model.engine_cfg().spec.mtp
+            && !model.engine_cfg().spec.lookup
+        {
+            tracing::info!("ordinary single-slot Decode uses the shared device executor");
+        }
         let session_idle = Duration::from_secs(model.engine_cfg().kv.session_idle_secs);
         let mut engine = Self {
             scheduler_worker: None,
@@ -1522,7 +1537,8 @@ impl ParallelSeam {
             decode_batch: Arc::new(Mutex::new(DecodeBatchQueue::default())),
             decode_ready: Arc::new(Condvar::new()),
             batch_interrupt: Arc::new(AtomicBool::new(false)),
-            // Speculative one-slot requests also hand ownership to the persistent worker.
+            // A supported ordinary one-slot request uses the same executor and ACK policy.
+            // Slot count still controls KV/state planning; this does not reserve extra slots.
             gate: scheduler_enabled.then(|| Arc::new(StepGate::new())),
             session_cache: None,
             session_idle,
@@ -3022,19 +3038,25 @@ impl ParallelSeam {
     fn scheduler_admission_eligible(&self) -> bool {
         self.gate.is_some()
             && (!self.model.engine_cfg().spec.lookup
-                || scheduler_requested(self.n_slots(), self.mtp_heads.is_some(), true, || {
-                    lookup_scheduler_supported(
-                        self.model.config(),
-                        self.model.engine_cfg(),
-                        self.vk.capabilities().embed_gather,
-                        self.model
-                            .gguf()
-                            .tensors()
-                            .iter()
-                            .find(|tensor| tensor.name == "token_embd.weight")
-                            .map(|tensor| tensor.dtype),
-                    )
-                }))
+                || scheduler_requested(
+                    self.n_slots(),
+                    self.mtp_heads.is_some(),
+                    true,
+                    false,
+                    || {
+                        lookup_scheduler_supported(
+                            self.model.config(),
+                            self.model.engine_cfg(),
+                            self.vk.capabilities().embed_gather,
+                            self.model
+                                .gguf()
+                                .tensors()
+                                .iter()
+                                .find(|tensor| tensor.name == "token_embd.weight")
+                                .map(|tensor| tensor.dtype),
+                        )
+                    },
+                ))
     }
 
     fn new_lookup_work(
@@ -5404,8 +5426,8 @@ impl ParallelSeam {
         let frontier_is_image = plan.spans.iter().any(|span| {
             frontier >= span.start && frontier < span.start.saturating_add(span.n_tokens)
         });
-        // A one-slot non-MTP engine has no scheduler worker, so its visual turn must stay on the
-        // legacy runner. Multi-slot serving retains the handoff that batches visual and text decode.
+        // Non-scheduler engines retain the legacy runner. Qualified engines, including one
+        // ordinary slot, hand visual/text Decode to the same device executor after image Prefill.
         let handoff = should_handoff_multimodal_to_scheduler(
             self.scheduler_admission_eligible(),
             self.mtp_heads.is_some(),
@@ -5719,7 +5741,8 @@ mod tests {
                     let expected = gpu_embed
                         && embed_gather
                         && matches!(dtype, Some(infr_core::DType::F16 | infr_core::DType::Q8_0));
-                    let admitted = scheduler_requested(1, false, ec.spec.lookup, || supported);
+                    let admitted =
+                        scheduler_requested(1, false, ec.spec.lookup, true, || supported);
                     assert_eq!(supported, expected);
                     assert_eq!(admitted, expected);
                     assert_eq!(
@@ -5727,8 +5750,12 @@ mod tests {
                         expected,
                     );
                     // These pre-existing scheduler routes are not narrowed by Lookup policy.
-                    assert!(scheduler_requested(2, false, ec.spec.lookup, || supported));
-                    assert!(scheduler_requested(1, true, ec.spec.lookup, || supported));
+                    assert!(scheduler_requested(2, false, ec.spec.lookup, true, || {
+                        supported
+                    }));
+                    assert!(scheduler_requested(1, true, ec.spec.lookup, true, || {
+                        supported
+                    }));
                 }
             }
         }
@@ -5756,18 +5783,22 @@ mod tests {
         for slots in [1, 2] {
             for heads in [false, true] {
                 assert_eq!(
-                    scheduler_requested(slots, heads, false, || {
+                    scheduler_requested(slots, heads, false, false, || {
                         panic!("disabled Lookup must not inspect embedding metadata")
                     }),
                     slots > 1 || heads,
                 );
                 if slots > 1 || heads {
-                    assert!(scheduler_requested(slots, heads, true, || {
+                    assert!(scheduler_requested(slots, heads, true, false, || {
                         panic!("legacy multi-slot/MTP scheduling must not depend on Lookup")
                     }));
                 }
             }
         }
+        assert!(scheduler_requested(1, false, false, true, || {
+            panic!("ordinary one-slot Decode must not probe Lookup")
+        }));
+        assert!(!scheduler_requested(1, false, true, true, || false));
     }
 
     #[test]
