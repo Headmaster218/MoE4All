@@ -4,6 +4,10 @@ Updated 2026-11-15 after the original integration was incorrectly narrowed to
 sharing an ordinary Decode helper. This section is the completion contract.
 The historical partial implementation and measurements below do not replace it.
 
+## 完整目标（以本节和下方验收条件为准）
+
+所有受支持的普通 MoE 共用一套 N 卡运行时，单卡就是 N=1；卡数只改变设备列表、分层和传输边，不再选择另一套请求管理、会话缓存、调度或生成循环。统一 Prefill/Decode、准入、前缀复制、循环状态 checkpoint、SSD 恢复、取消、采样与 token ACK；保留原单卡和多卡各自有效的录制复用、准备包、GPU 驻留/LRU、自主搬运、CPU 精确 miss 协助、专家 lane、快速大块计算和多卡微批流水。API、对话、直接生成和所有 benchmark 入口均接入；模型差异由能力与状态适配表达，不用模型白名单另走普通运行时。先 35B、再 FlashNext 验证正确性与同条件性能，有收益的分笔本地提交。MTP/Lookup 维持既定的后续策略范围；CPU/Metal 原有能力保留。未完成的能力或回归必须明示并继续处理，不能把实现范围缩小为两个样例模型或一个共用 forward。
+
 ## Complete objective
 
 All supported ordinary MoE inference uses **one runtime**. Its device list has
@@ -40,81 +44,208 @@ tuning is subsequent storage work, distinct from existing contiguous placement.
 
 | Item | Required result | State |
 | --- | --- | --- |
-| R0 | Restore the full original objective and structural acceptance checks | documented |
-| R1 | One runtime builder for implicit N=1, explicit N=1 and N>1 | pending |
-| R2 | One admission/session/slot manager; device state is a session shard | pending |
-| R3 | One Prefill/Decode scheduler, retaining device batching and stage pipelines | pending |
-| R4 | Shared prefix seed, continuation, recurrent checkpoints and SSD recovery across all shards | pending |
-| R5 | Unified device execution/preparation/replay; preserve and qualify both paths' fast policies | partial helper only |
-| R6 | Capability-based boundary state for every supported ordinary MoE architecture | pending |
-| R7 | Route run/serve/conversation/manual and automatic benchmark through the runtime | pending |
-| R8 | Remove or delegate duplicate ordinary-MoE managers/loops; check feature parity | pending |
-| R9 | Structural/unit/module coverage, then 35B and FlashNext correctness/performance acceptance | pending |
+| R0 | Restore full objective and structural acceptance | documented and committed |
+| R1 | One builder for implicit N=1, explicit N=1 and N>1 | implemented; API/run/manual/automatic benchmark exercised |
+| R2 | One admission/session/slot manager; local state is a shard | implemented; fixed checkpoint capacity defect corrected |
+| R3 | One Prefill/Decode scheduler with device pipelines | implemented; queue/cohort repros fixed, N=1 x4 recovered, same-order N=2 parity passed |
+| R4 | Common prefix/checkpoints/cold restore | passed real 35B clone, continuation, segmented growth, SSD restore and one-shard corruption reset |
+| R5 | Shared preparation/replay and fast execution policies | passed diagnostics-off 35B N=1/2 and FlashNext N=1/2; final same-order and fresh-first-single controls complete |
+| R6 | Model-state capability adapters, no ordinary MoE whitelist | implemented; CPU fixtures cover classic/recurrent/HC-QSA-PLE; hardware samples 35B/FlashNext |
+| R7 | All ordinary Vulkan MoE frontends delegate | run/serve/manual/automatic passed; verified .m4b correctly identifies two GPUs and their aggregate 51,506,053,120 bytes |
+| R8 | Remove/delegate duplicate ordinary manager/loops | old separate PipelineGenerator removed; compatibility manager rejects ordinary MoE |
+| R9 | Correctness/performance qualification and local commits | 475 library tests passed, 13 optional hardware tests ignored; 8 CLI metadata tests passed; strict clippy/format and real frontend/report checks passed |
 
 ### Current integration work (2026-11-15)
 
-The common `MoERuntime` builder now represents implicit/explicit N=1 and N>1
-with the same coordinator and stage workers. Frontend migration is **not yet
-complete**; the legacy normal-MoE admission/generation routes must still delegate
-to it before R1/R7/R8 can pass. This is a foundation milestone, not completion.
+The common `MoERuntime` constructs implicit/explicit N=1 and N>1 with the same
+coordinator, logical sessions and stage workers. API, conversation, direct text/ID
+generation and manual/automatic benchmark delegate to it. The compatibility engine
+is only for dense and deferred MTP/Lookup strategies. Low-level backend primitives
+remain available for those strategies and numerical oracles.
 
-Implemented in that runtime: coordinated prefix selection/seed and recurrent
-checkpoint boundaries, disagreement reset before execution, idle slot retention,
-lane reservations for shared benchmark backgrounds, pure Prefill with an unfed
-frontier, request-local ACK/cancellation, active-forward timing, device-owner
-queries/auxiliary clients, and layer-namespaced cold-cache files under one root
-quota. These remain subject to full frontend/SSD/phase-change qualification.
-Independent Decode state-row support is distinct from sequential Prefill rows;
-unsupported row bindings stay as ordered tasks inside the same runtime.
+A preopened primary retains the entire configured device list. N=1 retains UMA
+admission and has no activation edge or predictive cross-device wake. Each device
+owns its layer weights, KV, pager and resource generations. Prefill negotiates the
+minimum physically admitted row count before execution, using the same candidates,
+expert lanes and backend `prepare_prefill` contract. Independent Decode rows and
+sequential Prefill rows have separate capability checks; unsupported independent
+bindings execute ordered tasks in this runtime.
 
-Validation so far: 461 library unit tests passed, 13 hardware tests ignored.
-35B GPU module tests passed for N=1 and N=2, two independent lanes: clone a
-6,143-token common frontier, Prefill 12 new tokens per lane, then compare 64
-generated token IDs with fresh Prefill at the **same chunk/checkpoint boundaries**.
-These debug-build module tests qualify correctness, not end-to-end throughput.
-An earlier comparison used different chunk boundaries and diverged after two
-tokens; its failed evidence is retained. Aligning the boundaries passed for both
-device counts without changing the state-copy implementation.
+Both earlier numerical/throughput failures are preserved as evidence:
+
+1. Warmup omitted fixed recurrent checkpoints, so a later clone allocated them at
+   the full VRAM limit. All sibling slots now materialize checkpoint storage before
+   sizing reclaimable expert filler. Real 30K prefix clone no longer fails.
+2. ACK arrival split cohorts into unstable shapes. Bounded 200us coalescing plus
+   stable row order recovered N=1 x2/x4; scalar Decode does not wait.
+3. Blocking on another GPU completion delayed an already delivered token ACK.
+   A shared bounded wake latch now multiplexes request commands and worker replies;
+   there is no additional busy loop or extra thread. A gated-worker regression
+   requires the free GPU to accept the ACK before its sibling finishes.
+
+Untraced same-condition 35B, aggregate tok/s (30K, 512 output/lane, exclude first
+128 visible SSE events; values have ordinary run-to-run variation):
+
+| Devices | Lanes | Previous engine | Common runtime |
+| --- | --- | --- | --- |
+| 1 | 1 | 123.84 | 123.02 (R3) |
+| 1 | 2 | 161.04 | 163.59 (R3) |
+| 1 | 4 | 210.53 | 214.22 (R3) |
+| 2 | 1 | 125.88 | 123.23 (R4) |
+| 2 | 2 | 269.33 | 270.55 (R4) |
+| 2 | 4 | 303.39 | 302.00 (R4) |
+| 2 | 8 | historical qualified 401.08 | 399.59 (R4; not a fresh paired baseline) |
+
+R4 FlashNext N=2 x1/x2/x4/x8 completed: **30.11 / 67.99 / 80.19 / 90.29 tok/s**.
+First R4 real 30,653-token Prefill: 230.50 tok/s, runtime row limit 1536. Later lanes
+reuse 30,607 tokens; shared-prefix preparation does not mean writable KV aliasing.
+Previous matching manual permanent-layer placement measured approximately
+28.81 / 60.38 / 69.10 / 75.98, with a different admitted row limit; do not attribute
+all the difference to the scheduler or call these numbers a kernel speedup.
+Matched N=1 FlashNext qualification retained 4096 rows and three expert lanes:
+old/common real 30K Prefill approximately **227.0 / 227.8 tok/s**, steady Decode
+**11.60 / 11.43 tok/s**, within ordinary run-to-run variation. Both runs explicitly
+disabled host import and used the same card, RAM target, context and slot count.
+This is a path-regression comparison under staged-copy/memory pressure, not the
+normal hardware throughput claim. With host import enabled, both binaries failed
+to allocate a large host-transfer temporary near the Windows commit limit; the
+generic `rebar allocate_memory` error label does not prove a VRAM allocation.
+The failure evidence is preserved; no system paging setting or budget policy was
+silently changed to complete the comparison.
+
+Final R5 confirmation found an N=1 four-row regression: 167.35 tok/s,
+while a neighboring rerun of the preserved pre-multiplex R3 executable still gives
+209.99 (scalar 118.22 versus 119.39). Earlier R3 acceptance cannot qualify R5.
+Deterministic CPU repros confirmed eager partial-batch queueing behind another
+partial batch, and independently sorted ACK waves becoming device rows [3,4,1,2].
+The latter invalidates canonical primary/peer bindings even when row count is four. Full stage
+timing itself changes preparation/ACK timing and showed all-four rows; it is not
+proof of the untraced cohort behavior. `prof.cohorts` now provides aggregate
+batch-size counts only, preserving lookahead and avoiding clocks/GPU queries.
+Both repros failed before correction and pass afterward. Counter-enabled R6 N=1 x1/x2/x4 gives
+119.88 / 159.58 / 211.12 tok/s; all 511 four-lane Decode batches retained four
+rows. Inserted Prefill and cancellation/reuse passed. Same-order N=2, diagnostics
+off, old/new x1/x2/x4/x8: **123.83/128.26, 269.16/268.60, 302.31/302.63,
+399.13/399.73**. The free-device ACK overlap regression still passes. No model or
+device-specific batching branch was added.
+
+Actual hardware qualification, beyond throughput: forced-paged 35B N=2 crosses
+32K and grows segmented KV on both devices; saves two SSD shards, restores with
+32,732 cached tokens and identical output; corrupting every file in one shard
+namespace resets all owners before executing, with cached_tokens=0 and identical
+recomputed output. Full-resident flat KV crossing 32K is a logical boundary only;
+it is not proof of segmented allocation or SSD spill.
+
+Forced tool output exercised constrained JSON token selection. Embedding and
+image->text->image->text interruptions preserve output. Automatic quick x1/x2,
+manual synthetic depth and direct CLI generation all built both actual owners;
+`.m4b` verification/decoding passed. Final attribution now includes every physical
+device rather than claiming one card's capacity for N>1.
+
+Boundary capability limits remain explicit: shared-KV consumers must share a stage
+with their producers; automatic placement excludes invalid cuts. Per-layer side
+embeddings crossing a device boundary need an adapter and fail clearly; N=1 has
+no such boundary. Multi-device UMA shared-allocation ownership is not qualified.
+CPU/Metal behavior is preserved; this is the Vulkan card runtime integration.
+No new MTP/Lookup strategy or automatic permanent-layer planner is claimed.
 
 Evidence: `local-work/evidence/infr/20261115-020000-all-moe-runtime-04c1/`.
-Next: complete the compatibility facade/frontends and grammar delivery, qualify
-owned-range Prefill/replay policies, then 35B performance and FlashNext. Do not
-advance the structural acceptance boxes merely because these module tests pass.
+The structural integration and requested local acceptance are complete. The model/device
+limitations above remain capability boundaries; no fallback ordinary manager is retained.
+The hardware samples qualify this implementation, not every possible model/device combination.
 
-The implementation order may change to respect dependencies. Every step must
-update this ledger with actual code and evidence. A temporary adapter is a
-migration step, not permission to mark its remaining work as subsequent scope.
-Newly discovered issues do not replace the objective. Record a real architecture
-blocker explicitly and continue independent work; do not silently reduce scope.
+## Final local qualification (2026-11-15)
+
+All final throughput below uses **diagnostics off**: no stage timer, GPU timestamps
+or cohort counter. Counter-enabled traces are retained for batch-shape diagnosis,
+not substituted for normal-mode performance. Rates are aggregate tok/s at real
+30K depth; 512 generated tokens per lane, first 128 visible SSE events excluded.
+Two RX 7900 XTX 24GiB cards, Windows AMD proprietary Vulkan driver. Explicit RAM
+48GiB, context 38912, Q8 KV; 35B ubatch 2048. N=1 reserves four slots; N=2 reserves
+eight slots with 20/20 (35B) or 24/24 (FlashNext) layers and prewake=384. FlashNext
+uses auto-admitted 1536 rows and the same capacity-qualified 18 permanent layers
+as the earlier comparison; automatic permanent-layer tuning is not claimed.
+
+| Model | Devices | x1 | x2 | x4 | x8 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 35B | 1 | 122.91 | 163.18 | 214.01 | not run |
+| 35B | 2 | 128.26 | 268.60 | 302.63 | 399.73 |
+| FlashNext 4.27bpw | 2 | 30.10 | 67.87 | 80.08 | 90.35 |
+
+The 35B N=2 matrix uses the identical x2,x4,x1,x8 order in both neighboring
+executables; its scalar case reuses the prefix. A separate **first real 30K request**
+control, x1 first with no earlier long prefix, gives old/new **125.83 / 123.84**;
+no repeat of the diagnostic 88.71 result. Small rate differences are recorded,
+not advertised as an execution-only speedup. N=1 x4 recovered from the rejected
+167.35 prototype to 214.01, matching the earlier qualified path. FlashNext normal
+Prefill is **233.15 tok/s** with this dual-device layout. The N=1 matched staged-copy
+comparison above remains a separate capacity-limited experiment.
+
+Real 35B acceptance additionally covers physical segmented KV growth across 32K,
+SSD-shard restore, all-owner reset after one-shard corruption, constrained tool
+output, image/text alternation, embedding interruption, cancellation and a new
+Prefill inserted into running Decode. Final normal-mode N=1 repeated the latter
+two controls. FlashNext N=2 prefix-clone qualification matched all 64 generated
+IDs in each of two lanes against fresh Prefill with identical chunk boundaries
+(6143 cached prefix tokens per lane).
+
+Automatic quick x1/x2, manual synthetic depth and direct generation built both
+actual owners. Final `.m4b` verification/decoding passed; hardware identifies
+`2 x AMD Radeon RX 7900 XTX`, 51,506,053,120 physical VRAM bytes, and both device
+configurations. Published report/schema/CI/database/website protocols are unchanged.
+Prepared benchmark shared backgrounds are Prefilled once and copied into lane
+shards; simultaneous uncached API requests can still each Prefill until a reusable
+prefix is published. This does not alias writable KV between active lanes.
+
+475 library tests passed (13 opt-in hardware tests ignored), 8 CLI hardware tests
+passed (one opt-in platform probe ignored), strict clippy and rustfmt passed.
+Explicitly invoked 35B N=1/2 and FlashNext N=2 GPU cache-clone tests passed.
+This is local Windows validation, not a claim of remote CI or other-OS hardware runs.
+
+| Local commit | Scope |
+| --- | --- |
+| 52c4bec79 | Restore the complete objective and acceptance contract. |
+| 51e0e7fce | Common runtime session/admission/cache/checkpoint foundation. |
+| df201e615 | Materialize fixed checkpoints before expert capacity finalization. |
+| d3cc8dfa7 | Reuse source-sorted batched PLE gathers and one checked upload. |
+| 134d88ac9 | Route all ordinary MoE frontends; preserve pipelines, ACK, sampling and reporting. |
+| 88e132fc4 | Prevent preopened compatibility devices bypassing the runtime. |
+| c7fb59a3c | Canonical actual cohorts, partial-queue recovery and optional aggregate diagnostics. |
+
+The frozen qualified executable, its build base plus exact dirty patch, source
+fingerprints, failures and normal-mode controls are indexed by this task's manifest.
+No remote Git action, production binary replacement, release, OS paging change or
+cleanup was performed. Heavy work held D:/cpuandram.lock; all owned test services
+were drained, and the unrelated production CPU service was preserved.
 
 ## Structural acceptance — required before declaring completion
 
-- [ ] Implicit one-device and explicit one-device configurations construct the
+- [x] Implicit one-device and explicit one-device configurations construct the
   same runtime and exercise the same scheduling/cache policies.
-- [ ] There is no normal-MoE entry branch choosing ParallelSeam versus
+- [x] There is no normal-MoE entry branch choosing ParallelSeam versus
   PipelineEngine based on whether a device list was supplied.
-- [ ] Every supported ordinary MoE enters the runtime; state/operation capability
+- [x] Every supported ordinary MoE enters the runtime; state/operation capability
   fallbacks stay inside it. N=1 must not inherit an unnecessary multi-device
   architecture prohibition.
-- [ ] N=1/2/N placement shares admission, phase control, cancellation, ACK,
+- [x] N=1/2/N placement shares admission, phase control, cancellation, ACK,
   cleanup and per-lane sampling contracts. Interface/module coverage includes
   1/2/4/8 lanes; hardware tests may use a smaller capacity-qualified set.
-- [ ] A common prefix is Prefilled once, cloned into each device's local KV and
+- [x] A common prefix is Prefilled once, cloned into each device's local KV and
   recurrent-state shards, then extended with lane-specific suffixes. All shard
   restore/seed results agree before Decode begins; no writable KV is shared
   accidentally between lanes.
-- [ ] Short/long Prefill, scalar/batched Decode, KV-segment growth, slot reuse,
+- [x] Short/long Prefill, scalar/batched Decode, KV-segment growth, slot reuse,
   vision/embedding interruptions, request failure and cancellation preserve state
   and release resources exactly once.
-- [ ] Whole-stage graph/preparation qualification uses owned layer ranges and
+- [x] Whole-stage graph/preparation qualification uses owned layer ranges and
   capabilities; qualified single-device optimizations are not excluded merely
   because a stage owns less than the complete model.
-- [ ] Frontend statistics distinguish queue/Prefill/Decode and do not count
+- [x] Frontend statistics distinguish queue/Prefill/Decode and do not count
   interrupted Decode time as active generation work.
-- [ ] Supported backend and model behavior remains available. Any real missing
+- [x] Supported backend and model behavior remains available. Any real missing
   boundary-state capability is implemented or explicitly unresolved, never
   hidden by model-only routing to a second ordinary runtime.
-- [ ] Duplicate ordinary execution loops are removed/delegated; retaining the
+- [x] Duplicate ordinary execution loops are removed/delegated; retaining the
   two old managers behind a common forward function does not pass acceptance.
 
 ## Validation and local commits
@@ -140,6 +271,11 @@ experiments, parameters, executable identities and unresolved issues.
 
 The following records describe the earlier helper migration and its limited
 validation. Their completed boxes do **not** mean R1–R9 above are complete.
+Claims below that common cross-slot cache is absent or that two ordinary managers
+remain have been superseded by R1–R8 above; they are preserved as historical evidence.
+
+<details>
+<summary>Superseded helper-migration scope, failures and measurements</summary>
 
 Baseline: `ca621c11d`, branch `feat/multidevice-runtime`.
 
@@ -355,3 +491,5 @@ Disk space can constrain pagefile-backed commitment. Available commit of about
 9 GiB at final-submit failure is not proof that driver residency should fit. The
 precise admission failure is still pending; neither RAM budget defaults nor OS
 settings were modified. Raw accounting is in capacity-accounting.json.
+
+</details>
