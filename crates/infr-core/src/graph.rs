@@ -2063,6 +2063,11 @@ pub struct Graph {
     /// Each logical row is an independent sequence with its own persistent state bindings.
     /// Stateless activations remain one ordinary row-major batch.
     pub independent_rows: bool,
+    /// The producer guarantees that changing independent Decode positions only changes
+    /// SequenceSpan.start_pos and explicit WriteKv/Attention coordinates. Tensor shapes,
+    /// copy ranges, weights, and all other op parameters remain invariant. Backends must
+    /// additionally qualify the op set and scratch geometry before reusing a static plan.
+    pub retarget_independent_decode: bool,
     /// Contiguous sequence ranges inside an independent activation batch. Decode has one row per
     /// span; concurrent prefill has several rows per span. Empty on ordinary single-sequence
     /// graphs. The ranges must partition every stateful op's row domain in ascending order.

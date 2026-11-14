@@ -475,6 +475,13 @@ pub trait Plan: Send + Sync {
         false
     }
 
+    /// Retarget an explicitly opted-in independent one-token graph after its previous execute
+    /// has drained. This changes CPU metadata only, never recorded GPU commands or bindings.
+    /// Return false without mutation when topology or scratch geometry needs recompilation.
+    fn retarget_independent_decode(&mut self, _positions: &[usize]) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Optionally precompute immutable layout/metadata using CPU work only. The default is a no-op;
     /// callers opt in explicitly, and `compile` need not call this method.
     ///

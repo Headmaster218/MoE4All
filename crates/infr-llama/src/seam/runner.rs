@@ -4834,6 +4834,7 @@ fn generate_dense_backend_inner(
     let parallel_mtp_rows = parallel_mtp_verify
         .as_ref()
         .map(|request| request.rows_per_lane);
+    let stage_decode_template = stage_forward.is_some();
     let build = |batch: usize,
                  start_pos: usize,
                  logits_rows: usize,
@@ -4918,6 +4919,8 @@ fn generate_dense_backend_inner(
             ));
         }
         if independent_rows {
+            g.retarget_independent_decode =
+                stage_decode_template && !mtp_verify && !h_tap && !c.deepseek4;
             g.sequence_spans = independent_spans.map_or_else(
                 || {
                     (0..batch)
@@ -9811,16 +9814,26 @@ fn generate_dense_backend_inner(
                 })
                 .collect::<Vec<_>>()
         });
-        let reusable = !independent
-            && rows == 1
-            && io.prepared.as_ref().is_some_and(|prepared| {
-                prepared.next_position == stage.start
-                    && prepared.sample == sample
-                    && prepared.argmax == stage_argmax
-                    && prepared.stochastic == stage_stochastic
-                    && prepared.penalize == stage_gpu_penalties
-                    && prepared.plan.dynamic_positions()
-            });
+        let sampling_matches = io.prepared.as_ref().is_some_and(|prepared| {
+            prepared.sample == sample
+                && prepared.argmax == stage_argmax
+                && prepared.stochastic == stage_stochastic
+                && prepared.penalize == stage_gpu_penalties
+        });
+        let reusable = if sampling_matches && independent {
+            io.prepared
+                .as_mut()
+                .unwrap()
+                .plan
+                .retarget_independent_decode(&positions)?
+        } else {
+            sampling_matches
+                && !independent
+                && rows == 1
+                && io.prepared.as_ref().is_some_and(|prepared| {
+                    prepared.next_position == stage.start && prepared.plan.dynamic_positions()
+                })
+        };
         stage_measure.reused(reusable);
         if !reusable {
             io.prepared.take();

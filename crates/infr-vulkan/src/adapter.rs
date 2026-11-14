@@ -166,12 +166,195 @@ impl Plan for VkDecodePlan {
         self.dynamic_positions
     }
 
+    fn retarget_independent_decode(&mut self, positions: &[usize]) -> Result<bool> {
+        if self.eligible {
+            return Ok(false);
+        }
+        let Some(delta) = retarget_independent_delta(&self.graph, positions)? else {
+            return Ok(false);
+        };
+        // Only CPU topology/layout analyses survive. A prepared command prefix contains baked
+        // positions/bindings and must never be replayed for a retargeted graph.
+        self.prepared_prefix.get_mut().unwrap().take();
+        debug_assert!(self.replay.get_mut().unwrap().is_none());
+        apply_independent_positions(&mut self.graph, positions, delta);
+        Ok(true)
+    }
+
     fn prepare(&self) -> Result<()> {
         if self.prepare_enabled {
             self.static_scratch_metadata()?;
         }
         Ok(())
     }
+}
+
+/// Reuse static CPU analysis, not a GPU tape. The explicit producer contract plus a conservative
+/// op set exclude indexer/gather graphs whose tensor shapes depend on context length.
+fn retarget_independent_delta(graph: &Graph, positions: &[usize]) -> Result<Option<i64>> {
+    if !graph.retarget_independent_decode
+        || !graph.independent_rows
+        || graph.mtp_verify
+        || graph.prefill_target_tokens.is_some()
+        || !(2..=8).contains(&positions.len())
+        || graph.sequence_spans.len() != positions.len()
+        || positions.iter().any(|&p| p >= u32::MAX as usize - 8)
+        || graph
+            .sequence_spans
+            .iter()
+            .enumerate()
+            .any(|(i, s)| s.rows != 1 || s.row_start as usize != i)
+    {
+        return Ok(None);
+    }
+    let delta = positions[0] as i64 - graph.sequence_spans[0].start_pos as i64;
+    let shifted = |p: u32| u32::try_from(p as i64 + delta).ok();
+    for op in &graph.ops {
+        match op {
+            Op::WriteKv { pos, rows, .. } => {
+                if *rows as usize != positions.len() {
+                    return Ok(None);
+                }
+                let Some(_) = shifted(*pos) else {
+                    return Ok(None);
+                };
+            }
+            Op::Attention {
+                pos,
+                kv_len,
+                rows,
+                n_head,
+                head_dim,
+                mask,
+                ..
+            } => {
+                if *rows as usize != positions.len() {
+                    return Ok(None);
+                }
+                if !matches!(mask, AttnMask::Causal | AttnMask::SlidingWindow(_)) {
+                    return Ok(None);
+                }
+                let Some(_) = shifted(*pos) else {
+                    return Ok(None);
+                };
+                let Some(_) = shifted(*kv_len) else {
+                    return Ok(None);
+                };
+                // Cached runtime admission must still cover precisely the same scratch. Crossing
+                // an adaptive split-K geometry boundary simply recompiles normally once.
+                if independent_attention_scratch_bytes(
+                    graph,
+                    *rows as usize,
+                    *n_head as usize,
+                    *head_dim as usize,
+                    mask,
+                )? != independent_attention_scratch_bytes_with_positions(
+                    graph,
+                    positions,
+                    *rows as usize,
+                    *n_head as usize,
+                    *head_dim as usize,
+                    mask,
+                )? {
+                    return Ok(None);
+                }
+            }
+            Op::RmsNorm { .. }
+            | Op::RmsNormAdd { .. }
+            | Op::LayerNorm { .. }
+            | Op::Linear { .. }
+            | Op::LinearPair { .. }
+            | Op::Softmax { .. }
+            | Op::QkNorm { .. }
+            | Op::QkNormRope { .. }
+            | Op::Rope { .. }
+            | Op::GatedRmsNorm { .. }
+            | Op::GatedAct { .. }
+            | Op::GatedActFused { .. }
+            | Op::Add { .. }
+            | Op::AddBias { .. }
+            | Op::Scale { .. }
+            | Op::Silu { .. }
+            | Op::Relu { .. }
+            | Op::Gelu { .. }
+            | Op::MulVec { .. }
+            | Op::Softcap { .. }
+            | Op::HeadwiseSigmoidMul { .. }
+            | Op::Argmax { .. }
+            | Op::ArgmaxProb { .. }
+            | Op::Sample { .. }
+            | Op::SamplingPenalty { .. }
+            | Op::EmbedGather { .. }
+            | Op::GatherI32 { .. }
+            | Op::Copy { .. }
+            | Op::CopyStrided { .. }
+            | Op::MoeFfn { .. }
+            | Op::MoeSharedExpertAdd { .. }
+            | Op::Conv1dSilu { .. }
+            | Op::DeltaNet { .. }
+            | Op::Kda { .. } => (),
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(delta))
+}
+
+fn apply_independent_positions(graph: &mut Graph, positions: &[usize], delta: i64) {
+    for (s, &p) in graph.sequence_spans.iter_mut().zip(positions) {
+        s.start_pos = p as u32;
+    }
+    for op in &mut graph.ops {
+        match op {
+            Op::WriteKv { pos, .. } => *pos = (*pos as i64 + delta) as u32,
+            Op::Attention { pos, kv_len, .. } => {
+                *pos = (*pos as i64 + delta) as u32;
+                *kv_len = (*kv_len as i64 + delta) as u32;
+            }
+            _ => (),
+        }
+    }
+}
+
+#[cfg(test)]
+fn retarget_independent_graph(graph: &Graph, positions: &[usize]) -> Result<Option<Graph>> {
+    let Some(delta) = retarget_independent_delta(graph, positions)? else {
+        return Ok(None);
+    };
+    let mut next = graph.clone();
+    apply_independent_positions(&mut next, positions, delta);
+    Ok(Some(next))
+}
+
+fn independent_attention_scratch_bytes_with_positions(
+    graph: &Graph,
+    positions: &[usize],
+    rows: usize,
+    nh: usize,
+    hd: usize,
+    mask: &AttnMask,
+) -> Result<[usize; 3]> {
+    let mut spans = [SequenceSpan {
+        row_start: 0,
+        rows: 1,
+        start_pos: 0,
+    }; 8];
+    for (out, (s, &p)) in spans
+        .iter_mut()
+        .zip(graph.sequence_spans.iter().zip(positions))
+    {
+        *out = SequenceSpan {
+            start_pos: p as u32,
+            ..*s
+        };
+    }
+    independent_attention_scratch_bytes_for_spans(
+        graph,
+        &spans[..positions.len()],
+        rows,
+        nh,
+        hd,
+        mask,
+    )
 }
 
 /// A recorded, replayable decode command buffer plus the persistent buffers its descriptor sets
@@ -2282,6 +2465,24 @@ fn independent_attention_scratch_bytes(
     hd: usize,
     mask: &AttnMask,
 ) -> Result<[usize; 3]> {
+    independent_attention_scratch_bytes_for_spans(
+        graph,
+        sequence_spans(graph, rows)?,
+        rows,
+        nh,
+        hd,
+        mask,
+    )
+}
+
+fn independent_attention_scratch_bytes_for_spans(
+    graph: &Graph,
+    spans: &[SequenceSpan],
+    rows: usize,
+    nh: usize,
+    hd: usize,
+    mask: &AttnMask,
+) -> Result<[usize; 3]> {
     let window = match mask {
         AttnMask::Causal => 0,
         AttnMask::SlidingWindow(window) => *window,
@@ -2293,7 +2494,7 @@ fn independent_attention_scratch_bytes(
     };
     let decode = attention_scratch_decode(graph, rows);
     let mut maxima = [0usize; 3];
-    for sequence in sequence_spans(graph, rows)? {
+    for sequence in spans {
         let sequence_pos = sequence.start_pos as usize;
         let sequence_rows = sequence.rows as usize;
         let sequence_kv_len = sequence_pos + sequence_rows;
@@ -20851,6 +21052,10 @@ mod scratch_metadata_contract;
 #[cfg(test)]
 #[path = "adapter_shared_verify_tests.rs"]
 mod shared_verify_contract;
+
+#[cfg(test)]
+#[path = "adapter_retarget_tests.rs"]
+mod retarget_tests;
 
 #[cfg(test)]
 mod tests {
