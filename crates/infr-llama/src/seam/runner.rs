@@ -4227,7 +4227,11 @@ fn generate_dense_backend_inner(
             None
         };
         let mut turn_recurrent_ckpts = std::array::from_fn(|_| None);
-        if turn_checkpoint.is_some() && (c.qwen35 || c.qwen4exp || c.bailingmoe3) {
+        // Runtime slots can receive a reusable prefix after cold warmup. Their checkpoint
+        // storage is fixed-lifetime state and must precede expert-arena finalization too.
+        if (turn_checkpoint.is_some() || stage_forward.is_some())
+            && (c.qwen35 || c.qwen4exp || c.bailingmoe3)
+        {
             for checkpoint in &mut turn_recurrent_ckpts {
                 TurnRecurrentCkpt::begin_before_dynamic_kv(
                     checkpoint,
@@ -4275,7 +4279,7 @@ fn generate_dense_backend_inner(
                 segmented_layout.as_ref(),
                 e2b,
                 gpu_ple,
-                turn_checkpoint.is_some(),
+                turn_checkpoint.is_some() || stage_forward.is_some(),
                 stage_span.as_ref(),
             )?);
         }

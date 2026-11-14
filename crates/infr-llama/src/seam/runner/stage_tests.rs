@@ -1505,3 +1505,48 @@ fn check_runner(qwen35: bool, flashnext: bool) -> AResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn runtime_warmup_materializes_checkpoint_storage_before_cache_finalization() -> AResult<()> {
+    for flash in [false, true] {
+        let (file, c) = fixture(!flash, flash);
+        let g = Gguf::open(file.path())?;
+        let be = CpuBackend::new();
+        let binder = crate::seam::cpu_upload_bind(&be);
+        let mut ec = EngineConfig::default();
+        ec.kv.dynamic = false;
+        ec.sampling.temp = 0.;
+        let mut session = StageSession::new(&ec);
+        generate_dense_backend_stage(
+            &be,
+            &binder,
+            None,
+            &g,
+            &c,
+            &ec,
+            TokenEmbd::new(&OnceLock::new(), &g),
+            None,
+            &[1, 2],
+            None,
+            None,
+            &mut session,
+            64,
+            0..2,
+            0,
+            2,
+            false,
+            &mut [],
+            &mut Vec::new(),
+            None,
+            None,
+        )?;
+        let state = session.state.as_ref().unwrap();
+        assert!(state.turn_recurrent_ckpts.iter().all(Option::is_some));
+        assert!(state
+            .turn_recurrent_ckpts
+            .iter()
+            .flatten()
+            .all(|checkpoint| !checkpoint.valid));
+    }
+    Ok(())
+}
