@@ -4,6 +4,99 @@ use std::sync::{Arc, OnceLock};
 use super::*;
 use infr_cpu::CpuBackend;
 
+/// Exercise shared command-preparation policy with a CPU numerical oracle. Future plans are
+/// inspected, never executed; the real Vulkan recording/resource guards have separate tests.
+struct PreparingCpu {
+    inner: CpuBackend,
+    next_calls: std::sync::atomic::AtomicUsize,
+    compile_calls: std::sync::atomic::AtomicUsize,
+    dynamic: bool,
+}
+
+// Expose the CPU graph to its executor while exercising the device runner's record-once
+// lifetime contract. Tests replace a bound buffer between forwards, requiring a fresh plan.
+struct DynamicCpuPlan(infr_core::backend::GraphPlan);
+
+impl Plan for DynamicCpuPlan {
+    fn as_any(&self) -> &dyn std::any::Any {
+        &self.0
+    }
+
+    fn dynamic_positions(&self) -> bool {
+        true
+    }
+}
+
+impl Backend for PreparingCpu {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn capabilities(&self) -> infr_core::backend::Capabilities {
+        self.inner.capabilities()
+    }
+    fn alloc(&self, bytes: usize, usage: BufferUsage) -> infr_core::error::Result<Box<dyn Buffer>> {
+        self.inner.alloc(bytes, usage)
+    }
+    fn alloc_uninit(
+        &self,
+        bytes: usize,
+        usage: BufferUsage,
+    ) -> infr_core::error::Result<Box<dyn Buffer>> {
+        self.inner.alloc_uninit(bytes, usage)
+    }
+    fn upload(&self, buffer: &dyn Buffer, bytes: &[u8]) -> infr_core::error::Result<()> {
+        self.inner.upload(buffer, bytes)
+    }
+    fn download(&self, buffer: &dyn Buffer, bytes: &mut [u8]) -> infr_core::error::Result<()> {
+        self.inner.download(buffer, bytes)
+    }
+    fn compile(&self, graph: &Graph) -> infr_core::error::Result<Box<dyn Plan>> {
+        self.compile_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.dynamic && graph.retarget_single_decode.is_some() {
+            return Ok(Box::new(DynamicCpuPlan(infr_core::backend::GraphPlan {
+                graph: graph.clone(),
+            })));
+        }
+        self.inner.compile(graph)
+    }
+    fn execute(&self, plan: &dyn Plan, bindings: &Bindings) -> infr_core::error::Result<()> {
+        self.inner.execute(plan, bindings)
+    }
+    fn sync(&self) -> infr_core::error::Result<()> {
+        self.inner.sync()
+    }
+    fn supports_async_compile(&self) -> bool {
+        true
+    }
+    fn supports_execution_lookahead(&self) -> bool {
+        true
+    }
+    fn execute_with_lookahead(
+        &self,
+        plan: &dyn Plan,
+        bindings: &Bindings,
+        next: Option<(&dyn Plan, &Bindings, &[usize])>,
+    ) -> infr_core::error::Result<()> {
+        if let Some((future, _, positions)) = next {
+            let graph = &future
+                .as_any()
+                .downcast_ref::<infr_core::backend::GraphPlan>()
+                .unwrap()
+                .graph;
+            assert_eq!(positions.len(), 1);
+            for op in &graph.ops {
+                if let Op::Attention { pos, .. } | Op::WriteKv { pos, .. } = op {
+                    assert_eq!(*pos as usize, positions[0]);
+                }
+            }
+            self.next_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.inner.execute(plan, bindings)
+    }
+}
+
 #[test]
 fn stage_budget_prices_only_owned_kv_and_checkpoint_layers() {
     for recurrent in [false, true] {
@@ -33,6 +126,254 @@ fn stage_budget_prices_only_owned_kv_and_checkpoint_layers() {
 #[test]
 fn stage_single_frontier_and_recurrent_state_match_cpu() -> AResult<()> {
     check_stage_batches(None, &[1])
+}
+
+#[test]
+fn local_session_device_adapter_matches_existing_token_policy() -> AResult<()> {
+    for flash in [false, true] {
+        let (file, cfg) = fixture(!flash, flash);
+        let g = Gguf::open(file.path())?;
+        let embedding = OnceLock::new();
+        let backend = PreparingCpu {
+            inner: CpuBackend::new(),
+            next_calls: Default::default(),
+            compile_calls: Default::default(),
+            dynamic: false,
+        };
+        let bind = BindWeight::new(|_name, bytes, dtype, _numel| {
+            let bytes = bytes.materialize();
+            let buffer = backend.alloc(bytes.len().max(4), BufferUsage::Weights)?;
+            backend.upload(buffer.as_ref(), &bytes)?;
+            Ok((buffer, dtype))
+        });
+        let mut ec = EngineConfig::default();
+        ec.kv.dynamic = false;
+        ec.kv.type_k = Some(DType::F16);
+        ec.kv.type_v = Some(DType::F16);
+        ec.sampling.temp = 0.;
+        ec.sampling.ignore_eos = true;
+        let mut warm = StageSession::new(&ec);
+        let prompt = vec![2, 7, 11, 13];
+        generate_dense_backend_stage(
+            &backend,
+            &bind,
+            None,
+            &g,
+            &cfg,
+            &ec,
+            TokenEmbd::new(&embedding, &g),
+            None,
+            &prompt[..3],
+            None,
+            None,
+            &mut warm,
+            64,
+            0..2,
+            0,
+            3,
+            false,
+            &mut [],
+            &mut Vec::new(),
+            None,
+            None,
+        )?;
+        let mut primary = warm.state.take();
+        let mut reference_slot = StageSession::new(&ec);
+        generate_dense_backend_stage(
+            &backend,
+            &bind,
+            None,
+            &g,
+            &cfg,
+            &ec,
+            TokenEmbd::new(&embedding, &g),
+            None,
+            &prompt[..3],
+            None,
+            None,
+            &mut reference_slot,
+            64,
+            0..2,
+            0,
+            3,
+            false,
+            &mut [],
+            &mut Vec::new(),
+            None,
+            None,
+        )?;
+        let mut reference = reference_slot.state.take();
+        let request = crate::sampling::RequestCtx::new(Default::default());
+        let prompts = vec![prompt];
+        let ends = vec![prompts[0].len()];
+        let boundaries = [[None; super::super::TURN_CHECKPOINT_COUNT]];
+        let mut samplers = vec![crate::sampling::ParallelSampler::new(
+            &request,
+            &ec.sampling,
+        )];
+        let mut guards = [crate::sampling::Qwen4ReasoningEosGuard::default()];
+        let mut delivered = Vec::new();
+        let mut callback = |_: usize, id| {
+            delivered.push(id);
+            true
+        };
+        let mut peer_outputs = Vec::new();
+        let mut prompt_secs = Vec::new();
+        let mut decode_secs = Vec::new();
+        let mut parallel = ParallelDecodeRequest {
+            prompts: &prompts,
+            prompt_ends: &ends,
+            checkpoint_boundaries: &boundaries,
+            mrope_plans: &[None],
+            peers: &mut [],
+            peer_outputs: &mut peer_outputs,
+            prompt_secs: &mut prompt_secs,
+            decode_secs: &mut decode_secs,
+            samplers: &mut samplers,
+            reasoning_guards: &mut guards,
+            on_token: ParallelTokenCallback::Legacy(&mut callback),
+            yield_requested: None,
+            hidden: None,
+        };
+        let got = device_decode::generate(
+            &backend,
+            &bind,
+            &g,
+            &cfg,
+            &ec,
+            TokenEmbd::new(&embedding, &g),
+            None,
+            5,
+            &mut primary,
+            64,
+            &mut parallel,
+            None,
+        )?;
+        assert_eq!(
+            backend
+                .next_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            5
+        );
+        let (expected, _) = generate_dense_backend(
+            &backend,
+            &bind,
+            &g,
+            &cfg,
+            &ec,
+            TokenEmbd::new(&embedding, &g),
+            None,
+            &prompts[0],
+            5,
+            |_| {},
+            &mut reference,
+            64,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(got, expected, "flash={flash}");
+        assert_eq!(delivered, got);
+        assert_eq!(
+            primary.as_ref().unwrap().cached,
+            reference.as_ref().unwrap().cached
+        );
+        assert_eq!(guards, [crate::sampling::Qwen4ReasoningEosGuard::default()]);
+        assert!(decode_secs[0] > 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn dynamic_device_recording_rebuilds_after_bound_buffer_replacement() -> AResult<()> {
+    let (file, cfg) = fixture(true, false);
+    let g = Gguf::open(file.path())?;
+    let embedding = OnceLock::new();
+    let backend = PreparingCpu {
+        inner: CpuBackend::new(),
+        next_calls: Default::default(),
+        compile_calls: Default::default(),
+        dynamic: true,
+    };
+    let bind = BindWeight::new(|_name, bytes, dtype, _numel| {
+        let bytes = bytes.materialize();
+        let buffer = backend.alloc(bytes.len().max(4), BufferUsage::Weights)?;
+        backend.upload(buffer.as_ref(), &bytes)?;
+        Ok((buffer, dtype))
+    });
+    let mut ec = EngineConfig::default();
+    ec.kv.dynamic = false;
+    ec.kv.type_k = Some(DType::F16);
+    ec.kv.type_v = Some(DType::F16);
+    ec.sampling.temp = 0.;
+    let mut session = StageSession::new(&ec);
+    let run = |session: &mut StageSession, history: &[u32], start, sample| {
+        generate_dense_backend_stage(
+            &backend,
+            &bind,
+            None,
+            &g,
+            &cfg,
+            &ec,
+            TokenEmbd::new(&embedding, &g),
+            None,
+            history,
+            None,
+            None,
+            session,
+            64,
+            0..2,
+            start,
+            history.len() - start,
+            sample,
+            &mut [],
+            &mut Vec::new(),
+            None,
+            None,
+        )
+    };
+    let mut history = vec![2, 7, 11];
+    run(&mut session, &history, 0, false)?;
+    history.push(13);
+    let StagePayload::Token(token) = run(&mut session, &history, 3, true)? else {
+        panic!("expected a token");
+    };
+    history.push(token);
+    let before = backend
+        .compile_calls
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let state = session.state.as_mut().unwrap();
+    let k_identity = state.kbufs[0].as_ref() as *const dyn Buffer as *const ();
+    // Preserve bytes but replace V alone: K is deliberately unchanged. Replaying the previous
+    // plan would retain the old device buffer; a fresh CPU graph also has the new position.
+    let mut bytes = vec![0; state.vbufs[0].len_bytes()];
+    backend.download(state.vbufs[0].as_ref(), &mut bytes)?;
+    let replacement = backend.alloc(bytes.len(), BufferUsage::KvCache)?;
+    backend.upload(replacement.as_ref(), &bytes)?;
+    state.vbufs[0] = replacement;
+    assert_eq!(
+        k_identity,
+        state.kbufs[0].as_ref() as *const dyn Buffer as *const ()
+    );
+    assert!(matches!(
+        run(&mut session, &history, 4, true)?,
+        StagePayload::Token(_)
+    ));
+    assert!(
+        backend
+            .compile_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > before,
+        "buffer replacement must not reuse a record-once plan"
+    );
+    Ok(())
 }
 
 #[test]

@@ -91,6 +91,8 @@ fn execute_parallel_token_forward(
 #[cfg(test)]
 mod stage_tests;
 
+mod device_decode;
+
 /// Immediate consumer for Qwen3.8 target hidden rows produced by ordinary Prefill. The buffer is
 /// borrowed only for this call, so implementations must finish any device work before returning.
 /// Keeping the hook device-facing lets MTP prime reuse the normal Prefill graph without downloading
@@ -1930,6 +1932,7 @@ struct StageIo {
     uniforms: Box<dyn Buffer>,
     logits: Box<dyn Buffer>,
     prepared: Option<StagePrepared>,
+    next: Option<StagePrepared>,
     penalties: Option<StagePenalties>,
 }
 
@@ -1941,6 +1944,8 @@ struct StagePenalties {
 
 struct StagePrepared {
     next_position: usize,
+    positions: Vec<usize>,
+    owners: Vec<usize>,
     sample: bool,
     argmax: bool,
     stochastic: bool,
@@ -2051,6 +2056,7 @@ impl StageSession {
         // A replay advances its own position counter. A new request cannot inherit that tape.
         if let Some(io) = self.io.as_mut() {
             io.prepared.take();
+            io.next.take();
         }
         if let Some(state) = self.state.as_mut() {
             for l in layers.filter(|&l| c.is_recurrent_layer(l)) {
@@ -2072,6 +2078,8 @@ impl StageSession {
     }
 }
 
+/// Borrowed device execution view. Session ownership and scheduling live above this boundary.
+/// A single device supplies 0..n_layer; a pipeline device supplies its owned interval.
 struct StageForward<'a> {
     first: usize,
     end: usize,
@@ -2084,7 +2092,7 @@ struct StageForward<'a> {
     sampler: &'a mut crate::sampling::ParallelSampler,
     reasoning: &'a mut Option<crate::sampling::Qwen4ReasoningEosGuard>,
     output: &'a mut Option<StagePayload>,
-    peers: &'a mut [StagePeer],
+    peers: &'a mut [DevicePeer<'a>],
     peer_outputs: &'a mut Vec<StagePayload>,
     mrope_cache: Option<&'a std::sync::Arc<StageMrope>>,
     transfer: Option<StageTransfer<'a>>,
@@ -2103,6 +2111,16 @@ pub(crate) struct StagePeer {
     pub reasoning: Option<crate::sampling::Qwen4ReasoningEosGuard>,
     pub multimodal: Option<std::sync::Arc<crate::seam::MropePlan>>,
     pub mrope_cache: Option<std::sync::Arc<StageMrope>>,
+}
+
+struct DevicePeer<'a> {
+    state: &'a mut SeamKv,
+    history: &'a [u32],
+    input: Option<ActivationFrame>,
+    sampler: &'a mut crate::sampling::ParallelSampler,
+    reasoning: &'a mut Option<crate::sampling::Qwen4ReasoningEosGuard>,
+    multimodal: Option<&'a crate::seam::MropePlan>,
+    mrope_cache: Option<std::sync::Arc<StageMrope>>,
 }
 
 /// Stage-only entry: reuse current model kernels with explicit ownership and append-only state.
@@ -2156,6 +2174,25 @@ pub(crate) fn generate_dense_backend_stage(
         "stage history changed before the append-only frontier"
     );
     session.prepare_mrope(be, mm, max_ctx)?;
+    anyhow::ensure!(
+        peers.iter().all(|peer| {
+            peer.state.cached.len() + 1 == peer.history.len()
+                && peer.history.starts_with(&peer.state.cached)
+        }),
+        "stage peer history changed before the append-only frontier"
+    );
+    let mut peers = peers
+        .iter_mut()
+        .map(|peer| DevicePeer {
+            state: &mut peer.state,
+            history: &peer.history,
+            input: peer.input.take(),
+            sampler: &mut peer.sampler,
+            reasoning: &mut peer.reasoning,
+            multimodal: peer.multimodal.as_deref(),
+            mrope_cache: peer.mrope_cache.clone(),
+        })
+        .collect::<Vec<_>>();
     let mut output = None;
     let has_mrope = mm.is_some() || peers.iter().any(|peer| peer.multimodal.is_some());
     let mut stage = StageForward {
@@ -2170,11 +2207,48 @@ pub(crate) fn generate_dense_backend_stage(
         sampler: &mut session.sampler,
         reasoning: &mut session.reasoning,
         output: &mut output,
-        peers,
+        peers: &mut peers,
         peer_outputs,
         mrope_cache: session.mrope_cache.as_ref().filter(|_| has_mrope),
         transfer,
     };
+    execute_device_forward(
+        be,
+        bind,
+        finish_fixed,
+        g,
+        c,
+        ec,
+        embd,
+        ple,
+        history,
+        &mut session.state,
+        max_ctx,
+        mm,
+        &mut stage,
+    )?;
+    output.ok_or_else(|| anyhow!("stage produced no result"))
+}
+
+/// The device-forward boundary shared by the local session manager and pipeline workers.
+/// Callers validate their append-only history before entering; no session ownership is moved.
+#[allow(clippy::too_many_arguments)]
+fn execute_device_forward(
+    be: &dyn Backend,
+    bind: &BindWeight,
+    finish_fixed: Option<&dyn Fn() -> AResult<()>>,
+    g: &Gguf,
+    c: &Config,
+    ec: &EngineConfig,
+    embd: TokenEmbd<'_>,
+    ple: Option<&PerLayerEmbd>,
+    history: &[u32],
+    state: &mut Option<SeamKv>,
+    max_ctx: usize,
+    mm: Option<&crate::seam::MropePlan>,
+    stage: &mut StageForward<'_>,
+) -> AResult<()> {
+    let start = stage.start;
     generate_dense_backend_inner(
         be,
         bind,
@@ -2186,7 +2260,7 @@ pub(crate) fn generate_dense_backend_stage(
         history,
         0,
         |_| {},
-        &mut session.state,
+        state,
         max_ctx,
         None, // constraint
         None, // verify
@@ -2206,9 +2280,9 @@ pub(crate) fn generate_dense_backend_stage(
             checkpoint_boundaries: [None; super::TURN_CHECKPOINT_COUNT],
         }),
         None,
-        Some(&mut stage),
+        Some(stage),
     )?;
-    output.ok_or_else(|| anyhow!("stage produced no result"))
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2431,7 +2505,7 @@ pub(crate) fn generate_dense_backend_parallel_sampled(
         yield_requested,
         hidden: hidden.as_deref_mut(),
     };
-    let (first, _) = generate_dense_backend_inner(
+    let first = if let Some(result) = device_decode::try_generate(
         be,
         bind_weight,
         g,
@@ -2439,28 +2513,46 @@ pub(crate) fn generate_dense_backend_parallel_sampled(
         ec,
         token_embd,
         ple,
-        &prompts[0],
         max_steps,
-        |_| {},
         primary,
         want_ctx,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        &mut parallel,
         req,
-        None,
-        mrope_plans[0],
-        Some(&mut parallel),
-        None,
-        None,
-        None,
-        None,
-        None,
-    )?;
+    ) {
+        result?
+    } else {
+        generate_dense_backend_inner(
+            be,
+            bind_weight,
+            g,
+            cfg,
+            ec,
+            token_embd,
+            ple,
+            &prompts[0],
+            max_steps,
+            |_| {},
+            primary,
+            want_ctx,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            req,
+            None,
+            mrope_plans[0],
+            Some(&mut parallel),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?
+        .0
+    };
     let mut outputs = Vec::with_capacity(prompts.len());
     outputs.push(first);
     outputs.append(&mut peer_outputs);
@@ -4917,6 +5009,9 @@ fn generate_dense_backend_inner(
                 start_pos + batch,
                 batch,
             ));
+        }
+        if stage_decode_template && batch == 1 && !mtp_verify && !h_tap && !c.deepseek4 {
+            g.retarget_single_decode = Some(start_pos as u32);
         }
         if independent_rows {
             g.retarget_independent_decode =
@@ -9610,6 +9705,7 @@ fn generate_dense_backend_inner(
                     },
                 )?,
                 prepared: None,
+                next: None,
                 penalties: None,
             });
         }
@@ -9617,8 +9713,7 @@ fn generate_dense_backend_inner(
         ensure_kv_depth!(prompt.len());
         for peer in stage.peers.iter_mut() {
             anyhow::ensure!(
-                peer.state.cached.len() + 1 == peer.history.len()
-                    && peer.history.starts_with(&peer.state.cached),
+                peer.state.cached.len() + 1 == peer.history.len(),
                 "stage peer frontier changed"
             );
             peer.state
@@ -9630,7 +9725,7 @@ fn generate_dense_backend_inner(
             (stage.start..prompt.len()).collect()
         };
         let position_plans = std::iter::once(mm)
-            .chain(stage.peers.iter().map(|peer| peer.multimodal.as_deref()))
+            .chain(stage.peers.iter().map(|peer| peer.multimodal))
             .collect::<Vec<_>>();
         let position_values = row_positions
             .iter()
@@ -9759,7 +9854,7 @@ fn generate_dense_backend_inner(
             }
             for peer in stage.peers.iter() {
                 ple_tickets.push(worker.submit(
-                    &peer.history,
+                    peer.history,
                     peer.history.len() - 1,
                     c.ple_ngram_size,
                 )?);
@@ -9801,46 +9896,61 @@ fn generate_dense_backend_inner(
             )?;
             cached.next_positions = positions.iter().map(|position| position + 1).collect();
         }
-        let split_ple = first && io.ple.is_some() && stage.end > 1;
+        let whole_model = first && last;
+        let full_graph = whole_model
+            && stage.rows == 1
+            && resident_full_graph_decode(
+                c,
+                ec,
+                be.name(),
+                lanes,
+                0,
+                false,
+                position_plans.iter().any(Option::is_some),
+                positions.iter().copied().max().unwrap_or(0) + 1,
+            );
+        let split_ple = first && io.ple.is_some() && stage.end > 1 && !full_graph;
         stage_measure.mark("stage_penalties_ple_submit");
-        let spans = independent.then(|| {
-            positions
-                .iter()
-                .enumerate()
-                .map(|(row, &position)| SequenceSpan {
-                    row_start: row as u32,
-                    rows: 1,
-                    start_pos: position as u32,
-                })
-                .collect::<Vec<_>>()
-        });
-        let sampling_matches = io.prepared.as_ref().is_some_and(|prepared| {
+        // The first layer may be recurrent: growing an Attention plane later in the interval
+        // need not replace that layer's buffers. Include committed KV depth in the owner key so
+        // even a record-once dense tape is rebuilt at segment growth, not just resident prefixes.
+        let owners = [
+            kbufs[stage.first].as_ref() as *const dyn Buffer as *const () as usize,
+            vbufs[stage.first].as_ref() as *const dyn Buffer as *const () as usize,
+            segmented_kv.committed_tokens,
+        ]
+        .into_iter()
+        .chain(stage.peers.iter().flat_map(|peer| {
+            [
+                peer.state.kbufs[stage.first].as_ref() as *const dyn Buffer as *const () as usize,
+                peer.state.vbufs[stage.first].as_ref() as *const dyn Buffer as *const () as usize,
+                peer.state.segmented_kv.committed_tokens,
+            ]
+        }))
+        .collect::<Vec<_>>();
+        let matches = |prepared: &StagePrepared| {
             prepared.sample == sample
                 && prepared.argmax == stage_argmax
                 && prepared.stochastic == stage_stochastic
                 && prepared.penalize == stage_gpu_penalties
-        });
-        let reusable = if sampling_matches && independent {
-            io.prepared
-                .as_mut()
-                .unwrap()
-                .plan
-                .retarget_independent_decode(&positions)?
-        } else {
-            sampling_matches
-                && !independent
-                && rows == 1
-                && io.prepared.as_ref().is_some_and(|prepared| {
-                    prepared.next_position == stage.start && prepared.plan.dynamic_positions()
-                })
+                && prepared.first.is_some() == split_ple
         };
-        stage_measure.reused(reusable);
-        if !reusable {
-            io.prepared.take();
-            let first_plan = if split_ple {
+        let prepare = |positions: &[usize]| -> AResult<StagePrepared> {
+            let spans = independent.then(|| {
+                positions
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &position)| SequenceSpan {
+                        row_start: row as u32,
+                        rows: 1,
+                        start_pos: position as u32,
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let first = if split_ple {
                 let (graph, handles) = build(
                     rows,
-                    stage.start,
+                    positions[0],
                     0,
                     false,
                     None,
@@ -9856,15 +9966,16 @@ fn generate_dense_backend_inner(
                 );
                 let plan = be
                     .compile(&graph)
-                    .map_err(|e| anyhow!("stage L0 compile: {e}"))?;
-                plan.prepare().map_err(|e| anyhow!("{e}"))?;
+                    .map_err(|e| anyhow!("device L0 compile: {e}"))?;
+                plan.prepare()
+                    .map_err(|e| anyhow!("device L0 prepare: {e}"))?;
                 Some((plan, handles))
             } else {
                 None
             };
             let (graph, handles) = build(
                 rows,
-                stage.start,
+                positions[0],
                 if sample { lanes } else { 0 },
                 false,
                 None,
@@ -9880,18 +9991,123 @@ fn generate_dense_backend_inner(
             );
             let plan = be
                 .compile(&graph)
-                .map_err(|e| anyhow!("stage compile: {e}"))?;
-            plan.prepare().map_err(|e| anyhow!("stage prepare: {e}"))?;
-            io.prepared = Some(StagePrepared {
-                next_position: stage.start,
+                .map_err(|e| anyhow!("device compile: {e}"))?;
+            plan.prepare().map_err(|e| anyhow!("device prepare: {e}"))?;
+            Ok(StagePrepared {
+                next_position: positions[0],
+                positions: positions.to_vec(),
+                owners: owners.clone(),
                 sample,
                 argmax: stage_argmax,
                 stochastic: stage_stochastic,
                 penalize: stage_gpu_penalties,
                 plan,
                 handles,
-                first: first_plan,
-            });
+                first,
+            })
+        };
+        let retarget = |prepared: &mut StagePrepared, positions: &[usize]| -> AResult<bool> {
+            if !matches(prepared) {
+                return Ok(false);
+            }
+            // Do not invalidate an already-recorded next-step packet for delta == 0.
+            if prepared.positions == positions && prepared.owners == owners {
+                return Ok(true);
+            }
+            if independent || rows == 1 {
+                let first_ready = match prepared.first.as_mut() {
+                    Some((plan, _)) => plan.retarget_independent_decode(positions)?,
+                    None => true,
+                };
+                if first_ready && prepared.plan.retarget_independent_decode(positions)? {
+                    prepared.positions = positions.to_vec();
+                    prepared.owners = owners.clone();
+                    return Ok(true);
+                }
+            }
+            if !independent
+                && rows == 1
+                && prepared.owners == owners
+                && prepared.next_position == positions[0]
+                && prepared.plan.dynamic_positions()
+                && prepared
+                    .first
+                    .as_ref()
+                    .is_none_or(|(plan, _)| plan.dynamic_positions())
+            {
+                return Ok(true);
+            }
+            Ok(false)
+        };
+        let next_ready = io.next.as_ref().is_some_and(|next| {
+            matches(next) && next.owners == owners && next.positions == positions
+        });
+        let mut recycle = None;
+        let reusable = if next_ready {
+            recycle = io.prepared.take();
+            io.prepared = io.next.take();
+            true
+        } else {
+            io.next.take();
+            match io.prepared.as_mut() {
+                Some(prepared) => retarget(prepared, &positions)?,
+                None => false,
+            }
+        };
+        stage_measure.reused(reusable);
+        if !reusable {
+            recycle = io.prepared.take();
+            io.prepared = Some(prepare(&positions)?);
+        }
+        // A future packet only records commands. Slot/position/resource guards still authorize
+        // its eventual use, after ACK, activation delivery and any required KV growth.
+        let next_positions = positions
+            .iter()
+            .map(|p| p.checked_add(1))
+            .collect::<Option<Vec<_>>>();
+        let committed = std::iter::once(if segmented_kv.enabled {
+            segmented_kv.committed_tokens
+        } else {
+            max_ctx
+        })
+        .chain(stage.peers.iter().map(|peer| {
+            if peer.state.segmented_kv.enabled {
+                peer.state.segmented_kv.committed_tokens
+            } else {
+                peer.state.max_ctx
+            }
+        }))
+        .collect::<Vec<_>>();
+        let command_ahead = stage.rows == 1
+            && stage.sample
+            && ec.device.decode_prepare_ahead
+            && ec.device.decode_command_ahead
+            && be.supports_async_compile()
+            && be.supports_execution_lookahead()
+            && !io.prepared.as_ref().unwrap().plan.dynamic_positions();
+        if let Some(next_positions) = next_positions.filter(|next| {
+            command_ahead
+                && next
+                    .iter()
+                    .zip(&committed)
+                    .all(|(&position, &depth)| position < depth)
+        }) {
+            let future = (|| -> AResult<StagePrepared> {
+                if let Some(mut previous) = recycle.take() {
+                    if retarget(&mut previous, &next_positions)? {
+                        return Ok(previous);
+                    }
+                }
+                prepare(&next_positions)
+            })();
+            // An unused next-step error cannot invalidate the current result/EOS. A required
+            // next step prepares normally and reports its own error before execution.
+            match future {
+                Ok(future) => io.next = Some(future),
+                Err(error) => {
+                    tracing::debug!(%error, "optional device Decode preparation unavailable")
+                }
+            }
         }
         let prepared = io.prepared.as_mut().expect("stage plan prepared");
         stage_measure.mark("stage_graph_compile");
@@ -10039,6 +10255,13 @@ fn generate_dense_backend_inner(
         };
         let main_bindings = bind(&prepared.handles);
         let first_bindings = prepared.first.as_ref().map(|(_, handles)| bind(handles));
+        let future = io.next.as_ref().map(|next| {
+            (
+                next,
+                bind(&next.handles),
+                next.first.as_ref().map(|(_, handles)| bind(handles)),
+            )
+        });
         let row_len = c.ple_ngram_size.saturating_sub(1) * c.ple_heads_per_ngram * c.ple_head_dim;
         let mut upload_ple = || -> infr_core::error::Result<()> {
             if let Some(buffer) = &io.ple {
@@ -10094,28 +10317,46 @@ fn generate_dense_backend_inner(
         }
         stage_measure.mark("stage_bindings");
         let mut execute = || -> infr_core::error::Result<()> {
-            if let Some(((plan, _), bindings)) =
-                prepared.first.as_ref().zip(first_bindings.as_ref())
-            {
-                let stages = [
-                    ExecutionStage::new(plan.as_ref(), bindings),
-                    ExecutionStage::new(prepared.plan.as_ref(), &main_bindings),
-                ];
-                be.execute_staged(
-                    &stages,
-                    &mut |index| {
-                        if index == 1 {
-                            upload_ple()?;
-                        }
-                        Ok(())
-                    },
-                    None,
-                )?;
-            } else {
-                upload_ple()?;
-                be.execute(prepared.plan.as_ref(), &main_bindings)?;
+            let first = prepared
+                .first
+                .as_ref()
+                .zip(first_bindings.as_ref())
+                .map(|((plan, _), bindings)| ExecutionStage::new(plan.as_ref(), bindings));
+            let input_stage = usize::from(first.is_some());
+            let future_stages = future.as_ref().map(|(next, main, first)| {
+                let mut stages = Vec::with_capacity(2);
+                if let Some(((plan, _), bindings)) = next.first.as_ref().zip(first.as_ref()) {
+                    stages.push(ExecutionStage::new(plan.as_ref(), bindings));
+                }
+                stages.push(ExecutionStage::new(next.plan.as_ref(), main));
+                stages
+            });
+            let next = future.as_ref().map(|(next, bindings, _)| {
+                (next.plan.as_ref(), bindings, next.positions.as_slice())
+            });
+            let next_stages = future_stages
+                .as_deref()
+                .zip(future.as_ref())
+                .map(|(stages, (next, _, _))| ExecutionLookahead::new(stages, &next.positions));
+            let independent_inputs = prepared.handles.ple_embd.into_iter().collect::<Vec<_>>();
+            let mut main = ExecutionStage::new(prepared.plan.as_ref(), &main_bindings);
+            if first.is_some() && !independent_inputs.is_empty() {
+                main = main.with_independent_host_inputs(&independent_inputs);
             }
-            Ok(())
+            execute_decode_stages(
+                be,
+                decode_stages_enabled(be, false),
+                first,
+                main,
+                &mut |index| {
+                    if index == input_stage {
+                        upload_ple()?;
+                    }
+                    Ok(())
+                },
+                next,
+                next_stages,
+            )
         };
         let outgoing_tickets = if let Some(transfer) = &stage.transfer {
             let reads = activation_imports
@@ -10169,10 +10410,10 @@ fn generate_dense_backend_inner(
                 } else {
                     let peer = &mut stage.peers[lane - 1];
                     (
-                        peer.history.as_slice(),
+                        peer.history,
                         positions[lane],
-                        &mut peer.sampler,
-                        &mut peer.reasoning,
+                        &mut *peer.sampler,
+                        &mut *peer.reasoning,
                     )
                 };
                 let guard = reasoning.get_or_insert_with(|| {

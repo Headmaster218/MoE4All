@@ -98,15 +98,18 @@ fn retarget_static_plan_contract_and_geometry_boundary() -> Result<()> {
 
 #[test]
 fn scalar_retarget_preserves_coordinates_metadata_and_rejects_layout_changes() -> Result<()> {
-    for dtype in [infr_core::DType::F16, infr_core::DType::Q8_0] {
+    for (k_dtype, v_dtype) in [infr_core::DType::F16, infr_core::DType::Q8_0]
+        .into_iter()
+        .flat_map(|k| [infr_core::DType::F16, infr_core::DType::Q8_0].map(|v| (k, v)))
+    {
         for window in [None, Some(512)] {
             let mut accepted = 0;
             for position in [
                 0, 1, 63, 64, 511, 512, 1023, 1024, 8191, 8192, 15359, 15360, 30720, 30721, 32767,
             ] {
                 let (mut graph, _, k, v, _) = attention_graph(&[position]);
-                graph.tensors[k.0 as usize].desc.dtype = dtype;
-                graph.tensors[v.0 as usize].desc.dtype = dtype;
+                graph.tensors[k.0 as usize].desc.dtype = k_dtype;
+                graph.tensors[v.0 as usize].desc.dtype = v_dtype;
                 if let Op::Attention { mask, .. } = &mut graph.ops[0] {
                     *mask = window.map_or(AttnMask::Causal, AttnMask::SlidingWindow);
                 }
@@ -145,7 +148,10 @@ fn scalar_retarget_preserves_coordinates_metadata_and_rejects_layout_changes() -
                 assert!(retarget_independent_graph(&graph, &[usize::MAX])?.is_none());
                 assert!(retarget_independent_graph(&graph, &[position, position])?.is_none());
             }
-            assert!(accepted >= 4, "dtype={dtype:?}, window={window:?}");
+            assert!(
+                accepted >= 4,
+                "k={k_dtype:?}, v={v_dtype:?}, window={window:?}"
+            );
         }
     }
     let (mut graph, _, _, _, _) = attention_graph(&[30720]);
