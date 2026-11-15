@@ -1,10 +1,18 @@
-# Unified N-device MoE runtime — authoritative objective
+# Unified N-device MoE runtime — implementation ledger
 
 Updated 2026-11-15 after the original integration was incorrectly narrowed to
-sharing an ordinary Decode helper. This section is the completion contract.
-The historical partial implementation and measurements below do not replace it.
+sharing an ordinary Decode helper. The authoritative structural contract is
+[MoE runtime definition](moe-runtime-definition.md). This file retains the
+implementation ledger and evidence; historical completion statements do not
+override that definition.
 
-## 完整目标（以本节和下方验收条件为准）
+**2026-11-15 补充：结构目标以 [MoE 统一运行时架构定义](moe-runtime-definition.md) 为准；[MoE 全执行链路对照表](moe-execution-chain.md)用于具体核查，不是范围上限。**
+该表逐项列出单卡常驻、单卡分页、多卡常驻、多卡分页的当前状态及统一目标。
+以下历史“完成”记录证明当时的上层运行时/阶段性验收，不代表资源分配、KV、融合、准备与专家执行包装已全部收敛。
+固定专家可保留不可淘汰的只读地址供应单元，不要求为形式统一引入无必要的 LRU 维护。
+本轮审阅进一步明确：单卡和多卡都必须支持同卡按层混合常驻/分页，Prefill/Decode 公共运算按对照表 E 节收敛；Prefill 先做按卡流水 ubatch，小块专项优化后续再做。当前单请求仍只有一个在途 ubatch，要等末卡完成才发下一块，这部分尚未达标，见 B07。
+
+## 完整目标概述（结构约束以定义文档为准）
 
 所有受支持的普通 MoE 共用一套 N 卡运行时，单卡就是 N=1；卡数只改变设备列表、分层和传输边，不再选择另一套请求管理、会话缓存、调度或生成循环。统一 Prefill/Decode、准入、前缀复制、循环状态 checkpoint、SSD 恢复、取消、采样与 token ACK；保留原单卡和多卡各自有效的录制复用、准备包、GPU 驻留/LRU、自主搬运、CPU 精确 miss 协助、专家 lane、快速大块计算和多卡微批流水。API、对话、直接生成和所有 benchmark 入口均接入；模型差异由能力与状态适配表达，不用模型白名单另走普通运行时。先 35B、再 FlashNext 验证正确性与同条件性能，有收益的分笔本地提交。MTP/Lookup 维持既定的后续策略范围；CPU/Metal 原有能力保留。未完成的能力或回归必须明示并继续处理，不能把实现范围缩小为两个样例模型或一个共用 forward。
 
@@ -47,9 +55,9 @@ tuning is subsequent storage work, distinct from existing contiguous placement.
 | R0 | Restore full objective and structural acceptance | documented and committed |
 | R1 | One builder for implicit N=1, explicit N=1 and N>1 | implemented; API/run/manual/automatic benchmark exercised |
 | R2 | One admission/session/slot manager; local state is a shard | implemented; fixed checkpoint capacity defect corrected |
-| R3 | One Prefill/Decode scheduler with device pipelines | implemented; queue/cohort repros fixed, N=1 x4 recovered, same-order N=2 parity passed |
+| R3 | One Prefill/Decode scheduler with device pipelines | partially complete: shared scheduler and Decode cohorts qualified; single-request cross-device Prefill ubatch overlap still pending (execution-chain B07) |
 | R4 | Common prefix/checkpoints/cold restore | passed real 35B clone, continuation, segmented growth, SSD restore and one-shard corruption reset |
-| R5 | Shared preparation/replay and fast execution policies | passed diagnostics-off 35B N=1/2 and FlashNext N=1/2; final same-order and fresh-first-single controls complete |
+| R5 | Shared preparation/replay and fast execution policies | partially complete: historical frontend/forward controls passed; resource, KV, fusion and preparation eligibility still require the final execution-chain contract |
 | R6 | Model-state capability adapters, no ordinary MoE whitelist | implemented; CPU fixtures cover classic/recurrent/HC-QSA-PLE; hardware samples 35B/FlashNext |
 | R7 | All ordinary Vulkan MoE frontends delegate | run/serve/manual/automatic passed; verified .m4b correctly identifies two GPUs and their aggregate 51,506,053,120 bytes |
 | R8 | Remove/delegate duplicate ordinary manager/loops | old separate PipelineGenerator removed; compatibility manager rejects ordinary MoE |
@@ -237,9 +245,22 @@ were drained, and the unrelated production CPU service was preserved.
 - [x] Short/long Prefill, scalar/batched Decode, KV-segment growth, slot reuse,
   vision/embedding interruptions, request failure and cancellation preserve state
   and release resources exactly once.
-- [x] Whole-stage graph/preparation qualification uses owned layer ranges and
+- [ ] Whole-stage graph/preparation qualification uses owned layer ranges and
   capabilities; qualified single-device optimizations are not excluded merely
   because a stage owns less than the complete model.
+- [ ] Runtime/KV allocation and fusion eligibility share one capability/plan
+  contract across permanent and pageable expert providers (execution-chain
+  A11/A12 and C03–C07/C12).
+- [ ] Permanent and pageable providers feed the same expert-compute emission;
+  only address readiness and miss assistance remain specialized (C14–C21).
+- [ ] A single Prefill request can have bounded ubatches on different stages
+  concurrently; per-stage order, backpressure, checkpoints and cancellation
+  satisfy B07. A one-flight-per-request loop does not qualify.
+- [ ] N=1 and N>1 both qualify mixed permanent/pageable layers on the same
+  device, not only one permanent device plus another pageable device (A08/C15).
+- [ ] Prefill and Decode share operation semantics, graph/fusion analysis and
+  compute emission under E01–E08; preserve phase/shape kernels. Small-Prefill
+  performance tuning is deferred, while its correctness remains required.
 - [x] Frontend statistics distinguish queue/Prefill/Decode and do not count
   interrupted Decode time as active generation work.
 - [x] Supported backend and model behavior remains available. Any real missing
