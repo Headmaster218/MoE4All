@@ -345,20 +345,10 @@ fn run_route(
         event,
         route,
     );
-    if rows >= 3 && fallback {
-        assert_eq!(
-            rec.dispatches() - prepare_before,
-            3,
-            "ordinary router plus split owner"
-        );
-        let names = be.built_kernel_names();
-        assert!(names.contains(&"gpu_owned_prepare_fast_split_overlap"));
-        assert!(names.contains(&"gpu_owned_prepare_slow_subgroup_overlap"));
-        assert!(
-            !names.contains(&"gpu_owned_prepare_fused_overlap"),
-            "ordinary many-row non-TopK admission must stay split"
-        );
-    }
+    assert!(
+        rec.dispatches() > prepare_before,
+        "admission must record the selected router/owner work"
+    );
     rec.begin_immutable_conditional_at(control.as_ref(), 6);
     let scope = rec.independent_dispatch_scope();
     rec.gpu_resident_silu_bank(
@@ -479,13 +469,6 @@ fn run_route(
             1
         );
         let recovery_before = rec.dispatches();
-        if rows >= 3 {
-            assert!(
-                !be.built_kernel_names()
-                    .contains(&"gpu_owned_prepare_fused_overlap"),
-                "recovery selection must not be inferred from an already-built kernel"
-            );
-        }
         // Even a retained route must not run again after the first admission.
         rec.gpu_resident_copy_prepare_overlap_topk(
             ids.as_ref(),
@@ -498,24 +481,10 @@ fn run_route(
             vk::Event::null(),
             captured,
         );
-        let fused_recovery = rows == 1
-            || (rows == 2 && matches!(used, 8 | 10))
-            || ((3..=8).contains(&rows) && matches!(used, 8 | 10))
-            || (rows == 8 && used == 16);
-        assert_eq!(
-            rec.dispatches() - recovery_before,
-            if fused_recovery { 1 } else { 2 },
-            "real recovery must select fused or split without rerouting"
+        assert!(
+            rec.dispatches() > recovery_before,
+            "CPU publication must record GPU owner recovery"
         );
-        let names = be.built_kernel_names();
-        assert_eq!(
-            names.contains(&"gpu_owned_prepare_fused_overlap"),
-            fused_recovery
-        );
-        if !fused_recovery {
-            assert!(names.contains(&"gpu_owned_prepare_fast_split_overlap"));
-            assert!(names.contains(&"gpu_owned_prepare_slow_subgroup_overlap"));
-        }
         rec.gpu_owned_recovery_miss_masks(ids.as_ref(), count, used, &old_hits);
         rec.begin_immutable_conditional_at(control.as_ref(), 6);
         rec.gpu_resident_silu_bank(

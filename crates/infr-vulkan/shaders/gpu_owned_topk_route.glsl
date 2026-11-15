@@ -8,80 +8,13 @@ layout(std430, binding = 9) buffer RouterWeights { float wts[]; };
 #endif
 
 // Words 13/14/15 are unused by owner validation: scale bits, gating, immutable predicate offset.
-struct RouterParams { uint n_expert; uint n_used; float scale; uint gating; };
-#define MAX_PER_LANE 16u
 const uint TOPK_OWNER_MAX_LAYERS = 128u;
+#define MOE_ROUTE_EXTRA_ID(lane, id) blocks[lane] = id
+#include "moe_route_wave32.glsl"
 
-float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
-
-// Exact math/control from moe_topk_sigmoid_wave32.comp; only subgroup0 executes it.
 uint route_wave32() {
-    RouterParams pc = RouterParams(p.experts, p.used,
-                                   uintBitsToFloat(p.pool_start1), p.pool_start2);
-    uint tok = gl_WorkGroupID.x;
-    uint lane = gl_SubgroupInvocationID;
-    uint lbase = tok * pc.n_expert;
-    uint obase = tok * pc.n_used;
-
-    float raw[MAX_PER_LANE];
-    uint live = 0u;
-    for (uint j = 0u; j < MAX_PER_LANE; j++) {
-        uint e = lane + 32u * j;
-        if (e < pc.n_expert) {
-            float v = logits[lbase + e];
-            raw[j] = v;
-            live |= 1u << j;
-        } else {
-            raw[j] = -1e30;
-        }
-    }
-
-    uint my_id = 0u;
-    float my_logit = 0.0;
-    for (uint rank = 0u; rank < pc.n_used; rank++) {
-        float best = -1e30;
-        uint best_id = 0xFFFFFFFFu;
-        for (uint j = 0u; j < MAX_PER_LANE; j++) {
-            if ((live & (1u << j)) != 0u) {
-                uint e = lane + 32u * j;
-                float s = raw[j];
-                if (s > best) {
-                    best = s;
-                    best_id = e;
-                }
-            }
-        }
-
-        float wave_best = subgroupMax(best);
-        uint winner = subgroupMin(best == wave_best ? best_id : 0xFFFFFFFFu);
-        winner = min(winner, pc.n_expert - 1u);
-        uint owner = winner & 31u;
-        uint owner_j = winner >> 5u;
-        float owner_logit = lane == owner ? raw[owner_j] : 0.0;
-        float winner_logit = subgroupBroadcast(owner_logit, owner);
-
-        if (lane == rank) {
-            my_id = winner;
-            my_logit = winner_logit;
-        }
-        if (lane == owner) { live &= ~(1u << owner_j); }
-    }
-
-    float selected_max = subgroupBroadcast(my_logit, 0u);
-    float my_weight = lane < pc.n_used
-        ? (pc.gating == 0u ? exp(my_logit - selected_max) : sigmoid(my_logit))
-        : 0.0;
-    float sum = 0.0;
-    for (uint rank = 0u; rank < pc.n_used; rank++) {
-        sum += subgroupBroadcast(my_weight, rank);
-    }
-    sum = max(sum, 1e-20);
-    if (lane < pc.n_used) {
-        ids[obase + lane] = my_id;
-        blocks[lane] = my_id;
-        wts[obase + lane] = my_weight / sum * pc.scale;
-    }
-    return my_id;
+    return moe_route_wave32(gl_WorkGroupID.x, p.experts, p.used,
+                           uintBitsToFloat(p.pool_start1), p.pool_start2);
 }
 
 // Every lane of subgroup0 participates. Do not assume routed winners are unique:

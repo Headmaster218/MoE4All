@@ -692,6 +692,88 @@ fn check(be: &VulkanBackend, kernels: &Kernels, shape: Shape) {
     probe.check_guards_and_valid(&actual);
 }
 
+#[test]
+#[ignore = "serial GPU; standalone and owner route agree with general TopK across batch sizes"]
+fn normalized_router_semantics_match_one_to_eight_rows() {
+    let be = backend();
+    let reference = Kernels::embedded(&be);
+    let standalone = Kernels {
+        router: be.kernel_sg(
+            "normalized_router_wave32",
+            crate::gemm::moe_topk_sigmoid_wave32_spv(),
+            5,
+            36,
+            32,
+        ),
+        owner: reference.owner,
+        many: reference.many,
+    };
+    for rows in [1, 2, 3, 8] {
+        let owner = [false, true].map(|overlap| {
+            let words = match rows {
+                1 if overlap => crate::gemm::gpu_owned_prepare_topk_fused_overlap_spv(),
+                1 => crate::gemm::gpu_owned_prepare_topk_fused_spv(),
+                2 if overlap => crate::gemm::gpu_owned_prepare_topk_fused_two_row_overlap_spv(),
+                2 => crate::gemm::gpu_owned_prepare_topk_fused_two_row_spv(),
+                _ => crate::gemm::gpu_owned_prepare_topk_fused_many_row_spv(overlap),
+            };
+            let family = match rows {
+                1 => 0,
+                2 => 1,
+                _ => 2,
+            };
+            let names = [
+                ["normalized_owner_one", "normalized_owner_one_overlap"],
+                ["normalized_owner_two", "normalized_owner_two_overlap"],
+                ["normalized_owner_many", "normalized_owner_many_overlap"],
+            ];
+            be.kernel_sg(
+                names[family][usize::from(overlap)],
+                words,
+                10 + usize::from(overlap),
+                GPU_OWNED_FAST_PUSH_BYTES,
+                32,
+            )
+        });
+        let candidate = Kernels {
+            router: reference.router,
+            owner: reference.owner,
+            many: owner,
+        };
+        for gating in [0, 1] {
+            for pattern in [
+                Pattern::Distinct,
+                Pattern::Saturated,
+                Pattern::Nonfinite,
+                Pattern::AllNan,
+            ] {
+                for overlap in [false, true] {
+                    let shape = Shape {
+                        gating,
+                        pattern,
+                        overlap,
+                        ..Shape::new(rows, 10)
+                    };
+                    let p = Probe::new(&be, shape, 256);
+                    let (expected, _) = p.run(&be, &reference, false, None);
+                    for (name, actual) in [
+                        ("standalone", p.run(&be, &standalone, false, None).0),
+                        ("owner", p.run(&be, &candidate, true, None).0),
+                    ] {
+                        assert_eq!(
+                            &actual[0][..shape.count()],
+                            &expected[0][..shape.count()],
+                            "{name} IDs {shape:?}"
+                        );
+                        assert_eq!(actual[10], expected[10], "{name} weight bits {shape:?}");
+                        assert_eq!(actual[9], p.seed[9], "input and canaries");
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn compare_probe(
     be: &VulkanBackend,
     reference: &Kernels,

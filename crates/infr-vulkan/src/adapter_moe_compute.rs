@@ -2,6 +2,98 @@
 //! the address provider; routing, workspace geometry, quantization and activation are shared.
 use super::*;
 
+/// Routing semantics are independent of expert residency and projection shape.
+/// Deferred owner routing consumes the same params as the immediate TopK dispatch.
+pub(super) struct Routing {
+    pub params: crate::recorder::owned_topk::TopkParams,
+    bias: Option<TensorId>,
+    hash: Option<TensorId>,
+}
+
+impl Routing {
+    pub fn from_op(op: &Op, rows: usize) -> Result<Self> {
+        let Op::MoeFfn {
+            n_expert,
+            n_used,
+            scale,
+            gating,
+            norm_w,
+            exp_probs_b,
+            n_expert_groups,
+            n_expert_groups_used,
+            expert_ids,
+            ..
+        } = op
+        else {
+            return Err(be("expert routing requires MoeFfn"));
+        };
+        if expert_ids.is_some() && (exp_probs_b.is_some() || *n_expert_groups > 1) {
+            return Err(be("MoeFfn hash routing already supplies selection; bias/group selection is incompatible"));
+        }
+        Ok(Self {
+            params: crate::recorder::owned_topk::TopkParams {
+                rows,
+                experts: *n_expert as usize,
+                used: *n_used as usize,
+                scale: *scale,
+                gating: match gating {
+                    infr_core::graph::MoeGating::Softmax => 0,
+                    infr_core::graph::MoeGating::Sigmoid => 1,
+                    infr_core::graph::MoeGating::SqrtSoftplus => 2,
+                },
+                norm_w: *norm_w,
+                has_bias: exp_probs_b.is_some(),
+                groups: *n_expert_groups,
+                groups_used: *n_expert_groups_used,
+                hash: expert_ids.is_some(),
+            },
+            bias: *exp_probs_b,
+            hash: *expert_ids,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record<'a>(
+        &self,
+        rec: &Recorder<'_>,
+        logits: &dyn Buffer,
+        ids: &dyn Buffer,
+        weights: &dyn Buffer,
+        resolve: impl Fn(TensorId) -> Result<&'a dyn Buffer>,
+        dummy: &dyn Buffer,
+        tap: Option<(&dyn Buffer, &dyn Buffer)>,
+    ) -> Result<()> {
+        let p = self.params;
+        let bias = match self.bias {
+            Some(id) => resolve(id)?,
+            None => dummy,
+        };
+        let hash = match self.hash {
+            Some(id) => resolve(id)?,
+            None => dummy,
+        };
+        rec.moe_topk_with_tap(
+            logits,
+            ids,
+            weights,
+            bias,
+            p.rows,
+            p.experts,
+            p.used,
+            p.scale,
+            p.gating,
+            p.norm_w,
+            p.has_bias,
+            p.groups,
+            p.groups_used,
+            hash,
+            p.hash,
+            tap,
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ProjectionRole {
     Gate,
@@ -575,13 +667,6 @@ pub(super) fn record_resident_mmq(
         ne,
         n_expert,
         n_used,
-        scale,
-        gating,
-        norm_w,
-        exp_probs_b,
-        n_expert_groups,
-        n_expert_groups_used,
-        expert_ids,
         ep_band,
         ..
     } = op
@@ -616,34 +701,15 @@ pub(super) fn record_resident_mmq(
         experts,
         rec,
     );
-    let gating = match gating {
-        infr_core::graph::MoeGating::Softmax => 0,
-        infr_core::graph::MoeGating::Sigmoid => 1,
-        infr_core::graph::MoeGating::SqrtSoftplus => 2,
-    };
-    rec.moe_topk(
+    Routing::from_op(op, rows)?.record(
+        rec,
         pool[&logits].as_ref(),
         pool[&ids].as_ref(),
         pool[&weights].as_ref(),
-        exp_probs_b
-            .map(&r)
-            .transpose()?
-            .unwrap_or(pool[&dummy].as_ref()),
-        rows,
-        experts,
-        used,
-        *scale,
-        gating,
-        *norm_w,
-        exp_probs_b.is_some(),
-        *n_expert_groups,
-        *n_expert_groups_used,
-        expert_ids
-            .map(&r)
-            .transpose()?
-            .unwrap_or(pool[&dummy].as_ref()),
-        expert_ids.is_some(),
-    );
+        r,
+        pool[&dummy].as_ref(),
+        None,
+    )?;
     let local_experts = if let Some((lo, hi)) = *ep_band {
         rec.moe_ep_band_remap(
             pool[&ids].as_ref(),

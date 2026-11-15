@@ -2077,6 +2077,11 @@ fn main() {
             &["-DMROPE", "-DDIRECT_Q8"],
         ),
         (
+            "qk_norm_rope_q8_segmented",
+            "qk_norm_rope_q8_segmented_dyn_q8",
+            &["-DDIRECT_Q8", "-DUSE_PARAMS"],
+        ),
+        (
             "qk_norm_rope",
             "qk_norm_rope_seg",
             &["-DKV_BDA", "-DKV_SEGMENTED"],

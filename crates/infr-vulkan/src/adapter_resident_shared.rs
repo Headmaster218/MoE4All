@@ -72,13 +72,6 @@ pub(super) fn record(
         n_expert,
         n_used,
         n_ff_exp,
-        scale,
-        gating,
-        norm_w,
-        exp_probs_b,
-        n_expert_groups,
-        n_expert_groups_used,
-        expert_ids,
         ..
     } = op
     else {
@@ -118,36 +111,15 @@ pub(super) fn record(
         experts,
         rec,
     );
-    let bias = exp_probs_b
-        .map(&r)
-        .transpose()?
-        .unwrap_or(pool[&dummy].as_ref());
-    let hash = expert_ids
-        .map(&r)
-        .transpose()?
-        .unwrap_or(pool[&dummy].as_ref());
-    let gating = match gating {
-        infr_core::graph::MoeGating::Softmax => 0,
-        infr_core::graph::MoeGating::Sigmoid => 1,
-        infr_core::graph::MoeGating::SqrtSoftplus => 2,
-    };
-    rec.moe_topk(
+    moe_compute::Routing::from_op(op, rows)?.record(
+        rec,
         pool[&logits].as_ref(),
         pool[&ids].as_ref(),
         pool[&wts].as_ref(),
-        bias,
-        rows,
-        experts,
-        used,
-        *scale,
-        gating,
-        *norm_w,
-        exp_probs_b.is_some(),
-        *n_expert_groups,
-        *n_expert_groups_used,
-        hash,
-        expert_ids.is_some(),
-    );
+        r,
+        pool[&dummy].as_ref(),
+        None,
+    )?;
     rec.linear_f32(r(shared.gate_inp)?, r(*x)?, r(shared.gate)?, rows, ne, 1);
     let ffn = moe_compute::SmallFfn {
         ne,

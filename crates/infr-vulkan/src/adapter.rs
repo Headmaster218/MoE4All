@@ -9655,17 +9655,11 @@ fn lower_op(
             n_expert,
             n_used,
             n_ff_exp,
-            scale,
             act,
-            gating,
-            norm_w,
             weight_before,
             ep_band,
-            exp_probs_b,
-            n_expert_groups,
-            n_expert_groups_used,
             swiglu_clamp,
-            expert_ids,
+            ..
         } => {
             if let Some(shared) = shared {
                 return resident_shared::record(
@@ -9678,31 +9672,8 @@ fn lower_op(
             // outputs (`moe_weight_scale`, exact since gate/up are linear — see its shader doc),
             // with the corresponding accumulate/reduce stage told `prescaled` so it doesn't also
             // apply the weight to the (already-weighted) down output.
-            let gating_u32 = match gating {
-                infr_core::graph::MoeGating::Softmax => 0u32,
-                infr_core::graph::MoeGating::Sigmoid => 1u32,
-                infr_core::graph::MoeGating::SqrtSoftplus => 2u32,
-            };
-            let has_bias = exp_probs_b.is_some();
-            // DeepSeek V4 hash routing: the selection arrives pre-gathered, so `moe_topk` copies
-            // it in and skips its whole selection phase (see `moe_topk.comp`). Bias/hash are
-            // ignored by the shader when their flags are false, but Vulkan still requires their
-            // descriptor to remain live through submission. Keep one shared 4-byte binding in the
-            // scratch pool instead of allocating one per layer: a `Weights` dummy permanently
-            // advanced the monotonic BDA arena, while an Activation dummy could die before the
-            // recorded command was submitted.
-            let hash = expert_ids.is_some();
-            let dummy_key = if !has_bias || !hash {
-                Some(pooled(pool, be_, "moe_dummy", 4)?)
-            } else {
-                None
-            };
-            if hash && (has_bias || *n_expert_groups > 1) {
-                return Err(be(
-                    "vulkan adapter: MoeFfn expert_ids (hash routing) supplies the selection — \
-                     exp_probs_b and group routing have nothing to select",
-                ));
-            }
+            let routing = moe_compute::Routing::from_op(op, graph.desc(*x).numel() / *ne as usize)?;
+            let dummy_key = pooled(pool, be_, "moe_dummy", 4)?;
             if swiglu_clamp.is_some() && (matches!(act, Activation::Sigmoid) || *weight_before) {
                 return Err(be(
                     "vulkan adapter: MoeFfn swiglu_clamp needs a gated SiLU/GELU with \
@@ -9871,32 +9842,15 @@ fn lower_op(
             let rdt = graph.desc(*router).dtype;
             let rw = r(*router)?;
             record_moe_router_logits(be_, rdt, rw, rxb, logits.get(pool), rows, ne, n_expert, rec);
-            let bias_buf: &dyn Buffer = match exp_probs_b {
-                Some(epb) => r(*epb)?,
-                None => pool[dummy_key.as_ref().expect("absent bias allocated dummy")].as_ref(),
-            };
-            let hash_buf: &dyn Buffer = match expert_ids {
-                Some(hid) => r(*hid)?,
-                None => pool[dummy_key.as_ref().expect("absent hash ids allocated dummy")].as_ref(),
-            };
-            // Top-`n_used` per token (gating-dependent weighting), weights pre-scaled by `scale`.
-            rec.moe_topk(
+            routing.record(
+                rec,
                 logits.get(pool),
                 ids.get(pool),
                 wts.get(pool),
-                bias_buf,
-                rows,
-                n_expert,
-                n_used,
-                *scale,
-                gating_u32,
-                *norm_w,
-                has_bias,
-                *n_expert_groups,
-                *n_expert_groups_used,
-                hash_buf,
-                hash,
-            );
+                r,
+                pool[&dummy_key].as_ref(),
+                None,
+            )?;
             // EP: rewrite the global top-k ids into this rank's local shard indices (out-of-band →
             // id 0, weight 0). The id-indexed GEMVs below then read the local bank; the weighted
             // `moe_accumulate` drops the zero-weight (out-of-band) slots. No-op off EP.
@@ -10025,12 +9979,12 @@ fn lower_op(
             qk_nope_dim,
             qk_rope_dim,
             v_head_dim,
-            scale,
             mask,
             pos,
             theta,
             freq_factors,
             key_bias,
+            scale,
         } => {
             // `mla.comp` holds the absorbed query and the V accumulator in FIXED-size shared
             // arrays, so an over-wide latent would write past them (shared memory is not bounds
@@ -19040,25 +18994,15 @@ fn execute_paged_moe<'a>(
         n_expert,
         n_used,
         n_ff_exp,
-        scale,
         act,
         gating,
-        norm_w,
         weight_before,
-        exp_probs_b,
         n_expert_groups,
-        n_expert_groups_used,
         swiglu_clamp,
-        expert_ids,
         ..
     } = op
     else {
         unreachable!("execute_paged_moe only ever called for an Op::MoeFfn");
-    };
-    let gating_u32 = match gating {
-        infr_core::graph::MoeGating::Softmax => 0u32,
-        infr_core::graph::MoeGating::Sigmoid => 1u32,
-        infr_core::graph::MoeGating::SqrtSoftplus => 2u32,
     };
     let (ne, n_expert, n_used, nff) = (
         *ne as usize,
@@ -19105,13 +19049,10 @@ fn execute_paged_moe<'a>(
     // Bias/hash descriptors are ignored when their flags are false, but the binding still has to
     // outlive the recorded command. One pooled dummy serves both absent inputs across every layer
     // and every execute in the current phase.
-    let has_bias = exp_probs_b.is_some();
-    let hash = expert_ids.is_some();
-    let dummy_key = if !has_bias || !hash {
-        Some(pooled(pool, be_, "moe_dummy", 4)?)
-    } else {
-        None
-    };
+    let routing = moe_compute::Routing::from_op(op, rows)?;
+    let has_bias = routing.params.has_bias;
+    let hash = routing.params.hash;
+    let dummy_key = pooled(pool, be_, "moe_dummy", 4)?;
     if swiglu_clamp.is_some() && (matches!(act, Activation::Sigmoid) || *weight_before) {
         return Err(be(
             "vulkan adapter: paged MoeFfn swiglu_clamp needs a gated SiLU/GELU with \
@@ -19212,10 +19153,7 @@ fn execute_paged_moe<'a>(
                 } else {
                     rc.linear(rw, rxb, pool[&next_logits].as_ref(), 1, ne, target_n_expert);
                 }
-                let dummy = pool[dummy_key
-                    .as_ref()
-                    .expect("Qwen expert prefetch always has an absent-bias dummy")]
-                .as_ref();
+                let dummy = pool[&dummy_key].as_ref();
                 rc.label_next("expert_prefetch_topk");
                 rc.moe_topk(
                     pool[&next_logits].as_ref(),
@@ -19300,14 +19238,6 @@ fn execute_paged_moe<'a>(
             n_expert,
             rc,
         );
-        let bias_buf: &dyn Buffer = match exp_probs_b {
-            Some(epb) => r(*epb)?,
-            None => pool[dummy_key.as_ref().expect("absent bias allocated dummy")].as_ref(),
-        };
-        let hash_buf: &dyn Buffer = match expert_ids {
-            Some(id) => r(*id)?,
-            None => pool[dummy_key.as_ref().expect("absent hash ids allocated dummy")].as_ref(),
-        };
         let tap = cpu_miss_input
             .map(|key| -> Result<_> { Ok((r(*x)?, pool[&key].as_ref())) })
             .transpose()?;
@@ -19341,18 +19271,7 @@ fn execute_paged_moe<'a>(
                             pool[&wts].as_ref(),
                             [bases[0], bases[1], bases[2]],
                             route.ordinal,
-                            crate::recorder::owned_topk::TopkParams {
-                                rows,
-                                experts: n_expert,
-                                used: n_used,
-                                scale: *scale,
-                                gating: gating_u32,
-                                norm_w: *norm_w,
-                                has_bias,
-                                groups: *n_expert_groups,
-                                groups_used: *n_expert_groups_used,
-                                hash,
-                            },
+                            routing.params,
                             ordinary,
                             tap.is_some(),
                         );
@@ -19361,24 +19280,15 @@ fn execute_paged_moe<'a>(
             }
         }
         if deferred_topk.is_none() {
-            rc.moe_topk_with_tap(
+            routing.record(
+                rc,
                 pool[&logits].as_ref(),
                 pool[&ids_key].as_ref(),
                 pool[&wts].as_ref(),
-                bias_buf,
-                rows,
-                n_expert,
-                n_used,
-                *scale,
-                gating_u32,
-                *norm_w,
-                has_bias,
-                *n_expert_groups,
-                *n_expert_groups_used,
-                hash_buf,
-                hash,
+                r,
+                pool[&dummy_key].as_ref(),
                 tap,
-            );
+            )?;
         }
         if let Some(shared) = shared {
             // One scalar raw gate logit per row. It is independent of top-k and remains a tiny
@@ -20396,84 +20306,75 @@ fn execute_paged_moe<'a>(
                 } else {
                     MOE_ROW_MASK_NONE
                 };
-                {
-                    let guard = be_.moe_pager().lock().unwrap();
-                    let sess = guard.as_ref().expect("checked above");
-                    moe_compute::projection(
-                        graph.mtp_verify && !graph.independent_rows,
-                        rec2,
-                        gdt,
-                        sess.arena_addr(gate_id)?,
-                        sess.slot_bytes(gate_id)? as u32,
-                        sess.tape(),
-                        pool[&ids_key].as_ref(),
-                        n_used,
-                        gate_hit_w as usize,
-                        shared_wgate,
-                        xb,
-                        false,
-                        pool[&gbuf].as_ref(),
-                        ne,
-                        gu_width,
-                        rows,
-                        first_mask,
-                        first_row_mask_bank,
-                    );
-                    moe_compute::projection(
-                        graph.mtp_verify && !graph.independent_rows,
-                        rec2,
-                        udt,
-                        sess.arena_addr(up_id)?,
-                        sess.slot_bytes(up_id)? as u32,
-                        sess.tape(),
-                        pool[&ids_key].as_ref(),
-                        n_used,
-                        up_hit_w as usize,
-                        shared_wup,
-                        xb,
-                        false,
-                        pool[&ubuf].as_ref(),
-                        ne,
-                        nff,
-                        rows,
-                        first_mask,
-                        first_row_mask_bank,
-                    );
-                }
-                moe_compute::activation(
-                    rec2,
-                    *act,
-                    pool[&gbuf].as_ref(),
-                    Some(pool[&ubuf].as_ref()),
-                    pool[&abuf].as_ref(),
-                    physical_slots,
+                let ffn = moe_compute::SmallFfn {
+                    ne,
                     nff,
-                    *swiglu_clamp,
-                    narrow_hit_activation.then_some(first_mask),
-                )?;
+                    rows,
+                    used: n_used,
+                    slots: physical_slots,
+                    act: *act,
+                    weight_before: false,
+                    clamp: *swiglu_clamp,
+                };
+                let buffers = moe_compute::SmallBuffers {
+                    gate: pool[&gbuf].as_ref(),
+                    up: Some(pool[&ubuf].as_ref()),
+                    activation: pool[&abuf].as_ref(),
+                    output: pool[&ybuf].as_ref(),
+                };
                 {
                     let guard = be_.moe_pager().lock().unwrap();
                     let sess = guard.as_ref().expect("checked above");
-                    moe_compute::projection(
-                        graph.mtp_verify && !graph.independent_rows,
+                    let project = |role,
+                                   input: &dyn Buffer,
+                                   per_slot,
+                                   output: &dyn Buffer,
+                                   k,
+                                   n|
+                     -> Result<()> {
+                        let (dtype, bank, offset, shared_weight) = match role {
+                            moe_compute::ProjectionRole::Gate => {
+                                (gdt, gate_id, gate_hit_w, shared_wgate)
+                            }
+                            moe_compute::ProjectionRole::Up => (udt, up_id, up_hit_w, shared_wup),
+                            moe_compute::ProjectionRole::Down => {
+                                (ddt, down_id, down_hit_w, shared_wdown)
+                            }
+                        };
+                        moe_compute::projection(
+                            graph.mtp_verify && !graph.independent_rows,
+                            rec2,
+                            dtype,
+                            sess.arena_addr(bank)?,
+                            sess.slot_bytes(bank)? as u32,
+                            sess.tape(),
+                            pool[&ids_key].as_ref(),
+                            n_used,
+                            offset as usize,
+                            shared_weight,
+                            input,
+                            per_slot,
+                            output,
+                            k,
+                            n,
+                            rows,
+                            first_mask,
+                            first_row_mask_bank,
+                        );
+                        Ok(())
+                    };
+                    ffn.inputs(buffers, xb, project)?;
+                    ffn.activate(
                         rec2,
-                        ddt,
-                        sess.arena_addr(down_id)?,
-                        sess.slot_bytes(down_id)? as u32,
-                        sess.tape(),
-                        pool[&ids_key].as_ref(),
-                        n_used,
-                        down_hit_w as usize,
-                        shared_wdown,
-                        pool[&abuf].as_ref(),
-                        true,
-                        pool[&ybuf].as_ref(),
-                        nff,
-                        ne,
-                        rows,
-                        first_mask,
-                        first_row_mask_bank,
-                    );
+                        buffers,
+                        pool[&wts].as_ref(),
+                        if narrow_hit_activation {
+                            moe_compute::ActivationRows::Scalar(first_mask)
+                        } else {
+                            moe_compute::ActivationRows::All
+                        },
+                    )?;
+                    ffn.down(buffers, project)?;
                 }
                 promotion_probe = Some(submit_prefill_compute(be_, rec, ps, pool)?);
                 let fresh = be_.recorder()?;

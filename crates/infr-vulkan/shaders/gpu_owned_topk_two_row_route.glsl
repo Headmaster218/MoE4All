@@ -9,71 +9,12 @@ layout(std430, binding = 9) buffer RouterWeights { float wts[]; };
 #endif
 
 const uint TWO_ROW_OWNER_MAX_LAYERS = 128u;
-const uint TWO_ROW_MAX_PER_LANE = 16u;
+#define MOE_ROUTE_GENERAL
+#define MOE_ROUTE_EXTRA_ID(index, id) blocks[index] = id
+#include "moe_route_wave32.glsl"
 
-float row_sel_score(float logit) {
-    if (p.pool_start2 == 0u) return logit;
-    return 1.0 / (1.0 + exp(-logit));
-}
-
-float row_score_of(float logit, float mx) {
-    if (p.pool_start2 == 0u) return exp(logit - mx);
-    return 1.0 / (1.0 + exp(-logit));
-}
-
-// A single subgroup owns each row. Repartitioning candidates does not change
-// strict > local selection or global (maximum score, lowest ID) tie-breaking.
-// Keep sel_score + zero adjustment, including sigmoid saturation ties.
 void route_two_row(uint row) {
-    uint lane = gl_SubgroupInvocationID;
-    uint lbase = row * p.experts, obase = row * p.used;
-    float raw[TWO_ROW_MAX_PER_LANE];
-    uint live = 0u;
-    for (uint j = 0u; j < TWO_ROW_MAX_PER_LANE; ++j) {
-        uint e = lane + 32u * j;
-        raw[j] = e < p.experts ? logits[lbase + e] : -1e30;
-        if (e < p.experts) live |= 1u << j;
-    }
-    for (uint rank = 0u; rank < p.used; ++rank) {
-        float best = -1e30;
-        uint best_id = 0xffffffffu;
-        for (uint j = 0u; j < TWO_ROW_MAX_PER_LANE; ++j) {
-            if ((live & (1u << j)) != 0u) {
-                uint e = lane + 32u * j;
-                float score = row_sel_score(raw[j]) + 0.0;
-                if (score > best) {
-                    best = score;
-                    best_id = e;
-                }
-            }
-        }
-        float wave_best = subgroupMax(best);
-        uint winner = subgroupMin(best == wave_best ? best_id : 0xffffffffu);
-        winner = min(winner, p.experts - 1u);
-        if (lane == 0u) {
-            ids[obase + rank] = winner;
-            blocks[obase + rank] = winner;
-        }
-        if (lane == (winner & 31u)) live &= ~(1u << (winner >> 5u));
-    }
-    // Same writer reads its own IDs, just as general moe_topk weights_of().
-    // Preserve selected-max and the original sequential rank sum/recompute order;
-    // do not use the first selected logit or a subgroup floating reduction.
-    if (lane == 0u) {
-        float mx = -1e30;
-        for (uint rank = 0u; rank < p.used; ++rank) {
-            float value = logits[lbase + ids[obase + rank]];
-            if (value > mx) mx = value;
-        }
-        float sum = 0.0;
-        for (uint rank = 0u; rank < p.used; ++rank)
-            sum += row_score_of(logits[lbase + ids[obase + rank]], mx);
-        sum = max(sum, 1e-20);
-        for (uint rank = 0u; rank < p.used; ++rank)
-            wts[obase + rank] =
-                row_score_of(logits[lbase + ids[obase + rank]], mx)
-                / sum * uintBitsToFloat(p.pool_start1);
-    }
+    moe_route_general_wave32(row, p.experts, p.used, uintBitsToFloat(p.pool_start1), p.pool_start2);
 }
 
 // SG0 classifies BOTH rows as one role-major owner request. A duplicate across

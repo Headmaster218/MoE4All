@@ -8,61 +8,14 @@ layout(std430, binding = 8) readonly buffer RouterLogits { float logits[]; };
 layout(std430, binding = 9) buffer RouterWeights { float wts[]; };
 #endif
 
-float many_sel_score(float value) {
-    return p.pool_start2 == 0u ? value : 1.0 / (1.0 + exp(-value));
-}
-float many_weight_score(float value, float mx) {
-    return p.pool_start2 == 0u ? exp(value - mx) : 1.0 / (1.0 + exp(-value));
-}
+#define MOE_ROUTE_GENERAL
+#define MOE_ROUTE_EXTRA_ID(index, id) blocks[index] = id
+#include "moe_route_wave32.glsl"
 
 void route_many_row(uint row) {
-    uint lane = gl_SubgroupInvocationID;
-    uint lbase = row * p.experts, obase = row * p.used;
-    float raw[16];
-    uint live = 0u;
-    for (uint j = 0u; j < 16u; ++j) {
-        uint e = lane + 32u * j;
-        raw[j] = e < p.experts ? logits[lbase + e] : -1e30;
-        if (e < p.experts) live |= 1u << j;
-    }
-    for (uint rank = 0u; rank < p.used; ++rank) {
-        float best = -1e30;
-        uint best_id = NONE;
-        for (uint j = 0u; j < 16u; ++j) {
-            if ((live & (1u << j)) != 0u) {
-                uint e = lane + 32u * j;
-                float score = many_sel_score(raw[j]) + 0.0;
-                if (score > best) { best = score; best_id = e; }
-            }
-        }
-        float wave_best = subgroupMax(best);
-        uint winner = subgroupMin(best == wave_best ? best_id : NONE);
-        winner = min(winner, p.experts - 1u);
-        if (lane == 0u) {
-            ids[obase + rank] = winner;
-            blocks[obase + rank] = winner;
-        }
-        if (lane == (winner & 31u)) live &= ~(1u << (winner >> 5u));
-    }
-    // Preserve the general router's selected-max and sequential rank sum.
-    if (lane == 0u) {
-        float mx = -1e30;
-        for (uint rank = 0u; rank < p.used; ++rank) {
-            float value = logits[lbase + ids[obase + rank]];
-            if (value > mx) mx = value;
-        }
-        float sum = 0.0;
-        for (uint rank = 0u; rank < p.used; ++rank)
-            sum += many_weight_score(logits[lbase + ids[obase + rank]], mx);
-        sum = max(sum, 1e-20);
-        for (uint rank = 0u; rank < p.used; ++rank)
-            wts[obase + rank] = many_weight_score(logits[lbase + ids[obase + rank]], mx)
-                / sum * uintBitsToFloat(p.pool_start1);
-    }
+    moe_route_general_wave32(row, p.experts, p.used, uintBitsToFloat(p.pool_start1), p.pool_start2);
 }
 
-// All WG lanes participate, including inactive routing subgroups. Read the
-// complete shared prefix, never subgroupBroadcast with an index above 31.
 void classify_many_row_ids() {
     uint lane = gl_LocalInvocationIndex;
     if (lane == 0u) route_unique_ids = 0u;
