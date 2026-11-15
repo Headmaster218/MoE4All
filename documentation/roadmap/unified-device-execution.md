@@ -493,3 +493,81 @@ precise admission failure is still pending; neither RAM budget defaults nor OS
 settings were modified. Raw accounting is in capacity-accounting.json.
 
 </details>
+
+## 2026-11-15: transfer policy and slow-device residency
+
+Follow-up task `20261115-090000-flash-transfer-placement-8d3c` keeps the ordinary
+N-device executor and existing Decode hit-first. The two XTX devices have measured
+host uploads of about 3.07 and 26.9 GB/s; this is a measured asymmetry, not an
+assumed PCIe generation or lane count.
+
+Background Prefill DMA was gated on a CPU-mappable target arena, unnecessarily
+excluding ordinary device-local targets. It now accepts a compatible background
+transfer executor as well. Existing lane fences and consumer waits still apply;
+non-imported staging is bounded to one weight bank. Synchronous fallback remains.
+No Decode FFN kernel, hit-first schedule, engine budget or OS setting changes.
+
+Real approximately 30K input, ctx38912, eight reserved slots, RAM48GiB, Q8 KV,
+MTP off. Each case generates 512 tokens/lane, excluding the first 128 visible
+events. Decode is aggregate tok/s over the common active interval, without trace.
+The first x1 prompt is a full Prefill; later cohorts reuse the 30607-token prefix.
+
+| FlashNext placement | First full Prefill | x1 | x2 | x4 | x8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous 24/24 | 233.15 | 30.10 | 67.87 | 80.08 | 90.35 |
+| Background DMA, same 24/24 | 257.59 | 30.11 | 67.66 | 80.06 | 90.34 |
+| Manual 14/34, slow stage fully resident | 1113.39 | 39.95 | 70.91 | 87.85 | 113.55 |
+| Constrained automatic 15/33, slow stage fully resident | 395.87 | 37.58 | 73.88 | 92.30 | 119.57 |
+
+The unchanged-layout DMA comparison preserves all 15 generated texts across
+x1/x2/x4/x8. The previous run is historical, not an interleaved statistical trial.
+An additional same-R1-executable control with only `prefill_upload_async=false`
+measured229.11 tok/s versus257.59 with background DMA, a12.4% single-pair gain.
+That control generates only128 tokens: its Decode rate is not compared with the
+512-token matrix.
+Manual residency has the same 18 permanent layers and 29.39GiB RAM expert payload
+as the 24/24 case; it moves all 30 paged layers to the faster device, where the
+payload is fully imported. The slow device still exchanges activations, but never
+fetches experts. Fast-stage Prefill reaches 2560 rows/three lanes, compared with
+1536/two lanes per device in the original layout.
+
+The explicit policy `multi.pipeline_layers=auto-resident:Vulkan0` requires that
+device's complete stage resident, then solves contiguous layer counts. The cost
+includes compute, mapped bytes/GPU-copy bandwidth, remaining bytes/host-upload
+bandwidth, per-layer probability of CPU assistance times a measured fixed cost,
+and activation edges. A uniform-request miss estimate is used when no heat curve
+is available. Mapping capacity is an upper bound, not a promise of import success;
+CPU fixed cost is a two-small-completion estimate, not an isolated full miss trace.
+
+Selected full-resident masks and legal Prefill caps now reach the existing loader.
+Flat KV is priced for full-resident stages; temporary Prefill scratch is not
+charged as permanent Decode workspace. Explicit user pins remain mandatory.
+The selected 15/33 plan loads successfully with 28.45GiB host experts, fully
+imported on the fast device, and passes final arena residency validation.
+
+Automatic is not globally optimal: keeping a fifteenth layer resident leaves a
+512-row Prefill cap on the slow stage, so it loses most of the manual layout's
+Prefill gain. The current objective prioritizes Decode latency/throughput, without
+an assumed request-length weighting. The new constraint is opt-in; ordinary
+`auto`, explicit layer counts, runtime scheduling and budgets retain their policy.
+
+An unconstrained prototype selected18/30, imported43.23GiB host experts, then
+failed final arena residency validation. Preserve that failed candidate; it is
+not an accepted default or a measured throughput result. The precise driver
+admission limit remains unresolved. No extra host/device budget or pagefile
+changes were used to hide the failure.
+
+35B fixed20/20 control on the modified executable: x1=129.96, x4=303.14 tok/s,
+versus prior128.26/302.63. A prototype auto23/17 was slower114.97/274.51; this
+supports preserving the ordinary policy rather than promoting the new estimator
+unconditionally. Prefill comparisons must use the same first-request shape;
+older queued x2 timing is not an isolated Prefill baseline.
+
+Checks:479 llama library tests passed,13 optional ignored;25 transfer tests passed,
+4 optional ignored; production-copy startup GPU probe, strict clippy, formatting
+and portable Windows release build passed. Local task evidence retains R1/R2/R3
+source patches, executable hashes, full outputs, failed candidates and commands.
+
+Local implementation commits: `a4acb7bd9` (background Prefill DMA admission) and
+`1af795eba` (explicit transfer-aware resident-device placement). Both are local;
+this qualification did not replace production launchers or publish a release.
