@@ -485,12 +485,16 @@ impl GpuPager {
         DeviceTransferTarget::new(buffer, offset, self.slot_bytes)
     }
 
-    fn supports_prefill_host_worker(&self, plan: &SessionTransferPlan) -> Result<bool> {
+    fn supports_prefill_uploader(
+        &self,
+        plan: &SessionTransferPlan,
+        background_dma: bool,
+    ) -> Result<bool> {
         for arena in &self.arenas {
             let len = arena.n_slots as usize * self.slot_bytes;
             let target =
                 DeviceTransferTarget::new(Arc::clone(&arena.buffer), arena.buffer_offset, len)?;
-            if !plan.supports_host_worker(&target) {
+            if !plan.supports_prefill_uploader(&target, background_dma) {
                 return Ok(false);
             }
         }
@@ -1820,9 +1824,38 @@ impl PrefillCopyJob {
         self,
         executor: &BackgroundTransferExecutor,
     ) -> Result<Option<u64>> {
+        // Imported sources need no extra payload. Otherwise retain the synchronous path's
+        // one-bank staging bound, instead of allocating a whole layer of temporary RAM.
+        let needs_staging = self.copies.iter().any(|copy| match copy {
+            PrefillCopy::Memory {
+                src, len, target, ..
+            } => {
+                let src = unsafe { std::slice::from_raw_parts(*src as *const u8, *len) };
+                self.transfer_plan.upload_needs_staging(src, target)
+            }
+            PrefillCopy::Tiered { target, .. } => target.mapped_ptr().is_none(),
+        });
+        if !needs_staging {
+            return self.execute_background_batch(executor, &self.copies);
+        }
+        let mut last = None;
+        for copies in self
+            .copies
+            .chunk_by(|left, right| left.bank() == right.bank())
+        {
+            last = self.execute_background_batch(executor, copies)?.or(last);
+        }
+        Ok(last)
+    }
+
+    fn execute_background_batch(
+        &self,
+        executor: &BackgroundTransferExecutor,
+        copies: &[PrefillCopy],
+    ) -> Result<Option<u64>> {
         let mut prepared = PreparedTransfer::default();
-        self.prepare_memory_copies(executor, &self.copies, &mut prepared)?;
-        for copy in self.copies {
+        self.prepare_memory_copies(executor, copies, &mut prepared)?;
+        for copy in copies {
             match copy {
                 PrefillCopy::Memory { .. } => {}
                 PrefillCopy::Tiered {
@@ -1834,15 +1867,17 @@ impl PrefillCopyJob {
                     ..
                 } => {
                     let len = n_blocks
-                        .checked_mul(block_bytes)
+                        .checked_mul(*block_bytes)
                         .ok_or_else(|| be("moe pager: tiered Prefill bank byte size overflow"))?;
                     if len != target.len() {
                         return Err(be("moe pager: tiered Prefill target size mismatch"));
                     }
                     self.transfer_plan.prepare_fill(
                         executor,
-                        &target,
-                        |bytes| host.materialize_stream(block_base, n_blocks, block_bytes, bytes),
+                        target,
+                        |bytes| {
+                            host.materialize_stream(*block_base, *n_blocks, *block_bytes, bytes)
+                        },
                         &mut prepared,
                     )?;
                 }
@@ -2025,7 +2060,7 @@ pub struct MoePagerSession {
     transfer_plan: Arc<SessionTransferPlan>,
     /// Session-fixed scheduling property for the existing Prefill producer. It is derived from
     /// the transfer endpoints once during model setup, before any layer can enter the pipeline.
-    prefill_host_worker_ready: bool,
+    prefill_uploader_ready: bool,
     /// Host allocations registered with the transport backend after the unified arena and fixed
     /// weights have claimed their device-visible address space. The pager does not know whether a
     /// source becomes imported, directly copied or staged.
@@ -2395,9 +2430,13 @@ impl MoePagerSession {
             vk.alloc_uninit(tape_words * 8, BufferUsage::Staging)?
         };
         let transfer_plan = SessionTransferPlan::default();
-        let prefill_host_worker_ready = pools.iter().try_fold(true, |ready, pool| {
+        let background_dma = BackgroundTransferExecutor::from_backend(vk).is_some();
+        let prefill_uploader_ready = pools.iter().try_fold(true, |ready, pool| {
             Ok::<_, infr_core::Error>(
-                ready && pool.pager.supports_prefill_host_worker(&transfer_plan)?,
+                ready
+                    && pool
+                        .pager
+                        .supports_prefill_uploader(&transfer_plan, background_dma)?,
             )
         })?;
         let resident_lut_cache = if vk.cfg().kernels.vulkan.decode_gpu_resident_fast_lut {
@@ -2428,7 +2467,7 @@ impl MoePagerSession {
             _host_tier: layout.host_tier,
             host_store_io: layout.host_store_io,
             transfer_plan: Arc::new(transfer_plan),
-            prefill_host_worker_ready,
+            prefill_uploader_ready,
             pending_transfer_sources: transfer_sources,
             sources: HashMap::new(),
             tape: Arc::from(tape),
@@ -2460,8 +2499,8 @@ impl MoePagerSession {
         self.transfer_plan = plan;
     }
 
-    pub(crate) fn prefill_host_worker_ready(&self) -> bool {
-        self.prefill_host_worker_ready
+    pub(crate) fn prefill_uploader_ready(&self) -> bool {
+        self.prefill_uploader_ready
     }
 
     /// Release the load-time runtime escrow immediately before the first forward. The returned bytes

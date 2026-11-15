@@ -750,6 +750,24 @@ impl SessionTransferPlan {
         target.mapped_ptr().is_some()
     }
 
+    /// Background DMA does not require CPU-mapped device memory. The uploader owns a
+    /// transfer-only executor; without it, retain the mapped CPU-worker fallback.
+    pub(crate) fn supports_prefill_uploader(
+        &self,
+        target: &DeviceTransferTarget,
+        background_dma: bool,
+    ) -> bool {
+        prefill_uploader_supported(
+            self.supports_host_worker(target),
+            background_dma,
+            target.dedicated_compatible,
+        )
+    }
+
+    pub(crate) fn upload_needs_staging(&self, src: &[u8], target: &DeviceTransferTarget) -> bool {
+        target.mapped_ptr().is_none() && self.imported_ranges(src).is_none()
+    }
+
     pub(crate) fn copy_on_host_worker(
         &self,
         src: &[u8],
@@ -789,6 +807,10 @@ impl SessionTransferPlan {
     ) -> Result<()> {
         executor.fill_target_now(target, fill)
     }
+}
+
+fn prefill_uploader_supported(mapped: bool, background_dma: bool, dedicated_target: bool) -> bool {
+    mapped || (background_dma && dedicated_target)
 }
 
 struct PreparedCopy {
@@ -1644,6 +1666,15 @@ mod tests {
         SessionTransferPlan,
     };
     use crate::{ImportedHostAllocation, ImportedHostShard};
+
+    #[test]
+    fn prefill_dma_is_independent_of_target_cpu_mapping() {
+        use super::prefill_uploader_supported;
+        assert!(prefill_uploader_supported(false, true, true));
+        assert!(prefill_uploader_supported(true, false, false));
+        assert!(!prefill_uploader_supported(false, false, true));
+        assert!(!prefill_uploader_supported(false, true, false));
+    }
 
     struct DummyBuffer(usize);
 

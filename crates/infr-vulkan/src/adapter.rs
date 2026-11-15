@@ -18535,10 +18535,9 @@ fn prefetch_next_moe_layer<'a>(
         ps.finish_cpu_miss(be_, pool)?;
         ps.wait_cpu_promotion(be_)?;
         ps.poll_prefill_uploads(be_)?;
-        // Dense streaming can attach staging-ring lifetime to this same segment. A transfer endpoint
-        // that cannot run on the existing host producer also takes the synchronous correctness path.
-        // This property is frozen during model setup, so previous uploads are drained before the next
-        // layer reserves a lane exactly as they were before transport was abstracted.
+        // The uploader can use either the transfer-only DMA queue or directly mapped targets.
+        // ReBAR availability must not disable the existing background-DMA path. If neither
+        // endpoint is available, drain before reusing a lane and keep synchronous correctness.
         let synchronous = !be_.cfg().paging.prefill_upload_async
             || !be_
                 .moe_pager()
@@ -18546,7 +18545,7 @@ fn prefetch_next_moe_layer<'a>(
                 .unwrap()
                 .as_ref()
                 .expect("paged execution requires a session")
-                .prefill_host_worker_ready();
+                .prefill_uploader_ready();
         if synchronous {
             ps.finish_prefill_uploads(be_)?;
         }
