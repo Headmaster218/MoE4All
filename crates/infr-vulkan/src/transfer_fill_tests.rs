@@ -4,6 +4,32 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+#[test]
+fn background_staging_retry_is_only_for_pre_submit_memory_pressure() {
+    for error in [
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+    ] {
+        assert!(background_staging_pressure(&background_staging_error(
+            error,
+            "allocation"
+        )));
+    }
+    for error in [
+        vk::Result::ERROR_DEVICE_LOST,
+        vk::Result::ERROR_MEMORY_MAP_FAILED,
+        vk::Result::ERROR_INVALID_EXTERNAL_HANDLE,
+    ] {
+        assert!(!background_staging_pressure(&background_staging_error(
+            error,
+            "allocation"
+        )));
+    }
+    assert!(!background_staging_pressure(
+        &infr_core::error::Error::Aborted
+    ));
+}
+
 struct DummyBuffer(usize);
 
 impl Buffer for DummyBuffer {

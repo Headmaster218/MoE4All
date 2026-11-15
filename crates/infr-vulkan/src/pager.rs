@@ -1853,6 +1853,24 @@ impl PrefillCopyJob {
         executor: &BackgroundTransferExecutor,
         copies: &[PrefillCopy],
     ) -> Result<Option<u64>> {
+        let prepared = match self.prepare_background_batch(executor, copies) {
+            Ok(prepared) => prepared,
+            Err(error) if crate::transfer::background_staging_pressure(&error) => {
+                // Preparation has not submitted anything. Its partial staging owners have
+                // dropped, and this lane is still exclusively held by the upload job.
+                tracing::warn!(%error, "Prefill staging bank exceeded driver headroom; retrying bounded chunks");
+                return self.execute_background_bounded(executor, copies);
+            }
+            Err(error) => return Err(error),
+        };
+        Self::finish_background_batch(executor, prepared)
+    }
+
+    fn prepare_background_batch(
+        &self,
+        executor: &BackgroundTransferExecutor,
+        copies: &[PrefillCopy],
+    ) -> Result<PreparedTransfer> {
         let mut prepared = PreparedTransfer::default();
         self.prepare_memory_copies(executor, copies, &mut prepared)?;
         for copy in copies {
@@ -1883,11 +1901,91 @@ impl PrefillCopyJob {
                 }
             }
         }
+        Ok(prepared)
+    }
+
+    fn finish_background_batch(
+        executor: &BackgroundTransferExecutor,
+        prepared: PreparedTransfer,
+    ) -> Result<Option<u64>> {
         let value = prepared.submit_background(executor)?;
         if let Some(value) = value {
             executor.wait(value)?;
         }
         Ok(value)
+    }
+
+    fn execute_background_bounded(
+        &self,
+        executor: &BackgroundTransferExecutor,
+        copies: &[PrefillCopy],
+    ) -> Result<Option<u64>> {
+        let mut last = None;
+        for copy in copies {
+            let (units, stride, target) = match copy {
+                PrefillCopy::Memory { len, target, .. } => (*len / 4, 4, target),
+                PrefillCopy::Tiered {
+                    n_blocks,
+                    block_bytes,
+                    target,
+                    ..
+                } => (*n_blocks, *block_bytes, target),
+            };
+            if units == 0 || stride == 0 || units.checked_mul(stride) != Some(target.len()) {
+                return Err(be("bounded Prefill upload has invalid unit geometry"));
+            }
+            let mut chunk_units = ((32 * 1024 * 1024) / stride).max(1);
+            let mut done = 0;
+            while done < units {
+                let count = chunk_units.min(units - done);
+                let offset = done * stride;
+                let bytes = count * stride;
+                let target = target.subtarget(offset, bytes)?;
+                let mut prepared = PreparedTransfer::default();
+                let prepare = match copy {
+                    PrefillCopy::Memory { src, .. } => {
+                        let source = unsafe {
+                            std::slice::from_raw_parts((*src as *const u8).add(offset), bytes)
+                        };
+                        self.transfer_plan
+                            .prepare_upload(executor, source, &target, &mut prepared)
+                    }
+                    PrefillCopy::Tiered {
+                        host,
+                        block_base,
+                        block_bytes,
+                        ..
+                    } => {
+                        let first = u32::try_from(done)
+                            .ok()
+                            .and_then(|offset| block_base.checked_add(offset))
+                            .ok_or_else(|| be("bounded Prefill block id overflow"))?;
+                        self.transfer_plan.prepare_fill(
+                            executor,
+                            &target,
+                            |bytes| host.materialize_stream(first, count, *block_bytes, bytes),
+                            &mut prepared,
+                        )
+                    }
+                };
+                match prepare {
+                    Ok(()) => {
+                        // Waiting retires this chunk's staging before the next allocation.
+                        // A submitted/failed copy is never retried. Publication remains once
+                        // per complete bank in the caller, including partially mapped sources.
+                        last = Self::finish_background_batch(executor, prepared)?.or(last);
+                        done += count;
+                    }
+                    Err(error)
+                        if crate::transfer::background_staging_pressure(&error) && count > 1 =>
+                    {
+                        chunk_units = (count / 2).max(1);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(last)
     }
 
     pub(crate) fn execute<E: TransferExecutor>(self, executor: &E) -> Result<()> {
@@ -5142,6 +5240,89 @@ mod tests {
     }
 
     struct PatternBlockIo;
+
+    #[test]
+    #[ignore = "requires a discrete Vulkan device with a dedicated transfer queue"]
+    fn bounded_background_prefill_matches_memory_and_ssd_sources() -> Result<()> {
+        struct IdPatternIo;
+        impl BlockIo for IdPatternIo {
+            fn read_block(&self, desc: &BlockDesc, dst: &mut [u8]) -> Result<()> {
+                for (index, byte) in dst[..desc.nbytes()].iter_mut().enumerate() {
+                    *byte = (index as u8).wrapping_mul(17).wrapping_add(desc.id as u8);
+                }
+                Ok(())
+            }
+        }
+        const BLOCK: usize = 1024 * 1024;
+        const BLOCKS: usize = 35;
+        const BASE: u32 = 7;
+        let bytes = BLOCK * BLOCKS;
+        let backend = VulkanBackend::new()?;
+        let executor = BackgroundTransferExecutor::from_backend(&backend)
+            .ok_or_else(|| be("test requires background transfer support"))?;
+        let buffer: Arc<dyn Buffer> =
+            Arc::from(backend.alloc_uninit(bytes, BufferUsage::Activations)?);
+        let target = DeviceTransferTarget::new(Arc::clone(&buffer), 0, bytes)?;
+        assert!(
+            target.mapped_ptr().is_none(),
+            "test requires ordinary device-local target"
+        );
+        let owner = AlignedHostBuffer::new(bytes)?;
+        let source = unsafe { std::slice::from_raw_parts_mut(owner.as_ptr(), bytes) };
+        for (index, byte) in source.iter_mut().enumerate() {
+            *byte = (index as u8)
+                .wrapping_mul(17)
+                .wrapping_add(BASE as u8 + (index / BLOCK) as u8);
+        }
+        let plan = Arc::new(SessionTransferPlan::new(Vec::new()));
+        let host = Arc::new(InclusiveHostCache::new(0, BLOCK, Arc::new(IdPatternIo))?);
+        for block in 0..BLOCKS {
+            host.register(BlockDesc {
+                id: BASE + block as u32,
+                extents: vec![infr_core::blockio::BlockExtent {
+                    offset: block as u64 * BLOCK as u64,
+                    len: BLOCK,
+                }],
+            })?;
+        }
+        let copies = [
+            PrefillCopy::Memory {
+                bank: 0,
+                src: source.as_ptr() as usize,
+                len: bytes,
+                target: target.clone(),
+                _owner: Arc::clone(&owner),
+            },
+            PrefillCopy::Tiered {
+                bank: 0,
+                host,
+                block_base: BASE,
+                n_blocks: BLOCKS,
+                block_bytes: BLOCK,
+                target,
+            },
+        ];
+        for copy in copies {
+            let job = PrefillCopyJob {
+                buf_id: 0,
+                transfer_plan: Arc::clone(&plan),
+                copies: vec![copy],
+                _allocations: Vec::new(),
+            };
+            job.execute_background_bounded(&executor, &job.copies)?;
+            let mut actual = vec![0u8; bytes];
+            backend.download(buffer.as_ref(), &mut actual)?;
+            assert_eq!(actual.as_slice(), source);
+            assert!(
+                !backend
+                    .shared
+                    .dedicated_transfer_keepalive_pending
+                    .load(std::sync::atomic::Ordering::Acquire),
+                "each bounded chunk must retire its staging owner before reuse"
+            );
+        }
+        Ok(())
+    }
 
     impl BlockIo for PatternBlockIo {
         fn read_block(&self, desc: &BlockDesc, dst: &mut [u8]) -> Result<()> {

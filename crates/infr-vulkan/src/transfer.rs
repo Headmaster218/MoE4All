@@ -28,6 +28,31 @@ pub(crate) struct TransferCopyBatch {
 
 const DEDICATED_TRANSFER_COMMAND_SLOTS: usize = 3;
 
+const BACKGROUND_STAGING_PRESSURE: &str = "background staging memory pressure: ";
+
+pub(crate) fn background_staging_pressure(error: &infr_core::error::Error) -> bool {
+    matches!(error, infr_core::error::Error::Backend(message)
+        if message.starts_with(BACKGROUND_STAGING_PRESSURE))
+}
+
+fn background_staging_error(
+    error: vk::Result,
+    operation: impl std::fmt::Display,
+) -> infr_core::error::Error {
+    let pressure = matches!(
+        error,
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+    );
+    be(format!(
+        "{}{operation}: {error}",
+        if pressure {
+            BACKGROUND_STAGING_PRESSURE
+        } else {
+            ""
+        }
+    ))
+}
+
 pub(crate) type RetiredTransferKeepalive = [Vec<Arc<dyn Buffer>>; DEDICATED_TRANSFER_COMMAND_SLOTS];
 
 struct DedicatedTransferCommandSlot {
@@ -1313,10 +1338,13 @@ fn make_dedicated_host_transfer_buffer(
         Ok(memory) => memory,
         Err(error) => {
             unsafe { shared.device.destroy_buffer(buffer, None) };
-            return Err(be(format!(
-                "allocate_memory(background-transfer-staging, {}): {error}",
-                requirements.size
-            )));
+            return Err(background_staging_error(
+                error,
+                format!(
+                    "allocate_memory(background-transfer-staging, {})",
+                    requirements.size
+                ),
+            ));
         }
     };
     let ptr = match unsafe {
@@ -1330,9 +1358,10 @@ fn make_dedicated_host_transfer_buffer(
                 shared.device.free_memory(memory, None);
                 shared.device.destroy_buffer(buffer, None);
             }
-            return Err(be(format!(
-                "map_memory(background-transfer-staging): {error}"
-            )));
+            return Err(background_staging_error(
+                error,
+                "map_memory(background-transfer-staging)",
+            ));
         }
     };
     if let Err(error) = unsafe { shared.device.bind_buffer_memory(buffer, memory, 0) } {
