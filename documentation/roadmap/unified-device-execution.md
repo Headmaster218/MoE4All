@@ -1,7 +1,6 @@
 # Unified N-device MoE runtime — implementation ledger
 
-Updated 2026-11-15 after the original integration was incorrectly narrowed to
-sharing an ordinary Decode helper. The authoritative structural contract is
+Reviewed 2026-11-16 after three integration rounds. The authoritative structural contract is
 [MoE runtime definition](moe-runtime-definition.md). This file retains the
 implementation ledger and evidence; historical completion statements do not
 override that definition.
@@ -10,7 +9,36 @@ override that definition.
 该表逐项列出单卡常驻、单卡分页、多卡常驻、多卡分页的当前状态及统一目标。
 以下历史“完成”记录证明当时的上层运行时/阶段性验收，不代表资源分配、KV、融合、准备与专家执行包装已全部收敛。
 固定专家可保留不可淘汰的只读地址供应单元，不要求为形式统一引入无必要的 LRU 维护。
-本轮审阅进一步明确：单卡和多卡都必须支持同卡按层混合常驻/分页，Prefill/Decode 公共运算按对照表 E 节收敛；Prefill 先做按卡流水 ubatch，小块专项优化后续再做。当前单请求仍只有一个在途 ubatch，要等末卡完成才发下一块，这部分尚未达标，见 B07。
+2026-11-15 的基准审阅明确：单卡和多卡都必须支持同卡按层混合常驻/分页，Prefill/Decode 公共运算按对照表 E 节收敛；Prefill 先做按卡流水 ubatch，小块专项优化后续再做。当时单请求只有一个在途 ubatch；第三轮已实现同请求多块跨卡流水，不能再把该历史缺口当作当前状态。
+
+## 2026-11-16 复核：当前状态与后续工作
+
+**整体尚未完成。** 本次状态基准为已提交的 `e84f70e81`；工作区中的进行中修改不计入已验收成果。此前的整体完成声明收回，原始测试、性能和成品身份保留。以下为当前状态入口，优先于本文件后面的历史勾选和阶段性结论。
+
+第一阶段是专家目录/LRU 与所有权统一，第二阶段才是整个普通 MoE 运行时统一。第二阶段的三轮推进为：
+
+| 轮次与范围 | 已完成的主要工作 | 当轮结束时的缺口 |
+|---|---|---|
+| 第一轮，`ca621c11d..a4026f629` | 共用普通设备前向及部分准备、采样和错误处理 | 上层两套管理器仍在，多卡公共前缀未接通；仅共用 forward 不满足总目标 |
+| 第二轮，`a4026f629..78e846511` | 共同 `MoERuntime`、会话/调度/前缀/checkpoint/恢复、各普通 MoE 入口；期间另补 DMA 和层放置策略 | 底层资源、专家计算及优化资格仍有分叉，同请求 Prefill 尚未跨卡流水 |
+| 第三轮，`78e846511..e84f70e81` | 有界 Prefill ubatch 流水、公共专家 FFN/MMQ、图分析、资源视图和分段 KV；修复准入与传输边界问题 | 下列 PLE 连续执行、重放融合差异及退场/最终验收仍待收敛 |
+
+三轮合计源码（含测试）净增 8,132 行，文档净增 1,035 行；专用测试文件净增 1,393 行，行内测试未从源码中剥离。这个统计不是生产代码净增或结构完成证明。接下来必须按定义 §5 追踪旧实现的替换和退场，不能只继续叠加适配层。
+
+| 顺序 | 工作 | 完成条件与当前状态 |
+|---|---|---|
+| 1 | 审计整个调用链及优化资格，建立旧新实现对应表 | 覆盖入口/调度/会话、启动与资源、公共层与专家计算、准备/重放、Prefill 流水和切换回收；列出实际调用者及必要差异。已有共同实现保留，不另造第四套运行时。**待完成退场审计** |
+| 2 | 将 PLE 分阶段连续执行与分页 owner 解耦 | `staged_continuity_supported` 仍要求 `moe_paged` 和已持有的 `gpu_copy`；全常驻阶段会退到前段排空后单独执行后段。应共用执行作用域、资源寿命和衔接，仅按需接入 owner/miss 协助。不能只删除资格判断，也不能重跑已执行的 L0。**已确认实现缺口** |
+| 3 | 补齐分段 Q8 KV 写入的动态重放融合 | 静态路径已有融合，`record_decode_replay` 的分段融合表仍为空。支持实际动态位置、分段/环形边界和失效重录；保留原重放与通用回退，按合法布局/能力选择。**已确认优化覆盖缺口，收益待测** |
+| 4 | 各模块接管时同步删除或委托旧实现 | 记录旧实现、公共实现、剩余调用者、处置与证据。dense/MTP/Lookup 的必要兼容保留；删除无调用的旧普通 MoE 逻辑和无独立价值的旧结构测试。清理贯穿步骤 1–3，不作为可选尾项。**待完成** |
+| 5 | 补受影响组合的最终验证 | 先模块，再 35B，再 FlashNext。重点补 FlashNext 超过现有 96K 全图阈值的 PLE 分段、常驻/分页/同卡混合，以及最终代码上的视觉/Embedding 插入；兼顾前缀、KV 跨段、取消和失败。单/多卡及 1/2/4/8 路按容量和受影响范围选取，复用仍有效证据，异常再扩大。**最终验收未闭合** |
+| 6 | 复核性能、结构与提交身份后收尾 | 对 FlashNext 八路约 -5.1% 的历史差异保留原数据，不能直接定性为噪声或确定回归；做必要同条件无 trace 对照。各项有效优化无遗漏、旧逻辑处置有证据、定义范围内必需项全部完成后，才可声明整体完成。用户决定暂缓的事项单列，仍属目标缺口的不能计为已完成。**待完成** |
+
+退场对应表至少记录：模块、旧实现位置、公共实现位置、剩余实际调用者、删除/委托/必要保留、优化保留情况、验证证据和状态。不得以“兼容”一词代替调用证据；也不为了减行数将本轮范围扩大为重写 dense 或推测执行。
+
+验证约束保持不变：trace 只用于定位，速度用无 trace 同条件结果；先35B后FlashNext，必要测试通过后不重复铺开全量矩阵。本机后续 Prefill 验证目标实际 ubatch 至少3072，并核实设备身份及传输快慢；显示卡按用户要求留出约768MiB–1GiB空间，计算卡按实际可用容量准入。若容量不允许，记录实际行数和限制，不将请求值当作实际值，不隐改预算来完成对照。构建/重测试按需持有资源锁，遵守统一磁盘规则，保留无关服务和工作区改动。
+
+步骤 2、3 是已知缺口，**不是剩余范围上限**。发现同类分叉按定义继续收敛；架构冲突可以单项提出并继续其他工作，不能靠收窄目标结束。
 
 ## 完整目标概述（结构约束以定义文档为准）
 
@@ -48,7 +76,10 @@ existing behavior and isolate their strategy interfaces; they do not justify
 retaining two ordinary-MoE runtimes. Automatic permanent-layer/host-import layout
 tuning is subsequent storage work, distinct from existing contiguous placement.
 
-## Implementation and completion ledger
+## Historical upper-runtime implementation ledger (2026-11-15)
+
+This is the second-round snapshot. Current status and follow-up work are recorded above;
+the later third-round evidence remains below.
 
 | Item | Required result | State |
 | --- | --- | --- |
@@ -158,8 +189,9 @@ CPU/Metal behavior is preserved; this is the Vulkan card runtime integration.
 No new MTP/Lookup strategy or automatic permanent-layer planner is claimed.
 
 Evidence: `local-work/evidence/infr/20261115-020000-all-moe-runtime-04c1/`.
-The structural integration and requested local acceptance are complete. The model/device
-limitations above remain capability boundaries; no fallback ordinary manager is retained.
+This qualified the upper-runtime integration at that revision, not the complete structural
+definition. The model/device limitations above remain capability boundaries;
+ordinary MoE does not fall back to the compatibility manager.
 The hardware samples qualify this implementation, not every possible model/device combination.
 
 ## Final local qualification (2026-11-15)
@@ -226,7 +258,11 @@ No remote Git action, production binary replacement, release, OS paging change o
 cleanup was performed. Heavy work held D:/cpuandram.lock; all owned test services
 were drained, and the unrelated production CPU service was preserved.
 
-## Structural acceptance — required before declaring completion
+## Historical structural checklist (before the third round)
+
+The checkboxes below preserve that revision's review, not current whole-task acceptance.
+Some open items were implemented in the third round; previous passed checks do not by
+themselves qualify later resource/lifecycle changes. Current open work is listed above.
 
 - [x] Implicit one-device and explicit one-device configurations construct the
   same runtime and exercise the same scheduling/cache policies.
@@ -593,7 +629,7 @@ Local implementation commits: `a4acb7bd9` (background Prefill DMA admission) and
 `1af795eba` (explicit transfer-aware resident-device placement). Both are local;
 this qualification did not replace production launchers or publish a release.
 
-## 2026-11-16: structural runtime convergence
+## 2026-11-16: third-round implementation and qualification
 
 This work follows `moe-runtime-definition.md`; the earlier snapshots above are
 history, not completion evidence. Ordinary Vulkan MoE uses `MoERuntime` and the
@@ -720,8 +756,10 @@ benchmark. The 150K and full format/kernel tests use the earlier frozen revision
 the later changes affect row admission, ticket consumption and failed staging,
 not their validated numerical kernels.
 
-The structural definition and the execution-chain mapping are satisfied within
-their declared scope. Source snapshots, commands, every failed control, raw
+The review after this round found remaining staged-continuation and replay-fusion
+gaps, retirement-audit work and final qualification gaps; the overall structural
+definition is not yet fully satisfied. The progress and measurements above remain
+valid within their recorded conditions. Source snapshots, commands, every failed control, raw
 replies, module results and artifact hashes are retained under task
 `20261115-210000-moe-unification-71c4`. The final executable is
 `infr-unified-r14.exe`, SHA256
