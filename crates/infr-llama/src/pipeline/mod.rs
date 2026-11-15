@@ -540,6 +540,11 @@ pub trait StageExecutor: Send + 'static {
         Ok(())
     }
     fn execute(&mut self, task: StageTask) -> Result<StageResult>;
+    /// Number of Prefill outputs that may be retained by this stage's successor.
+    /// The scheduler reserves this capacity before executing a producer.
+    fn prefill_output_capacity(&self) -> usize {
+        1
+    }
     /// Opt in only when one batch cannot block on its own retained output leases.
     fn max_batch_rows(&self) -> usize {
         1

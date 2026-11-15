@@ -142,6 +142,10 @@ impl SimulatedStage {
 }
 
 impl StageExecutor for SimulatedStage {
+    fn prefill_output_capacity(&self) -> usize {
+        self.outbound.as_ref().map_or(1, HostActivationRing::slots)
+    }
+
     fn spec(&self) -> &StageSpec {
         &self.spec
     }

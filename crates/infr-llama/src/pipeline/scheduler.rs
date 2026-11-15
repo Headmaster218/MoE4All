@@ -56,6 +56,7 @@ struct Flight {
     prefill: bool,
     sample: bool,
     started: Option<std::time::Instant>,
+    dispatched: bool,
 }
 
 struct SessionState {
@@ -71,7 +72,9 @@ struct SessionState {
     eos: Vec<u32>,
     next_sequence: Sequence,
     next_position: usize,
-    flight: Option<Flight>,
+    flights: VecDeque<Flight>,
+    issued_position: usize,
+    prefill_started: Option<std::time::Instant>,
     cancel_requested: bool,
     status: SessionStatus,
     sampling: Option<Arc<crate::sampling::RequestSampling>>,
@@ -159,6 +162,7 @@ struct StageWorker {
     join: Option<JoinHandle<()>>,
     wake_delay: Option<std::time::Duration>,
     session_cache: bool,
+    prefill_outputs: usize,
 }
 
 impl StageWorker {
@@ -172,6 +176,7 @@ impl StageWorker {
         let (tx, rx) = mpsc::sync_channel(queue_depth);
         let wake_delay = executor.decode_wake_delay();
         let session_cache = executor.supports_session_cache();
+        let prefill_outputs = executor.prefill_output_capacity().max(1);
         let join = std::thread::Builder::new()
             .name(format!("infr-stage-{stage}"))
             .spawn(move || {
@@ -284,14 +289,15 @@ impl StageWorker {
             join: Some(join),
             wake_delay,
             session_cache,
+            prefill_outputs,
         })
     }
 }
 
 /// Coordinator for independent requests flowing through fixed layer stages.
 ///
-/// A session has at most one token anywhere in the pipeline. Different sessions may occupy
-/// different workers concurrently. Worker queues are bounded, so a slow successor naturally
+/// Decode keeps one token per session in flight. Ordered Prefill ubatches may occupy
+/// different stages of the same pipeline concurrently. Worker queues are bounded, so a slow successor naturally
 /// propagates backpressure without a lock in any model hot path.
 pub struct PipelineScheduler {
     cohort_profile: Option<Vec<[u64; 9]>>,
@@ -628,7 +634,7 @@ impl PipelineScheduler {
                         && state.prepared
                         && !state.cancel_requested
                         && !state.awaiting_ack
-                        && state.flight.is_none()
+                        && state.flights.is_empty()
                         && state.next_position >= state.prompt.len()
                 })
             })
@@ -892,7 +898,9 @@ impl PipelineScheduler {
                 eos,
                 next_sequence: Sequence(0),
                 next_position: 0,
-                flight: None,
+                flights: VecDeque::new(),
+                issued_position: 0,
+                prefill_started: None,
                 cancel_requested: false,
                 status: status.clone(),
             },
@@ -917,7 +925,7 @@ impl PipelineScheduler {
             return Ok(());
         }
         state.cancel_requested = true;
-        if state.flight.is_none() {
+        if state.flights.is_empty() {
             if self.prefill_owner == Some(session) {
                 self.prefill_owner = None;
             }
@@ -941,7 +949,7 @@ impl PipelineScheduler {
             .get_mut(&session)
             .ok_or_else(|| anyhow!("unknown sampling session"))?;
         anyhow::ensure!(
-            !state.prepared && state.flight.is_none(),
+            !state.prepared && state.flights.is_empty(),
             "sampling policy changed after execution began"
         );
         state.host_selector = selector;
@@ -1093,6 +1101,7 @@ impl PipelineScheduler {
         self.last_prefill_rows = state.prefill_rows;
         state.cached_tokens = prefix;
         state.next_position = prefix;
+        state.issued_position = prefix;
         state.history = Arc::new(state.prompt[..=prefix].to_vec());
         state.checkpoint_boundaries = prepared
             .into_iter()
@@ -1134,7 +1143,11 @@ impl PipelineScheduler {
             {
                 // Drain complete Decode forwards before changing phase. A new prompt then runs
                 // to completion before another large Prefill or any Decode is admitted.
-                if self.sessions.values().any(|state| state.flight.is_some()) {
+                if self
+                    .sessions
+                    .values()
+                    .any(|state| !state.flights.is_empty())
+                {
                     return Ok(());
                 }
                 self.prefill_owner = Some(owner);
@@ -1146,6 +1159,10 @@ impl PipelineScheduler {
         let ready = self.ready.len();
         for _ in 0..ready {
             let session = self.ready.pop_front().expect("bounded ready scan");
+            if self.prefill_owner.is_some_and(|owner| owner != session) {
+                self.ready.push_back(session);
+                continue;
+            }
             if self
                 .sessions
                 .get(&session)
@@ -1158,17 +1175,19 @@ impl PipelineScheduler {
                 }
                 continue;
             }
-            if self.prefill_owner.is_some_and(|owner| owner != session) {
-                self.ready.push_back(session);
-                continue;
-            }
             let Some(state) = self.sessions.get_mut(&session) else {
                 continue;
             };
-            if state.status != SessionStatus::Running
-                || state.flight.is_some()
-                || state.awaiting_ack
+            if state.status != SessionStatus::Running || state.awaiting_ack {
+                continue;
+            }
+            if !state.flights.is_empty()
+                && (state.issued_position >= state.prompt_end()
+                    || state.flights.len() >= self.workers.len()
+                    || state.flights.iter().any(|flight| flight.stage == 0)
+                    || state.checkpoint_boundaries.contains(&state.issued_position))
             {
+                self.ready.push_back(session);
                 continue;
             }
             if state.cancel_requested {
@@ -1179,7 +1198,7 @@ impl PipelineScheduler {
                 self.events.push_back(PipelineEvent::Cancelled { session });
                 continue;
             }
-            let position = state.next_position;
+            let position = state.issued_position;
             if state.prefill_only && position == state.prompt_end() {
                 state.status = SessionStatus::Finished;
                 if self.prefill_owner == Some(session) {
@@ -1237,7 +1256,7 @@ impl PipelineScheduler {
                 token_history: Arc::clone(&state.history),
                 input: None,
             };
-            state.flight = Some(Flight {
+            state.flights.push_back(Flight {
                 stage: 0,
                 sequence: state.next_sequence,
                 position,
@@ -1245,23 +1264,41 @@ impl PipelineScheduler {
                 prefill,
                 sample,
                 started: None,
+                dispatched: false,
             });
+            state.next_sequence.0 = state
+                .next_sequence
+                .0
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("session sequence overflow"))?;
+            state.issued_position = end;
             self.pending[0].push_back(task);
         }
         Ok(())
     }
 
-    fn finish_cancelled(&mut self, session: SessionId) {
-        if self.prefill_owner == Some(session) {
-            self.prefill_owner = None;
+    fn retire_queued(&mut self, session: SessionId) {
+        self.ready.retain(|&id| id != session);
+        for queue in &mut self.pending {
+            queue.retain(|task| task.session != session);
         }
         if let Some(state) = self.sessions.get_mut(&session) {
+            state.flights.retain(|flight| flight.dispatched);
+            if state.flights.is_empty() && self.prefill_owner == Some(session) {
+                self.prefill_owner = None;
+            }
+        }
+    }
+
+    fn finish_cancelled(&mut self, session: SessionId) {
+        if let Some(state) = self.sessions.get_mut(&session) {
             if state.status == SessionStatus::Running {
-                state.flight = None;
+                state.cancel_requested = true;
                 state.status = SessionStatus::Cancelled;
                 self.events.push_back(PipelineEvent::Cancelled { session });
             }
         }
+        self.retire_queued(session);
     }
 
     fn pump(&mut self) -> Result<()> {
@@ -1326,6 +1363,20 @@ impl PipelineScheduler {
                     self.finish_cancelled(task.session);
                     continue;
                 }
+                if matches!(task.work, WorkKind::Prefill { .. }) {
+                    let output_full = stage + 1 < self.workers.len()
+                        && self
+                            .sessions
+                            .values()
+                            .flat_map(|s| &s.flights)
+                            .filter(|f| f.prefill && f.stage == stage + 1)
+                            .count()
+                            >= self.workers[stage].prefill_outputs;
+                    if self.executing_batches[stage] > 0 || output_full {
+                        self.pending[stage].push_front(task);
+                        break;
+                    }
+                }
                 let tx = self.workers[stage]
                     .tx
                     .as_ref()
@@ -1369,7 +1420,10 @@ impl PipelineScheduler {
                     // so its primary/peer bindings and prepared commands remain reusable.
                     tasks.sort_unstable_by_key(|task| task.session);
                 }
-                let identities = tasks.iter().map(|task| task.session).collect::<Vec<_>>();
+                let identities = tasks
+                    .iter()
+                    .map(|task| (task.session, task.sequence))
+                    .collect::<Vec<_>>();
                 let started = (stage == 0).then(std::time::Instant::now);
                 match tx.try_send(WorkerCommand::Execute(tasks)) {
                     Ok(()) => {
@@ -1379,14 +1433,18 @@ impl PipelineScheduler {
                                 profile[stage][rows] += 1;
                             }
                         }
-                        if let Some(started) = started {
-                            for session in identities {
-                                if let Some(flight) = self
-                                    .sessions
-                                    .get_mut(&session)
-                                    .and_then(|state| state.flight.as_mut())
+                        for (session, sequence) in identities {
+                            if let Some(state) = self.sessions.get_mut(&session) {
+                                if let Some(flight) =
+                                    state.flights.iter_mut().find(|f| f.sequence == sequence)
                                 {
-                                    flight.started = Some(started);
+                                    flight.dispatched = true;
+                                    if let Some(started) = started {
+                                        flight.started = Some(started);
+                                        if flight.prefill {
+                                            state.prefill_started.get_or_insert(started);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1403,7 +1461,7 @@ impl PipelineScheduler {
                                 self.workers[next].tx.as_ref(),
                             ) {
                                 let busy = self.sessions.values().any(|state| {
-                                    state.flight.is_some_and(|flight| flight.stage == next)
+                                    state.flights.iter().any(|flight| flight.stage == next)
                                 });
                                 // An empty queue between two already-available microbatches is
                                 // not a long dependency wait. Enough live batches to fill the
@@ -1457,16 +1515,27 @@ impl PipelineScheduler {
         Ok(())
     }
 
-    fn fail_session(&mut self, session: SessionId, message: String) {
-        if self.prefill_owner == Some(session) {
-            self.prefill_owner = None;
-        }
+    fn retire_failed_execution(&mut self, session: SessionId, stage: usize) {
         if let Some(state) = self.sessions.get_mut(&session) {
-            state.flight = None;
-            state.status = SessionStatus::Failed(message.clone());
+            if let Some(index) = state
+                .flights
+                .iter()
+                .position(|f| f.stage == stage && f.dispatched)
+            {
+                state.flights.remove(index);
+            }
         }
-        self.events
-            .push_back(PipelineEvent::Failed { session, message });
+    }
+
+    fn fail_session(&mut self, session: SessionId, message: String) {
+        if let Some(state) = self.sessions.get_mut(&session) {
+            if state.status == SessionStatus::Running {
+                state.status = SessionStatus::Failed(message.clone());
+                self.events
+                    .push_back(PipelineEvent::Failed { session, message });
+            }
+        }
+        self.retire_queued(session);
     }
 
     fn process_result(&mut self, worker_stage: usize, result: StageResult) -> Result<()> {
@@ -1481,16 +1550,20 @@ impl PipelineScheduler {
             .sessions
             .get_mut(&session)
             .ok_or_else(|| anyhow!("stage result names unknown session {}", session.0))?;
-        let flight = state
-            .flight
+        let flight_index = state
+            .flights
+            .iter()
+            .position(|f| f.sequence == result.sequence)
             .ok_or_else(|| anyhow!("session {} has a result but no flight", session.0))?;
+        let flight = state.flights[flight_index];
         if flight.stage != worker_stage || flight.sequence != result.sequence {
             return Err(anyhow!(
                 "session {} result order mismatch at worker {worker_stage}",
                 session.0
             ));
         }
-        if state.cancel_requested {
+        if state.cancel_requested || state.status != SessionStatus::Running {
+            state.flights.remove(flight_index);
             self.finish_cancelled(session);
             return Ok(());
         }
@@ -1511,10 +1584,11 @@ impl PipelineScheduler {
                 }
             };
             let next_stage = worker_stage + 1;
-            state.flight = Some(Flight {
+            state.flights[flight_index] = Flight {
                 stage: next_stage,
+                dispatched: false,
                 ..flight
-            });
+            };
             self.pending[next_stage].push_back(StageTask {
                 session,
                 sequence: flight.sequence,
@@ -1534,9 +1608,16 @@ impl PipelineScheduler {
                 },
                 sampling: state.sampling.clone(),
                 multimodal: state.multimodal.clone(),
-                token_history: Arc::clone(&state.history),
+                token_history: if state.history.len() == flight.position + flight.rows {
+                    Arc::clone(&state.history)
+                } else {
+                    Arc::new(state.history[..flight.position + flight.rows].to_vec())
+                },
                 input: Some(input),
             });
+            if worker_stage == 0 && flight.prefill && !self.ready.contains(&session) {
+                self.ready.push_back(session);
+            }
             return Ok(());
         }
 
@@ -1555,24 +1636,21 @@ impl PipelineScheduler {
                 return Err(anyhow!("headless work returned sampling completion"))
             }
         };
-        state.flight = None;
-        if let Some(started) = flight.started {
-            if flight.prefill {
-                state.prompt_secs += started.elapsed().as_secs_f64();
-            } else {
-                state.decode_secs += started.elapsed().as_secs_f64();
+        anyhow::ensure!(flight_index == 0, "Prefill completed out of order");
+        state.flights.pop_front();
+        if flight.prefill {
+            if state.flights.is_empty() {
+                if let Some(started) = state.prefill_started.take() {
+                    state.prompt_secs += started.elapsed().as_secs_f64();
+                }
             }
+        } else if let Some(started) = flight.started {
+            state.decode_secs += started.elapsed().as_secs_f64();
         }
         state.next_position = flight
             .position
             .checked_add(flight.rows)
             .ok_or_else(|| anyhow!("session {} position overflow", session.0))?;
-        state.next_sequence = flight
-            .sequence
-            .0
-            .checked_add(1)
-            .map(Sequence)
-            .ok_or_else(|| anyhow!("session {} sequence overflow", session.0))?;
 
         if flight.prefill {
             self.events.push_back(PipelineEvent::Prefill {
@@ -1583,9 +1661,9 @@ impl PipelineScheduler {
         }
 
         if state.next_position < state.prompt_end() {
-            let next_prompt = state.prompt[state.next_position];
-            Arc::make_mut(&mut state.history).push(next_prompt);
-            self.ready.push_back(session);
+            if !self.ready.contains(&session) {
+                self.ready.push_back(session);
+            }
             return Ok(());
         }
 
@@ -1601,6 +1679,7 @@ impl PipelineScheduler {
             return Ok(());
         }
 
+        state.issued_position = state.next_position;
         let token = token.ok_or_else(|| anyhow!("final prompt chunk must produce a token"))?;
         if self.prefill_owner == Some(session) {
             self.prefill_owner = None;
@@ -1718,15 +1797,20 @@ impl PipelineScheduler {
                     match result {
                         Ok(result) => {
                             if result.session != session {
+                                self.retire_failed_execution(session, stage);
                                 self.fail_session(
                                     session,
                                     "stage returned a different session".into(),
                                 );
                             } else if let Err(error) = self.process_result(stage, result) {
+                                self.retire_failed_execution(session, stage);
                                 self.fail_session(session, error.to_string());
                             }
                         }
-                        Err(error) => self.fail_session(session, error.to_string()),
+                        Err(error) => {
+                            self.retire_failed_execution(session, stage);
+                            self.fail_session(session, error.to_string());
+                        }
                     }
                 }
             }
@@ -1792,6 +1876,13 @@ impl PipelineScheduler {
             "cannot remove running session {}",
             session.0
         );
+        while self
+            .sessions
+            .get(&session)
+            .is_some_and(|state| !state.flights.is_empty())
+        {
+            anyhow::ensure!(self.step()?, "session in-flight cleanup made no progress");
+        }
         if !self.releasing.contains_key(&session) {
             self.releasing.insert(session, self.workers.len());
             for pending in &mut self.pending_releases {
@@ -2116,6 +2207,10 @@ mod tests {
             &self.spec
         }
 
+        fn prefill_output_capacity(&self) -> usize {
+            2
+        }
+
         fn execute(&mut self, task: StageTask) -> Result<StageResult> {
             task.validate_for(&self.spec)?;
             let position = task.work.start();
@@ -2150,9 +2245,9 @@ mod tests {
                         StagePayload::Prefilled
                     }
                 }
-                StageRole::First | StageRole::Middle => {
-                    StagePayload::Activations(ActivationFrame::new(1, 1, vec![value], None)?)
-                }
+                StageRole::First | StageRole::Middle => StagePayload::Activations(
+                    ActivationFrame::new(task.work.rows(), 1, vec![value; task.work.rows()], None)?,
+                ),
             };
             Ok(StageResult {
                 session: task.session,
@@ -2202,6 +2297,203 @@ mod tests {
         )
     }
 
+    struct PrefillGate {
+        inner: MockStage,
+        gate: Option<Receiver<()>>,
+        entered: Option<mpsc::Sender<()>>,
+    }
+    impl StageExecutor for PrefillGate {
+        fn spec(&self) -> &StageSpec {
+            self.inner.spec()
+        }
+        fn prefill_output_capacity(&self) -> usize {
+            2
+        }
+        fn execute(&mut self, task: StageTask) -> Result<StageResult> {
+            if task.sequence == Sequence(0) {
+                if let Some(gate) = self.gate.take() {
+                    self.entered.take().unwrap().send(())?;
+                    gate.recv_timeout(Duration::from_secs(5))?;
+                }
+            }
+            self.inner.execute(task)
+        }
+        fn release_session(&mut self, id: SessionId) -> Result<()> {
+            self.inner.release_session(id)
+        }
+    }
+
+    #[test]
+    fn same_request_prefill_overlaps_stages_and_drains_on_cancel() {
+        for stages in [2, 3] {
+            for cancel in [false, true] {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let releases = Arc::new(Mutex::new(Vec::new()));
+                let running = Arc::new(AtomicUsize::new(0));
+                let peak = Arc::new(AtomicUsize::new(0));
+                let (unlock, gate) = mpsc::channel();
+                let (entered, entry) = mpsc::channel();
+                let mut gate = Some(gate);
+                let mut entered = Some(entered);
+                let executors = (0..stages)
+                    .map(|stage| {
+                        Box::new(PrefillGate {
+                            inner: MockStage {
+                                spec: StageSpec::new(stage, stage..stage + 1, stages).unwrap(),
+                                calls: calls.clone(),
+                                releases: releases.clone(),
+                                running: running.clone(),
+                                peak: peak.clone(),
+                            },
+                            gate: if stage == 1 { gate.take() } else { None },
+                            entered: if stage == 1 { entered.take() } else { None },
+                        }) as Box<dyn StageExecutor>
+                    })
+                    .collect();
+                let mut scheduler = PipelineScheduler::with_limits(executors, 1, 1, 2).unwrap();
+                scheduler
+                    .admit(SessionId(1), vec![10, 11, 12, 13, 14, 15, 16], 2, vec![])
+                    .unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                let mut blocked = false;
+                let mut overlap = false;
+                while std::time::Instant::now() < deadline {
+                    scheduler.poll_step().unwrap();
+                    blocked |= entry.try_recv().is_ok();
+                    overlap = calls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|c| c.stage == 0 && c.sequence == 1);
+                    if blocked && overlap {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if cancel {
+                    scheduler.cancel(SessionId(1)).unwrap();
+                }
+                // Always release the worker before assertions or scheduler Drop.
+                unlock.send(()).unwrap();
+                assert!(
+                    blocked && overlap,
+                    "same request did not pipeline across stages"
+                );
+                scheduler.run_until_idle().unwrap();
+                assert_eq!(
+                    scheduler.status(SessionId(1)),
+                    Some(&if cancel {
+                        SessionStatus::Cancelled
+                    } else {
+                        SessionStatus::Finished
+                    })
+                );
+                if !cancel {
+                    assert_eq!(
+                        scheduler.generated(SessionId(1)).unwrap(),
+                        &[16 + stages as u32, 16 + 2 * stages as u32]
+                    );
+                    let log = calls.lock().unwrap();
+                    for stage in 0..stages {
+                        let positions = log
+                            .iter()
+                            .filter(|c| c.stage == stage)
+                            .map(|c| c.position)
+                            .collect::<Vec<_>>();
+                        assert_eq!(positions, vec![0, 2, 4, 6, 7]);
+                    }
+                }
+                assert!(scheduler.sessions[&SessionId(1)].flights.is_empty());
+                scheduler.remove_session(SessionId(1)).unwrap();
+                assert_eq!(releases.lock().unwrap().len(), stages);
+            }
+        }
+    }
+
+    struct FailingPrefillStage(MockStage);
+    impl StageExecutor for FailingPrefillStage {
+        fn spec(&self) -> &StageSpec {
+            self.0.spec()
+        }
+        fn prefill_output_capacity(&self) -> usize {
+            2
+        }
+        fn execute(&mut self, task: StageTask) -> Result<StageResult> {
+            if self.0.spec.id.0 == 1 && task.sequence == Sequence(1) {
+                anyhow::bail!("injected Prefill failure");
+            }
+            self.0.execute(task)
+        }
+        fn release_session(&mut self, id: SessionId) -> Result<()> {
+            self.0.release_session(id)
+        }
+    }
+
+    #[test]
+    fn failed_prefill_drains_other_chunks_before_releasing_session() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let releases = Arc::new(Mutex::new(Vec::new()));
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let stages = (0..3)
+            .map(|stage| {
+                Box::new(FailingPrefillStage(MockStage {
+                    spec: StageSpec::new(stage, stage..stage + 1, 3).unwrap(),
+                    calls: calls.clone(),
+                    releases: releases.clone(),
+                    running: running.clone(),
+                    peak: peak.clone(),
+                })) as Box<dyn StageExecutor>
+            })
+            .collect();
+        let mut scheduler = PipelineScheduler::with_limits(stages, 1, 1, 2).unwrap();
+        scheduler
+            .admit(SessionId(1), (1..20).collect(), 2, vec![])
+            .unwrap();
+        scheduler.run_until_idle().unwrap();
+        assert!(
+            matches!(scheduler.status(SessionId(1)), Some(SessionStatus::Failed(message)) if message.contains("injected"))
+        );
+        assert!(scheduler.sessions[&SessionId(1)].flights.is_empty());
+        assert!(scheduler.pending.iter().all(|q| q.is_empty()));
+        assert!(scheduler.generated(SessionId(1)).unwrap().is_empty());
+        assert_eq!(
+            scheduler
+                .drain_events()
+                .filter(|e| matches!(e, PipelineEvent::Failed { .. }))
+                .count(),
+            1
+        );
+        scheduler.remove_session(SessionId(1)).unwrap();
+        assert_eq!(releases.lock().unwrap().len(), 3);
+        assert_eq!(running.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn prefill_checkpoint_is_a_global_issue_barrier() {
+        let (mut scheduler, calls, _, _) = scheduler(3);
+        scheduler.prefill_chunk = 2;
+        scheduler
+            .admit(SessionId(1), vec![1, 2, 3, 4, 5, 6], 1, vec![])
+            .unwrap();
+        scheduler
+            .sessions
+            .get_mut(&SessionId(1))
+            .unwrap()
+            .checkpoint_boundaries = vec![4];
+        while scheduler.sessions[&SessionId(1)].next_position < 4 {
+            scheduler.step().unwrap();
+            if scheduler.sessions[&SessionId(1)].next_position < 4 {
+                assert!(!calls.lock().unwrap().iter().any(|c| c.position >= 4));
+            }
+        }
+        scheduler.run_until_idle().unwrap();
+        assert_eq!(
+            scheduler.status(SessionId(1)),
+            Some(&SessionStatus::Finished)
+        );
+    }
+
     #[test]
     fn independent_sessions_fill_stages_without_reordering_themselves() {
         let (mut scheduler, calls, releases, peak) = scheduler(3);
@@ -2228,20 +2520,24 @@ mod tests {
                 .filter(|call| call.session == session)
                 .map(|call| (call.sequence, call.position, call.stage))
                 .collect();
-            assert_eq!(
-                route,
-                vec![
-                    (0, 0, 0),
-                    (0, 0, 1),
-                    (0, 0, 2),
-                    (1, 1, 0),
-                    (1, 1, 1),
-                    (1, 1, 2),
-                    (2, 2, 0),
-                    (2, 2, 1),
-                    (2, 2, 2),
-                ]
-            );
+            // Prefill chunks may overlap across stages; each stage must still see
+            // ordered tokens, and each chunk must visit predecessor before successor.
+            for stage in 0..3 {
+                let local = route
+                    .iter()
+                    .filter(|r| r.2 == stage)
+                    .map(|r| (r.0, r.1))
+                    .collect::<Vec<_>>();
+                assert_eq!(local, vec![(0, 0), (1, 1), (2, 2)]);
+            }
+            for sequence in 0..3 {
+                let stages = route
+                    .iter()
+                    .filter(|r| r.0 == sequence)
+                    .map(|r| r.2)
+                    .collect::<Vec<_>>();
+                assert_eq!(stages, vec![0, 1, 2]);
+            }
         }
 
         scheduler.remove_session(SessionId(1)).unwrap();

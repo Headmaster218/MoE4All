@@ -705,6 +705,9 @@ impl StageExecutor for VulkanStageRunner {
         }
         Ok(())
     }
+    fn prefill_output_capacity(&self) -> usize {
+        self.outbound.as_ref().map_or(1, HostActivationRing::slots)
+    }
     fn max_batch_rows(&self) -> usize {
         self.batch_rows
     }
