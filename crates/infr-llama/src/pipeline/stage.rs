@@ -136,6 +136,11 @@ impl VulkanStageRunner {
         self.pins = pins;
     }
 
+    pub(crate) fn cap_resident_prefill(&mut self, rows: usize) {
+        let _scope = crate::seam::PlacementScope::enter(self.pins.clone());
+        crate::seam::cap_moe_ubatch(rows);
+    }
+
     pub(crate) fn max_ctx(&self) -> usize {
         self.max_ctx
     }

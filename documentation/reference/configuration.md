@@ -101,7 +101,7 @@ gemm_warp = false    # NOT `no_gemm_warp` — INFR_NO_GEMM_WARP's field, inverte
 
 [multi]
 pipeline = [0, 1]    # or ["Vulkan0", "Vulkan1"]
-pipeline_layers = "24,16"  # optional: contiguous layer counts, sum must equal model layers
+pipeline_layers = "24,16"  # counts summing to model layers; or auto / auto-resident:Vulkan0
 
   [paging]
   resident_layers = "0-3,24-27" # optional: fixed complete expert layers, global zero-based inclusive ranges

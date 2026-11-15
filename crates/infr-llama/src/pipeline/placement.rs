@@ -9,6 +9,10 @@ use super::{validate_stage_specs, StageSpec};
 pub struct PipelinePlacement {
     pub devices: Vec<usize>,
     pub stages: Vec<StageSpec>,
+    /// Automatic placement may prove complete stages resident. These are load-time hints,
+    /// never permission to evict fixed banks or select a second execution path.
+    pub(crate) resident_layers: Vec<usize>,
+    pub(crate) resident_prefill_rows: Vec<Option<usize>>,
 }
 
 /// Serial latency adds stage time; saturated pipeline throughput is limited by the slowest stage.
@@ -20,12 +24,15 @@ pub enum PlacementGoal {
 
 /// Per-candidate accounting, supplied by the model's ordinary weight/KV/runtime planners.
 /// The estimator does not allocate memory or change a configured budget.
+#[derive(Clone, Copy)]
 pub(crate) struct StageEstimate {
     pub fixed_bytes: u64,
     pub expert_bytes: u64,
     pub minimum_expert_bytes: u64,
     pub reserved_bytes: u64,
     pub active_expert_bytes: f64,
+    pub paged_layers: usize,
+    pub expert_requests_per_layer: f64,
     pub flops: f64,
     pub activation_upload_bytes: u64,
     pub activation_download_bytes: u64,
@@ -33,6 +40,23 @@ pub(crate) struct StageEstimate {
 }
 
 impl StageEstimate {
+    pub(crate) fn resident_seconds(
+        &self,
+        profile: &infr_vulkan::placement_probe::PlacementProbe,
+        flat_reserved_bytes: u64,
+    ) -> Option<f64> {
+        Self {
+            fixed_bytes: self.fixed_bytes.checked_add(self.expert_bytes)?,
+            expert_bytes: 0,
+            minimum_expert_bytes: 0,
+            reserved_bytes: flat_reserved_bytes,
+            active_expert_bytes: 0.,
+            paged_layers: 0,
+            ..*self
+        }
+        .seconds(profile)
+    }
+
     pub fn seconds(&self, profile: &infr_vulkan::placement_probe::PlacementProbe) -> Option<f64> {
         if [
             profile.f16_flops_per_second,
@@ -45,6 +69,13 @@ impl StageEstimate {
             || self.flops < 0.
             || !self.active_expert_bytes.is_finite()
             || self.active_expert_bytes < 0.
+            || !self.expert_requests_per_layer.is_finite()
+            || self.expert_requests_per_layer < 0.
+            || !profile.cpu_assist_fixed_seconds.is_finite()
+            || profile.cpu_assist_fixed_seconds < 0.
+            || profile
+                .gpu_copy_bytes_per_second
+                .is_some_and(|b| !b.is_finite() || b <= 0.)
         {
             return None;
         }
@@ -61,10 +92,30 @@ impl StageEstimate {
         } else {
             (cache as f64 / self.expert_bytes as f64).min(1.)
         };
+        let miss = 1. - hit;
+        let mapped = if self.expert_bytes == 0 || profile.gpu_copy_bytes_per_second.is_none() {
+            0.
+        } else {
+            (profile.gpu_source_capacity_bytes as f64 / self.expert_bytes as f64).min(1.)
+        };
+        let traffic = self.active_expert_bytes * miss;
+        let self_copy = profile
+            .gpu_copy_bytes_per_second
+            .map_or(0., |bw| traffic * mapped / bw);
+        let cpu_copy = traffic * (1. - mapped) / profile.host_to_device_bytes_per_second;
+        // One notification/upload episode per layer, not per role or per expert. This is the
+        // uniform-request fallback of sum r_i * M_i(V_i/(r_i E)) / B_i; no model's historical
+        // miss curve is silently applied to another model or concurrency level.
+        let cpu_miss_probability =
+            1. - (1. - miss * (1. - mapped)).powf(self.expert_requests_per_layer);
+        let assistance =
+            self.paged_layers as f64 * cpu_miss_probability * profile.cpu_assist_fixed_seconds;
         Some(
             self.flops / profile.f16_flops_per_second
-                + (self.active_expert_bytes * (1. - hit) + self.activation_upload_bytes as f64)
-                    / profile.host_to_device_bytes_per_second
+                + self_copy
+                + cpu_copy
+                + assistance
+                + self.activation_upload_bytes as f64 / profile.host_to_device_bytes_per_second
                 + self.activation_download_bytes as f64 / profile.device_to_host_bytes_per_second,
         )
     }
@@ -164,7 +215,12 @@ impl PipelinePlacement {
             next = end;
         }
         validate_stage_specs(&stages, total_layers)?;
-        Ok(Self { devices, stages })
+        Ok(Self {
+            devices,
+            stages,
+            resident_layers: Vec::new(),
+            resident_prefill_rows: Vec::new(),
+        })
     }
 
     pub fn balanced(devices: Vec<usize>, total_layers: usize) -> Result<Self> {
@@ -190,6 +246,9 @@ mod tests {
             f16_flops_per_second: 100.,
             host_to_device_bytes_per_second: 100.,
             device_to_host_bytes_per_second: 100.,
+            gpu_copy_bytes_per_second: None,
+            gpu_source_capacity_bytes: 0,
+            cpu_assist_fixed_seconds: 0.,
         };
         let work = StageEstimate {
             fixed_bytes: 100,
@@ -197,6 +256,8 @@ mod tests {
             minimum_expert_bytes: 100,
             reserved_bytes: 100,
             active_expert_bytes: 100.,
+            paged_layers: 4,
+            expert_requests_per_layer: 8.,
             flops: 100.,
             activation_upload_bytes: 0,
             activation_download_bytes: 0,
@@ -216,6 +277,110 @@ mod tests {
         p.available_bytes = u64::MAX;
         p.f16_flops_per_second = f64::NAN;
         assert!(work.seconds(&p).is_none());
+    }
+
+    #[test]
+    fn placement_prices_cpu_only_partial_mapping_and_resident_sources() {
+        let mut p = infr_vulkan::placement_probe::PlacementProbe {
+            available_bytes: 700,
+            f16_flops_per_second: 100.,
+            host_to_device_bytes_per_second: 100.,
+            device_to_host_bytes_per_second: 100.,
+            gpu_copy_bytes_per_second: None,
+            gpu_source_capacity_bytes: 0,
+            cpu_assist_fixed_seconds: 0.1,
+        };
+        let work = StageEstimate {
+            fixed_bytes: 100,
+            expert_bytes: 1000,
+            minimum_expert_bytes: 100,
+            reserved_bytes: 100,
+            active_expert_bytes: 100.,
+            paged_layers: 4,
+            expert_requests_per_layer: 8.,
+            flops: 100.,
+            activation_upload_bytes: 0,
+            activation_download_bytes: 0,
+            cache_cap_bytes: None,
+        };
+        let cpu = work.seconds(&p).unwrap();
+        p.gpu_copy_bytes_per_second = Some(200.);
+        p.gpu_source_capacity_bytes = 500;
+        let partial = work.seconds(&p).unwrap();
+        p.gpu_source_capacity_bytes = 1000;
+        let mapped = work.seconds(&p).unwrap();
+        assert!(cpu > partial && partial > mapped);
+        assert_eq!(mapped, 1.25);
+        p.available_bytes = 1200;
+        assert_eq!(work.seconds(&p), Some(1.));
+        p.cpu_assist_fixed_seconds = f64::NAN;
+        assert!(work.seconds(&p).is_none());
+    }
+
+    #[test]
+    fn fully_resident_candidate_prices_flat_state_and_no_expert_transport() {
+        let profile = infr_vulkan::placement_probe::PlacementProbe {
+            available_bytes: 1200,
+            f16_flops_per_second: 100.,
+            host_to_device_bytes_per_second: 1.,
+            device_to_host_bytes_per_second: 1.,
+            gpu_copy_bytes_per_second: None,
+            gpu_source_capacity_bytes: 0,
+            cpu_assist_fixed_seconds: 10.,
+        };
+        let work = StageEstimate {
+            fixed_bytes: 100,
+            expert_bytes: 1000,
+            minimum_expert_bytes: 100,
+            reserved_bytes: 300,
+            active_expert_bytes: 100.,
+            paged_layers: 4,
+            expert_requests_per_layer: 8.,
+            flops: 100.,
+            activation_upload_bytes: 0,
+            activation_download_bytes: 0,
+            cache_cap_bytes: None,
+        };
+        assert!(work.seconds(&profile).unwrap() > 1.);
+        assert!(work.resident_seconds(&profile, 300).is_none());
+        assert_eq!(work.resident_seconds(&profile, 100), Some(1.));
+    }
+
+    #[test]
+    fn slow_bus_can_be_assigned_only_a_fully_resident_prefix() {
+        let plan = PipelinePlacement::minimize(
+            vec![0, 1],
+            12,
+            PlacementGoal::Throughput,
+            |device, layers| {
+                let profile = infr_vulkan::placement_probe::PlacementProbe {
+                    available_bytes: 100,
+                    f16_flops_per_second: 1000.,
+                    host_to_device_bytes_per_second: if device == 0 { 10. } else { 100. },
+                    device_to_host_bytes_per_second: 100.,
+                    gpu_copy_bytes_per_second: None,
+                    gpu_source_capacity_bytes: 0,
+                    cpu_assist_fixed_seconds: 0.,
+                };
+                StageEstimate {
+                    fixed_bytes: 10,
+                    reserved_bytes: 10,
+                    expert_bytes: layers.len() as u64 * 20,
+                    minimum_expert_bytes: 1,
+                    active_expert_bytes: layers.len() as f64 * 2.,
+                    paged_layers: layers.len(),
+                    expert_requests_per_layer: 1.,
+                    flops: layers.len() as f64 * 10.,
+                    activation_upload_bytes: 0,
+                    activation_download_bytes: 0,
+                    cache_cap_bytes: None,
+                }
+                .seconds(&profile)
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.stages[0].layers, 0..4);
+        assert_eq!(plan.stages[1].layers, 4..12);
     }
 
     #[test]

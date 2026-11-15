@@ -166,7 +166,36 @@ impl SeamModel {
             .iter()
             .map(|s| s.layers.len())
             .collect::<Vec<_>>();
+        let resident_layers = placement.resident_layers;
+        let resident_rows = placement.resident_prefill_rows;
         let placement = PipelinePlacement::new(placement.devices, &counts, self.cfg.n_layer)?;
+        ensure!(
+            resident_rows.is_empty() || resident_rows.len() == placement.stages.len(),
+            "automatic residency must have one Prefill hint per stage"
+        );
+        ensure!(
+            resident_layers.iter().all(|&l| l < self.cfg.n_layer),
+            "automatic residency contains an invalid layer"
+        );
+        let execution_model = if resident_layers.is_empty() {
+            self.clone()
+        } else {
+            // Residency is a model-loader hint. Device/kernel/budget configuration is unchanged,
+            // including an already opened primary; the existing binder consumes this exact mask.
+            let mut model = self.as_ref().clone();
+            let mut cfg = (**self.engine_cfg()).clone();
+            let requested = crate::seam::expert_placement::ResidentLayers::parse(
+                &cfg.paging.resident_layers,
+                self.cfg.n_layer,
+            )?;
+            cfg.paging.resident_layers = (0..self.cfg.n_layer)
+                .filter(|l| requested.contains(*l) || resident_layers.contains(l))
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            model.ecfg = Arc::new(cfg);
+            Arc::new(model)
+        };
         let slot_values = prefill_chunk
             .checked_mul(self.cfg.n_embd)
             .and_then(|n| {
@@ -183,7 +212,12 @@ impl SeamModel {
         let mut measured_chunk = prefill_chunk;
         let mut modules = crate::pipeline::PipelineModuleBackends::default();
         let multiple_devices = placement.devices.len() > 1;
-        for (device, spec) in placement.devices.into_iter().zip(placement.stages) {
+        for (ordinal, (device, spec)) in placement
+            .devices
+            .into_iter()
+            .zip(placement.stages)
+            .enumerate()
+        {
             let final_stage = spec.layers.end == self.cfg.n_layer;
             let initialized = opened.take();
             let (backend, pins) = match initialized {
@@ -196,7 +230,7 @@ impl SeamModel {
                 }
                 None => (None, None),
             };
-            let mut runner = self.vulkan_pipeline_stage_with_slots(
+            let mut runner = execution_model.vulkan_pipeline_stage_with_slots(
                 device,
                 spec,
                 max_ctx,
@@ -205,6 +239,13 @@ impl SeamModel {
             )?;
             if let Some(pins) = pins {
                 runner.use_placement_pins(pins);
+            }
+            if let Some(rows) = resident_rows.get(ordinal).copied().flatten() {
+                ensure!(
+                    rows > 0 && rows <= prefill_chunk,
+                    "invalid automatic resident Prefill cap"
+                );
+                runner.cap_resident_prefill(rows);
             }
             ensure!(!multiple_devices || !runner.unified_memory(),
                 "multi-GPU stage placement currently requires discrete GPUs; UMA needs one shared RAM allocator");

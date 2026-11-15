@@ -1925,7 +1925,7 @@ fn repin_ubatch_lower(rows: usize) {
     });
 }
 
-fn cap_moe_ubatch(rows: usize) {
+pub(crate) fn cap_moe_ubatch(rows: usize) {
     with_placement_pins(|p| {
         let cur = p.moe_ubatch_cap.load(std::sync::atomic::Ordering::Relaxed);
         if cur == 0 || rows < cur {

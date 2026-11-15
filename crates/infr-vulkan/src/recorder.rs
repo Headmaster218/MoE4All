@@ -15396,6 +15396,26 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Startup placement uses the production bounded-CU payload shader, without a pager owner.
+    /// The caller retains verified source/destination addresses and the complete shader ABI.
+    pub(crate) fn placement_copy_payload(&self, journal: &dyn Buffer, jobs: &dyn Buffer) {
+        let kernel = self.kernel(
+            "gpu_resident_copy_payload",
+            crate::gemm::gpu_resident_copy_payload_spv(false),
+            2,
+            4,
+        );
+        let groups = self.be.cfg().kernels.vulkan.decode_gpu_resident_copy_groups;
+        let groups = if groups == 0 { 8 } else { groups.clamp(1, 8) };
+        self.dispatch(
+            kernel,
+            &[Self::vkb(journal), Self::vkb(jobs)],
+            0,
+            &0u32.to_ne_bytes(),
+            groups as u32,
+        );
+    }
+
     pub(crate) fn gpu_resident_silu(
         &self,
         gate: &dyn Buffer,
