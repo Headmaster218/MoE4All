@@ -11278,7 +11278,7 @@ fn execute_static_next(
 ) -> Result<()> {
     let _timeline_execute = infr_core::timeline::span("backend_execute");
     let profile_t0 = infr_core::pager_profile::start();
-    let result = match execute_static_inner(be_, plan, bindings, next, None) {
+    let result = match execute_static_inner(be_, plan, bindings, next) {
         Ok(()) => Ok(()),
         Err(error) => match cancel_decode_prefetch(be_) {
             Ok(()) => Err(error),
@@ -11299,17 +11299,6 @@ fn preflight_stages<'a>(
 ) -> Result<GpuOwnerForwardGuard<'a>> {
     stages::prepare_decode_workspaces(be_, plans)?;
     Ok(GpuOwnerForwardGuard(be_.moe_pager()))
-}
-
-fn execute_static_prepared(
-    be_: &VulkanBackend,
-    plan: &VkDecodePlan,
-    bindings: &Bindings,
-    next: Option<(&VkDecodePlan, &Bindings, &[usize])>,
-    prepared: Option<stages::CpuPreparation>,
-) -> Result<()> {
-    let _timeline_execute = infr_core::timeline::span("backend_execute_stage");
-    execute_static_inner(be_, plan, bindings, next, prepared)
 }
 
 /// Immutable topology only. Bound positions, KV commits, addresses, paging and device gates
@@ -11572,10 +11561,9 @@ impl StageSetup {
         compiled: &VkDecodePlan,
         scratch: &ScratchSet,
         bindings: &Bindings,
-        preparation: Option<stages::CpuPreparation>,
     ) -> Result<Self> {
         let positions = Self::read_positions(be_, compiled, scratch, bindings)?;
-        Self::prepare_with_positions(be_, compiled, scratch, bindings, preparation, positions)
+        Self::prepare_with_positions(be_, compiled, scratch, bindings, positions)
     }
 
     fn prepare_with_positions(
@@ -11583,17 +11571,13 @@ impl StageSetup {
         compiled: &VkDecodePlan,
         scratch: &ScratchSet,
         bindings: &Bindings,
-        preparation: Option<stages::CpuPreparation>,
         rope_pos: HashMap<u32, usize>,
     ) -> Result<Self> {
         let graph = &compiled.graph;
         let analysis = &compiled.setup_analysis;
         let fusion_trace = infr_core::timeline::span("backend_setup_fusion");
         let setup_part_t0 = infr_core::pager_profile::start();
-        let mut plan = preparation.map_or_else(
-            || analysis.fusions(linear_add_fusion_enabled(be_)),
-            |prepared| prepared.fusions,
-        );
+        let mut plan = analysis.fusions(linear_add_fusion_enabled(be_));
         // Dense layer streaming: the fused Linear+Add kernels bake a ZERO weight offset, so un-fuse
         // any pair whose Linear weight is a streamed block — the standalone Add op runs instead
         // (bit-identical math: the fused kernel only moves the same exact add in-kernel).
@@ -11772,26 +11756,6 @@ thread_local! {
     static STAGED_TAIL_PENDING_HANDOFF: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn staged_continuity_supported(be_: &VulkanBackend, plans: &[&VkDecodePlan]) -> bool {
-    if be_.cfg().spec.mtp
-        || be_.dense_paged()
-        || be_.unified_client.is_some()
-        || !be_.moe_paged()
-        || plans
-            .iter()
-            .any(|plan| graph_requires_host_cache(be_, &plan.graph))
-    {
-        return false;
-    }
-    be_.runtime_phase
-        .lock()
-        .unwrap()
-        .resident_buffers
-        .as_ref()
-        .and_then(|buffers| buffers.gpu_copy.as_ref())
-        .is_some_and(|copy| copy.is_owned())
-}
-
 /// One forward owner, with stage-local graph namespaces and no intermediate workspace epochs.
 fn execute_static_continuation(
     be_: &VulkanBackend,
@@ -11901,12 +11865,13 @@ fn execute_static_continuation(
                             if !arena.scratch_satisfies(&layout.0) {
                                 continue;
                             }
-                            let supported = resident_mtp_graph_supported(
-                                be_,
-                                &plans[stage].graph,
-                                &arena.scratch,
-                                stages[stage].bindings,
-                            );
+                            let supported = be_.moe_paged()
+                                && resident_mtp_graph_supported(
+                                    be_,
+                                    &plans[stage].graph,
+                                    &arena.scratch,
+                                    stages[stage].bindings,
+                                );
                             let template = ResidentChunk::new(
                                 be_,
                                 &plans[stage].graph,
@@ -11971,12 +11936,13 @@ fn execute_static_continuation(
                         index,
                     ));
                     arena.activate_scratch_topology(RuntimePhase::Decode, &layouts[following].0);
-                    let supported = resident_mtp_graph_supported(
-                        be_,
-                        &plans[following].graph,
-                        &arena.scratch,
-                        stages[following].bindings,
-                    );
+                    let supported = be_.moe_paged()
+                        && resident_mtp_graph_supported(
+                            be_,
+                            &plans[following].graph,
+                            &arena.scratch,
+                            stages[following].bindings,
+                        );
                     let template = ResidentChunk::new(
                         be_,
                         &plans[following].graph,
@@ -12118,7 +12084,6 @@ fn execute_static_continuation(
                                 plan,
                                 scratch,
                                 stages[i].bindings,
-                                None,
                                 setup_positions[i].take().expect("initial stage positions"),
                             )?);
                         }
@@ -12191,7 +12156,6 @@ fn execute_static_continuation(
                 &layouts[index].1,
                 true,
                 Some(setup),
-                None,
                 &mut forward,
                 final_stage,
                 packets[index].lock().unwrap().take(),
@@ -12270,7 +12234,6 @@ fn execute_static_inner(
     plan: &VkDecodePlan,
     bindings: &Bindings,
     next: Option<(&VkDecodePlan, &Bindings, &[usize])>,
-    preparation: Option<stages::CpuPreparation>,
 ) -> Result<()> {
     // Declared before every recorder/pending segment: GPU users drain before the layout can
     // become mutable again, including errors and cancellation.
@@ -12433,7 +12396,6 @@ fn execute_static_inner(
             scratch_resets,
             using_phase_arena,
             None,
-            preparation,
             &mut forward,
             true,
             None,
@@ -12669,7 +12631,7 @@ fn activate_decode_prefix(
                 && prepared_parts.is_empty()
                 && prepared_resident
                     .as_ref()
-                    .is_some_and(|chunk| chunk.self_service)
+                    .is_none_or(|chunk| chunk.self_service)
             {
                 // This autonomous command also contains the graph's final output. Its fast
                 // completion discards the empty tail recorder, so publish the activation edge
@@ -12736,7 +12698,6 @@ fn execute_static_walk(
     scratch_resets: &[usize],
     using_phase_arena: bool,
     setup: Option<StageSetup>,
-    preparation: Option<stages::CpuPreparation>,
     forward: &mut ForwardExecution,
     final_stage: bool,
     packet: Option<PreparedPrefix>,
@@ -12765,7 +12726,7 @@ fn execute_static_walk(
         None => {
             let _span = infr_core::timeline::span("backend_setup");
             let started = infr_core::pager_profile::start();
-            let setup = StageSetup::prepare(be_, compiled, scratch, bindings, preparation)?;
+            let setup = StageSetup::prepare(be_, compiled, scratch, bindings)?;
             if let Some(elapsed) = infr_core::pager_profile::elapsed(started) {
                 infr_core::pager_profile::record_backend_setup(elapsed);
             }
@@ -12980,7 +12941,7 @@ fn execute_static_walk(
         && prepared_parts.is_empty()
         && resident_chunk
             .as_ref()
-            .is_some_and(|chunk| chunk.self_service);
+            .is_none_or(|chunk| chunk.self_service);
     // This recorder was created AFTER the early prefix submission and has recorded only
     // seed/arena/conditional boundaries. All entries/jobs must already be submitted, and
     // the next iteration must finish this chunk before recording any remaining stage ops.
@@ -14027,11 +13988,32 @@ fn execute_static_walk(
                                 }
                             });
                         }
-                        if resident_chunk.is_some()
+                        if (resident_chunk.is_some() || prepared_complete_forward)
                             && last.dispatches() == 0
                             && !crate::execution_edges::suffix_pending(&be_.shared)
                         {
                             last.discard()?;
+                        } else if !final_stage
+                            && pstream.allow_stage_tail_pending
+                            && resident_chunk.is_none()
+                            && rolling_mapped_stream_clear(pstream)
+                            && compiled
+                                .phase_requests
+                                .as_ref()
+                                .is_some_and(|requests| requests.rolling_ready(graph, pool))
+                        {
+                            // No expert recovery protocol is involved. The same queue orders
+                            // the following graph after this tail; the forward owns its fence
+                            // and every workspace until that graph or an error drains them.
+                            let pending = last.finish_nowait()?;
+                            #[cfg(test)]
+                            {
+                                pstream.stage_gpu_tail_fence = pending.notice_fence();
+                                STAGED_TAIL_DEFERRED.with(|count| count.set(count.get() + 1));
+                            }
+                            segments.push_back(pending);
+                            pstream.stage_gpu_tail_deferred = true;
+                            prepare_tail();
                         } else if compiled.setup_analysis.token_rows_match
                             && !graph.mtp_verify
                             && be_.cfg().kernels.vulkan.static_decode_tail_overlap

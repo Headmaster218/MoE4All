@@ -6,6 +6,406 @@ use infr_core::backend::{ExecutionStage, SegmentedKvSpec};
 #[path = "adapter_staged_early_submit_tests.rs"]
 mod early_submit_tests;
 
+fn immutable_fixture() -> Fixture {
+    let mut fixture = Fixture::new_with_copy_policy(1, true, Some(true));
+    // Keep the same model math while replacing only its expert address provider.
+    for layer in 0..LAYERS {
+        let Op::MoeFfn {
+            gate_exps,
+            up_exps,
+            down_exps,
+            ..
+        } = fixture.graph.ops[layer * 2 + 1]
+        else {
+            panic!("fixture expert op");
+        };
+        for (role, id) in [gate_exps, up_exps, down_exps].into_iter().enumerate() {
+            let mut bytes = vec![0u8; BANK_BYTES];
+            DiagonalExpertIo
+                .read_block(
+                    &BlockDesc {
+                        id: (layer * 3 + role) as u32,
+                        extents: vec![BlockExtent {
+                            offset: 0,
+                            len: BANK_BYTES,
+                        }],
+                    },
+                    &mut bytes,
+                )
+                .unwrap();
+            // Pager slots are padded; fixed F32 banks use contiguous expert matrices.
+            let expert_bytes = FF * NE * std::mem::size_of::<f32>();
+            let bytes = bytes
+                .chunks_exact(SLOT_BYTES)
+                .flat_map(|slot| slot[..expert_bytes].iter().copied())
+                .collect::<Vec<_>>();
+            let bank = fixture
+                .backend
+                .alloc(bytes.len(), BufferUsage::Weights)
+                .unwrap();
+            fixture.backend.upload(bank.as_ref(), &bytes).unwrap();
+            fixture
+                .buffers
+                .iter_mut()
+                .find(|(key, _)| *key == id)
+                .unwrap()
+                .1 = bank;
+        }
+    }
+    fixture.backend.moe_pager().lock().unwrap().take();
+    assert!(!fixture.backend.moe_paged());
+    fixture
+}
+
+fn immutable_static_plan(fixture: &Fixture) -> VkDecodePlan {
+    assert!(!decode_eligible(&fixture.backend, &fixture.graph));
+    let mut plan = VkDecodePlan::new_cpu(&fixture.graph, false, true);
+    // Match production workspace retention, rather than the CPU constructor's empty sizing.
+    plan.phase_requests =
+        Some(stages::compiled_workspace_requests(&fixture.backend, &fixture.graph).unwrap());
+    plan
+}
+
+fn immutable_full_forward_packet_roundtrip(invalidate_epoch: bool) {
+    let fixture = immutable_fixture();
+    let current = immutable_static_plan(&fixture);
+    let next = immutable_static_plan(&fixture);
+    let bindings = fixture.bindings();
+    execute_static(&fixture.backend, &current, &bindings).unwrap();
+    let first_expected = fixture.outputs();
+    execute_static(&fixture.backend, &next, &bindings).unwrap();
+    let second_expected = fixture.outputs();
+    assert!(second_expected
+        .iter()
+        .flatten()
+        .all(|value| value.is_finite() && *value > 0.0));
+    fixture.assert_frontend(fixture.buffer(fixture.frontend), (2 * LAYERS) as f32);
+
+    fixture.reset_frontend();
+    execute_static_next(
+        &fixture.backend,
+        &current,
+        &bindings,
+        Some((&next, &bindings, &[1])),
+    )
+    .unwrap();
+    {
+        let prepared = next.prepared_prefix.lock().unwrap();
+        let packet = prepared.as_ref().expect("immutable next-token packet");
+        assert_eq!(packet.end, next.graph.ops.len());
+        assert!(packet.end > command_prefix::prefix_end(&next.graph).unwrap());
+        assert_eq!(packet.resident_layers(), 0, "no pager owner is captured");
+    }
+    fixture.assert_frontend(fixture.buffer(fixture.frontend), LAYERS as f32);
+    assert_eq!(
+        fixture.outputs(),
+        first_expected,
+        "recording cannot execute future work"
+    );
+
+    if invalidate_epoch {
+        let temporary = fixture.backend.alloc(4, BufferUsage::Staging).unwrap();
+        let epoch = fixture
+            .backend
+            .shared
+            .resource_epoch
+            .load(Ordering::Acquire);
+        drop(temporary);
+        assert_ne!(
+            fixture
+                .backend
+                .shared
+                .resource_epoch
+                .load(Ordering::Acquire),
+            epoch,
+            "a real buffer retirement must invalidate the prepared packet"
+        );
+    }
+    // The fixture's model outputs repeat across tokens. Overwrite them so stale results
+    // cannot make an unexecuted packet or an accidentally skipped fallback look correct.
+    for &output in &fixture.outputs {
+        fixture
+            .backend
+            .upload(
+                fixture.buffer(output),
+                bytemuck::cast_slice(&[-19.0f32; NE]),
+            )
+            .unwrap();
+    }
+    let accepted = command_prefix::test_accepted_prefixes();
+    execute_static(&fixture.backend, &next, &bindings).unwrap();
+    assert_eq!(
+        command_prefix::test_accepted_prefixes(),
+        accepted + usize::from(!invalidate_epoch),
+        "only the unchanged packet may activate; an epoch mismatch must use the static fallback"
+    );
+    assert!(next.prepared_prefix.lock().unwrap().is_none());
+    fixture.assert_frontend(fixture.buffer(fixture.frontend), (2 * LAYERS) as f32);
+    assert_eq!(fixture.outputs(), second_expected);
+    assert!(current.replay.lock().unwrap().is_none());
+    assert!(next.replay.lock().unwrap().is_none());
+}
+
+#[test]
+#[ignore = "serial GPU; immutable full static next packet activation without duplicate frontend"]
+fn gpu_immutable_full_forward_packet_is_consumed_once() {
+    immutable_full_forward_packet_roundtrip(false);
+}
+
+#[test]
+#[ignore = "serial GPU; immutable full static next packet resource epoch rejection and fallback"]
+fn gpu_immutable_full_forward_packet_epoch_change_falls_back() {
+    immutable_full_forward_packet_roundtrip(true);
+}
+
+#[test]
+#[ignore = "serial GPU; bounded immutable next packet includes first MoE and executes its tail once"]
+fn gpu_immutable_bounded_next_packet_records_first_moe_and_finishes_once() {
+    let fixture = immutable_fixture();
+    let current = immutable_static_plan(&fixture);
+    let next = immutable_static_plan(&fixture);
+    let bindings = fixture.bindings();
+    // Warm the real retained workspace and establish the ordinary whole-forward result.
+    execute_static(&fixture.backend, &current, &bindings).unwrap();
+    let expected = fixture.outputs();
+    assert!(expected
+        .iter()
+        .flatten()
+        .all(|value| value.is_finite() && *value > 0.0));
+    fixture.reset_frontend();
+    for &output in &fixture.outputs {
+        fixture
+            .backend
+            .upload(
+                fixture.buffer(output),
+                bytemuck::cast_slice(&[-19.0f32; NE]),
+            )
+            .unwrap();
+    }
+    let untouched = fixture.outputs();
+    let epoch = fixture
+        .backend
+        .shared
+        .resource_epoch
+        .load(Ordering::Acquire);
+    fixture.backend.with_unified_exclusive(|| {
+        let mut arena = fixture.backend.runtime_phase.lock().unwrap();
+        let RuntimePhaseArena { scratch, pool, .. } = &mut *arena;
+        let mut job = command_prefix::StageRecording::snapshot_next_token(
+            &fixture.backend,
+            &next,
+            &bindings,
+            scratch,
+            pool,
+            &[1],
+        )
+        .unwrap()
+        .expect("real immutable next-stage recording");
+        job.set_next_stage_horizon(1);
+        // Exercise the recording worker while this scope pins every captured resource.
+        let backend = &fixture.backend;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || job.record(backend, &AtomicBool::new(false)))
+                .join()
+                .unwrap()
+                .unwrap();
+        });
+    });
+    fixture.assert_frontend(fixture.buffer(fixture.frontend), 0.0);
+    assert_eq!(
+        fixture.outputs(),
+        untouched,
+        "recording must not execute work"
+    );
+    assert_eq!(
+        fixture
+            .backend
+            .shared
+            .resource_epoch
+            .load(Ordering::Acquire),
+        epoch
+    );
+    {
+        let prepared = next.prepared_prefix.lock().unwrap();
+        let packet = prepared.as_ref().expect("bounded immutable packet");
+        assert_eq!(
+            packet.end,
+            command_prefix::prefix_end(&next.graph).unwrap() + 1
+        );
+        assert!(
+            packet.end < next.graph.ops.len(),
+            "the second MoE must remain in the tail"
+        );
+        assert_eq!(packet.resident_layers(), 0);
+    }
+    let accepted = command_prefix::test_accepted_prefixes();
+    execute_static(&fixture.backend, &next, &bindings).unwrap();
+    assert_eq!(
+        command_prefix::test_accepted_prefixes(),
+        accepted + 1,
+        "the bounded packet must activate, not silently fall back"
+    );
+    assert!(next.prepared_prefix.lock().unwrap().is_none());
+    fixture.assert_frontend(fixture.buffer(fixture.frontend), LAYERS as f32);
+    assert_eq!(fixture.outputs(), expected);
+}
+
+#[test]
+#[ignore = "serial GPU; immutable full static recording cancellation never executes future work"]
+fn gpu_immutable_full_forward_recording_cancellation_is_inert() {
+    use command_prefix::{RecordingCheckpoint, StageRecording, TestCancelAt};
+    let fixture = immutable_fixture();
+    let current = immutable_static_plan(&fixture);
+    let next = immutable_static_plan(&fixture);
+    let bindings = fixture.bindings();
+    execute_static(&fixture.backend, &current, &bindings).unwrap();
+    let expected = fixture.outputs();
+    let after_first_moe = fixture
+        .graph
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::MoeFfn { .. }))
+        .unwrap()
+        + 1;
+    for point in [
+        RecordingCheckpoint::Setup,
+        RecordingCheckpoint::Op(after_first_moe),
+        RecordingCheckpoint::Finalize,
+    ] {
+        fixture.reset_frontend();
+        for &output in &fixture.outputs {
+            fixture
+                .backend
+                .upload(
+                    fixture.buffer(output),
+                    bytemuck::cast_slice(&[-19.0f32; NE]),
+                )
+                .unwrap();
+        }
+        let untouched = fixture.outputs();
+        let epoch = fixture
+            .backend
+            .shared
+            .resource_epoch
+            .load(Ordering::Acquire);
+        let cancelled = AtomicBool::new(false);
+        fixture.backend.with_unified_exclusive(|| {
+            let mut arena = fixture.backend.runtime_phase.lock().unwrap();
+            let RuntimePhaseArena { scratch, pool, .. } = &mut *arena;
+            let job = StageRecording::snapshot_next_token(
+                &fixture.backend,
+                &next,
+                &bindings,
+                scratch,
+                pool,
+                &[1],
+            )
+            .unwrap()
+            .expect("real immutable next-token recording");
+            let _cancel = TestCancelAt::enter(point);
+            job.record(&fixture.backend, &cancelled).unwrap();
+        });
+        assert!(cancelled.load(Ordering::Acquire), "must reach {point:?}");
+        assert!(next.prepared_prefix.lock().unwrap().is_none());
+        fixture.assert_frontend(fixture.buffer(fixture.frontend), 0.0);
+        assert_eq!(
+            fixture.outputs(),
+            untouched,
+            "unsubmitted work must not execute"
+        );
+        assert_eq!(
+            fixture
+                .backend
+                .shared
+                .resource_epoch
+                .load(Ordering::Acquire),
+            epoch
+        );
+        let accepted = command_prefix::test_accepted_prefixes();
+        execute_static(&fixture.backend, &next, &bindings).unwrap();
+        assert_eq!(command_prefix::test_accepted_prefixes(), accepted);
+        fixture.assert_frontend(fixture.buffer(fixture.frontend), LAYERS as f32);
+        assert_eq!(fixture.outputs(), expected);
+    }
+}
+
+#[test]
+#[ignore = "serial GPU; immutable experts share staged lifetime, input overlap and error drain"]
+fn gpu_staged_immutable_experts_continue_without_pager_and_drain_input_failure() {
+    let mut fixture = immutable_fixture();
+    let input = fixture.graph.input(TensorDesc::new([1, NE], DType::F32));
+    let buffer = fixture.backend.alloc(NE * 4, BufferUsage::Staging).unwrap();
+    fixture
+        .backend
+        .upload(buffer.as_ref(), bytemuck::cast_slice(&[0f32; NE]))
+        .unwrap();
+    fixture.buffers.push((input, buffer));
+    fixture.graph.push(Op::Add {
+        a: fixture.outputs[1],
+        b: input,
+        dst: fixture.outputs[1],
+        n: NE as u32,
+    });
+    let bindings = fixture.bindings();
+    let full = immutable_static_plan(&fixture);
+    execute_static(&fixture.backend, &full, &bindings).unwrap();
+    let expected = fixture.outputs();
+    let (mut head, mut tail, _) = split_plans(&fixture);
+    head.phase_requests =
+        Some(stages::compiled_workspace_requests(&fixture.backend, &head.graph).unwrap());
+    tail.phase_requests =
+        Some(stages::compiled_workspace_requests(&fixture.backend, &tail.graph).unwrap());
+    let inputs = [input];
+    let stages = [
+        ExecutionStage::new(&head, &bindings),
+        ExecutionStage::new(&tail, &bindings).with_independent_host_inputs(&inputs),
+    ];
+    let before = STAGED_TAIL_DEFERRED.with(|count| count.get());
+    fixture.reset_frontend();
+    fixture
+        .backend
+        .execute_staged(
+            &stages,
+            &mut |index| {
+                assert!(fixture.backend.runtime_phase.try_lock().is_ok());
+                if index == 1 {
+                    fixture
+                        .backend
+                        .upload(fixture.buffer(input), bytemuck::cast_slice(&[0f32; NE]))?;
+                }
+                Ok(())
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(fixture.outputs(), expected);
+    assert!(STAGED_TAIL_DEFERRED.with(|count| count.get()) > before);
+    fixture.reset_frontend();
+    let error = fixture
+        .backend
+        .execute_staged(
+            &stages,
+            &mut |index| {
+                if index == 1 {
+                    return Err(be("immutable tail input failed"));
+                }
+                Ok(())
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("immutable tail input failed"));
+    fixture.assert_frontend(fixture.buffer(fixture.frontend), 1.0);
+    assert!(fixture.backend.runtime_phase.try_lock().is_ok());
+    fixture.reset_frontend();
+    fixture
+        .backend
+        .execute_staged(&stages, &mut |_| Ok(()), None)
+        .unwrap();
+    assert_eq!(fixture.outputs(), expected);
+}
+
 fn split_plans(fixture: &Fixture) -> (VkDecodePlan, VkDecodePlan, VkDecodePlan) {
     let mut head = fixture.graph.clone();
     head.ops.truncate(2);

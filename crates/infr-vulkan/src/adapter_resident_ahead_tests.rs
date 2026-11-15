@@ -609,7 +609,8 @@ fn drained_owner_epoch(fixture: &Fixture) -> (Arc<crate::pager::GpuCopyBuffers>,
             bytemuck::cast_slice_mut(&mut header),
         )
         .unwrap();
-    assert_eq!(header[0], 4);
+    // FIFO v4 and intrusive-list v5 retain this common generation prefix.
+    assert!(matches!(header[0], 4 | 5), "unknown owner directory header");
     (copy, u64::from(header[3]) | (u64::from(header[4]) << 32))
 }
 
@@ -1771,10 +1772,6 @@ fn gpu_staged_callback_failure_drains_without_replaying_prefix() {
                 assert_eq!(std::thread::current().id(), caller);
                 assert!(fixture.backend.runtime_phase.try_lock().is_ok());
                 assert!(fixture.backend.moe_pager().try_lock().is_ok());
-                assert!(staged_continuity_supported(
-                    &fixture.backend,
-                    &[&head, &tail]
-                ));
                 callbacks.push(index);
                 if index == 1 {
                     return Err(be("synthetic tail input failure"));

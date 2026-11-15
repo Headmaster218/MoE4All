@@ -256,6 +256,7 @@ pub(super) struct PreparedPart {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecordingHorizon {
+    Prefix,
     Bounded,
     Wide,
 }
@@ -621,7 +622,7 @@ impl<'a> StageRecording<'a> {
             )?
         } else {
             cancellable_recording(cancelled, || {
-                record_with_horizon(
+                record_bounded(
                     be_,
                     self.plan,
                     &self.scratch,
@@ -629,7 +630,6 @@ impl<'a> StageRecording<'a> {
                     &self.positions,
                     self.pool,
                     self.resident,
-                    false,
                     Some(cancelled),
                 )
             })?
@@ -1469,43 +1469,107 @@ fn record_inner(
     scratch: &ScratchSet,
     bindings: &Bindings,
     positions: &[usize],
-    mut pool: ScratchPool,
+    pool: ScratchPool,
     resident: Option<ResidentChunk>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<PreparedPrefix> {
     #[cfg(test)]
     super::promotion_isolation_note(be_, "record");
     let _span = infr_core::timeline::background_span("decode_packet_record");
+    record_with_fallback(
+        be_,
+        plan,
+        scratch,
+        bindings,
+        positions,
+        pool,
+        resident,
+        RecordingHorizon::Wide,
+        cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_bounded(
+    be_: &VulkanBackend,
+    plan: &VkDecodePlan,
+    scratch: &ScratchSet,
+    bindings: &Bindings,
+    positions: &[usize],
+    pool: ScratchPool,
+    resident: Option<ResidentChunk>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<PreparedPrefix> {
+    record_with_fallback(
+        be_,
+        plan,
+        scratch,
+        bindings,
+        positions,
+        pool,
+        resident,
+        RecordingHorizon::Bounded,
+        cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_with_fallback(
+    be_: &VulkanBackend,
+    plan: &VkDecodePlan,
+    scratch: &ScratchSet,
+    bindings: &Bindings,
+    positions: &[usize],
+    mut pool: ScratchPool,
+    mut resident: Option<ResidentChunk>,
+    mut horizon: RecordingHorizon,
+    cancelled: Option<&AtomicBool>,
+) -> Result<PreparedPrefix> {
     recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
     let owned = resident
         .as_ref()
         .is_some_and(|chunk| chunk.gpu_copy.as_ref().is_some_and(|copy| copy.is_owned()));
-    let fallback = if owned {
-        Some((
-            snapshot_pool(&mut pool)?,
-            resident
-                .as_ref()
-                .and_then(ResidentChunk::preparation_snapshot),
-        ))
-    } else {
-        None
-    };
-    recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
-    match record_with_horizon(
-        be_, plan, scratch, bindings, positions, pool, resident, true, cancelled,
-    ) {
-        Ok(packet) => Ok(packet),
-        Err(error) => {
-            // Cancellation must not restart the entire preparation with a bounded horizon.
-            recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
-            match fallback {
-                Some((pool, resident)) => {
-                    tracing::debug!(%error, "long owned preparation declined; retrying bounded prefix");
-                    record_with_horizon(
-                        be_, plan, scratch, bindings, positions, pool, resident, false, cancelled,
-                    )
-                }
-                None => Err(error),
+    let immutable = resident.is_none()
+        && immutable_full_forward(
+            be_,
+            &plan.graph,
+            scratch,
+            bindings,
+            preparation_dispatch_cap(be_),
+        );
+    loop {
+        let narrower = match horizon {
+            RecordingHorizon::Wide if owned || immutable => Some(RecordingHorizon::Bounded),
+            RecordingHorizon::Bounded if immutable => Some(RecordingHorizon::Prefix),
+            _ => None,
+        };
+        let fallback = if let Some(next) = narrower {
+            Some((
+                snapshot_pool(&mut pool)?,
+                resident
+                    .as_ref()
+                    .and_then(ResidentChunk::preparation_snapshot),
+                next,
+            ))
+        } else {
+            None
+        };
+        recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
+        match record_with_horizon(
+            be_, plan, scratch, bindings, positions, pool, resident, horizon, cancelled,
+        ) {
+            Ok(packet) => return Ok(packet),
+            Err(error) => {
+                // Cancellation never restarts recording. Failed attempts have not submitted
+                // any GPU work, so only the captured capacities/protocol template may retry.
+                recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
+                let Some((retry_pool, retry_resident, next)) = fallback else {
+                    return Err(error);
+                };
+                tracing::debug!(%error, ?horizon, ?next, "prepared recording declined; narrowing horizon");
+                pool = retry_pool;
+                resident = retry_resident;
+                horizon = next;
             }
         }
     }
@@ -1520,12 +1584,13 @@ fn record_with_horizon(
     positions: &[usize],
     mut pool: ScratchPool,
     mut resident: Option<ResidentChunk>,
-    wide: bool,
+    horizon: RecordingHorizon,
     cancelled: Option<&AtomicBool>,
 ) -> Result<PreparedPrefix> {
     use ash::vk::Handle;
     recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
     let setup_span = infr_core::timeline::background_span("decode_packet_setup");
+    let wide = horizon == RecordingHorizon::Wide;
     let _span = infr_core::timeline::background_span(if wide {
         "decode_packet_wide_record"
     } else {
@@ -1534,12 +1599,7 @@ fn record_with_horizon(
     let _guard = RecordingGuard::enter();
     let graph = &plan.graph;
     prefix_end(graph).ok_or_else(|| be("unsupported prepared graph"))?;
-    let (cap, _) = crate::static_submit_mode(
-        be_.shared.submit_dispatch_cap_explicit,
-        be_.caps().integrated,
-        true,
-        be_.submit_dispatch_cap(),
-    );
+    let cap = preparation_dispatch_cap(be_);
     if let Some(chunk) = resident.as_mut() {
         let cfg = &be_.cfg().kernels.vulkan;
         let copy_requested =
@@ -1568,20 +1628,23 @@ fn record_with_horizon(
     // the entire forward can be encoded while the previous token executes. Activation/ACK
     // still gates submission. Slow/watchdog-split devices and CPU-serviced owners retain
     // their bounded packet, and all lowering still runs under the no-allocation/no-submit guard.
+    let immutable =
+        resident.is_none() && immutable_full_forward(be_, graph, scratch, bindings, cap);
     let full_forward = wide
-        && resident.as_ref().is_some_and(|chunk| {
-            prepare_full_forward(
-                chunk.self_service,
-                chunk.gpu_copy.as_ref().is_some_and(|copy| copy.is_owned()),
-                cap,
-                graph
-                    .ops
-                    .iter()
-                    .filter(|op| matches!(op, Op::MoeFfn { .. }))
-                    .count(),
-                chunk.limit,
-            )
-        });
+        && (immutable
+            || resident.as_ref().is_some_and(|chunk| {
+                prepare_full_forward(
+                    chunk.self_service,
+                    chunk.gpu_copy.as_ref().is_some_and(|copy| copy.is_owned()),
+                    cap,
+                    graph
+                        .ops
+                        .iter()
+                        .filter(|op| matches!(op, Op::MoeFfn { .. }))
+                        .count(),
+                    chunk.limit,
+                )
+            }));
     let owned_batch = wide
         && resident.as_ref().is_some_and(|chunk| {
             !chunk.self_service
@@ -1604,6 +1667,11 @@ fn record_with_horizon(
             .ok_or_else(|| be("unsupported owned packet window"))?;
         source_certificate_prefix_end(be_, graph, scratch, bindings, chunk, old_end)
             .unwrap_or(old_end)
+    } else if immutable && horizon == RecordingHorizon::Bounded {
+        // A bounded continuation includes a complete first expert op for either provider.
+        // No owner journal is needed for readonly banks. Cold workspace may still decline
+        // and retry the established frontend-only prefix in record_bounded().
+        prefix_end(graph).ok_or_else(|| be("unsupported immutable packet window"))? + 1
     } else {
         match resident
             .as_ref()
@@ -1690,33 +1758,7 @@ fn record_with_horizon(
     let analysis = &plan.setup_analysis;
     let fusions = prepared_fusions(plan, be_.cfg().kernels.vulkan.fuse_add);
     let mut skip = fusions.skip;
-    let mut shared_ops = HashMap::new();
-    if resident.is_some() {
-        let disabled = std::env::var_os("INFR_NO_MOE_SHARED_SLOT").is_some();
-        for (index, shared) in analysis.shared_candidates(disabled, false) {
-            recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
-            let Op::MoeFfn { gate_exps, .. } = &graph.ops[index] else {
-                unreachable!()
-            };
-            let gate = resolve(scratch, bindings, *gate_exps)?;
-            if be_
-                .moe_pager()
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|session| {
-                    session.is_paged(
-                        crate::pager::Role::Gate,
-                        crate::pager::buffer_identity(gate),
-                    )
-                })
-                || resident_shared::eligible(be_, graph, index, scratch, bindings)
-            {
-                shared_ops.insert(index, shared);
-                skip.extend(index + 1..index + 7);
-            }
-        }
-    }
+    let shared_ops = analysis.shared_fusions(be_, graph, scratch, bindings, &mut skip)?;
     if be_.cfg().kernels.vulkan.hc_up_mix {
         recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
         skip.extend(
@@ -1911,7 +1953,9 @@ fn record_with_horizon(
     recording_checkpoint(cancelled, RecordingCheckpoint::Finalize)?;
     if full_forward {
         let last = recorder.as_ref().unwrap();
-        last.end_conditional();
+        if resident.is_some() {
+            last.end_conditional();
+        }
         last.publish_host_reads();
     }
     parts.push(PreparedPart {
@@ -1948,6 +1992,66 @@ fn record_with_horizon(
         end,
         resident,
     })
+}
+
+fn preparation_dispatch_cap(be_: &VulkanBackend) -> usize {
+    crate::static_submit_mode(
+        be_.shared.submit_dispatch_cap_explicit,
+        be_.caps().integrated,
+        true,
+        be_.submit_dispatch_cap(),
+    )
+    .0
+}
+
+/// Fixed banks have no owner protocol to snapshot. Prove their actual bindings rather than
+/// treating the absence of a pager as a compute/recording capability. The packet's normal
+/// allocation epoch, tensor keys, workspace and position witnesses retain their lifetimes.
+fn immutable_full_forward(
+    be_: &VulkanBackend,
+    graph: &Graph,
+    scratch: &ScratchSet,
+    bindings: &Bindings,
+    cap: usize,
+) -> bool {
+    let cfg = be_.cfg();
+    if cap != 0
+        || !cfg.device.decode_command_resident
+        || !cfg.device.decode_command_early_submit
+        || cfg.spec.mtp
+        || cfg.spec.lookup
+        || graph.mtp_verify
+    {
+        return false;
+    }
+    let pager = be_.moe_pager().lock().unwrap();
+    let mut saw = false;
+    graph.ops.iter().all(|op| {
+        let Op::MoeFfn {
+            gate_exps,
+            up_exps,
+            down_exps,
+            ..
+        } = op
+        else {
+            return true;
+        };
+        saw = true;
+        [
+            (crate::pager::Role::Gate, *gate_exps),
+            (crate::pager::Role::Up, *up_exps),
+            (crate::pager::Role::Down, *down_exps),
+        ]
+        .into_iter()
+        .all(|(role, id)| {
+            graph.tensors[id.0 as usize].kind == TensorKind::Weight
+                && resolve(scratch, bindings, id).ok().is_some_and(|buffer| {
+                    !pager.as_ref().is_some_and(|session| {
+                        session.is_paged(role, crate::pager::buffer_identity(buffer))
+                    })
+                })
+        })
+    }) && saw
 }
 
 fn prepare_full_forward(

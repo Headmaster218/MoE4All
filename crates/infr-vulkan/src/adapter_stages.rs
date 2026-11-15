@@ -625,8 +625,8 @@ pub(crate) fn prepare_decode_workspaces(
         for (&tag, &bytes) in &staging {
             pooled_usage(&mut arena.pool, be_, tag, bytes, BufferUsage::Staging)?;
         }
-        let resident =
-            resident_mtp_graph_supported(be_, &plan.graph, &arena.scratch, stage.bindings);
+        let resident = be_.moe_paged()
+            && resident_mtp_graph_supported(be_, &plan.graph, &arena.scratch, stage.bindings);
         // This constructs only the retained protocol resources, not a recording or submission.
         drop(ResidentChunk::new(
             be_,
@@ -646,31 +646,8 @@ pub(crate) fn prepare_decode_workspaces(
     Ok(())
 }
 
-/// Immutable graph analysis only. The worker must never resolve bound data, record commands,
-/// allocate device buffers, lock the pager/runtime arena, or acquire an execution lease.
-pub(crate) struct CpuPreparation {
-    pub(crate) fusions: infr_core::fusion::FusionPlan,
-}
-
-impl CpuPreparation {
-    fn analyze(be_: &VulkanBackend, plan: &VkDecodePlan) -> Self {
-        Self {
-            fusions: plan.setup_analysis.fusions(linear_add_fusion_enabled(be_)),
-        }
-    }
-}
-
-/// `VulkanBackend::execute_staged` supplies the exclusive unified gate around this entire call.
-///
-/// Adapter integration contract:
-/// - `preflight_stages(be_, stages)` reserves ALL stage topologies and pooled/lazy device
-///   resources before GPU work, then returns the overall forward-owner guard. Stage execution
-///   must reuse them without allocations or ownership handoffs. Scratch indexed by graph-local
-///   TensorId cannot be unioned across different topologies: `resolve` prefers scratch to binds.
-/// - `execute_static_prepared` consumes `CpuPreparation::fusions` in place of `plan_fusions`,
-///   retaining binding-dependent validation and fusion adjustments on the execution thread.
-///
-/// Both hooks live in adapter.rs; no worker enters either hook.
+/// All retained Decode stages share one forward lifetime. Expert recovery is optional;
+/// staged CPU inputs and workspace retention do not depend on having a pager.
 pub(crate) fn execute(
     be_: &VulkanBackend,
     stages: &[ExecutionStage<'_>],
@@ -770,52 +747,27 @@ fn execute_inner(
                 super::execute(be_, stages[index].plan, stages[index].bindings)
             });
         }
+        if be_.moe_paged()
+            && plans
+                .iter()
+                .any(|plan| super::graph_requires_host_cache(be_, &plan.graph))
+        {
+            // Only the expert provider needs a handoff for unsupported GPU cache control.
+            // It does not select a different staged executor or release the forward lease.
+            if let Some(session) = be_.moe_pager().lock().unwrap().as_mut() {
+                session.handoff_gpu_decode(be_)?;
+            }
+        }
         let _forward = super::preflight_stages(be_, stages)?;
         let _staged_forward = forward_guard(be_);
-        if super::staged_continuity_supported(be_, &plans) {
-            return super::execute_static_continuation(
-                be_,
-                stages,
-                &plans,
-                input_ready,
-                next,
-                next_stages.as_deref(),
-            );
-        }
-        input_ready(0)?;
-        if stages.len() == 1 {
-            return super::execute_static_prepared(be_, plans[0], stages[0].bindings, next, None);
-        }
-
-        let context = infr_core::timeline::context();
-        let prepared = overlap_cpu_preparation(
-            || {
-                let _context = infr_core::timeline::scoped_context(context);
-                let _span = infr_core::timeline::span("staged_tail_prepare");
-                plans[1..]
-                    .iter()
-                    .map(|plan| CpuPreparation::analyze(be_, plan))
-                    .collect::<Vec<_>>()
-            },
-            || super::execute_static_prepared(be_, plans[0], stages[0].bindings, None, None),
-        )?;
-        // The scope has joined. Callbacks/uploads run on the lease-owning caller, with no arena or
-        // pager mutex held, and only after the preceding stage has drained its submitted segments.
-        for (index, preparation) in (1..stages.len()).zip(prepared) {
-            input_ready(index)?;
-            super::execute_static_prepared(
-                be_,
-                plans[index],
-                stages[index].bindings,
-                if index + 1 == stages.len() {
-                    next
-                } else {
-                    None
-                },
-                Some(preparation),
-            )?;
-        }
-        Ok(())
+        super::execute_static_continuation(
+            be_,
+            stages,
+            &plans,
+            input_ready,
+            next,
+            next_stages.as_deref(),
+        )
     })();
     if result.is_ok() {
         for guard in &mut next_guards {
@@ -840,28 +792,9 @@ pub(super) fn run_sequence(
     Ok(())
 }
 
-fn overlap_cpu_preparation<T: Send>(
-    prepare: impl FnOnce() -> T + Send,
-    execute_first: impl FnOnce() -> Result<()>,
-) -> Result<T> {
-    let prepared = Mutex::new(None);
-    let result = rayon::in_place_scope(|scope| {
-        let prepared = &prepared;
-        scope.spawn(move |_| *prepared.lock().unwrap() = Some(prepare()));
-        // Run on the calling thread: unified execution ownership is thread-local.
-        execute_first()
-    });
-    result?;
-    Ok(prepared
-        .into_inner()
-        .unwrap()
-        .expect("scoped CPU preparation joined"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn independent_input_ranges_detect_suballocations_and_distinct_buffer_host_aliases() {
@@ -1109,41 +1042,5 @@ mod tests {
         geometry.record(&mut activation, &mut staging, true);
         assert_eq!(activation["moe_paged_g"], 4 * 2 * 64 * 4);
         assert!(!activation.contains_key("moe_paged_u"));
-    }
-
-    #[test]
-    fn cpu_preparation_joins_and_execution_keeps_its_thread() {
-        let caller = std::thread::current().id();
-        let ready = AtomicBool::new(false);
-        let value = overlap_cpu_preparation(
-            || {
-                ready.store(true, Ordering::Release);
-                17
-            },
-            || {
-                assert_eq!(std::thread::current().id(), caller);
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert!(ready.load(Ordering::Acquire));
-        assert_eq!(value, 17);
-    }
-
-    #[test]
-    fn partial_execution_error_joins_preparation_without_retrying() {
-        let executes = AtomicUsize::new(0);
-        let prepared = AtomicBool::new(false);
-        let error = overlap_cpu_preparation(
-            || prepared.store(true, Ordering::Release),
-            || {
-                executes.fetch_add(1, Ordering::Relaxed);
-                Err(be("stage zero partially submitted"))
-            },
-        )
-        .unwrap_err();
-        assert!(prepared.load(Ordering::Acquire));
-        assert_eq!(executes.load(Ordering::Relaxed), 1);
-        assert!(error.to_string().contains("partially submitted"));
     }
 }
