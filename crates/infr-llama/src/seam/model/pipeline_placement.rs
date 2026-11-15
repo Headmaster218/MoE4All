@@ -5,7 +5,9 @@ use crate::pipeline::{PipelinePlacement, PlacementGoal, StageEstimate};
 use crate::seam::{self, layer_scope::LayerScope};
 use anyhow::{ensure, Context, Result};
 use infr_core::{Backend, WeightSource};
+use infr_vulkan::{placement_probe::PlacementProbe, VulkanBackend};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 struct StageCandidate {
@@ -37,6 +39,83 @@ fn resident_constraint(raw: &str, devices: &[usize]) -> Result<Option<HashSet<us
     Ok(Some(required))
 }
 
+fn unmeasured_placement(
+    devices: &[usize],
+    counts: &str,
+    layers: usize,
+    enhanced: bool,
+) -> Result<Option<PipelinePlacement>> {
+    if !counts.is_empty() && !counts.eq_ignore_ascii_case("auto") && !enhanced {
+        return PipelinePlacement::from_counts_text(devices.to_vec(), counts, layers).map(Some);
+    }
+    if devices.len() == 1 && !enhanced {
+        return PipelinePlacement::balanced(devices.to_vec(), layers).map(Some);
+    }
+    Ok(None)
+}
+
+fn validate_memory_topology(devices: usize, unified: bool) -> Result<()> {
+    ensure!(
+        devices == 1 || !unified,
+        "automatic multi-GPU placement requires discrete devices; UMA needs a shared allocator"
+    );
+    Ok(())
+}
+
+fn validate_automatic_request(
+    enhanced: bool,
+    automatic_moe_cache: bool,
+    max_ctx: usize,
+    slots: usize,
+) -> Result<()> {
+    ensure!(
+        !enhanced || automatic_moe_cache,
+        "auto-resident requires MoE with automatic expert-cache capacity"
+    );
+    ensure!(
+        slots > 0 && max_ctx > 0,
+        "automatic placement needs positive context and slots"
+    );
+    Ok(())
+}
+
+fn cached_probe(
+    probes: &mut HashMap<usize, PlacementProbe>,
+    device: usize,
+    probe: impl FnOnce() -> Result<PlacementProbe>,
+    available: impl FnOnce() -> u64,
+) -> Result<PlacementProbe> {
+    if let std::collections::hash_map::Entry::Vacant(entry) = probes.entry(device) {
+        entry.insert(probe()?);
+    }
+    let mut measured = probes[&device].clone();
+    // Timing/source capability is stable across a context refit; capacity is still live.
+    measured.available_bytes = available();
+    Ok(measured)
+}
+
+fn single_uma_resident_placement(
+    mut placement: PipelinePlacement,
+    routed_layers: &HashSet<usize>,
+    room: u64,
+    weights: u64,
+    candidates: impl IntoIterator<Item = (usize, u64)>,
+) -> Result<PipelinePlacement> {
+    let rows = candidates
+        .into_iter()
+        .find_map(|(rows, reserved)| {
+            weights.checked_add(reserved).filter(|&need| need <= room).map(|_| rows)
+        })
+        .context("single-device auto-resident weights, KV and runtime do not fit; adjust context or slots")?;
+    placement.resident_layers = placement.stages[0]
+        .layers
+        .clone()
+        .filter(|layer| routed_layers.contains(layer))
+        .collect();
+    placement.resident_prefill_rows.push(Some(rows));
+    Ok(placement)
+}
+
 impl SeamModel {
     /// Explicit counts bypass probing. Empty counts select a measured contiguous partition.
     pub fn plan_vulkan_pipeline(
@@ -46,31 +125,73 @@ impl SeamModel {
         slots: usize,
     ) -> Result<PipelinePlacement> {
         let counts = self.ecfg.multi.pipeline_layers.trim();
+        let enhanced = resident_constraint(counts, &devices)?.is_some();
+        if let Some(placement) = unmeasured_placement(&devices, counts, self.cfg.n_layer, enhanced)?
+        {
+            return Ok(placement);
+        }
+        validate_automatic_request(
+            enhanced,
+            self.cfg.moe.is_some() && self.ecfg.paging.cache.is_none(),
+            max_ctx,
+            slots,
+        )?;
+        // Standalone callers own these devices here. The runtime instead supplies its already
+        // opened instances to the same planner and retains them for subsequent model loading.
+        PipelinePlacement::balanced(devices.clone(), self.cfg.n_layer)?;
+        let mut opened = Vec::with_capacity(devices.len());
+        for &device in &devices {
+            let backend = super::open_backend(Some(device), self.ecfg.clone())?;
+            let caps = backend.capabilities();
+            let pins = Arc::new(seam::PlacementPins::for_device_slots(
+                slots,
+                infr_vulkan::DeviceClass {
+                    integrated: caps.integrated,
+                    compute_units: caps.compute_units,
+                },
+            ));
+            opened.push((backend, pins));
+        }
+        self.plan_vulkan_pipeline_with_backends(
+            devices,
+            max_ctx,
+            slots,
+            &opened,
+            &mut HashMap::new(),
+        )
+    }
+
+    pub(crate) fn plan_vulkan_pipeline_with_backends(
+        &self,
+        devices: Vec<usize>,
+        max_ctx: usize,
+        slots: usize,
+        opened: &[(VulkanBackend, Arc<seam::PlacementPins>)],
+        probes: &mut HashMap<usize, PlacementProbe>,
+    ) -> Result<PipelinePlacement> {
+        let counts = self.ecfg.multi.pipeline_layers.trim();
         let resident_devices = resident_constraint(counts, &devices)?;
         let enhanced = resident_devices.is_some();
         let resident_devices = resident_devices.unwrap_or_default();
-        ensure!(
-            !enhanced || (self.cfg.moe.is_some() && self.ecfg.paging.cache.is_none()),
-            "auto-resident requires MoE with automatic expert-cache capacity"
-        );
-        if !counts.is_empty() && !counts.eq_ignore_ascii_case("auto") && !enhanced {
-            return PipelinePlacement::from_counts_text(
-                devices,
-                &self.ecfg.multi.pipeline_layers,
-                self.cfg.n_layer,
-            );
+        if let Some(placement) = unmeasured_placement(&devices, counts, self.cfg.n_layer, enhanced)?
+        {
+            return Ok(placement);
         }
-        // N=1 is a partition with no cut to optimize. Do not run multi-device probes or
-        // reject UMA merely because the caller supplied an explicit one-element list.
-        if devices.len() == 1 && !enhanced {
-            return PipelinePlacement::balanced(devices, self.cfg.n_layer);
-        }
+        validate_automatic_request(
+            enhanced,
+            self.cfg.moe.is_some() && self.ecfg.paging.cache.is_none(),
+            max_ctx,
+            slots,
+        )?;
+        let balanced = PipelinePlacement::balanced(devices.clone(), self.cfg.n_layer)?;
         ensure!(
-            slots > 0 && max_ctx > 0,
-            "automatic placement needs positive context and slots"
+            opened.len() == devices.len()
+                && opened
+                    .iter()
+                    .zip(&devices)
+                    .all(|((backend, _), &device)| backend.device_index() == device),
+            "placement backends must match the runtime device order"
         );
-        // Validate device uniqueness/count before opening any device.
-        PipelinePlacement::balanced(devices.clone(), self.cfg.n_layer)?;
         let mut costs = HashMap::new();
         let activation_bytes = (self.cfg.n_embd as u64).saturating_mul(4).saturating_mul(
             1 + if self.cfg.qwen4exp || self.cfg.deepseek4 {
@@ -106,15 +227,69 @@ impl SeamModel {
             .filter(|t| seam::moe_role_of(&t.name).is_some())
             .filter_map(|t| seam::exps_layer(&t.name))
             .collect::<HashSet<_>>();
-        for &device in &devices {
-            let backend = super::open_backend(Some(device), self.ecfg.clone())?;
-            ensure!(!backend.capabilities().unified_memory,
-                "automatic multi-GPU placement requires discrete devices; UMA needs a shared allocator");
-            let measured = if enhanced {
-                backend.probe_pipeline_placement_experts()
-            } else {
-                backend.probe_pipeline_placement()
+        for ((backend, pins), &device) in opened.iter().zip(&devices) {
+            let _placement = seam::PlacementScope::enter(pins.clone());
+            let caps = backend.capabilities();
+            validate_memory_topology(devices.len(), caps.unified_memory)?;
+            let reserve_at = |state: u64, ubatch| {
+                state
+                    .saturating_add(seam::runtime_reserve_at(
+                        &self.cfg, &caps, max_ctx, ring, ubatch, k, v,
+                    ))
+                    .saturating_add(seam::session_load_driver_reserve(&self.cfg, &self.ecfg))
+                    .saturating_add(seam::POST_KV_DEVICE_RESERVE)
+            };
+            if caps.unified_memory {
+                // N=1 has no cut or transport to rank. Retain the ordinary device's guarded
+                // room, physical weights and KV/runtime candidate rules; do not invent a
+                // discrete-GPU transfer profile for shared memory or relax full residency.
+                let scope = LayerScope {
+                    layers: 0..self.cfg.n_layer,
+                    total_layers: self.cfg.n_layer,
+                };
+                let weights = seam::vulkan_weight_plan_scoped(
+                    backend,
+                    &self.gguf,
+                    &self.cfg,
+                    &self.ecfg,
+                    Some(&scope),
+                )?;
+                let candidates = seam::moe_ubatch_fallback_candidates(&self.ecfg)
+                    .into_iter()
+                    .map(|ubatch| {
+                        let state = seam::kv_state_reserve_bytes_scoped(
+                            &self.cfg,
+                            &self.ecfg,
+                            max_ctx,
+                            ring,
+                            ubatch,
+                            k,
+                            v,
+                            Some(&scope),
+                        )
+                        .saturating_mul(slots as u64);
+                        (ubatch, reserve_at(state, ubatch))
+                    });
+                return single_uma_resident_placement(
+                    balanced,
+                    &routed_layers,
+                    backend.alloc_room(),
+                    weights.resident_bytes,
+                    candidates,
+                );
             }
+            let measured = cached_probe(
+                probes,
+                device,
+                || {
+                    if enhanced {
+                        Ok(backend.probe_pipeline_placement_experts()?)
+                    } else {
+                        Ok(backend.probe_pipeline_placement()?)
+                    }
+                },
+                || backend.alloc_room(),
+            )
             .with_context(|| format!("Vulkan{device} automatic placement probe"))?;
             tracing::info!(
                 device,
@@ -127,7 +302,6 @@ impl SeamModel {
                 cpu_assist_fixed_us = measured.cpu_assist_fixed_seconds * 1e6,
                 "automatic layer-placement startup measurements"
             );
-            let caps = backend.capabilities();
             // The raw GGUF may also contain CPU lookup tables, unused prediction heads and
             // auxiliary tensors. Price only the groups this model's GPU loader actually uses.
             let loaded_names =
@@ -147,7 +321,7 @@ impl SeamModel {
                         total_layers: self.cfg.n_layer,
                     };
                     let weights = seam::vulkan_weight_plan_scoped(
-                        &backend,
+                        backend,
                         &self.gguf,
                         &self.cfg,
                         &self.ecfg,
@@ -226,14 +400,7 @@ impl SeamModel {
                             Some(&scope),
                         );
                         let state = per_slot.saturating_mul(slots as u64);
-                        let reserved = state
-                            .saturating_add(seam::runtime_reserve_at(
-                                &self.cfg, &caps, max_ctx, ring, ubatch, k, v,
-                            ))
-                            .saturating_add(seam::session_load_driver_reserve(
-                                &self.cfg, &self.ecfg,
-                            ))
-                            .saturating_add(seam::POST_KV_DEVICE_RESERVE);
+                        let reserved = reserve_at(state, ubatch);
                         let work = StageEstimate {
                             fixed_bytes: weights.fixed_bytes,
                             expert_bytes: weights
@@ -282,14 +449,7 @@ impl SeamModel {
                             // Prefill scratch is a temporary claim, returned to the expert cache
                             // during Decode. Price Decode with Decode scratch, while retaining
                             // the first viable (largest) Prefill candidate's capacity check.
-                            let decode_reserved = state
-                                .saturating_add(seam::runtime_reserve_at(
-                                    &self.cfg, &caps, max_ctx, ring, rows, k, v,
-                                ))
-                                .saturating_add(seam::session_load_driver_reserve(
-                                    &self.cfg, &self.ecfg,
-                                ))
-                                .saturating_add(seam::POST_KV_DEVICE_RESERVE);
+                            let decode_reserved = reserve_at(state, rows);
                             let seconds = StageEstimate {
                                 reserved_bytes: decode_reserved,
                                 ..work
@@ -308,18 +468,7 @@ impl SeamModel {
                         if self.cfg.moe.is_some() && self.ecfg.paging.cache.is_none() {
                             // Residency changes only expert storage. Price the same KV layout
                             // and commitment as a pageable stage at this shape and context.
-                            let resident_reserved = per_slot
-                                .saturating_mul(slots as u64)
-                                .saturating_add(seam::runtime_reserve_at(
-                                    &self.cfg, &caps, max_ctx, ring, ubatch, k, v,
-                                ))
-                                .saturating_add(seam::session_load_driver_reserve(
-                                    &self.cfg, &self.ecfg,
-                                ))
-                                .saturating_add(seam::POST_KV_DEVICE_RESERVE);
-                            if let Some(seconds) =
-                                work.resident_seconds(&measured, resident_reserved)
-                            {
+                            if let Some(seconds) = work.resident_seconds(&measured, reserved) {
                                 if estimate.is_none_or(|best| {
                                     seconds < best.seconds
                                         || (seconds == best.seconds && best.resident_rows.is_none())
@@ -353,8 +502,6 @@ impl SeamModel {
                     costs.insert((device, first, end), estimate);
                 }
             }
-            // Temporary buffers and the probe's fixed-weight arena die before model loading.
-            drop(backend);
         }
         let goal = if slots > 1 {
             PlacementGoal::Throughput
@@ -387,6 +534,136 @@ impl SeamModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn profile(bandwidth: f64) -> PlacementProbe {
+        PlacementProbe {
+            available_bytes: 1,
+            f16_flops_per_second: bandwidth,
+            host_to_device_bytes_per_second: bandwidth,
+            device_to_host_bytes_per_second: bandwidth,
+            gpu_copy_bytes_per_second: Some(bandwidth),
+            gpu_source_capacity_bytes: 4096,
+            cpu_assist_fixed_seconds: 0.001,
+        }
+    }
+
+    #[test]
+    fn planner_probe_cache_reuses_devices_across_refits_and_refreshes_capacity() -> Result<()> {
+        let mut probes = HashMap::new();
+        let calls = std::cell::Cell::new(0);
+        let first = cached_probe(
+            &mut probes,
+            7,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(profile(100.))
+            },
+            || 1000,
+        )?;
+        let refitted = cached_probe(
+            &mut probes,
+            7,
+            || panic!("a context refit must reuse this device's measurements"),
+            || 700,
+        )?;
+        assert_eq!(first.available_bytes, 1000);
+        assert_eq!(refitted.available_bytes, 700);
+        assert_eq!(refitted.f16_flops_per_second, 100.);
+        assert_eq!(refitted.gpu_source_capacity_bytes, 4096);
+        let other = cached_probe(
+            &mut probes,
+            3,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(profile(200.))
+            },
+            || 900,
+        )?;
+        assert_eq!(other.f16_flops_per_second, 200.);
+        assert_eq!(other.available_bytes, 900);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(probes.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn planner_probe_failure_is_not_cached() -> Result<()> {
+        let mut probes = HashMap::new();
+        assert!(cached_probe(
+            &mut probes,
+            7,
+            || anyhow::bail!("probe verification failed"),
+            || panic!("failed probes have no capacity result"),
+        )
+        .is_err());
+        assert!(probes.is_empty());
+        let retried = cached_probe(&mut probes, 7, || Ok(profile(300.)), || 500)?;
+        assert_eq!(retried.f16_flops_per_second, 300.);
+        assert_eq!(retried.available_bytes, 500);
+        Ok(())
+    }
+
+    #[test]
+    fn planner_single_uma_residency_respects_capacity_and_pins_only_routed_layers() -> Result<()> {
+        let placement = || PipelinePlacement::balanced(vec![3], 5).unwrap();
+        let routed = HashSet::from([0, 2, 4]);
+        let candidates = [(512, 700), (256, 500), (128, 200)];
+        let fitted = single_uma_resident_placement(placement(), &routed, 1500, 1000, candidates)?;
+        assert_eq!(fitted.devices, vec![3]);
+        assert_eq!(fitted.stages[0].layers, 0..5);
+        assert_eq!(fitted.resident_layers, vec![0, 2, 4]);
+        assert_eq!(fitted.resident_prefill_rows, vec![Some(256)]);
+        let smaller = single_uma_resident_placement(placement(), &routed, 1499, 1000, candidates)?;
+        assert_eq!(smaller.resident_prefill_rows, vec![Some(128)]);
+        assert!(
+            single_uma_resident_placement(placement(), &routed, 1199, 1000, candidates).is_err()
+        );
+        assert!(single_uma_resident_placement(
+            placement(),
+            &routed,
+            u64::MAX,
+            u64::MAX,
+            [(128, 1)]
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn planner_single_uma_auto_resident_keeps_real_multi_uma_restriction() -> Result<()> {
+        assert_eq!(
+            resident_constraint("auto-resident:Vulkan3", &[3])?,
+            Some(HashSet::from([3]))
+        );
+        assert!(unmeasured_placement(&[3], "auto-resident:Vulkan3", 5, true)?.is_none());
+        validate_automatic_request(true, true, 32768, 2)?;
+        validate_memory_topology(1, true)?;
+        for devices in [2, 3] {
+            assert!(validate_memory_topology(devices, true).is_err());
+            validate_memory_topology(devices, false)?;
+        }
+        assert!(validate_automatic_request(true, false, 32768, 2).is_err());
+        assert!(validate_automatic_request(true, true, 0, 2).is_err());
+        assert!(validate_automatic_request(true, true, 32768, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn planner_manual_counts_and_unconstrained_single_device_skip_probes() -> Result<()> {
+        let manual = unmeasured_placement(&[3, 7], "2,4", 6, false)?.unwrap();
+        assert_eq!(manual.devices, vec![3, 7]);
+        assert_eq!(manual.stages[0].layers, 0..2);
+        assert_eq!(manual.stages[1].layers, 2..6);
+        for counts in ["", "auto", "AUTO", "6"] {
+            let single = unmeasured_placement(&[3], counts, 6, false)?.unwrap();
+            assert_eq!(single.stages[0].layers, 0..6);
+            assert!(single.resident_layers.is_empty());
+        }
+        assert!(unmeasured_placement(&[3, 7], "auto", 6, false)?.is_none());
+        assert!(unmeasured_placement(&[3, 7], "2,3", 6, false).is_err());
+        assert!(unmeasured_placement(&[3, 3], "2,4", 6, false).is_err());
+        Ok(())
+    }
 
     #[test]
     fn resident_constraint_is_explicit_and_validates_physical_devices() {

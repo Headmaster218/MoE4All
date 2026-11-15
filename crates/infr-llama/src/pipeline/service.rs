@@ -266,7 +266,14 @@ impl MoERuntime {
             primary.is_none(),
             "preopened device is not part of the configured runtime"
         );
-        let mut placement = model.plan_vulkan_pipeline(devices.clone(), max_ctx, slots)?;
+        let mut placement_probes = HashMap::new();
+        let mut placement = model.plan_vulkan_pipeline_with_backends(
+            devices.clone(),
+            max_ctx,
+            slots,
+            &opened,
+            &mut placement_probes,
+        )?;
         // Automatic placement can change the provisional spans. Refit the selected
         // spans with the same function before any weights/state are allocated.
         if placement.stages != provisional.stages {
@@ -281,7 +288,13 @@ impl MoERuntime {
                     max_ctx.min(model.vulkan_stage_ctx(backend, slots, want_ctx, Some(&layers))?);
             }
             if max_ctx != placed_context {
-                placement = model.plan_vulkan_pipeline(devices, max_ctx, slots)?;
+                placement = model.plan_vulkan_pipeline_with_backends(
+                    devices,
+                    max_ctx,
+                    slots,
+                    &opened,
+                    &mut placement_probes,
+                )?;
             }
         }
         let (scheduler, modules) = model.vulkan_pipeline_with_preopened(

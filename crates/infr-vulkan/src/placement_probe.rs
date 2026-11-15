@@ -238,7 +238,8 @@ impl VulkanBackend {
         };
         Ok((delta as f64 * self.shared.submit_timestamp_period_ns as f64 * 1e-9).max(1e-9))
     }
-    /// Call before model weights load, on a temporary backend that is dropped afterwards.
+    /// Call before model weights load on the runtime-owned startup backend. Temporary probe
+    /// allocations retire before return; the device context is retained for model execution.
     /// The available figure follows the same configured guard as real allocations.
     pub fn probe_pipeline_placement(&self) -> Result<PlacementProbe> {
         self.probe_pipeline_placement_impl(false)
@@ -255,6 +256,9 @@ impl VulkanBackend {
             return Err(be("automatic layer placement needs 32 MiB of probe room"));
         }
         let (m, k, n) = (256usize, 512usize, 512usize);
+        // Own the temporary weight reservation alongside its actual geometry. Roll back after
+        // all views/recordings drop, including errors; never discard the caller's workspace.
+        let _weight_batch = self.begin_weight_allocation_batch(&[n * k * 2])?;
         let mut graph = Graph::new();
         let x = graph.input(TensorDesc::new(vec![m * k], DType::F32));
         let w = graph.weight(TensorDesc::new(vec![n * k], DType::F16));
@@ -385,7 +389,18 @@ mod tests {
     #[ignore = "requires Vulkan0; startup matrix and transfer probe"]
     fn placement_measurements_are_finite_and_verified() {
         let backend = crate::VulkanBackend::new_on(0).unwrap();
+        use infr_core::{Backend, BufferUsage};
+        let sentinel = backend.alloc(64, BufferUsage::Weights).unwrap();
+        backend.upload(sentinel.as_ref(), &[17u8; 64]).unwrap();
+        let before = backend.resident_weight_allocation_stats();
         let profile = backend.probe_pipeline_placement_experts().unwrap();
+        assert_eq!(backend.resident_weight_allocation_stats(), before);
+        // Refitting a context must not retain another probe weight slab or invalidate old data.
+        backend.probe_pipeline_placement().unwrap();
+        assert_eq!(backend.resident_weight_allocation_stats(), before);
+        let mut bytes = [0u8; 64];
+        backend.download(sentinel.as_ref(), &mut bytes).unwrap();
+        assert_eq!(bytes, [17; 64]);
         assert!(profile.available_bytes > 0);
         assert!([
             profile.f16_flops_per_second,
