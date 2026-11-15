@@ -592,3 +592,156 @@ source patches, executable hashes, full outputs, failed candidates and commands.
 Local implementation commits: `a4acb7bd9` (background Prefill DMA admission) and
 `1af795eba` (explicit transfer-aware resident-device placement). Both are local;
 this qualification did not replace production launchers or publish a release.
+
+## 2026-11-16: structural runtime convergence
+
+This work follows `moe-runtime-definition.md`; the earlier snapshots above are
+history, not completion evidence. Ordinary Vulkan MoE uses `MoERuntime` and the
+same device-stage/session implementation for N=1 and N>1. Routed expert residency
+is a layer property, including fixed and pageable layers on the same device.
+
+| Area | Shared implementation | Necessary local differences |
+| --- | --- | --- |
+| Startup and context | Open each device once; one layer-scoped KV/state fit and actual-span refit | Capacity, device features and legal layer boundaries |
+| Prefill | Ordered, bounded flights for one request; upstream chunk j+1 overlaps downstream chunk j | Expert upload lanes and activation edges; no edge at N=1 |
+| Capacity | One live row/workspace candidate list and per-request admitted row limit | Pageable suppliers add lane constraints; ring KV retains its allocated bound |
+| Layer math | One model graph, graph analysis and fusion admission | Actual model operators, independent-row versus sequence dependencies, kernel eligibility |
+| Expert math | Common SmallFfn projection/activation/Down/reduction and MMQ workspace/bucketing | Native/addressed banks, hit/miss masks and actual copy joins |
+| Resources and KV | Common address/alias semantics; segmented allocation/growth/copy/release for both ordinary backing and arena leases | Physical allocation source and lease ownership |
+| Decode preparation | Explicit phase in the preparation key; intermediate stages can prepare the next token | Position replay versus real conditional/miss control |
+| PLE and transport | Existing input worker/lease flow; per-stage graph eligibility; per-slot activation generations | PLE is absent when unused; host completion witnesses remain on transport edges |
+| State and diagnostics | Common prefix/checkpoint/cancel/drain; optional per-stage pager reporting | Per-model state geometry; each device retains its own pageable owner |
+
+Fixed experts remain immutable/non-evictable and are not copied into the host
+expert store. Pageable directory ownership stays on the GPU across ordinary
+tokens. Immutable address tables do not create a second FFN implementation.
+Qualified owner Split-K remains a local metadata/kernel specialization. Dynamic
+segmented attention reuses the common recorder, indirect grid and combine path;
+the aligned hd256/Q8 variant retains its measured device/shape gate and generic
+fallbacks.
+
+Integration defects found during qualification are covered directly:
+
+- A cold-load MoE fallback could become a permanent scheduler/live Prefill cap.
+  Full-context stages now recover taller candidates only through live admission;
+  execution checks the granted rows. Adaptive device limits, ring sizing, the
+  physically backed runtime envelope and explicit settings remain authoritative;
+  permission is cleared on reuse/reset. This does not resize a frozen physical
+  arena or promise that every requested height fits.
+- Activation delivery incorrectly required one global consumption FIFO across
+  independent sessions. The link now checks slot generations and single
+  consumption, retaining payload leases and failure quarantine. The executor
+  still enforces each session's logical sequence. Reversed independent cohorts
+  are legal; stale generations and duplicate consumption remain errors.
+- With partial host imports, a whole-bank background staging allocation could
+  exceed driver shared-memory headroom and abort Prefill. Only pre-submit
+  Vulkan allocation/map OOM now retries bounded 32MiB chunks, halving further
+  if necessary. RAM byte ranges and tiered block reads retain their natural
+  minimum units; each chunk is waited/retired before allocating its successor.
+  A submitted copy/model forward is never retried, and a bank is published only
+  after all its writes finish. Successful normal batches remain unchanged.
+
+Validation includes 483 CPU tests, strict llama/Vulkan library and test Clippy,
+GPU fixed/paged format and shared-row math, alias/fusion, ordinary/arena segmented
+KV, F16/Q8 dynamic replay around segment/ring boundaries, GPU/CPU-assisted source
+recovery, bounded RAM/SSD handoff and independent frontiers through eight lanes.
+The final follow-up adds real-GPU reversed activation consumption and a
+load-cap/live-admission numerical oracle. The staging follow-up adds eight
+deferred-fill/error-classification checks and a 35MiB real-GPU boundary/byte/
+retirement check for RAM and a zero-cache tiered reader. GPU numeric tests are correctness
+checks; speed measurements are made after compilation has stopped.
+
+### Measurement identity and observations
+
+Current transfer probing identifies Vulkan0 (UUID
+`000000000c0000000000000000000000`, PCI `0c:00.0`) at 28.237 GB/s and Vulkan1
+(`00000000070000000000000000000000`, PCI `07:00.0`) at 3.094 GB/s. These indices
+differ from the earlier recorded fast/slow mapping. The probe uses real cached
+system RAM, four rotating sources, dedicated transfer and verified data. The
+cause of enumeration/mapping change is not established. Endpoint link labels
+alone do not establish upstream bandwidth.
+
+The corrected FlashNext control uses device order 1,0, layer counts 14/34,
+resident layers `0-13,19,27,35,43`, ctx38912, eight reserved slots, RAM48GiB,
+Q8 KV, MTP off, prewake384 and explicit ubatch1024 in both executables. Subsequent cohorts
+reuse the 30607-token prefix; their short suffix rates are not bulk Prefill.
+
+| Matched observation | Before | Unified |
+| --- | ---: | ---: |
+| 35B N=2, 30K Prefill, ubatch2048 | 2469.59 | 3994.42 |
+| 35B N=2, 30K Decode x1 / x4 | 120.58 / 281.36 | 122.30 / 276.62 |
+| 35B N=2, 150K Prefill, ubatch2048 | 1197.57 | 2324.23 |
+| 35B N=2, 150K Decode x1 | 56.40 | 58.73 |
+| FlashNext corrected 30K Prefill, ubatch1024 | 625.61 | 838.46 |
+| FlashNext corrected 30K Decode x1 / x2 | 36.82 / 59.98 | 37.91 / 61.64 |
+| FlashNext corrected 30K Decode x4 / x8 | 76.22 / 100.87 | 78.44 / 95.70 |
+
+Speeds are tok/s; Decode is aggregate over the common active SSE interval.
+The first-quarter visible events are excluded from 256 outputs/lane (128 at
+150K). The 35B 30K comparison stayed within the prior 3% Decode gate. The user was
+using the computer during later runs and explicitly accepted small speed
+differences as noise; the eight-lane difference is retained, not averaged away
+or advertised as a gain. A bounded eight-step diagnostic showed equal event
+counts and close main kernel totals; diagnostic rates are excluded from the
+untraced speed table. The N=1 pageable control was neutral on the currently
+slower device, and is not a claim about peak fast-XTX throughput.
+
+The original frozen baseline's automatic FlashNext Prefill failed allocation,
+so it is not a speed reference. A later explicit 3072/768MiB-reserve control
+actually fell back to 256 and failed the old global-FIFO activation check at
+eight lanes. That failure is retained, not labelled a 3072 performance result.
+The larger-row follow-up uses ctx32768, which covers the same approximately30K
+prompt plus 256 outputs/lane with one physical KV segment instead of reserving
+two segments for every slot. To retain the explicit 768MiB extra device reserve,
+the final capacity scenario keeps 13 slow-device layers permanent and uses fixed
+layers `27,35,43` on the 35-layer fast stage. Its 31.27GiB host store imports 30.80GiB;
+the remainder exercises CPU-assisted transfer. The reserve is the existing
+global setting on both cards, plus the 256MiB allocator guard; no per-device
+budget feature or default change was introduced.
+
+| Final local acceptance snapshot | Actual Prefill | Decode x1 / x2 / x4 / x8 |
+| --- | ---: | ---: |
+| 35B N=2, 30K, ubatch2048, final llama/runtime code | 4352.91 | 129.52 / — / 289.59 / — |
+| FlashNext N=2, 30K, ctx32768, ubatch3072, one upload lane | 1068.39 | 35.38 / 54.56 / 68.77 / 82.08 |
+
+The FlashNext row is a capacity/correctness scenario with different residency
+and partial mapping, not a matched speedup comparison against the 1024 control.
+All four cohorts finish with complete 256-token outputs/lane; the bounded
+staging fallback recovers 40 whole-bank allocation failures and the service
+drains normally. The same eight-lane configuration previously exposing global
+FIFO rejection also finishes on the corrected runtime at its safe lower height.
+The original 38912/eight-slot layout is still allowed to fall back; 3072 is not
+promised when its physical runtime envelope cannot hold it.
+
+Final 35B regression additionally crosses the 32K KV boundary, inserts 6K Prefill
+during Decode and checks deterministic reuse after cancellation. A fast-device
+N=1 short run passes; its 16-token output is a smoke check, not a peak-throughput
+benchmark. The 150K and full format/kernel tests use the earlier frozen revision;
+the later changes affect row admission, ticket consumption and failed staging,
+not their validated numerical kernels.
+
+The structural definition and the execution-chain mapping are satisfied within
+their declared scope. Source snapshots, commands, every failed control, raw
+replies, module results and artifact hashes are retained under task
+`20261115-210000-moe-unification-71c4`. The final executable is
+`infr-unified-r14.exe`, SHA256
+`9eed3c1ddb0f87d74c0d891aa849dcee8a5d3031c8a1b72f47b292eae6098360`;
+its build provenance is HEAD `2f828735f` plus `r14-source.patch`, subsequently
+committed without changing the runtime source. No production launcher or
+release artifact was replaced.
+
+| Local commit | Scope |
+| --- | --- |
+| `af946f60a` | Structural definition and execution-chain acceptance contract |
+| `630df5bc3` | Ordered same-request Prefill ubatch pipeline across N device stages |
+| `91cd12405` | Common stage resources, expert math, fusion and segmented replay |
+| `920694ea7` | Common live workspace admission for immutable expert stages |
+| `2f828735f` | Optional ordinary-stage pager diagnostics |
+| `9ec4345d8` | Runtime Prefill row negotiation after load-only fallback |
+| `3133074a1` | Independent-session activation delivery order with generation checks |
+| `789c02375` | Bounded pre-submit staging fallback under partial-import pressure |
+
+Existing boundaries remain: no P2P claim, no multi-UMA admission without a shared
+physical-RAM allocator, and no new MTP/Lookup, autonomous multi-token generation
+or small-Prefill specialization. Hardware evidence here is two Windows XTXs;
+portable shader/contracts do not replace physical ARM/wave64 qualification.

@@ -2,7 +2,7 @@
 
 日期：2026-11-15。现状核对基准：`78e846511010953cf938208d19a73ca26324165f`。
 
-本表是 [MoE 统一运行时架构定义](moe-runtime-definition.md) 的实施核对与验收展开，条目不是任务范围上限；结构目标以定义文档为准。历史上的“共用 forward”或“上层 N 卡运行时完成”，不等于本表各项已经完成。本次只整理标准，没有修改执行代码。
+本表是 [MoE 统一运行时架构定义](moe-runtime-definition.md) 的实施核对与验收展开，条目不是任务范围上限；结构目标以定义文档为准。现状列保留上述基准的历史快照，不随实施改写；本轮实现映射见文末，最终实测记录见 [实施记录](unified-device-execution.md)。历史上的“共用 forward”或“上层 N 卡运行时完成”，不能替代逐项验收。
 
 ## 范围与术语
 
@@ -17,7 +17,7 @@
 - Prefill 与 Decode 共享层/算子语义、公共图分析、资源视图、融合规则与 kernel 选择器，具体共用边界见 E 表。连续 token 的 Prefill 行与多会话 Decode 行具有不同的依赖关系，不能仅按行数判断工况，也不强迫 GEMM/GEMV、Attention 或 GDN 使用同一个 kernel。
 - 本轮 Prefill 调度采用**按卡流水 ubatch**：同一请求的不同 ubatch 可同时位于不同卡，各卡按序完成自己的层段。暂不做小块专项提速、为填流水而主动切成更小块、跨请求小块合批或逐层跨卡交织；短输入、尾块、checkpoint/图文边界仍须正确处理。
 
-## 本次审阅收敛
+## 基准审阅收敛
 
 1. 统一必须落实到共同函数和优化规则，不能只在外面包一层入口。卡数、层范围、每层专家存储方式、执行阶段、行语义及设备能力作为输入，不展开成四套或八套组合实现。
 2. “常驻层不可淘汰”在地址供应/存储边界内处理。它不占分页 LRU 的 victim 集合、不保留 RAM 专家备份、不被 Prefill 借作临时空间；同卡的分页层仍可正常淘汰、借用和回填。
@@ -148,3 +148,22 @@
 - 单次前向、PLE 与采样：[seam/runner.rs](../../crates/infr-llama/src/seam/runner.rs)。
 - 准备/重放/融合与专家计算：[adapter.rs](../../crates/infr-vulkan/src/adapter.rs)、[adapter_stages.rs](../../crates/infr-vulkan/src/adapter_stages.rs)、[adapter_moe_compute.rs](../../crates/infr-vulkan/src/adapter_moe_compute.rs)、[adapter_resident_shared.rs](../../crates/infr-vulkan/src/adapter_resident_shared.rs)。
 - GPU 所有权/搬运及资源：[pager_gpu_owner.rs](../../crates/infr-vulkan/src/pager_gpu_owner.rs)、[pager_gpu_owner_ram.rs](../../crates/infr-vulkan/src/pager_gpu_owner_ram.rs)、[lib.rs](../../crates/infr-vulkan/src/lib.rs)。
+
+## 本轮实现映射
+
+以下对应实际公共函数，不是再建立四套包装器。历史现状表仍用于解释改造前的差异。
+
+| 对照项 | 当前共同实现 | 保留的真实差异 |
+|---|---|---|
+| A01–A05：入口、设备与上下文 | `MoERuntime::open_selected` 创建执行设备集合；`vulkan_stage_ctx` 和 scoped context fit 处理每个层段，再交给同一个 placement/scheduler。API、直接生成、对话和 benchmark 的普通 MoE 均进入该运行时。 | N=1 无切分/传输边；异构能力和合法模型边界；自动放置的有界启动探测。 |
+| A06–A13：权重、专家与 KV | 按层专家描述和既有固定权重加载器；`kv_state_reserve_bytes_scoped` 共用于容量拟合、放置和绑定；segmented KV 的批量提交、复制、扩容与回收覆盖普通分配和统一池。 | 常驻 routed 专家无 RAM 镜像、不可淘汰；分页目录和来源可变。固定分配与池租约仅改变物理 backing。 |
+| A14–A16、B01–B02、B08：通道、模块与会话 | 同一阶段集合、激活边、模块设备接口和会话准备/前缀管理。 | N=1 边集合为空；模块整体选卡；KV/GDN/PLE 的实际状态布局。 |
+| B03–B07：Prefill 准入与流水 | `StageSession::plan_runtime_prefill` 给出同一份行数/运行空间候选；`prepare_prefill` 处理实时可用容量。启动时的 MoE 加载降档不充当全上下文运行时的永久上限；执行器检查本次请求实际获准的行数。`PipelineScheduler` 持有有界、有序的同请求 flights，各卡可以并行处理相邻 ubatch。 | 常驻供应方只检查计算空间；分页供应方再加入专家 lane 约束。环形 KV 保留已分配尺寸的限制，设备自适应上限和显式配置继续生效。队列容量、checkpoint 和输入边界产生背压。 |
+| B09、C01–C08、C19–C22：准备、位置和 token 前后 | 同一 `StageForward` / `StagePrepared`；阶段明确标为 Prefill/Decode并进入缓存键。中间卡同样能准备下一 token；首尾角色只决定输入/输出算子。 | 动态位置重放与含 miss 控制的命令录制按真实依赖选用；有 PLE 时保留 CPU 输入交付；无 PLE 不承担该等待。 |
+| C09–C18、E05–E07：路由、专家与归并 | 同一个 Router/TopK 图。大 M 使用公共 `ExpertBank`、MMQ workspace/分桶/量化/归并；小 M 使用公共 `SmallFfn` 投影、激活、权重和 Down 规则，`accumulate` 统一归并。 | 地址供应、native/addressed kernel、真实 hit/miss 掩码、搬运与 join。分页表由本卡 GPU 持有；常驻表只读，不参加 victim 集合。 |
+| D01–D06：状态切换、取消与失败 | 同一会话生命周期、阶段状态和安全交接；流水按全请求已确认边界发布进度，checkpoint 阻止跨界预发，取消/失败后排空在途工作再释放。跨卡通道校验 slot 代次和单次消费，允许独立会话反序组成批次；每会话顺序仍由阶段执行器校验。 | KV 扩容、辅助模块和模型历史状态各自的合法资源代次；发布序号递增不等于强制所有会话按全局 FIFO 消费。 |
+| E01–E04、E08：公共运算与优化 | 同一个模型层图和 `lower_op`。`GraphSetupAnalysis` 共用于普通执行、预备和重放；物理视图证明支持 BDA 与普通 buffer subrange，统一 HC、Norm、Linear/Add 等融合资格。 | Prefill 连续行与 Decode 独立会话行语义不同；GEMM/GEMV、Attention/GDN/QSA 的合法形状/设备 kernel 保留。 |
+
+重放的分段 Attention 现在共用间接 grid、workspace、合并和位置更新机制。合法的全上下文 Q8/hd256 分段形状可使用对齐块和已有 GQA 读取优化；块布局、设备能力或窗口不满足时仍走通用寻址。不能再用“没有 pager”决定公共缓冲是否具备 BDA、分段 KV 或融合能力。
+
+范围边界仍按定义文档：MTP/Lookup、多 token 自主生成和小块专项没有扩展。多 UMA 设备仍需共享物理 RAM 分配器，保持现有明确拒绝；没有把主机激活中转改称 P2P。实机证据只代表记录中的设备，不能代替未持有硬件的验收。
