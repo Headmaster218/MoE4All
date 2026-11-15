@@ -9588,9 +9588,6 @@ impl Backend for VulkanBackend {
     }
 
     fn prepare_prefill(&self, candidates: &[(usize, u64)]) -> Result<Option<usize>> {
-        if !self.cfg().paging.moe_layer_stream {
-            return Ok(None);
-        }
         self.with_unified_exclusive_result(|| {
             self.handoff_gpu_decode()?;
             adapter::cancel_decode_prefetch(self)?;
@@ -9598,10 +9595,24 @@ impl Backend for VulkanBackend {
             self.unified_phases
                 .claim_with_reclaim(self.unified_phase_id, || {
                     let mut guard = self.moe_pager().lock().unwrap();
-                    let Some(session) = guard.as_mut() else {
-                        return Ok(None);
-                    };
-                    session.plan_prefill(candidates).map(Some)
+                    if let Some(session) = guard.as_mut() {
+                        if !self.cfg().paging.moe_layer_stream {
+                            return Ok(None);
+                        }
+                        session.plan_prefill(candidates).map(Some)
+                    } else {
+                        // Immutable experts need no upload lanes, but their compute
+                        // workspace obeys the same live guard and candidate order.
+                        let room = self.alloc_room();
+                        let &(rows, reserve) = candidates.iter()
+                            .find(|&&(_, reserve)| reserve <= room)
+                            .ok_or_else(|| be(format!(
+                                "Prefill workspace cannot fit any requested row candidate: {room} guarded bytes available"
+                            )))?;
+                        tracing::info!(ubatch=rows, runtime_reserve_bytes=reserve,
+                            guarded_room_bytes=room, "selected live-device Prefill capacity");
+                        Ok(Some(rows))
+                    }
                 })
         })
     }
@@ -12546,6 +12557,36 @@ mod tests {
             be.copy_kv_prefixes(&[(target.as_ref(), target.as_ref(), dtype, elements)])
                 .unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn resident_prefill_admission_tracks_live_guard_without_expert_arena() {
+        const MIB: usize = 1 << 20;
+        let mut config = Config::default();
+        config.device.vram_budget = Some(infr_core::SizeSpec::Bytes(96 * MIB as u64));
+        config.device.vram_reserve = Some(infr_core::SizeSpec::Bytes(0));
+        let be = VulkanBackend::new_with(Arc::new(config)).unwrap();
+        assert!(be.unified_vram().is_none());
+        let fixed = be.alloc_uninit(40 * MIB, BufferUsage::Weights).unwrap();
+        // Allocation blocks and driver metadata vary. Exercise admission using
+        // measured guarded room rather than pretending requested bytes are the
+        // complete physical footprint.
+        let room = be.alloc_room();
+        assert!(room > (8 * MIB) as u64);
+        let candidates = [
+            (4096, room + (8 * MIB) as u64),
+            (2048, room),
+            (1024, room / 2),
+        ];
+        assert_eq!(be.prepare_prefill(&candidates).unwrap(), Some(2048));
+        let state = be.alloc_uninit(4 * MIB, BufferUsage::KvCache).unwrap();
+        assert_eq!(be.prepare_prefill(&candidates).unwrap(), Some(1024));
+        assert!(be.prepare_prefill(&candidates[..1]).is_err());
+        drop(state);
+        assert_eq!(be.prepare_prefill(&candidates).unwrap(), Some(2048));
+        assert!(be.unified_vram().is_none());
+        drop(fixed);
     }
 
     #[test]

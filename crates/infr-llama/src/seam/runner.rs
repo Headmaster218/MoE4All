@@ -2165,7 +2165,7 @@ impl StageSession {
     ) -> AResult<Option<usize>> {
         let max_rows = chosen.unwrap_or(stage_prefill_rows(be, g, c, ec)?);
         self.prefill_reserve = None;
-        if !be.moe_paged() || !prefill_uses_layer_ring(c, prompt.saturating_sub(start), max_rows) {
+        if !prefill_uses_layer_ring(c, prompt.saturating_sub(start), max_rows) {
             return Ok(None);
         }
         let state = self
