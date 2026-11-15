@@ -44,11 +44,17 @@ impl Book {
         Ok(slot)
     }
     fn validate(&self, slot: usize, sequence: u64) -> Result<()> {
-        if self.sequence.get(slot) != Some(&Some(sequence)) || self.order.front() != Some(&slot) {
-            return Err(be(
-                "stale, out-of-order or already consumed activation ticket",
-            ));
+        // Different sessions may form a downstream cohort in a different order.
+        // The executor enforces each session's sequence; the link owns only slot
+        // generations and single consumption, not an application-wide FIFO.
+        if self.sequence.get(slot) != Some(&Some(sequence)) || !self.order.contains(&slot) {
+            return Err(be("stale or already consumed activation ticket"));
         }
+        Ok(())
+    }
+    fn consume(&mut self, slot: usize, sequence: u64) -> Result<()> {
+        self.validate(slot, sequence)?;
+        self.order.retain(|&entry| entry != slot);
         Ok(())
     }
     fn release(&mut self, slot: usize, sequence: u64) {
@@ -423,7 +429,7 @@ fn witnessed_parts(
 }
 
 /// Execute imports, an ordinary model forward and exports without independent copy submits.
-/// Completion, ticket order, poisoning and buffer ownership are unchanged. A partially executed
+/// Completion, per-slot generations, poisoning and buffer ownership are unchanged. A partially executed
 /// forward is never retried. Unsupported transports keep their existing host-frame fallback.
 pub fn execute_activation_batch<T>(
     be_: &VulkanBackend,
@@ -466,7 +472,7 @@ pub fn execute_activation_batch<T>(
     };
     let mut prefix = Vec::new();
     let mut suffix = Vec::new();
-    for (index, read) in reads.iter().enumerate() {
+    for read in reads {
         let lease = &read.ticket.0;
         if !Arc::ptr_eq(&read.receiver.0, &lease.ring) {
             return Err(be("activation batch input belongs to another link"));
@@ -480,16 +486,8 @@ pub fn execute_activation_batch<T>(
         if bytes != lease.bytes {
             return Err(be("activation batch input size mismatch"));
         }
-        let before = reads[..index]
-            .iter()
-            .filter(|r| Arc::ptr_eq(&r.receiver.0, &read.receiver.0))
-            .count();
         let book = read.receiver.0.book()?;
-        if book.order.get(before) != Some(&lease.slot)
-            || book.sequence[lease.slot] != Some(lease.sequence)
-        {
-            return Err(be("activation batch input is stale or out of order"));
-        }
+        book.validate(lease.slot, lease.sequence)?;
         lease
             .phase
             .compare_exchange(READY, READING, Ordering::AcqRel, Ordering::Acquire)
@@ -541,8 +539,7 @@ pub fn execute_activation_batch<T>(
     for read in reads {
         let lease = &read.ticket.0;
         let mut book = read.receiver.0.book()?;
-        book.validate(lease.slot, lease.sequence)?;
-        book.order.pop_front();
+        book.consume(lease.slot, lease.sequence)?;
         lease.phase.store(CONSUMED, Ordering::Release);
     }
     for ticket in &outputs {
@@ -638,7 +635,7 @@ impl ActivationReceiver {
             Ring::quarantine(&self.0);
             return Err(error);
         }
-        self.0.book()?.order.pop_front();
+        self.0.book()?.consume(lease.slot, lease.sequence)?;
         lease.phase.store(CONSUMED, Ordering::Release);
         Ok(())
     }

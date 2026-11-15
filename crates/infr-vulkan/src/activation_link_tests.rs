@@ -113,6 +113,57 @@ fn activation_execution_envelope_roundtrip_and_abort() -> Result<()> {
         );
     }
     let source = a.alloc(1024, BufferUsage::Activations)?;
+    // Independent sessions can reach the next device in a different cohort order.
+    // Both the combined-copy envelope and scalar consumer must retain exact payloads.
+    {
+        let second_source = a.alloc(1024, BufferUsage::Activations)?;
+        a.upload(source.as_ref(), bytemuck::cast_slice(&[3f32; 256]))?;
+        a.upload(second_source.as_ref(), bytemuck::cast_slice(&[7f32; 256]))?;
+        let input = b.alloc(2048, BufferUsage::Activations)?;
+        let output = b.alloc(2048, BufferUsage::Activations)?;
+        let (tx, rx) = shared_activation_link(&a, &b, 1024, 2)?;
+        let first = tx.publish(&a, source.as_ref(), 1024, 0)?;
+        let second = tx.publish(&a, second_source.as_ref(), 1024, 1)?;
+        let reads = [
+            ActivationRead {
+                receiver: &rx,
+                ticket: &second,
+                parts: vec![(input.as_ref(), 0, 1024)],
+            },
+            ActivationRead {
+                receiver: &rx,
+                ticket: &first,
+                parts: vec![(input.as_ref(), 1024, 1024)],
+            },
+        ];
+        let mut graph = Graph::new();
+        let x = graph.input(TensorDesc::new(vec![512], DType::F32));
+        let y = graph.output(TensorDesc::new(vec![512], DType::F32));
+        graph.push(Op::Scale {
+            x,
+            dst: y,
+            s: 2.,
+            n: 512,
+        });
+        let plan = b.compile(&graph)?;
+        let mut bindings = infr_core::Bindings::new();
+        bindings.bind(x, input.as_ref());
+        bindings.bind(y, output.as_ref());
+        execute_activation_batch(&b, &reads, &[], || b.execute(plan.as_ref(), &bindings))?;
+        assert!(execute_activation_batch(&b, &reads, &[], || Ok(())).is_err());
+        let mut actual = vec![0f32; 512];
+        b.download(output.as_ref(), bytemuck::cast_slice_mut(&mut actual))?;
+        assert!(actual[..256].iter().all(|&x| x == 14.));
+        assert!(actual[256..].iter().all(|&x| x == 6.));
+        drop(reads);
+        drop(first);
+        drop(second);
+        let first = tx.publish(&a, source.as_ref(), 1024, 2)?;
+        let second = tx.publish(&a, second_source.as_ref(), 1024, 3)?;
+        rx.consume(&b, &second, input.as_ref())?;
+        rx.consume(&b, &first, input.as_ref())?;
+        assert!(rx.consume(&b, &second, input.as_ref()).is_err());
+    }
     let (tx, _) = shared_activation_link(&a, &b, 1024, 1)?;
     let writes = [ActivationWrite {
         sender: &tx,
@@ -204,19 +255,19 @@ fn full_ring_does_not_spend_a_sequence() {
 }
 
 #[test]
-fn reject_replay_regression_and_out_of_order_delivery() {
+fn independent_delivery_keeps_replay_and_generation_guards() {
     let mut state = book(2);
     let first = state.reserve(4).unwrap();
     let second = state.reserve(9).unwrap();
     assert!(state.reserve(9).is_err());
     assert!(state.reserve(3).is_err());
-    assert!(state.validate(second, 9).is_err());
+    state.validate(second, 9).unwrap();
     assert!(state.validate(first, 3).is_err());
     assert!(state.validate(usize::MAX, 4).is_err());
-    state.validate(first, 4).unwrap();
-    state.order.pop_front(); // successful consumption, not lease retirement
+    state.consume(second, 9).unwrap();
+    assert!(state.validate(second, 9).is_err());
+    state.consume(first, 4).unwrap();
     assert!(state.validate(first, 4).is_err());
-    state.validate(second, 9).unwrap();
     assert!(state.free.is_empty()); // consumed ticket still owns its slot
 }
 
@@ -234,13 +285,13 @@ fn stale_retirement_cannot_free_a_reused_slot_or_double_free() {
 }
 
 #[test]
-fn cancelling_front_ticket_unblocks_next_without_reordering() {
+fn cancellation_preserves_other_independent_tickets() {
     let mut state = book(3);
     let first = state.reserve(1).unwrap();
     let middle = state.reserve(2).unwrap();
     let last = state.reserve(3).unwrap();
     state.release(middle, 2);
-    assert!(state.validate(last, 3).is_err());
+    state.validate(last, 3).unwrap();
     state.release(first, 1);
     state.validate(last, 3).unwrap();
 }
