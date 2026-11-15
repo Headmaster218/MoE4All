@@ -22,7 +22,12 @@ void main() {
     // attn_partial's SELF_CHUNK decomposition, which offsets its chunk grid by the window start).
     uint lo = (pc.window > 0u && kv > pc.window) ? kv - pc.window : 0u;
     uint span = kv - lo;
-    uint chunkv = max(pc.min_chunk, min(max(span / 32u, 64u), pc.max_chunk));
+    // Bit 31 requests the layout-qualified power-of-two policy used by the
+    // segment-aligned partial kernel. The remaining bits are the usual limit.
+    uint chunkv = max(pc.min_chunk, min(max(span / 32u, 64u), pc.max_chunk & 0x7fffffffu));
+    if ((pc.max_chunk & 0x80000000u) != 0u) {
+        chunkv = 1u << uint(findMSB(chunkv));
+    }
     uint lv = (span + chunkv - 1u) / chunkv;
     gx = pc.work_heads * lv;
     gy = 1u;

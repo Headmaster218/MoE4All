@@ -148,25 +148,20 @@ fn q8_pair_defensive_cpu_descriptors_lengths_and_ranges() {
             base: a.base + a_bytes as u64,
             bytes: N * 4,
         };
-        assert!(q8_linear_pair_views_disjoint(&a, a_bytes, &next, N * 4));
+        assert!(physical_views_disjoint(&a, a_bytes, &next, N * 4));
         for offset in [0, 1, a_bytes - 1] {
             let overlap = Address {
                 base: a.base + offset as u64,
                 bytes: N * 4,
             };
-            assert!(!q8_linear_pair_views_disjoint(&a, a_bytes, &overlap, N * 4));
+            assert!(!physical_views_disjoint(&a, a_bytes, &overlap, N * 4));
         }
     }
     let overflow = Address {
         base: u64::MAX - 3,
         bytes: 8,
     };
-    assert!(!q8_linear_pair_views_disjoint(
-        &overflow,
-        8,
-        &ordinary[2],
-        4
-    ));
+    assert!(!physical_views_disjoint(&overflow, 8, &ordinary[2], 4));
     let missing_weight = WithoutAddress(BYTES[0]);
     let (g, ids) = graph(None, false);
     let mut buffers = ordinary.each_ref().map(|buffer| buffer as &dyn Buffer);

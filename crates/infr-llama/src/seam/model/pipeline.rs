@@ -141,7 +141,7 @@ impl SeamModel {
             prefill_chunk,
             embedding_device,
             vision_device,
-            None,
+            Vec::new(),
         )
     }
 
@@ -154,7 +154,7 @@ impl SeamModel {
         prefill_chunk: usize,
         embedding_device: Option<usize>,
         vision_device: Option<usize>,
-        mut opened: Option<(infr_vulkan::VulkanBackend, Arc<crate::seam::PlacementPins>)>,
+        mut opened: Vec<(infr_vulkan::VulkanBackend, Arc<crate::seam::PlacementPins>)>,
     ) -> Result<(PipelineScheduler, crate::pipeline::PipelineModuleBackends)> {
         crate::pipeline::validate_stage_specs(&placement.stages, self.cfg.n_layer)?;
         ensure!(
@@ -219,7 +219,10 @@ impl SeamModel {
             .enumerate()
         {
             let final_stage = spec.layers.end == self.cfg.n_layer;
-            let initialized = opened.take();
+            let initialized = opened
+                .iter()
+                .position(|(backend, _)| backend.device_index() == device)
+                .map(|index| opened.remove(index));
             let (backend, pins) = match initialized {
                 Some((backend, pins)) => {
                     ensure!(
@@ -303,6 +306,7 @@ impl SeamModel {
         max_ctx: usize,
         start: usize,
         rows: usize,
+        decode: bool,
         sample: bool,
         peers: &mut [crate::seam::StagePeer],
         peer_outputs: &mut Vec<crate::pipeline::StagePayload>,
@@ -338,6 +342,7 @@ impl SeamModel {
             spec.layers.clone(),
             start,
             rows,
+            decode,
             sample,
             peers,
             peer_outputs,

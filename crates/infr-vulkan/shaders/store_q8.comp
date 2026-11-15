@@ -73,7 +73,7 @@ void main() {
     // write row is pos % rows — an identity on a full-context cache (pos < rows always).
     uint rows =
 #ifdef KV_SEGMENTED
-        0u;
+        pc.off;
 #else
         pc.cap / pc.n;
 #endif

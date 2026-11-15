@@ -405,7 +405,12 @@ void main() {
     // positions the sliding-window mask (lo/j0) already excludes, so this mapping is exact. On a
     // full-context cache every processed j < kv_len <= rcap, so RROW is an identity there.
 #ifdef KV_SEGMENTED
+#ifdef USE_PARAMS
+    // Dynamic segmented tapes carry the physical ring row count separately from the mask window.
+    uint rcap = pc.pos;
+#else
     uint rcap = SEGMENTED_RING ? pc.window : 0u;
+#endif
 #define RROW(j) ((rcap > 0u) ? ((j) % rcap) : (j))
 #else
     uint rcap = (pc.cap > 0u) ? pc.cap / (pc.nkv * hd) : 0u;

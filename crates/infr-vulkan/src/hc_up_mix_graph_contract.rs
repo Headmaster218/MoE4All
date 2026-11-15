@@ -40,7 +40,11 @@ impl Case {
     fn fuses(self) -> bool {
         matches!(
             self,
-            Self::Eligible | Self::GateFullCopy | Self::GateFullStrided | Self::GatePartialThenFull
+            Self::Eligible
+                | Self::GateFullCopy
+                | Self::GateFullStrided
+                | Self::GatePartialThenFull
+                | Self::NoOutputAddress
         )
     }
 
@@ -235,7 +239,20 @@ impl Data {
         } else {
             BufferUsage::Activations
         };
-        let buffer = be.alloc(initial.len(), usage).unwrap();
+        let buffer: Box<dyn Buffer> = if address {
+            be.alloc(initial.len(), usage).unwrap()
+        } else {
+            // Deliberately address-less foreign/legacy view: runtime allocations now
+            // expose BDA too, so test the descriptor/offset safety path explicitly.
+            Box::new(
+                be.make_buf(
+                    initial.len(),
+                    gpu_allocator::MemoryLocation::GpuOnly,
+                    "hc-addressless-contract",
+                )
+                .unwrap(),
+            )
+        };
         assert_eq!(buffer.device_addr().is_some(), address);
         Self {
             buffer,

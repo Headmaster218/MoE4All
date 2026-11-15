@@ -21,7 +21,7 @@ const MIB_F64: f64 = (1u64 << 20) as f64;
 const GIB_F64: f64 = (1u64 << 30) as f64;
 
 mod expert_placement;
-mod layer_scope;
+pub(crate) mod layer_scope;
 pub mod model;
 mod ple;
 mod runner;
@@ -2566,7 +2566,8 @@ pub(crate) fn segmented_kv_wanted(
 
 /// Per-slot persistent state as the allocator must reserve it. Dynamic Qwen caches occupy whole
 /// 32K physical segments, while recurrent/checkpoint state keeps its exact byte size.
-fn kv_state_reserve_bytes(
+#[allow(clippy::too_many_arguments)]
+fn kv_state_reserve_bytes_scoped(
     cfg: &Config,
     ec: &EngineConfig,
     want_ctx: usize,
@@ -2574,17 +2575,27 @@ fn kv_state_reserve_bytes(
     ubatch: usize,
     k_fmt: DType,
     v_fmt: DType,
+    scope: Option<&layer_scope::LayerScope>,
 ) -> u64 {
-    let logical = match (k_fmt, v_fmt) {
-        (DType::Q8_0, DType::Q8_0) => kv_bytes_estimate(cfg, want_ctx, ring, ubatch, true),
-        (DType::F16, DType::F16) => kv_bytes_estimate(cfg, want_ctx, ring, ubatch, false),
-        _ => kv_bytes_estimate_fmt(cfg, want_ctx, ring, ubatch, k_fmt, v_fmt),
+    let logical = if let Some(scope) = scope {
+        scope.kv_bytes(cfg, want_ctx, ring, ubatch, k_fmt, v_fmt)
+    } else {
+        match (k_fmt, v_fmt) {
+            (DType::Q8_0, DType::Q8_0) => kv_bytes_estimate(cfg, want_ctx, ring, ubatch, true),
+            (DType::F16, DType::F16) => kv_bytes_estimate(cfg, want_ctx, ring, ubatch, false),
+            _ => kv_bytes_estimate_fmt(cfg, want_ctx, ring, ubatch, k_fmt, v_fmt),
+        }
     };
     if !segmented_kv_wanted(cfg, ec, ring, k_fmt, v_fmt) {
         return logical;
     }
-    let layout = segmented_kv::SegmentedKvLayout::for_qwen(cfg, want_ctx.max(1), k_fmt, v_fmt)
+    let mut layout = segmented_kv::SegmentedKvLayout::for_qwen(cfg, want_ctx.max(1), k_fmt, v_fmt)
         .expect("segmented Qwen state has a layout");
+    if let Some(scope) = scope {
+        layout
+            .planes
+            .retain(|plane| scope.layers.contains(&plane.layer));
+    }
     logical
         .saturating_sub(layout.logical_bytes())
         .saturating_add(layout.committed_bytes(want_ctx))
@@ -3380,6 +3391,7 @@ pub(crate) fn kv_fit_ctx_for_moe(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn kv_fit_ctx_for_moe_in_room(
     cfg: &Config,
     caps: &Capabilities,
@@ -3443,7 +3455,37 @@ fn kv_fit_ctx_in_budgets(
     k_fmt: DType,
     v_fmt: DType,
 ) -> Option<usize> {
-    if (0..cfg.n_layer).all(|l| kv_row_elems(cfg, l) == (0, 0)) {
+    kv_fit_ctx_in_budgets_scoped(
+        cfg,
+        caps,
+        ec,
+        persistent_budget,
+        elastic_activation_budget,
+        minimum_elastic_bytes,
+        cands,
+        k_fmt,
+        v_fmt,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kv_fit_ctx_in_budgets_scoped(
+    cfg: &Config,
+    caps: &Capabilities,
+    ec: &EngineConfig,
+    persistent_budget: u64,
+    elastic_activation_budget: Option<u64>,
+    minimum_elastic_bytes: u64,
+    cands: &[usize],
+    k_fmt: DType,
+    v_fmt: DType,
+    scope: Option<&layer_scope::LayerScope>,
+) -> Option<usize> {
+    if scope
+        .map_or(0..cfg.n_layer, |s| s.layers.clone())
+        .all(|l| kv_row_elems(cfg, l) == (0, 0))
+    {
         return None;
     }
     // Same gate the runner applies (`generate_dense_backend`'s `kv_ring`) — see `placement_ring`.
@@ -3452,8 +3494,8 @@ fn kv_fit_ctx_in_budgets(
         cands.iter().any(|&ubatch| {
             // Every parallel slot owns an independent KV/recurrent state. Runtime workspace is
             // shared because forwards are serialized at this placement stage, so price it once.
-            let kv = total_slot_state_bytes(kv_state_reserve_bytes(
-                cfg, ec, ctx, ring, ubatch, k_fmt, v_fmt,
+            let kv = total_slot_state_bytes(kv_state_reserve_bytes_scoped(
+                cfg, ec, ctx, ring, ubatch, k_fmt, v_fmt, scope,
             ));
             let reserve = runtime_reserve_at(cfg, caps, ctx, ring, ubatch, k_fmt, v_fmt);
             elastic_activation_budget.map_or_else(
@@ -4022,16 +4064,16 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
                     .unwrap_or(0),
             );
         let kv_bytes_at = |ubatch| {
-            if let Some(scope) = &scope {
-                let logical = scope.kv_bytes(cfg, want_ctx, ring, ubatch, k_fmt, v_fmt);
-                dynamic_layout.as_ref().map_or(logical, |layout| {
-                    logical
-                        .saturating_sub(layout.logical_bytes())
-                        .saturating_add(layout.committed_bytes(want_ctx))
-                })
-            } else {
-                kv_state_reserve_bytes(cfg, ec, want_ctx, ring, ubatch, k_fmt, v_fmt)
-            }
+            kv_state_reserve_bytes_scoped(
+                cfg,
+                ec,
+                want_ctx,
+                ring,
+                ubatch,
+                k_fmt,
+                v_fmt,
+                scope.as_ref(),
+            )
         };
         let initial_ubatch = ubatch_rows(ec);
         let mut selected_ubatch = initial_ubatch;
@@ -8570,6 +8612,33 @@ mod seam_helper_tests {
                 super::kv_side_bytes(DType::Q8_0, ctx * row),
             )
         );
+    }
+
+    #[test]
+    fn scoped_kv_pricing_matches_full_scope_and_accounts_segment_rounding() {
+        let cfg = qwen35_hybrid_state();
+        let ec = EngineConfig::default();
+        let full = super::layer_scope::LayerScope {
+            layers: 0..cfg.n_layer,
+            total_layers: cfg.n_layer,
+        };
+        let half = super::layer_scope::LayerScope {
+            layers: 0..cfg.n_layer / 2,
+            total_layers: cfg.n_layer,
+        };
+        for ctx in [1, 6144, 32768, 32769, 150000] {
+            for fmt in [DType::F16, DType::Q8_0] {
+                let price = |scope| {
+                    super::kv_state_reserve_bytes_scoped(
+                        &cfg, &ec, ctx, false, 2048, fmt, fmt, scope,
+                    )
+                };
+                assert_eq!(price(None), price(Some(&full)));
+                let local = price(Some(&half));
+                assert!(local <= price(None));
+                assert!(local >= half.kv_bytes(&cfg, ctx, false, 2048, fmt, fmt));
+            }
+        }
     }
 
     #[test]

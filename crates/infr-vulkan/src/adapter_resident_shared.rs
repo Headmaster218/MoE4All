@@ -149,10 +149,28 @@ pub(super) fn record(
         expert_ids.is_some(),
     );
     rec.linear_f32(r(shared.gate_inp)?, r(*x)?, r(shared.gate)?, rows, ne, 1);
-    for (bank, shared_weight, input, per_slot, output, in_f, out_f) in [
-        (*gate_exps, shared.wgate, r(*x)?, false, gate, ne, nff),
-        (*up_exps, shared.wup, r(*x)?, false, up, ne, nff),
-    ] {
+    let ffn = moe_compute::SmallFfn {
+        ne,
+        nff,
+        rows,
+        used,
+        slots,
+        act: Activation::Silu,
+        weight_before: false,
+        clamp: None,
+    };
+    let buffers = moe_compute::SmallBuffers {
+        gate: pool[&gate].as_ref(),
+        up: Some(pool[&up].as_ref()),
+        activation: pool[&act].as_ref(),
+        output: pool[&down].as_ref(),
+    };
+    let project = |role, input: &dyn Buffer, per_slot, output: &dyn Buffer, k, n| {
+        let (bank, shared_weight) = match role {
+            moe_compute::ProjectionRole::Gate => (*gate_exps, shared.wgate),
+            moe_compute::ProjectionRole::Up => (*up_exps, shared.wup),
+            moe_compute::ProjectionRole::Down => (*down_exps, shared.wdown),
+        };
         let dtype = graph.desc(bank).dtype;
         let table = moe_compute::addresses(
             be_,
@@ -160,7 +178,9 @@ pub(super) fn record(
             experts,
             crate::recorder::expert_stride_bytes(dtype, ne * nff) as usize,
         )?;
-        rec.linear_native_id_multi_paged_shared(
+        moe_compute::projection(
+            false,
+            rec,
             dtype,
             0,
             0,
@@ -168,61 +188,38 @@ pub(super) fn record(
             pool[&ids].as_ref(),
             used,
             0,
-            r(shared_weight)?,
+            Some(r(shared_weight)?),
             input,
             per_slot,
-            pool[&output].as_ref(),
-            in_f,
-            out_f,
+            output,
+            k,
+            n,
             rows,
             u32::MAX,
             0,
         );
-    }
-    moe_compute::activation(
+        Ok(())
+    };
+    ffn.inputs(buffers, r(*x)?, project)?;
+    ffn.activate(
         rec,
-        Activation::Silu,
-        pool[&gate].as_ref(),
-        Some(pool[&up].as_ref()),
-        pool[&act].as_ref(),
-        slots,
-        nff,
-        None,
-        None,
+        buffers,
+        pool[&wts].as_ref(),
+        moe_compute::ActivationRows::All,
     )?;
-    let dtype = graph.desc(*down_exps).dtype;
-    let table = moe_compute::addresses(
-        be_,
-        r(*down_exps)?,
-        experts,
-        crate::recorder::expert_stride_bytes(dtype, ne * nff) as usize,
-    )?;
-    rec.linear_native_id_multi_paged_shared(
-        dtype,
-        0,
-        0,
-        table.as_ref(),
-        pool[&ids].as_ref(),
-        used,
-        0,
-        r(shared.wdown)?,
-        pool[&act].as_ref(),
-        true,
-        pool[&down].as_ref(),
-        nff,
-        ne,
-        rows,
-        u32::MAX,
-        0,
-    );
-    rec.moe_accumulate_shared(
+    ffn.down(buffers, project)?;
+    moe_compute::accumulate(
+        rec,
         pool[&down].as_ref(),
         pool[&wts].as_ref(),
-        r(shared.gate)?,
+        pool[&ids].as_ref(),
+        None,
+        Some(r(shared.gate)?),
         r(shared.dst)?,
         ne,
         used,
         rows,
+        false,
     );
     Ok(())
 }

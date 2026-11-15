@@ -655,9 +655,7 @@ pub(crate) struct CpuPreparation {
 impl CpuPreparation {
     fn analyze(be_: &VulkanBackend, plan: &VkDecodePlan) -> Self {
         Self {
-            fusions: plan
-                .setup_analysis
-                .fusions(be_.cfg().kernels.vulkan.fuse_add),
+            fusions: plan.setup_analysis.fusions(linear_add_fusion_enabled(be_)),
         }
     }
 }

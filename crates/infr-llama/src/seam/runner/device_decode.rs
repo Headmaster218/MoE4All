@@ -173,6 +173,7 @@ pub(super) fn generate(
                     )
                     .collect::<Vec<_>>();
                 let mut forward = StageForward {
+                    decode: true,
                     prefill_reserve: None,
                     first: 0,
                     end: cfg.n_layer,

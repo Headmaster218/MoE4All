@@ -1771,6 +1771,8 @@ fn q8_replay_has_1024_score_slab(name: Option<&str>) -> bool {
             "attn_decode_hd256_q8_i8_dynac"
                 | "attn_decode_hd256_q8_gqa4_dynac"
                 | "attn_decode_hd256_q8_dynac"
+                | "attn_decode_hd256_q8_seg_d8_c1024_dynac"
+                | "attn_decode_hd256_q8_seg_gqa4_c1024_dynac"
         )
     )
 }
@@ -2872,8 +2874,8 @@ static LINEAR_ADD_WEIGHT_OK: fn(infr_core::DType) -> bool = linear_add_weight_ok
 /// This adapter's [`FusionCfg`](infr_core::fusion::FusionCfg): the `Linear→Add` residual fusion
 /// (`INFR_NO_FUSE_ADD` hatch) and the `Rope/QkNormRope→WriteKv` KV-write fusion. `plan_fusions`
 /// returns the same `(fused, skip)` the two former private peepholes did.
-fn fusion_cfg(be_: &VulkanBackend) -> infr_core::fusion::FusionCfg<'static> {
-    graph_fusion_cfg(be_.cfg().kernels.vulkan.fuse_add && be_.shader_f16_arithmetic())
+fn linear_add_fusion_enabled(be_: &VulkanBackend) -> bool {
+    be_.cfg().kernels.vulkan.fuse_add && be_.shader_f16_arithmetic()
 }
 
 fn graph_fusion_cfg(fuse_add: bool) -> infr_core::fusion::FusionCfg<'static> {
@@ -3169,12 +3171,7 @@ fn disjoint_device_views(a: &dyn Buffer, a_bytes: usize, b: &dyn Buffer, b_bytes
     }
 }
 
-fn q8_linear_pair_views_disjoint(
-    a: &dyn Buffer,
-    a_bytes: usize,
-    b: &dyn Buffer,
-    b_bytes: usize,
-) -> bool {
+fn physical_views_disjoint(a: &dyn Buffer, a_bytes: usize, b: &dyn Buffer, b_bytes: usize) -> bool {
     if a_bytes > a.len_bytes() || b_bytes > b.len_bytes() {
         return false;
     }
@@ -3241,7 +3238,7 @@ fn validate_q8_linear_pair(
     for output in 3..5 {
         // Both outputs must be disjoint from every read operand and from each other.
         for other in 0..output {
-            if !q8_linear_pair_views_disjoint(
+            if !physical_views_disjoint(
                 buffers[output],
                 bytes[output],
                 buffers[other],
@@ -4078,8 +4075,7 @@ fn hc_up_mix_buffers(
     bindings: &Bindings,
 ) -> Option<()> {
     let output = resolve(scratch, bindings, pair.dst).ok()?;
-    let start = output.device_addr()?;
-    let end = start.checked_add(2560 * 4)?;
+
     // The unfused scratch plan may recycle the final-read low row for Mix's output.
     // A fused dispatch extends that read: only disjoint physical views are eligible.
     for (id, bytes) in [
@@ -4088,9 +4084,7 @@ fn hc_up_mix_buffers(
         (pair.weight, 10240 * 320 / 32 * 34),
     ] {
         let buffer = resolve(scratch, bindings, id).ok()?;
-        let a = buffer.device_addr()?;
-        let b = a.checked_add(bytes)?;
-        if start < b && a < end {
+        if !physical_views_disjoint(output, 2560 * 4, buffer, bytes) {
             return None;
         }
     }
@@ -5890,10 +5884,21 @@ fn lower_op(
             }
             let c = r(*cache)?;
             if let Some((table, segment_shift)) = segmented_kv_view(c) {
-                if !matches!(mode, RopeMode::Static(_)) {
-                    return Err(be(
-                        "vulkan adapter: segmented KV writes require the static recording path",
-                    ));
+                if let RopeMode::Dynamic(params) = mode {
+                    if !cache_q8 && cache_dt != infr_core::DType::F16 {
+                        return Err(be("segmented replay requires f16 or Q8 KV"));
+                    }
+                    rec.store_segmented_dyn(
+                        s,
+                        *params,
+                        table,
+                        n,
+                        cap / rs.max(1),
+                        segment_shift,
+                        src_f16,
+                        cache_q8,
+                    );
+                    return Ok(());
                 }
                 let cap_rows = cap / rs.max(1);
                 let pos_r = if cap_rows > 0 { pos % cap_rows } else { pos };
@@ -7597,11 +7602,6 @@ fn lower_op(
                 return Ok(());
             }
             if let RopeMode::Dynamic(params) = mode {
-                if segmented_cache {
-                    return Err(be(
-                        "vulkan adapter: segmented attention requires static recording",
-                    ));
-                }
                 // Eligibility guarantees rows==1. Scale rides a push constant (gemma4 uses 1.0;
                 // 0.0 → kernel default 1/√hd) and SWA windows ride the window-aware prologue +
                 // partial kernel, so gemma-family decode replays too.
@@ -7632,51 +7632,75 @@ fn lower_op(
                 // depth.
                 let chunk =
                     infr_core::tier::baked_chunk(cap_rows, ATTN_MAX_CHUNKS, ATTN_SPLIT.min_chunk);
+                let chunk = if segmented_cache {
+                    // A power-of-two floor allows eligible full-context kernels
+                    // to keep each adaptive chunk inside one physical segment.
+                    chunk.next_power_of_two()
+                } else {
+                    chunk
+                };
                 let n_chunks = infr_core::tier::n_chunks(cap_rows, chunk);
-                if hd % 4 == 0 && hd <= 512 && n_chunks > 1 {
+                if hd % 4 == 0 && hd <= 512 && (n_chunks > 1 || segmented_cache) {
                     let kb = r(*k_cache)?;
                     let vb = r(*v_cache)?;
                     let group = nh / nkv.max(1);
-                    let fast_q8 = (be_.can_run_subgroup32()
-                        && !be_.legacy_storage_math()
-                        && kv_q8
-                        && !crate::gemm::attn_decode_disabled(&be_.cfg().kernels.vulkan)
-                        && !crate::gemm::attn_hd_spec_disabled(&be_.cfg().kernels.vulkan)
-                        && chunk <= 512
-                        && kb.device_addr().is_some()
-                        && vb.device_addr().is_some())
-                    .then(|| {
-                        crate::gemm::attn_decode_q8_kernel(
+                    let fast_q8 = if segmented_cache {
+                        rec.segmented_replay_kernel(
+                            nh,
+                            nkv,
                             hd,
-                            window > 0,
+                            chunk,
+                            window,
+                            kv_q8,
                             true,
-                            be_.cfg().kernels.vulkan.q8_decode_d8,
-                            be_.cfg().kernels.vulkan.q8_decode_ls128,
-                            be_.cfg().kernels.vulkan.q8_decode_ls256,
-                            be_.caps().i8_dot
-                                && be_.cfg().kernels.vulkan.q8_qk_i8
-                                && be_.prefers_q8_qk_i8(),
-                            be_.cfg().kernels.vulkan.q8_qk_f16,
-                            be_.cfg().kernels.vulkan.q8_pv_f16,
-                            be_.cfg().kernels.vulkan.q8_decode_replay_chunk1024,
-                            q8_i8_gqa2_replay_capable(
-                                be_.cfg().kernels.vulkan.q8_decode_gqa2,
-                                group,
-                                be_.max_shared_memory_bytes(),
-                                be_.shared.max_compute_workgroup_invocations,
-                                be_.shared.max_compute_workgroup_size_x,
-                            ),
-                            kv_q8
-                                && be_.cfg().kernels.vulkan.q8_decode_gqa4
-                                && be_.prefers_q8_decode_gqa4_replay()
-                                && group >= 4
-                                && group.is_multiple_of(4),
+                            k_segmented.unwrap().1,
                         )
-                    })
-                    .flatten();
+                    } else {
+                        (be_.can_run_subgroup32()
+                            && !be_.legacy_storage_math()
+                            && kv_q8
+                            && !crate::gemm::attn_decode_disabled(&be_.cfg().kernels.vulkan)
+                            && !crate::gemm::attn_hd_spec_disabled(&be_.cfg().kernels.vulkan)
+                            && chunk <= 512
+                            && kb.device_addr().is_some()
+                            && vb.device_addr().is_some())
+                        .then(|| {
+                            crate::gemm::attn_decode_q8_kernel(
+                                hd,
+                                window > 0,
+                                true,
+                                be_.cfg().kernels.vulkan.q8_decode_d8,
+                                be_.cfg().kernels.vulkan.q8_decode_ls128,
+                                be_.cfg().kernels.vulkan.q8_decode_ls256,
+                                be_.caps().i8_dot
+                                    && be_.cfg().kernels.vulkan.q8_qk_i8
+                                    && be_.prefers_q8_qk_i8(),
+                                be_.cfg().kernels.vulkan.q8_qk_f16,
+                                be_.cfg().kernels.vulkan.q8_pv_f16,
+                                be_.cfg().kernels.vulkan.q8_decode_replay_chunk1024,
+                                q8_i8_gqa2_replay_capable(
+                                    be_.cfg().kernels.vulkan.q8_decode_gqa2,
+                                    group,
+                                    be_.max_shared_memory_bytes(),
+                                    be_.shared.max_compute_workgroup_invocations,
+                                    be_.shared.max_compute_workgroup_size_x,
+                                ),
+                                kv_q8
+                                    && be_.cfg().kernels.vulkan.q8_decode_gqa4
+                                    && be_.prefers_q8_decode_gqa4_replay()
+                                    && group >= 4
+                                    && group.is_multiple_of(4),
+                            )
+                        })
+                        .flatten()
+                    };
                     let work_heads = match fast_q8.map(|(name, _)| name) {
                         Some("attn_decode_hd256_q8_i8_gqa2_c512_dynac") => nh / 2,
-                        Some("attn_decode_hd256_q8_gqa4_dynac") => nh / 4,
+                        Some(
+                            "attn_decode_hd256_q8_gqa4_dynac"
+                            | "attn_decode_hd256_q8_seg_gqa4_dynac"
+                            | "attn_decode_hd256_q8_seg_gqa4_c1024_dynac",
+                        ) => nh / 4,
                         _ => nh,
                     };
                     let i8_gqa2 = matches!(
@@ -7693,6 +7717,8 @@ fn lower_op(
                     } else {
                         ATTN_SPLIT.max_chunk
                     };
+                    let max_chunk =
+                        Recorder::replay_chunk_limit(fast_q8.map(|(name, _)| name), max_chunk);
                     // ONE prologue + ONE scratch set per (nh, hd, chunk, n_chunks, window) key:
                     // the first Dynamic attention op of a shape records/allocates; every later
                     // same-shape layer reuses (kv_len is per-token, and the layers' attention ops
@@ -7739,34 +7765,11 @@ fn lower_op(
                     // resident decode path, KV is never the dequant scratch here). The caches persist
                     // across replay, so their addresses are stable in the baked push. Bit-identical to
                     // the bound dispatch (kept dual-arm: attn_partial's .comp also serves prefill).
-                    match (kb.device_addr(), vb.device_addr()) {
-                        (Some(ka), Some(va)) if i8_gqa2 => rec.attention_kv_split_dynac_at_gqa2(
+                    if let (Some((kt, shift)), Some((vt, _))) = (k_segmented, v_segmented) {
+                        rec.attention_kv_split_segmented_dynac(
                             r(*q)?,
-                            kb,
-                            vb,
-                            ka,
-                            va,
-                            r(*dst)?,
-                            ctx.pm.as_ref(),
-                            ctx.pl.as_ref(),
-                            ctx.pacc.as_ref(),
-                            *params,
-                            ctx.args.as_ref(),
-                            nh,
-                            nkv,
-                            hd,
-                            chunk,
-                            n_chunks,
-                            pscale,
-                            window,
-                            cap,
-                        ),
-                        (Some(ka), Some(va)) => rec.attention_kv_split_dynac_at(
-                            r(*q)?,
-                            kb,
-                            vb,
-                            ka,
-                            va,
+                            kt,
+                            vt,
                             r(*dst)?,
                             ctx.pm.as_ref(),
                             ctx.pl.as_ref(),
@@ -7782,29 +7785,78 @@ fn lower_op(
                             window,
                             kv_q8,
                             work_heads == nh / 4,
-                            cap,
-                        ),
-                        _ => rec.attention_kv_split_dynac(
-                            r(*q)?,
-                            kb,
-                            vb,
-                            r(*dst)?,
-                            ctx.pm.as_ref(),
-                            ctx.pl.as_ref(),
-                            ctx.pacc.as_ref(),
-                            *params,
-                            ctx.args.as_ref(),
-                            nh,
-                            nkv,
-                            hd,
-                            chunk,
-                            n_chunks,
-                            pscale,
-                            window,
-                            kv_q8,
-                            work_heads == nh / 4,
-                            cap,
-                        ),
+                            shift,
+                            att_cap_rows,
+                        );
+                    } else {
+                        match (kb.device_addr(), vb.device_addr()) {
+                            (Some(ka), Some(va)) if i8_gqa2 => rec
+                                .attention_kv_split_dynac_at_gqa2(
+                                    r(*q)?,
+                                    kb,
+                                    vb,
+                                    ka,
+                                    va,
+                                    r(*dst)?,
+                                    ctx.pm.as_ref(),
+                                    ctx.pl.as_ref(),
+                                    ctx.pacc.as_ref(),
+                                    *params,
+                                    ctx.args.as_ref(),
+                                    nh,
+                                    nkv,
+                                    hd,
+                                    chunk,
+                                    n_chunks,
+                                    pscale,
+                                    window,
+                                    cap,
+                                ),
+                            (Some(ka), Some(va)) => rec.attention_kv_split_dynac_at(
+                                r(*q)?,
+                                kb,
+                                vb,
+                                ka,
+                                va,
+                                r(*dst)?,
+                                ctx.pm.as_ref(),
+                                ctx.pl.as_ref(),
+                                ctx.pacc.as_ref(),
+                                *params,
+                                ctx.args.as_ref(),
+                                nh,
+                                nkv,
+                                hd,
+                                chunk,
+                                n_chunks,
+                                pscale,
+                                window,
+                                kv_q8,
+                                work_heads == nh / 4,
+                                cap,
+                            ),
+                            _ => rec.attention_kv_split_dynac(
+                                r(*q)?,
+                                kb,
+                                vb,
+                                r(*dst)?,
+                                ctx.pm.as_ref(),
+                                ctx.pl.as_ref(),
+                                ctx.pacc.as_ref(),
+                                *params,
+                                ctx.args.as_ref(),
+                                nh,
+                                nkv,
+                                hd,
+                                chunk,
+                                n_chunks,
+                                pscale,
+                                window,
+                                kv_q8,
+                                work_heads == nh / 4,
+                                cap,
+                            ),
+                        }
                     }
                 } else {
                     // KV u64/BDA (#74): fork the record-once decode read to the pointer twin when both
@@ -9817,131 +9869,107 @@ fn lower_op(
                     ep_lo + n_expert_local as u32,
                 );
             }
-            if let Some(gubuf) = &gubuf {
-                // Fused per-role expert GEMV: ONE dispatch over all rows' [ne, 2*nff] expert slices.
-                rec.linear_native_id_multi(
-                    gdt,
-                    r(*gate_exps)?,
-                    ids.get(pool),
-                    n_used,
-                    stride,
-                    xb,
-                    false,
-                    gubuf.get(pool),
-                    ne,
-                    2 * nff,
-                    rows,
-                );
-                // llama4 weight-before-FFN: scale the fused gate|up GEMV output by the per-slot
-                // routing weight (`wts`, one weight per (token,slot) = one row of `gubuf`) BEFORE
-                // the activation — see `moe_weight_scale`'s doc. `moe_accumulate` below is told
-                // `prescaled` so it doesn't apply the weight a second time.
-                if *weight_before {
-                    rec.moe_weight_scale(gubuf.get(pool), wts.get(pool), n_slots, 2 * nff);
-                }
-                moe_compute::activation(
-                    rec,
-                    *act,
-                    gubuf.get(pool),
-                    None,
-                    abuf.get(pool),
-                    n_slots,
-                    nff,
-                    *swiglu_clamp,
-                    None,
-                )?;
-            } else {
-                // Split per-role expert GEMVs: gate/up read the shared row; down reads each slot's act.
-                let (gbuf, ubuf) = (gbuf.as_ref().unwrap(), ubuf.as_ref().unwrap());
-                rec.linear_native_id_multi(
-                    gdt,
-                    r(*gate_exps)?,
-                    ids.get(pool),
-                    n_used,
-                    stride,
-                    xb,
-                    false,
-                    gbuf.get(pool),
-                    ne,
-                    nff,
-                    rows,
-                );
-                rec.linear_native_id_multi(
-                    udt,
-                    r(*up_exps)?,
-                    ids.get(pool),
-                    n_used,
-                    stride,
-                    xb,
-                    false,
-                    ubuf.get(pool),
-                    ne,
-                    nff,
-                    rows,
-                );
-                if *weight_before {
-                    rec.moe_weight_scale(gbuf.get(pool), wts.get(pool), n_slots, nff);
-                    rec.moe_weight_scale(ubuf.get(pool), wts.get(pool), n_slots, nff);
-                }
-                moe_compute::activation(
-                    rec,
-                    *act,
-                    gbuf.get(pool),
-                    Some(ubuf.get(pool)),
-                    abuf.get(pool),
-                    n_slots,
-                    nff,
-                    *swiglu_clamp,
-                    None,
-                )?;
-            }
-            rec.linear_native_id_multi(
-                ddt,
-                r(*down_exps)?,
-                ids.get(pool),
-                n_used,
-                down_stride,
-                abuf.get(pool),
-                true,
-                ybuf.get(pool),
-                nff,
+            let buffers = moe_compute::SmallBuffers {
+                gate: gubuf.as_ref().or(gbuf.as_ref()).unwrap().get(pool),
+                up: ubuf.as_ref().map(|b| b.get(pool)),
+                activation: abuf.get(pool),
+                output: ybuf.get(pool),
+            };
+            let ffn = moe_compute::SmallFfn {
                 ne,
+                nff,
                 rows,
-            );
-            // `Op::MoeFfn` dst is the pure FFN output (residual Add is a separate op), but
-            // moe_accumulate(_scaled) ADDs — zero dst first.
-            let dstb = r(*dst)?;
-            rec.zero(dstb, rows * ne);
-            match down_scale {
-                Some(ds) => rec.moe_accumulate_scaled(
-                    ybuf.get(pool),
-                    wts.get(pool),
+                used: n_used,
+                slots: n_slots,
+                act: *act,
+                weight_before: *weight_before,
+                clamp: *swiglu_clamp,
+            };
+            let project = |role, input: &dyn Buffer, per_slot, output: &dyn Buffer, k, n| {
+                let (dtype, bank, expert_stride) = match role {
+                    moe_compute::ProjectionRole::Gate => (gdt, *gate_exps, stride),
+                    moe_compute::ProjectionRole::Up => (udt, *up_exps, stride),
+                    moe_compute::ProjectionRole::Down => (ddt, *down_exps, down_stride),
+                };
+                rec.linear_native_id_multi(
+                    dtype,
+                    r(bank)?,
                     ids.get(pool),
-                    r(*ds)?,
-                    dstb,
-                    ne,
                     n_used,
+                    expert_stride,
+                    input,
+                    per_slot,
+                    output,
+                    k,
+                    n,
                     rows,
-                ),
-                None => rec.moe_accumulate(
-                    ybuf.get(pool),
+                );
+                Ok(())
+            };
+            if moe_compute::fused_swiglu_enabled(be_, graph, op, false)
+                && r(*gate_exps)?.device_addr().is_some()
+                && r(*up_exps)?.device_addr().is_some()
+                && [(*gate_exps, gdt), (*up_exps, udt)]
+                    .into_iter()
+                    .all(|(id, dt)| {
+                        r(id).is_ok_and(|bank| {
+                            moe_compute::addresses_ready(
+                                bank,
+                                n_expert_local,
+                                crate::recorder::expert_stride_bytes(dt, ne * nff) as usize,
+                            )
+                        })
+                    })
+            {
+                let gate_table = moe_compute::addresses(
+                    be_,
+                    r(*gate_exps)?,
+                    n_expert_local,
+                    crate::recorder::expert_stride_bytes(gdt, ne * nff) as usize,
+                )?;
+                let up_table = moe_compute::addresses(
+                    be_,
+                    r(*up_exps)?,
+                    n_expert_local,
+                    crate::recorder::expert_stride_bytes(udt, ne * nff) as usize,
+                )?;
+                rec.linear_native_id_swiglu_iq2xs_paged(
+                    ids.get(pool),
+                    n_used,
+                    gate_table.as_ref(),
+                    0,
+                    up_table.as_ref(),
+                    0,
+                    xb,
+                    abuf.get(pool),
+                    ne,
+                    nff,
+                    rows,
+                    u32::MAX,
+                );
+            } else {
+                ffn.inputs(buffers, xb, project)?;
+                ffn.activate(
+                    rec,
+                    buffers,
                     wts.get(pool),
-                    dstb,
-                    ne,
-                    n_used,
-                    rows,
-                    *weight_before,
-                ),
+                    moe_compute::ActivationRows::All,
+                )?;
             }
-            // Under the `no_pool` escape these are owned per-layer boxes — drain them into
-            // `transient` so the recording outlives them; pooled buffers are no-ops here (owned by
-            // `pool`, itself drained into `transient` at the end of the op loop).
-            for b in [logits, ids, wts, abuf, ybuf] {
-                b.into_transient(transient);
-            }
-            for b in [gubuf, gbuf, ubuf].into_iter().flatten() {
-                b.into_transient(transient);
-            }
+            ffn.down(buffers, project)?;
+            moe_compute::accumulate(
+                rec,
+                ybuf.get(pool),
+                wts.get(pool),
+                ids.get(pool),
+                down_scale.map(&r).transpose()?,
+                None,
+                r(*dst)?,
+                ne,
+                n_used,
+                rows,
+                *weight_before,
+            );
         }
         Op::Mla {
             q,
@@ -10210,7 +10238,12 @@ pub(crate) fn execute(be_: &VulkanBackend, plan: &dyn Plan, bindings: &Bindings)
     // whole decode loop, so the recorded descriptor sets stay valid.
     let mut guard = plan.replay.lock().unwrap();
     if guard.is_none() {
-        *guard = Some(record_decode_replay(be_, &plan.graph, bindings)?);
+        *guard = Some(record_decode_replay(
+            be_,
+            &plan.graph,
+            &plan.setup_analysis,
+            bindings,
+        )?);
     }
     let replay = guard.as_ref().unwrap();
     if !replay.self_advancing {
@@ -10281,7 +10314,12 @@ pub(crate) fn execute_chain(
     }
     let mut guard = plan.replay.lock().unwrap();
     if guard.is_none() {
-        *guard = Some(record_decode_replay(be_, &plan.graph, bindings)?);
+        *guard = Some(record_decode_replay(
+            be_,
+            &plan.graph,
+            &plan.setup_analysis,
+            bindings,
+        )?);
     }
     let replay = guard.as_ref().unwrap();
     let (true, Some(ring)) = (replay.self_advancing, replay.ring.as_ref()) else {
@@ -10323,6 +10361,7 @@ pub(crate) fn execute_chain(
 fn record_decode_replay(
     be_: &VulkanBackend,
     graph: &Graph,
+    analysis: &GraphSetupAnalysis,
     bindings: &Bindings,
 ) -> Result<DecodeReplay> {
     let scratch = alloc_scratch(be_, graph)?;
@@ -10336,7 +10375,17 @@ fn record_decode_replay(
             _ => None,
         })
         .ok_or_else(|| be("vulkan adapter: eligible decode has no positions tensor"))?;
-    let plan = infr_core::fusion::plan_fusions(graph, &fusion_cfg(be_));
+    let mut plan = analysis.fusions(linear_add_fusion_enabled(be_));
+    let mut separate_stores = Vec::new();
+    for (&op, &(cache, _)) in &plan.kv_write {
+        if segmented_kv_view(resolve(&scratch, bindings, cache)?).is_some() {
+            separate_stores.push(op);
+        }
+    }
+    for op in separate_stores {
+        plan.kv_write.remove(&op);
+        plan.skip.remove(&(op + 1));
+    }
     let fused_q8_kv_write = if be_.cfg().kernels.vulkan.q8_kv_write_fusion {
         q8_kv_write_replay_fusions(graph, &scratch, bindings)?
     } else {
@@ -10347,32 +10396,9 @@ fn record_decode_replay(
     let fused_add = plan.linear_add;
     let mut skip_op = plan.skip;
     skip_op.extend(fused_q8_kv_write.keys().map(|&i| i + 1));
-    if be_.cfg().kernels.vulkan.ple_gate_norm_lds {
-        skip_op.extend(
-            (0..graph.ops.len()).filter_map(|i| {
-                ple_gate_norm_pair(be_, graph, i, &scratch, bindings).map(|_| i + 1)
-            }),
-        );
-    }
-    if be_.can_run_subgroup32() && be_.cfg().kernels.vulkan.hc_up_mix {
-        skip_op.extend(
-            (0..graph.ops.len())
-                .filter_map(|i| hc_up_mix_pair(be_, graph, i, &scratch, bindings).map(|_| i + 1)),
-        );
-    }
-    if deltanet_norm_enabled(be_) {
-        skip_op.extend(
-            (0..graph.ops.len()).filter_map(|i| deltanet_norm_pair(graph, i).map(|_| i + 1)),
-        );
-    }
+    analysis.extend_peephole_skips(be_, graph, &scratch, bindings, &mut skip_op);
 
-    let shared_ops =
-        paged_moe_shared_candidates(graph, std::env::var_os("INFR_NO_MOE_SHARED_SLOT").is_some())
-            .filter(|&(index, _)| resident_shared::eligible(be_, graph, index, &scratch, bindings))
-            .collect::<HashMap<_, _>>();
-    for &index in shared_ops.keys() {
-        skip_op.extend(index + 1..index + 7);
-    }
+    let shared_ops = analysis.shared_fusions(be_, graph, &scratch, bindings, &mut skip_op)?;
 
     let mut transient: Vec<Box<dyn Buffer>> = Vec::new();
     let mut dyn_args: Vec<DynAttnCtx> = Vec::new();
@@ -11354,6 +11380,81 @@ impl GraphSetupAnalysis {
         }
     }
 
+    /// One binding-sensitive peephole policy for static, prepared and replay execution.
+    fn extend_peephole_skips(
+        &self,
+        be_: &VulkanBackend,
+        graph: &Graph,
+        scratch: &ScratchSet,
+        bindings: &Bindings,
+        skip: &mut HashSet<usize>,
+    ) {
+        if deltanet_norm_enabled(be_) {
+            skip.extend(self.delta.iter().map(|&i| i + 1));
+        }
+        if be_.can_run_subgroup32() && be_.cfg().kernels.vulkan.hc_up_mix {
+            skip.extend(self.hc.iter().filter_map(|&(i, pair)| {
+                hc_up_mix_candidate(be_, pair, scratch, bindings).map(|_| i + 1)
+            }));
+        }
+        if be_.cfg().kernels.vulkan.ple_gate_norm_lds {
+            skip.extend(self.ple.iter().filter_map(|&(i, pair)| {
+                ple_gate_norm_candidate(be_, graph, i, pair, scratch, bindings).map(|_| i + 1)
+            }));
+        }
+    }
+
+    fn shared_fusions(
+        &self,
+        be_: &VulkanBackend,
+        graph: &Graph,
+        scratch: &ScratchSet,
+        bindings: &Bindings,
+        skip: &mut HashSet<usize>,
+    ) -> Result<HashMap<usize, PagedMoeShared>> {
+        let mut paged_moe_shared = HashMap::<usize, PagedMoeShared>::new();
+        // This escape hatch is execute-scoped, not per-op. Most ops cannot be a shared-expert tail;
+        // checking the process environment for each of them dominated the scan on Windows.
+        let shared_slot_disabled = std::env::var_os("INFR_NO_MOE_SHARED_SLOT").is_some();
+        let allow_verify_iq2_nr8 = graph.mtp_verify
+            && !graph.independent_rows
+            && crate::recorder::shared_iq2_verify_fusion_allowed(be_);
+        for (op_idx, shared) in self.shared_candidates(shared_slot_disabled, allow_verify_iq2_nr8) {
+            let Op::MoeFfn {
+                x, ne, gate_exps, ..
+            } = &graph.ops[op_idx]
+            else {
+                unreachable!();
+            };
+            let gbuf = resolve(scratch, bindings, *gate_exps)?;
+            let paged = be_.moe_pager().lock().unwrap().as_ref().is_some_and(|s| {
+                s.is_paged(
+                    crate::pager::Role::Gate,
+                    crate::pager::buffer_identity(gbuf),
+                )
+            });
+            if paged || resident_shared::eligible(be_, graph, op_idx, scratch, bindings) {
+                if paged && allow_verify_iq2_nr8 && paged_moe_shared_at(graph, op_idx).is_none() {
+                    static VERIFY_SHARED_FUSION_LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !VERIFY_SHARED_FUSION_LOGGED.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            rows = graph.desc(*x).numel() / *ne as usize,
+                            causal_verify = true,
+                            kernel = "native_idm_iq2s_nr8_paged_shexp",
+                            "[infr] causal Verify shared IQ2S NR8 fusion active (paged graph admission)"
+                        );
+                    }
+                    #[cfg(test)]
+                    shared_verify_contract::ADMISSIONS
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                paged_moe_shared.insert(op_idx, shared);
+                skip.extend(op_idx + 1..op_idx + 7);
+            }
+        }
+        Ok(paged_moe_shared)
+    }
+
     fn shared_candidates(
         &self,
         disabled: bool,
@@ -11455,7 +11556,7 @@ impl StageSetup {
         let fusion_trace = infr_core::timeline::span("backend_setup_fusion");
         let setup_part_t0 = infr_core::pager_profile::start();
         let mut plan = preparation.map_or_else(
-            || analysis.fusions(be_.cfg().kernels.vulkan.fuse_add),
+            || analysis.fusions(linear_add_fusion_enabled(be_)),
             |prepared| prepared.fusions,
         );
         // Dense layer streaming: the fused Linear+Add kernels bake a ZERO weight offset, so un-fuse
@@ -11513,48 +11614,8 @@ impl StageSetup {
         // `PagedMoeShared` is Copy and contains only graph handles.
         let shared_trace = infr_core::timeline::span("backend_setup_shared_scan");
         let setup_part_t0 = infr_core::pager_profile::start();
-        let mut paged_moe_shared = HashMap::<usize, PagedMoeShared>::new();
-        // This escape hatch is execute-scoped, not per-op. Most ops cannot be a shared-expert tail;
-        // checking the process environment for each of them dominated the scan on Windows.
-        let shared_slot_disabled = std::env::var_os("INFR_NO_MOE_SHARED_SLOT").is_some();
-        let allow_verify_iq2_nr8 = graph.mtp_verify
-            && !graph.independent_rows
-            && crate::recorder::shared_iq2_verify_fusion_allowed(be_);
-        for (op_idx, shared) in
-            analysis.shared_candidates(shared_slot_disabled, allow_verify_iq2_nr8)
-        {
-            let Op::MoeFfn {
-                x, ne, gate_exps, ..
-            } = &graph.ops[op_idx]
-            else {
-                unreachable!();
-            };
-            let gbuf = resolve(scratch, bindings, *gate_exps)?;
-            let paged = be_.moe_pager().lock().unwrap().as_ref().is_some_and(|s| {
-                s.is_paged(
-                    crate::pager::Role::Gate,
-                    crate::pager::buffer_identity(gbuf),
-                )
-            });
-            if paged || resident_shared::eligible(be_, graph, op_idx, scratch, bindings) {
-                if paged && allow_verify_iq2_nr8 && paged_moe_shared_at(graph, op_idx).is_none() {
-                    static VERIFY_SHARED_FUSION_LOGGED: AtomicBool = AtomicBool::new(false);
-                    if !VERIFY_SHARED_FUSION_LOGGED.swap(true, Ordering::Relaxed) {
-                        tracing::info!(
-                            rows = graph.desc(*x).numel() / *ne as usize,
-                            causal_verify = true,
-                            kernel = "native_idm_iq2s_nr8_paged_shexp",
-                            "[infr] causal Verify shared IQ2S NR8 fusion active (paged graph admission)"
-                        );
-                    }
-                    #[cfg(test)]
-                    shared_verify_contract::ADMISSIONS
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                paged_moe_shared.insert(op_idx, shared);
-                skip_op.extend(op_idx + 1..op_idx + 7);
-            }
-        }
+        let paged_moe_shared =
+            analysis.shared_fusions(be_, graph, scratch, bindings, &mut skip_op)?;
         if let Some(elapsed) = infr_core::pager_profile::elapsed(setup_part_t0) {
             infr_core::pager_profile::record_backend_setup_part(
                 infr_core::pager_profile::BackendSetupKind::PagedMoeScan,
@@ -11569,19 +11630,7 @@ impl StageSetup {
         // still carry one routed row per draft token and can use the same resident continuation
         // protocol once that exact row count is recognized here.
         let token_row_moe = analysis.token_rows_match;
-        if deltanet_norm_enabled(be_) {
-            skip_op.extend(analysis.delta.iter().map(|&i| i + 1));
-        }
-        if be_.can_run_subgroup32() && be_.cfg().kernels.vulkan.hc_up_mix {
-            skip_op.extend(analysis.hc.iter().filter_map(|&(i, pair)| {
-                hc_up_mix_candidate(be_, pair, scratch, bindings).map(|_| i + 1)
-            }));
-        }
-        if be_.cfg().kernels.vulkan.ple_gate_norm_lds {
-            skip_op.extend(analysis.ple.iter().filter_map(|&(i, pair)| {
-                ple_gate_norm_candidate(be_, graph, i, pair, scratch, bindings).map(|_| i + 1)
-            }));
-        }
+        analysis.extend_peephole_skips(be_, graph, scratch, bindings, &mut skip_op);
         Ok(Self {
             rope_pos,
             fused_kv_write,
@@ -18933,68 +18982,6 @@ fn paged_moe_shared_at_with_policy(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn linear_paged_maybe_shared(
-    causal_verify: bool,
-    rec: &Recorder<'_>,
-    dtype: infr_core::DType,
-    arena_addr: u64,
-    slot_bytes: u32,
-    lut: &dyn Buffer,
-    ids: &dyn Buffer,
-    n_used: usize,
-    lut_base: usize,
-    shared: Option<&dyn Buffer>,
-    x: &dyn Buffer,
-    x_per_slot: bool,
-    y: &dyn Buffer,
-    in_f: usize,
-    out_f: usize,
-    rows: usize,
-    active_mask: u32,
-    row_mask_bank: u32,
-) {
-    if let Some(shared) = shared {
-        rec.linear_native_id_multi_paged_shared_for_verify(
-            dtype,
-            arena_addr,
-            slot_bytes,
-            lut,
-            ids,
-            n_used,
-            lut_base,
-            shared,
-            x,
-            x_per_slot,
-            y,
-            in_f,
-            out_f,
-            rows,
-            active_mask,
-            row_mask_bank,
-            causal_verify,
-        );
-    } else {
-        rec.linear_native_id_multi_paged(
-            dtype,
-            arena_addr,
-            slot_bytes,
-            lut,
-            ids,
-            n_used,
-            lut_base,
-            x,
-            x_per_slot,
-            y,
-            in_f,
-            out_f,
-            rows,
-            active_mask,
-            row_mask_bank,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 fn execute_paged_moe<'a>(
     be_: &'a VulkanBackend,
@@ -19740,6 +19727,85 @@ fn execute_paged_moe<'a>(
             MOE_ROW_MASK_NONE
         };
         let xb = r(*x)?;
+        let ffn = moe_compute::SmallFfn {
+            ne,
+            nff,
+            rows,
+            used: n_used,
+            slots: physical_slots,
+            act: *act,
+            weight_before: *weight_before,
+            clamp: *swiglu_clamp,
+        };
+        let buffers = moe_compute::SmallBuffers {
+            gate: pool[&workspace.gbuf].as_ref(),
+            up: workspace.ubuf.map(|key| pool[&key].as_ref()),
+            activation: pool[&workspace.abuf].as_ref(),
+            output: pool[&workspace.ybuf].as_ref(),
+        };
+        let project = |mask,
+                       mask_bank,
+                       use_pair,
+                       role,
+                       input: &dyn Buffer,
+                       per_slot,
+                       output: &dyn Buffer,
+                       k,
+                       n| {
+            let (index, pair_role) = match role {
+                moe_compute::ProjectionRole::Gate => (0, Some(verify_pair::Role::Gate)),
+                moe_compute::ProjectionRole::Up => (1, Some(verify_pair::Role::Up)),
+                moe_compute::ProjectionRole::Down => (2, None),
+            };
+            let dtype = [gdt, udt, ddt][index];
+            let shared_weight = [shared_wgate, shared_wup, shared_wdown][index];
+            if let Some(role) = pair_role.filter(|_| use_pair) {
+                pair_admission::linear(
+                    graph.mtp_verify && !graph.independent_rows,
+                    pair.as_ref(),
+                    role,
+                    rc,
+                    dtype,
+                    banks[index].0,
+                    banks[index].1,
+                    tape.as_ref(),
+                    pool[&ids_key].as_ref(),
+                    n_used,
+                    windows[index] as usize,
+                    shared_weight,
+                    input,
+                    per_slot,
+                    output,
+                    k,
+                    n,
+                    rows,
+                    mask,
+                    mask_bank,
+                );
+            } else {
+                moe_compute::projection(
+                    graph.mtp_verify && !graph.independent_rows,
+                    rc,
+                    dtype,
+                    banks[index].0,
+                    banks[index].1,
+                    tape.as_ref(),
+                    pool[&ids_key].as_ref(),
+                    n_used,
+                    windows[index] as usize,
+                    shared_weight,
+                    input,
+                    per_slot,
+                    output,
+                    k,
+                    n,
+                    rows,
+                    mask,
+                    mask_bank,
+                );
+            }
+            Ok(())
+        };
         let hit_phase = infr_core::timeline::device_enabled().then(|| {
             infr_core::timeline::device_phase_scope(if route.notice.is_some() {
                 "resident_hit_FFN"
@@ -19765,47 +19831,11 @@ fn execute_paged_moe<'a>(
         if let Some(plan) = &splitk_plan {
             plan.partial(rc);
         } else {
-            for (role, dtype, bank, window, shared_weight, output) in [
-                (
-                    verify_pair::Role::Gate,
-                    gdt,
-                    banks[0],
-                    windows[0],
-                    shared_wgate,
-                    workspace.gbuf,
-                ),
-                (
-                    verify_pair::Role::Up,
-                    udt,
-                    banks[1],
-                    windows[1],
-                    shared_wup,
-                    workspace.ubuf.unwrap(),
-                ),
-            ] {
-                pair_admission::linear(
-                    graph.mtp_verify && !graph.independent_rows,
-                    pair.as_ref(),
-                    role,
-                    rc,
-                    dtype,
-                    bank.0,
-                    bank.1,
-                    tape.as_ref(),
-                    pool[&ids_key].as_ref(),
-                    n_used,
-                    window as usize,
-                    shared_weight,
-                    xb,
-                    false,
-                    pool[&output].as_ref(),
-                    ne,
-                    nff,
-                    rows,
-                    route_mask,
-                    route_bank,
-                );
-            }
+            ffn.inputs(buffers, xb, |role, input, per_slot, output, k, n| {
+                project(
+                    route_mask, route_bank, true, role, input, per_slot, output, k, n,
+                )
+            })?;
         }
         if overlap && !payload_first {
             // Legacy/Verify copying retains its separately qualified ordering.
@@ -19820,43 +19850,25 @@ fn execute_paged_moe<'a>(
         if let Some(plan) = &splitk_plan {
             plan.reduce(rc);
         } else {
-            if route.notice.is_some() {
-                rc.gpu_resident_silu(
-                    pool[&workspace.gbuf].as_ref(),
-                    pool[&workspace.ubuf.unwrap()].as_ref(),
-                    pool[&ids_key].as_ref(),
-                    pool[&workspace.abuf].as_ref(),
-                    [rows as u32, n_used as u32, physical_used as u32, nff as u32],
-                );
-            } else {
-                rc.silu_mul(
-                    pool[&workspace.gbuf].as_ref(),
-                    pool[&workspace.ubuf.unwrap()].as_ref(),
-                    pool[&workspace.abuf].as_ref(),
-                    physical_slots * nff,
-                    None,
-                );
-            }
-            linear_paged_maybe_shared(
-                graph.mtp_verify && !graph.independent_rows,
+            ffn.activate(
                 rc,
-                ddt,
-                banks[2].0,
-                banks[2].1,
-                tape.as_ref(),
-                pool[&ids_key].as_ref(),
-                n_used,
-                windows[2] as usize,
-                shared_wdown,
-                pool[&workspace.abuf].as_ref(),
-                true,
-                pool[&workspace.ybuf].as_ref(),
-                nff,
-                ne,
-                rows,
-                route_mask,
-                route_bank,
-            );
+                buffers,
+                pool[&wts].as_ref(),
+                if route.notice.is_some() {
+                    moe_compute::ActivationRows::Selected {
+                        ids: pool[&ids_key].as_ref(),
+                        physical_used,
+                        misses: false,
+                    }
+                } else {
+                    moe_compute::ActivationRows::All
+                },
+            )?;
+            ffn.down(buffers, |role, input, per_slot, output, k, n| {
+                project(
+                    route_mask, route_bank, false, role, input, per_slot, output, k, n,
+                )
+            })?;
         }
         drop(hit_phase);
         if overlap {
@@ -19876,68 +19888,43 @@ fn execute_paged_moe<'a>(
             let _miss_phase = infr_core::timeline::device_enabled()
                 .then(|| infr_core::timeline::device_phase_scope("resident_gpu_copy_miss_FFN"));
             if !role_pipeline_used {
-                for (dtype, bank, window, shared_weight, output) in [
-                    (gdt, banks[0], windows[0], shared_wgate, workspace.gbuf),
-                    (
-                        udt,
-                        banks[1],
-                        windows[1],
-                        shared_wup,
-                        workspace.ubuf.unwrap(),
-                    ),
-                ] {
-                    // Keep the shared weight binding: it selects the physical (top-k + 1) stride.
-                    // Only H contains its mask bit; M never evaluates the shared expert twice.
-                    linear_paged_maybe_shared(
-                        graph.mtp_verify && !graph.independent_rows,
-                        rc,
-                        dtype,
-                        bank.0,
-                        bank.1,
-                        tape.as_ref(),
-                        pool[&ids_key].as_ref(),
-                        n_used,
-                        window as usize,
-                        shared_weight,
-                        xb,
-                        false,
-                        pool[&output].as_ref(),
-                        ne,
-                        nff,
-                        rows,
+                ffn.inputs(buffers, xb, |role, input, per_slot, output, k, n| {
+                    project(
                         0,
                         MOE_ROW_MASK_MISSES,
-                    );
-                }
-                rc.gpu_resident_silu_bank(
-                    pool[&workspace.gbuf].as_ref(),
-                    pool[&workspace.ubuf.unwrap()].as_ref(),
-                    pool[&ids_key].as_ref(),
-                    pool[&workspace.abuf].as_ref(),
-                    [rows as u32, n_used as u32, physical_used as u32, nff as u32],
-                    true,
-                );
+                        false,
+                        role,
+                        input,
+                        per_slot,
+                        output,
+                        k,
+                        n,
+                    )
+                })?;
+                ffn.activate(
+                    rc,
+                    buffers,
+                    pool[&wts].as_ref(),
+                    moe_compute::ActivationRows::Selected {
+                        ids: pool[&ids_key].as_ref(),
+                        physical_used,
+                        misses: true,
+                    },
+                )?;
             }
-            linear_paged_maybe_shared(
-                graph.mtp_verify && !graph.independent_rows,
-                rc,
-                ddt,
-                banks[2].0,
-                banks[2].1,
-                tape.as_ref(),
-                pool[&ids_key].as_ref(),
-                n_used,
-                windows[2] as usize,
-                shared_wdown,
-                pool[&workspace.abuf].as_ref(),
-                true,
-                pool[&workspace.ybuf].as_ref(),
-                nff,
-                ne,
-                rows,
-                0,
-                MOE_ROW_MASK_MISSES,
-            );
+            ffn.down(buffers, |role, input, per_slot, output, k, n| {
+                project(
+                    0,
+                    MOE_ROW_MASK_MISSES,
+                    false,
+                    role,
+                    input,
+                    per_slot,
+                    output,
+                    k,
+                    n,
+                )
+            })?;
         }
         if route.notice.is_some() {
             rc.end_conditional();
@@ -19950,37 +19937,33 @@ fn execute_paged_moe<'a>(
                 rc.begin_conditional(route.control.as_ref());
             }
         }
-        if let Some(shared) = shared {
-            rc.moe_accumulate_shared(
-                pool[&workspace.ybuf].as_ref(),
-                pool[&wts].as_ref(),
-                r(shared.gate)?,
-                r(shared.dst)?,
-                ne,
-                n_used,
-                rows,
-            );
-        } else {
-            rc.zero(r(*dst)?, rows * ne);
-            rc.moe_accumulate(
-                pool[&workspace.ybuf].as_ref(),
-                pool[&wts].as_ref(),
-                r(*dst)?,
-                ne,
-                n_used,
-                rows,
-                false,
-            );
-        }
+        moe_compute::accumulate(
+            rc,
+            pool[&workspace.ybuf].as_ref(),
+            pool[&wts].as_ref(),
+            pool[&ids_key].as_ref(),
+            down_scale.map(&r).transpose()?,
+            shared.map(|sh| r(sh.gate)).transpose()?,
+            if let Some(sh) = shared {
+                r(sh.dst)?
+            } else {
+                r(*dst)?
+            },
+            ne,
+            n_used,
+            rows,
+            *weight_before,
+        );
+
         let recovery_notice = (
             route.ordinal,
             route
                 .notice
                 .is_some_and(|event| event != ash::vk::Event::null()),
         );
-        // This path only records commands. Completed plus old-notice retirement is a hard
-        // boundary before returning to ANY caller that can submit the recovery recorder.
+        // Publication and retirement must precede every submit of this recovery recording.
         ps.complete_owned_recording(rc, recovery_notice.0, recovery_notice.1)?;
+
         return Ok(current_layer);
     }
     if ps.deferred_owned_notices.is_some() {
@@ -20386,7 +20369,7 @@ fn execute_paged_moe<'a>(
                 {
                     let guard = be_.moe_pager().lock().unwrap();
                     let sess = guard.as_ref().expect("checked above");
-                    linear_paged_maybe_shared(
+                    moe_compute::projection(
                         graph.mtp_verify && !graph.independent_rows,
                         rec2,
                         gdt,
@@ -20406,7 +20389,7 @@ fn execute_paged_moe<'a>(
                         first_mask,
                         first_row_mask_bank,
                     );
-                    linear_paged_maybe_shared(
+                    moe_compute::projection(
                         graph.mtp_verify && !graph.independent_rows,
                         rec2,
                         udt,
@@ -20427,49 +20410,21 @@ fn execute_paged_moe<'a>(
                         first_row_mask_bank,
                     );
                 }
-                let n_act = physical_slots * nff;
-                match act {
-                    Activation::Silu if narrow_hit_activation => rec2.silu_mul_masked(
-                        pool[&gbuf].as_ref(),
-                        pool[&ubuf].as_ref(),
-                        pool[&abuf].as_ref(),
-                        nff,
-                        first_mask,
-                        *swiglu_clamp,
-                    ),
-                    Activation::Silu => rec2.silu_mul(
-                        pool[&gbuf].as_ref(),
-                        pool[&ubuf].as_ref(),
-                        pool[&abuf].as_ref(),
-                        n_act,
-                        *swiglu_clamp,
-                    ),
-                    Activation::Sigmoid => rec2.mul_sigmoid(
-                        pool[&gbuf].as_ref(),
-                        pool[&ubuf].as_ref(),
-                        pool[&abuf].as_ref(),
-                        n_act,
-                        0,
-                        0,
-                        0,
-                    ),
-                    Activation::Gelu => rec2.gelu_mul_off(
-                        pool[&gbuf].as_ref(),
-                        pool[&ubuf].as_ref(),
-                        0,
-                        0,
-                        nff,
-                        0,
-                        nff,
-                        0,
-                        pool[&abuf].as_ref(),
-                        n_act,
-                    ),
-                }
+                moe_compute::activation(
+                    rec2,
+                    *act,
+                    pool[&gbuf].as_ref(),
+                    Some(pool[&ubuf].as_ref()),
+                    pool[&abuf].as_ref(),
+                    physical_slots,
+                    nff,
+                    *swiglu_clamp,
+                    narrow_hit_activation.then_some(first_mask),
+                )?;
                 {
                     let guard = be_.moe_pager().lock().unwrap();
                     let sess = guard.as_ref().expect("checked above");
-                    linear_paged_maybe_shared(
+                    moe_compute::projection(
                         graph.mtp_verify && !graph.independent_rows,
                         rec2,
                         ddt,
@@ -20654,7 +20609,7 @@ fn execute_paged_moe<'a>(
                     (gdt, gate_id, gate_w, shared_wgate, scratch.gbuf),
                     (udt, up_id, up_w, shared_wup, ubuf),
                 ] {
-                    linear_paged_maybe_shared(
+                    moe_compute::projection(
                         graph.mtp_verify && !graph.independent_rows,
                         rc,
                         dt,
@@ -20849,22 +20804,88 @@ fn execute_paged_moe<'a>(
     let ybuf = scratch.ybuf;
     let rec2 = rec.as_ref().expect("segment always Some between ops");
     let xb = r(*x)?;
-    let fused_decode_swiglu = be_.can_run_subgroup32()
-        && rows == 1
-        && shared.is_none()
-        && !*fused_gate_up
-        && !*weight_before
-        && swiglu_clamp.is_none()
-        && matches!(act, Activation::Silu)
-        && gdt == infr_core::DType::Iq2Xs
-        && udt == infr_core::DType::Iq2Xs
-        && ne == 2560
-        && nff == 640;
-    if cpu_offload {
-        // Hit+Shared already ran. Their clears/activation must not run again over the miss slots.
-    } else if pipelined_gate_up.is_some() {
-        // Gate/Up and activation were submitted before the independent Down pool upload.
-    } else if fused_decode_swiglu {
+    let ffn = moe_compute::SmallFfn {
+        ne,
+        nff,
+        rows,
+        used: n_used,
+        slots: physical_slots,
+        act: *act,
+        weight_before: *weight_before,
+        clamp: *swiglu_clamp,
+    };
+    let buffers = moe_compute::SmallBuffers {
+        gate: pool[&gbuf].as_ref(),
+        up: ubuf.map(|key| pool[&key].as_ref()),
+        activation: pool[&abuf].as_ref(),
+        output: pool[&ybuf].as_ref(),
+    };
+    let project = |role, input: &dyn Buffer, per_slot, output: &dyn Buffer, k, n| {
+        let (dtype, id, window, shared_weight, pair_role) = match role {
+            moe_compute::ProjectionRole::Gate => (
+                gdt,
+                gate_id,
+                gate_w,
+                shared_wgate,
+                Some(verify_pair::Role::Gate),
+            ),
+            moe_compute::ProjectionRole::Up => {
+                (udt, up_id, up_w, shared_wup, Some(verify_pair::Role::Up))
+            }
+            moe_compute::ProjectionRole::Down => (ddt, down_id, down_w, shared_wdown, None),
+        };
+        let guard = be_.moe_pager().lock().unwrap();
+        let sess = guard.as_ref().expect("checked above");
+        if let Some(role) = pair_role {
+            pair_admission::linear(
+                graph.mtp_verify && !graph.independent_rows,
+                resume_pair.as_ref(),
+                role,
+                rec2,
+                dtype,
+                sess.arena_addr(id)?,
+                sess.slot_bytes(id)? as u32,
+                sess.tape(),
+                pool[&ids_key].as_ref(),
+                n_used,
+                window as usize,
+                shared_weight,
+                input,
+                per_slot,
+                output,
+                k,
+                n,
+                rows,
+                active_mask,
+                row_mask_bank,
+            );
+        } else {
+            moe_compute::projection(
+                graph.mtp_verify && !graph.independent_rows,
+                rec2,
+                dtype,
+                sess.arena_addr(id)?,
+                sess.slot_bytes(id)? as u32,
+                sess.tape(),
+                pool[&ids_key].as_ref(),
+                n_used,
+                window as usize,
+                shared_weight,
+                input,
+                per_slot,
+                output,
+                k,
+                n,
+                rows,
+                active_mask,
+                row_mask_bank,
+            );
+        }
+        Ok(())
+    };
+    if cpu_offload || pipelined_gate_up.is_some() {
+        // Inputs/activation already submitted while the missing Down data was being supplied.
+    } else if moe_compute::fused_swiglu_enabled(be_, graph, op, shared.is_some()) {
         let guard = be_.moe_pager().lock().unwrap();
         let sess = guard.as_ref().expect("checked above");
         rec2.linear_native_id_swiglu_iq2xs_paged(
@@ -20882,98 +20903,20 @@ fn execute_paged_moe<'a>(
             active_mask,
         );
     } else {
-        {
-            let guard = be_.moe_pager().lock().unwrap();
-            let sess = guard.as_ref().expect("checked above");
-            pair_admission::linear(
-                graph.mtp_verify && !graph.independent_rows,
-                resume_pair.as_ref(),
-                verify_pair::Role::Gate,
-                rec2,
-                gdt,
-                sess.arena_addr(gate_id)?,
-                sess.slot_bytes(gate_id)? as u32,
-                sess.tape(),
-                pool[&ids_key].as_ref(),
-                n_used,
-                gate_w as usize,
-                shared_wgate,
-                xb,
-                false,
-                pool[&gbuf].as_ref(),
-                ne,
-                gu_width,
-                rows,
-                active_mask,
-                row_mask_bank,
-            );
-            if let Some(ubuf) = &ubuf {
-                pair_admission::linear(
-                    graph.mtp_verify && !graph.independent_rows,
-                    resume_pair.as_ref(),
-                    verify_pair::Role::Up,
-                    rec2,
-                    udt,
-                    sess.arena_addr(up_id)?,
-                    sess.slot_bytes(up_id)? as u32,
-                    sess.tape(),
-                    pool[&ids_key].as_ref(),
-                    n_used,
-                    up_w as usize,
-                    shared_wup,
-                    xb,
-                    false,
-                    pool[ubuf].as_ref(),
-                    ne,
-                    nff,
-                    rows,
-                    active_mask,
-                    row_mask_bank,
-                );
-            }
-        }
-        if *weight_before {
-            rec2.moe_weight_scale(pool[&gbuf].as_ref(), pool[&wts].as_ref(), n_slots, gu_width);
-            if let Some(ubuf) = &ubuf {
-                rec2.moe_weight_scale(pool[ubuf].as_ref(), pool[&wts].as_ref(), n_slots, nff);
-            }
-        }
-        moe_compute::activation(
+        ffn.inputs(buffers, xb, project)?;
+        ffn.activate(
             rec2,
-            *act,
-            pool[&gbuf].as_ref(),
-            ubuf.map(|key| pool[&key].as_ref()),
-            pool[&abuf].as_ref(),
-            physical_slots,
-            nff,
-            *swiglu_clamp,
-            narrow_hit_activation.then_some(active_mask),
+            buffers,
+            pool[&wts].as_ref(),
+            if narrow_hit_activation {
+                moe_compute::ActivationRows::Scalar(active_mask)
+            } else {
+                moe_compute::ActivationRows::All
+            },
         )?;
     }
-    let rec2 = rec.as_ref().expect("segment always Some between ops");
     if !cpu_offload {
-        let guard = be_.moe_pager().lock().unwrap();
-        let sess = guard.as_ref().expect("checked above");
-        linear_paged_maybe_shared(
-            graph.mtp_verify && !graph.independent_rows,
-            rec2,
-            ddt,
-            sess.arena_addr(down_id)?,
-            sess.slot_bytes(down_id)? as u32,
-            sess.tape(),
-            pool[&ids_key].as_ref(),
-            n_used,
-            down_w as usize,
-            shared_wdown,
-            pool[&abuf].as_ref(),
-            true,
-            pool[&ybuf].as_ref(),
-            nff,
-            ne,
-            rows,
-            active_mask,
-            row_mask_bank,
-        );
+        ffn.down(buffers, project)?;
     }
     let mut host_cpu_result = None;
     if let Some((job, result_buf, miss_mask)) = cpu_miss_job {
@@ -21055,41 +20998,20 @@ fn execute_paged_moe<'a>(
             n_used,
             slot,
         );
-    } else if let Some(shared) = shared {
-        rec2.moe_accumulate_shared(
+    } else {
+        moe_compute::accumulate(
+            rec2,
             pool[&ybuf].as_ref(),
             pool[&wts].as_ref(),
-            r(shared.gate)?,
+            pool[&ids_key].as_ref(),
+            down_scale.map(&r).transpose()?,
+            shared.map(|sh| r(sh.gate)).transpose()?,
             dstb,
             ne,
             n_used,
             rows,
+            *weight_before,
         );
-    } else {
-        rec2.zero(dstb, rows * ne);
-        match down_scale {
-            Some(ds) => rec2.moe_accumulate_scaled(
-                pool[&ybuf].as_ref(),
-                pool[&wts].as_ref(),
-                // `down_scale[expert_id]` indexes by the LOCAL id (the layer's own [n_expert] scale
-                // array) — the same local-ids buffer the windowed GEMVs read.
-                pool[&ids_key].as_ref(),
-                r(*ds)?,
-                dstb,
-                ne,
-                n_used,
-                rows,
-            ),
-            None => rec2.moe_accumulate(
-                pool[&ybuf].as_ref(),
-                pool[&wts].as_ref(),
-                dstb,
-                ne,
-                n_used,
-                rows,
-                *weight_before,
-            ),
-        }
     }
     if layer_stream {
         prefetch_next_moe_layer(be_, rec, ps, pool, gate_id, graph.prefill_next_chunk)?;
@@ -22683,8 +22605,20 @@ mod tests {
                             rows * 10
                         };
                         let ids: Vec<u32> = (0..routed_experts as u32).collect();
+                        // Mutating host placement is a phase change. Retire the authoritative
+                        // device directory before preloading/discarding its host counterpart.
+                        let active_copy = {
+                            let phase = backend.runtime_phase.lock().unwrap();
+                            phase
+                                .resident_buffers
+                                .as_ref()
+                                .and_then(|r| r.gpu_copy.clone())
+                        };
                         let mut guard = backend.moe_pager().lock().unwrap();
                         let session = guard.as_mut().unwrap();
+                        if let Some(copy) = &active_copy {
+                            copy.handoff_owned(session, &backend).unwrap();
+                        }
                         // Copy and fallback repeats must reuse the reconciled host pager.
                         let preload_layers = if serial_copy_only && case > 0 && missing.is_none() {
                             0
@@ -22723,51 +22657,50 @@ mod tests {
                                 bytemuck::cast_slice(&vec![1f32; rows * NE]),
                             )
                             .unwrap();
-                        let unmapped_sources = if serial_copy_only && enabled && unmapped {
-                            // Prior execute/download has drained. Hide only GPU source addresses;
-                            // the CPU store and its import owners stay alive for normal recovery.
-                            let directory = {
-                                let arena = backend.runtime_phase.lock().unwrap();
-                                let copy = arena
-                                    .resident_buffers
-                                    .as_ref()
-                                    .unwrap()
-                                    .gpu_copy
-                                    .as_ref()
-                                    .unwrap();
-                                Arc::clone(&copy.sources)
-                            };
-                            assert_eq!(directory.len_bytes() % 16, 0);
-                            let ptr = crate::as_vk_buf(directory.as_ref())
+                        if serial_copy_only && enabled && active_copy.is_some() {
+                            // Source reachability is immutable within a generation. Create a real
+                            // CPU-only source generation instead of patching a live GPU directory.
+                            let capacity = backend
+                                .runtime_phase
+                                .lock()
                                 .unwrap()
-                                .mapped_ptr()
-                                .unwrap();
-                            let mut original = vec![0u32; directory.len_bytes() / 4];
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    ptr,
-                                    original.as_mut_ptr().cast(),
-                                    directory.len_bytes(),
-                                );
+                                .resident_buffers
+                                .as_ref()
+                                .unwrap()
+                                .capacity;
+                            let (mut inputs, seed) = {
+                                let mut pager = backend.moe_pager().lock().unwrap();
+                                let session = pager.as_mut().unwrap();
+                                session.gpu_decode_owner = None;
+                                (
+                                    session.gpu_copy_sources().unwrap().unwrap(),
+                                    crate::pager::owned_seed(session, 0).unwrap(),
+                                )
+                            };
+                            if unmapped {
+                                inputs.test_cpu_only_all_sources();
                             }
-                            assert!(original
-                                .chunks_exact(4)
-                                .any(|word| word[0] != 0 || word[1] != 0));
-                            let mut hidden = original.clone();
-                            for word in hidden.chunks_exact_mut(4) {
-                                word[..2].fill(0);
-                            }
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    hidden.as_ptr().cast(),
-                                    ptr,
-                                    directory.len_bytes(),
-                                );
-                            }
-                            Some((directory, original))
-                        } else {
-                            None
-                        };
+                            let owner = crate::pager::GpuCopyBuffers::new_owned(
+                                &backend, inputs, capacity, seed,
+                            )
+                            .unwrap()
+                            .unwrap();
+                            backend
+                                .moe_pager()
+                                .lock()
+                                .unwrap()
+                                .as_mut()
+                                .unwrap()
+                                .gpu_decode_owner = Some(owner.clone());
+                            backend
+                                .runtime_phase
+                                .lock()
+                                .unwrap()
+                                .resident_buffers
+                                .as_mut()
+                                .unwrap()
+                                .gpu_copy = Some(owner);
+                        }
                         let copies_before = if serial_copy_only && enabled {
                             crate::pager::completed_copies().0
                         } else {
@@ -22781,25 +22714,44 @@ mod tests {
                                 bytemuck::cast_slice_mut(&mut result),
                             )
                             .unwrap();
-                        if let Some((directory, original)) = unmapped_sources {
-                            let ptr = crate::as_vk_buf(directory.as_ref())
-                                .unwrap()
-                                .mapped_ptr()
-                                .unwrap();
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    original.as_ptr().cast(),
-                                    ptr,
-                                    directory.len_bytes(),
-                                );
-                            }
-                        }
                         assert!(result.iter().all(|value| value.is_finite()));
                         if serial_copy_only && enabled {
-                            let copies_after = crate::pager::completed_copies().0;
-                            let copies = copies_after
-                                .checked_sub(copies_before)
-                                .expect("completed GPU copy replay count must be monotonic");
+                            let owned_journal = {
+                                let phase = backend.runtime_phase.lock().unwrap();
+                                phase
+                                    .resident_buffers
+                                    .as_ref()
+                                    .filter(|r| {
+                                        r.gpu_copy.as_ref().is_some_and(|copy| copy.is_owned())
+                                    })
+                                    .map(|r| (r.journal.clone(), r.capacity))
+                            };
+                            let copies = if let Some((journal, capacity)) = owned_journal {
+                                // Autonomous copies never replay placements on the CPU; the legacy
+                                // CPU counter deliberately stays zero. Inspect the drained GPU frame.
+                                let mut words =
+                                    vec![0u32; capacity * crate::recorder::RESIDENT_JOURNAL_WORDS];
+                                backend
+                                    .download(
+                                        journal.as_ref(),
+                                        bytemuck::cast_slice_mut(&mut words),
+                                    )
+                                    .unwrap();
+                                words
+                                    .chunks_exact(crate::recorder::RESIDENT_JOURNAL_WORDS)
+                                    .filter(|entry| {
+                                        entry[crate::recorder::RESIDENT_JOURNAL_STATUS_WORD] == 4
+                                            && entry
+                                                [crate::recorder::RESIDENT_JOURNAL_JOB_COUNT_WORD]
+                                                > 0
+                                    })
+                                    .count() as u64
+                            } else {
+                                crate::pager::completed_copies()
+                                    .0
+                                    .checked_sub(copies_before)
+                                    .expect("completed GPU copy count must be monotonic")
+                            };
                             if missing.is_none() && case == 0 {
                                 assert_eq!(
                                     copies, 0,

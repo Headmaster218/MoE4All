@@ -3402,6 +3402,29 @@ pub(crate) fn attn_decode_segmented_kernel(
         (true, true) => variant!("attn_decode_hd256_q8_seg_gqa4_c1024"),
     }
 }
+pub(crate) fn attn_decode_segmented_replay_kernel(
+    gqa4: bool,
+    chunk1024: bool,
+) -> (&'static str, &'static [u32]) {
+    macro_rules! variant {
+        ($name:literal) => {{
+            static SPV: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                $name,
+                SPV.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            )
+        }};
+    }
+    match (gqa4, chunk1024) {
+        (false, false) => variant!("attn_decode_hd256_q8_seg_d8_dynac"),
+        (false, true) => variant!("attn_decode_hd256_q8_seg_d8_c1024_dynac"),
+        (true, false) => variant!("attn_decode_hd256_q8_seg_gqa4_dynac"),
+        (true, true) => variant!("attn_decode_hd256_q8_seg_gqa4_c1024_dynac"),
+    }
+}
 pub(crate) fn attn_decode_segmented_aligned_kernel(
     gqa4: bool,
     chunk1024: bool,
@@ -4977,6 +5000,17 @@ dyn_spv!(store_q8_dyn_spv, "store_q8_dyn");
 dyn_spv!(store_q8_f16_spv, "store_q8_f16");
 dyn_spv!(store_q8_f16_dyn_spv, "store_q8_f16_dyn");
 dyn_spv!(store_q8_seg_spv, "store_q8_seg");
+dyn_spv!(store_q8_seg_dyn_spv, "store_q8_seg_dyn");
+dyn_spv!(store_q8_f16_seg_dyn_spv, "store_q8_f16_seg_dyn");
+dyn_spv!(store_f16_seg_dyn_spv, "store_f16_seg_dyn");
+dyn_spv!(store_f16_f16_seg_dyn_spv, "store_f16_f16_seg_dyn");
+dyn_spv!(attn_partial_seg_dynac_spv, "attn_partial_seg_dynac");
+dyn_spv!(
+    attn_partial_seg_dynac_nohd_spv,
+    "attn_partial_seg_dynac_nohd"
+);
+dyn_spv!(attn_partial_seg_dynac_q8_spv, "attn_partial_seg_dynac_q8");
+
 dyn_spv!(store_q8_f16_seg_spv, "store_q8_f16_seg");
 // Mainline low-bit KV quants: per-format quantize (f32 V / f16 K) + dequant→f16 prefix expander.
 dyn_spv!(quant_kv_q4_0_spv, "quant_kv_q4_0");

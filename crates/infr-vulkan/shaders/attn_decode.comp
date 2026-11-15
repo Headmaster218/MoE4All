@@ -274,6 +274,12 @@ void main() {
 #else
     uint chunkv = max(pc.chunk, min(max(span / 32u, 64u), 512u));
 #endif
+#ifdef SELF_CHUNK_POWER2
+    // Segment-aligned replay: the host proves both the baked floor and physical
+    // row span are powers of two. Every chunk then stays inside one segment,
+    // letting all QK/PV reads share the wave-uniform bases below.
+    chunkv = 1u << uint(findMSB(chunkv));
+#endif
     uint live = (span + chunkv - 1u) / chunkv;
 #if defined(GQA4)
     uint gp = g >> 2u;
@@ -323,7 +329,16 @@ void main() {
 #endif
 
 #ifdef KV_SEGMENTED
+#ifdef USE_PARAMS
+    // Dynamic segmented tapes carry the physical ring row count separately from the mask window.
+#ifdef SWA
+    uint rcap = pc.pos;
+#else
+    uint rcap = 0u;
+#endif
+#else
     uint rcap = ((pc.cap & 0x80000000u) != 0u) ? pc.window : 0u;
+#endif
 #define RROW(j) ((rcap > 0u) ? ((j) % rcap) : (j))
 #ifdef KV_CHUNK_ALIGNED
     if (j1 > j0) {

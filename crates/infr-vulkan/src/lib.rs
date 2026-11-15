@@ -7381,137 +7381,157 @@ impl VulkanBackend {
 
             self.handoff_gpu_decode()?;
 
-            let pool = self
-                .unified_vram()
-                .ok_or_else(|| be("segmented KV lost its unified VRAM arena"))?;
-            if pool.expert_layout().is_some() {
-                // Prefill may temporarily borrow uncommitted coordinates from the frozen KV
-                // corridor. Growing a slot is a serial phase boundary: retire that transient ring
-                // first, then claim the slot's original exact ranges. The next Prefill execute
-                // rebuilds its ring around every now-live KV segment.
-                let released = self
-                    .moe_pager
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                    .is_some_and(crate::pager::MoePagerSession::enter_decode);
-                if released {
-                    tracing::debug!(
-                        requested_ranges = requests.len(),
-                        "released Prefill KV loan before segmented-cache growth"
-                    );
-                }
-            }
-            let sizes: Vec<_> = requests.iter().map(|&(_, _, bytes)| bytes).collect();
-            let handles = if pool.expert_layout().is_some() {
-                let protected = self.protected_unified_experts();
-                let mut reservations = buffers
-                    .iter()
-                    .map(|buffer| buffer.reservation.lock().unwrap())
-                    .collect::<Vec<_>>();
-                let mut reserve_sizes = Vec::new();
-                let mut reserve_starts = Vec::new();
-                for (buffer_idx, (buffer, reservation)) in
-                    buffers.iter().zip(&reservations).enumerate()
-                {
-                    if reservation.is_some() {
-                        continue;
+            // Physical backing is independent of expert residency. Paged owners borrow
+            // from their arena; immutable stages use ordinary guarded device allocations.
+            // Both publish the same segmented view only after the entire batch succeeds.
+            let segments = if let Some(pool) = self.unified_vram() {
+                if pool.expert_layout().is_some() {
+                    // Prefill may temporarily borrow uncommitted coordinates from the frozen KV
+                    // corridor. Growing a slot is a serial phase boundary: retire that transient ring
+                    // first, then claim the slot's original exact ranges. The next Prefill execute
+                    // rebuilds its ring around every now-live KV segment.
+                    let released = self
+                        .moe_pager
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .is_some_and(crate::pager::MoePagerSession::enter_decode);
+                    if released {
+                        tracing::debug!(
+                            requested_ranges = requests.len(),
+                            "released Prefill KV loan before segmented-cache growth"
+                        );
                     }
-                    if !locked[buffer_idx].is_empty() {
-                        return Err(be(
+                }
+                let sizes: Vec<_> = requests.iter().map(|&(_, _, bytes)| bytes).collect();
+                let handles = if pool.expert_layout().is_some() {
+                    let protected = self.protected_unified_experts();
+                    let mut reservations = buffers
+                        .iter()
+                        .map(|buffer| buffer.reservation.lock().unwrap())
+                        .collect::<Vec<_>>();
+                    let mut reserve_sizes = Vec::new();
+                    let mut reserve_starts = Vec::new();
+                    for (buffer_idx, (buffer, reservation)) in
+                        buffers.iter().zip(&reservations).enumerate()
+                    {
+                        if reservation.is_some() {
+                            continue;
+                        }
+                        if !locked[buffer_idx].is_empty() {
+                            return Err(be(
                             "segmented KV has committed ranges without a frozen physical layout",
                         ));
+                        }
+                        let start = reserve_sizes.len();
+                        reserve_sizes.extend(std::iter::repeat_n(
+                            buffer.spec.segment_bytes,
+                            buffer.spec.max_segments,
+                        ));
+                        reserve_starts.push((buffer_idx, start));
                     }
-                    let start = reserve_sizes.len();
-                    reserve_sizes.extend(std::iter::repeat_n(
-                        buffer.spec.segment_bytes,
-                        buffer.spec.max_segments,
-                    ));
-                    reserve_starts.push((buffer_idx, start));
-                }
-                if !reserve_sizes.is_empty() {
-                    let owner = self
-                        .unified_phases
-                        .claim_with_reclaim(self.unified_phase_id, || {
-                            pool.reserve_kv_layout(&reserve_sizes, &protected)
-                        })?;
-                    debug_assert_eq!(owner.ranges().len(), reserve_sizes.len());
-                    for (buffer_idx, start) in reserve_starts {
-                        *reservations[buffer_idx] = Some(SegmentedKvReservation {
-                            owner: Arc::clone(&owner),
-                            start,
-                        });
+                    if !reserve_sizes.is_empty() {
+                        let owner = self
+                            .unified_phases
+                            .claim_with_reclaim(self.unified_phase_id, || {
+                                pool.reserve_kv_layout(&reserve_sizes, &protected)
+                            })?;
+                        debug_assert_eq!(owner.ranges().len(), reserve_sizes.len());
+                        for (buffer_idx, start) in reserve_starts {
+                            *reservations[buffer_idx] = Some(SegmentedKvReservation {
+                                owner: Arc::clone(&owner),
+                                start,
+                            });
+                        }
                     }
-                }
 
-                let exact_ranges = requests
-                    .iter()
-                    .map(|&(buffer_idx, index, bytes)| {
-                        let reservation = reservations[buffer_idx].as_ref().ok_or_else(|| {
-                            be("segmented KV buffer has no frozen physical layout")
-                        })?;
-                        let range = *reservation
-                            .owner
-                            .ranges()
-                            .get(reservation.start + index)
-                            .ok_or_else(|| be("segmented KV reservation index is out of range"))?;
-                        if range.requested_len != bytes {
-                            return Err(be(
+                    let exact_ranges = requests
+                        .iter()
+                        .map(|&(buffer_idx, index, bytes)| {
+                            let reservation =
+                                reservations[buffer_idx].as_ref().ok_or_else(|| {
+                                    be("segmented KV buffer has no frozen physical layout")
+                                })?;
+                            let range = *reservation
+                                .owner
+                                .ranges()
+                                .get(reservation.start + index)
+                                .ok_or_else(|| {
+                                    be("segmented KV reservation index is out of range")
+                                })?;
+                            if range.requested_len != bytes {
+                                return Err(be(
                                 "segmented KV reservation byte size differs from its buffer spec",
                             ));
-                        }
-                        Ok(range)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let mut plan =
-                    self.unified_phases
-                        .claim_with_reclaim(self.unified_phase_id, || {
-                            pool.plan_exact_owner_claim(
-                                &exact_ranges,
-                                crate::unified::UnifiedVramClass::KvCache,
-                                &protected,
-                            )
-                        })?;
-                if !plan.victims().is_empty() && self.quiesce_decode_prefetch_for_vram_claim()? {
-                    let protected = self.protected_unified_experts();
-                    plan = self
-                        .unified_phases
-                        .claim_with_reclaim(self.unified_phase_id, || {
-                            pool.plan_exact_owner_claim(
-                                &exact_ranges,
-                                crate::unified::UnifiedVramClass::KvCache,
-                                &protected,
-                            )
-                        })?;
-                }
-                debug_assert_eq!(plan.len(), sizes.len());
-                self.commit_unified_claim_locked(&pool, plan)?
-            } else {
-                // GPU-only allocator tests may initialize a generic unified pool without a MoE
-                // slot directory. Hold every lease locally so any later failure rolls the whole
-                // unpublished batch back.
-                sizes
-                    .iter()
-                    .map(|&bytes| {
+                            }
+                            Ok(range)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut plan =
                         self.unified_phases
                             .claim_with_reclaim(self.unified_phase_id, || {
-                                pool.allocate(bytes, crate::unified::UnifiedVramClass::KvCache)
-                                    .ok_or_else(|| {
-                                        be("generic unified VRAM cannot fit segmented KV batch")
-                                    })
-                            })
+                                pool.plan_exact_owner_claim(
+                                    &exact_ranges,
+                                    crate::unified::UnifiedVramClass::KvCache,
+                                    &protected,
+                                )
+                            })?;
+                    if !plan.victims().is_empty()
+                        && self.quiesce_decode_prefetch_for_vram_claim()?
+                    {
+                        let protected = self.protected_unified_experts();
+                        plan = self.unified_phases.claim_with_reclaim(
+                            self.unified_phase_id,
+                            || {
+                                pool.plan_exact_owner_claim(
+                                    &exact_ranges,
+                                    crate::unified::UnifiedVramClass::KvCache,
+                                    &protected,
+                                )
+                            },
+                        )?;
+                    }
+                    debug_assert_eq!(plan.len(), sizes.len());
+                    self.commit_unified_claim_locked(&pool, plan)?
+                } else {
+                    // GPU-only allocator tests may initialize a generic unified pool without a MoE
+                    // slot directory. Hold every lease locally so any later failure rolls the whole
+                    // unpublished batch back.
+                    sizes
+                        .iter()
+                        .map(|&bytes| {
+                            self.unified_phases
+                                .claim_with_reclaim(self.unified_phase_id, || {
+                                    pool.allocate(bytes, crate::unified::UnifiedVramClass::KvCache)
+                                        .ok_or_else(|| {
+                                            be("generic unified VRAM cannot fit segmented KV batch")
+                                        })
+                                })
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                };
+                if handles.len() != requests.len() {
+                    return Err(be(
+                        "segmented KV arena transaction returned the wrong allocation count",
+                    ));
+                }
+
+                handles
+                    .into_iter()
+                    .zip(requests.iter())
+                    .map(|(handle, &(_, _, bytes))| self.unified_sub_buffer(handle, bytes))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                requests
+                    .iter()
+                    .map(|&(_, _, bytes)| {
+                        self.make_buf_ex(bytes, MemoryLocation::GpuOnly, "kv-segment", false, true)
                     })
                     .collect::<Result<Vec<_>>>()?
             };
-            if handles.len() != requests.len() {
-                return Err(be(
-                    "segmented KV arena transaction returned the wrong allocation count",
-                ));
-            }
 
             let mut pending = Vec::with_capacity(requests.len());
-            for ((buffer_idx, index, bytes), handle) in requests.into_iter().zip(handles) {
-                let segment = self.unified_sub_buffer(handle, bytes)?;
+            for ((buffer_idx, index, _), segment) in requests.into_iter().zip(segments) {
                 let addr = segment
                     .device_addr()
                     .ok_or_else(|| be("segmented KV physical segment has no device address"))?;
@@ -8384,7 +8404,15 @@ impl VulkanBackend {
             // living in VRAM.
             BufferUsage::HostWeights => (MemoryLocation::GpuToCpu, "host-weights"),
         };
-        let mut buf = self.make_buf(bytes, location, label)?;
+        // Runtime views expose the same address capability regardless of whether
+        // their physical storage came from the elastic pool or the ordinary allocator.
+        let mut buf = self.make_buf_ex(
+            bytes,
+            location,
+            label,
+            false,
+            usage == BufferUsage::Activations && self.shared.caps.buffer_device_address,
+        )?;
         // Advance the weight-load progress bar for host-weights too (the single funnel every
         // weight upload passes through, so no loader can forget to account for a tensor).
         if matches!(usage, BufferUsage::HostWeights) {
@@ -8805,13 +8833,13 @@ impl Backend for VulkanBackend {
 
     fn alloc_segmented_kv(&self, spec: SegmentedKvSpec) -> Result<Option<Box<dyn Buffer>>> {
         // The lightweight address table is a persistent session allocation and may be created
-        // before the unified arena is finalized. Physical segments are still impossible to commit
-        // until `ensure_segmented_kv*`, which validates and claims from the installed arena.
+        // before physical backing is finalized. `ensure_segmented_kv*` validates and commits
+        // each batch from the installed arena or ordinary guarded device allocations.
         Ok(Some(Box::new(self.make_segmented_kv(spec)?)))
     }
 
     fn segmented_kv_available(&self) -> bool {
-        self.unified_vram().is_some()
+        self.shared.caps.buffer_device_address
     }
 
     fn ensure_segmented_kv(&self, buffer: &dyn Buffer, segments: usize) -> Result<()> {
@@ -12129,14 +12157,13 @@ mod tests {
             "first sub-tensor corrupted by later resident-BDA allocs"
         );
 
-        // A plain Activations alloc is unaffected by any of this — never routed through
-        // `bda_weight_alloc`, so it must report no device address.
+        // Ordinary runtime storage has its own address without using the weight arena.
         let act = be
             .alloc(64, BufferUsage::Activations)
             .expect("Activations alloc");
         assert!(
-            act.device_addr().is_none(),
-            "an ordinary Activations buffer must not report a device_addr"
+            act.device_addr().is_some(),
+            "ordinary runtime views must retain device-address capability"
         );
     }
 
@@ -12523,6 +12550,65 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan-capable GPU"]
+    fn segmented_kv_without_expert_arena_preserves_growth_copy_and_release() {
+        let be = VulkanBackend::new().expect("Vulkan GPU required");
+        assert!(be.unified_vram().is_none());
+        assert!(be.segmented_kv_available());
+        let make = || {
+            be.alloc_segmented_kv(SegmentedKvSpec {
+                logical_bytes: 4096,
+                segment_bytes: 1024,
+                segment_elements: 512,
+                max_segments: 4,
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let src = make();
+        let dst = make();
+        be.ensure_segmented_kv_batch(&[src.as_ref(), dst.as_ref()], 2)
+            .unwrap();
+        let bytes = (0..100)
+            .map(|i| (i as u8).wrapping_mul(17))
+            .collect::<Vec<_>>();
+        be.upload_range(src.as_ref(), 1000, &bytes).unwrap();
+        be.copy_buffer_ranges(&[(src.as_ref(), 1000, dst.as_ref(), 992, 100)])
+            .unwrap();
+        let mut read = vec![0; 100];
+        be.download_range(dst.as_ref(), 992, &mut read).unwrap();
+        assert_eq!(bytes, read);
+        let first = as_segmented_kv(src.as_ref())
+            .unwrap()
+            .segments
+            .lock()
+            .unwrap()[0]
+            .device_addr();
+        assert!(be
+            .ensure_segmented_kv_batch(&[src.as_ref(), dst.as_ref()], 5)
+            .is_err());
+        assert_eq!(as_segmented_kv(src.as_ref()).unwrap().committed(), 2);
+        be.trim_segmented_kv(src.as_ref(), 1).unwrap();
+        be.ensure_segmented_kv(src.as_ref(), 3).unwrap();
+        assert_eq!(
+            as_segmented_kv(src.as_ref())
+                .unwrap()
+                .segments
+                .lock()
+                .unwrap()[0]
+                .device_addr(),
+            first
+        );
+        be.release_segmented_kv(src.as_ref()).unwrap();
+        assert_eq!(as_segmented_kv(src.as_ref()).unwrap().committed(), 0);
+        be.ensure_segmented_kv(src.as_ref(), 1).unwrap();
+        assert!(
+            be.unified_vram().is_none(),
+            "KV must not create an expert arena"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
     fn segmented_kv_device_copy_splits_both_endpoints() {
         let be = VulkanBackend::new().expect("Vulkan GPU required");
         const MIB: usize = 1024 * 1024;
@@ -12859,14 +12945,13 @@ mod tests {
             "KvCache buffer upload/download round-trip mismatch"
         );
 
-        // A plain Activations alloc must still report no address — smallest blast radius: only
-        // KvCache buffers gain one, not every scratch/partial/logits allocation in the engine.
+        // Runtime and KV views expose the same address capability without an expert arena.
         let act = be
             .alloc(64, BufferUsage::Activations)
             .expect("Activations alloc");
         assert!(
-            act.device_addr().is_none(),
-            "an ordinary Activations buffer must not report a device_addr"
+            act.device_addr().is_some(),
+            "ordinary runtime views must retain device-address capability"
         );
     }
 

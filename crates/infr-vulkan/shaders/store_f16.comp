@@ -47,7 +47,11 @@ void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.n) { return; }
 #ifdef USE_PARAMS
+#ifdef KV_SEGMENTED
+    uint row = (pc.off > 0u) ? (p_pos % pc.off) : p_pos;
+#else
     uint row = (pc.cap > 0u) ? (p_pos % pc.cap) : p_pos;
+#endif
     uint off = row * pc.n;
 #else
     uint off = pc.off;

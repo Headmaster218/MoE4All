@@ -2,6 +2,228 @@
 //! the address provider; routing, workspace geometry, quantization and activation are shared.
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum ProjectionRole {
+    Gate,
+    Up,
+    Down,
+}
+
+/// The common Small-M FFN math. Providers supply only projection addresses/dispatches;
+/// copy, miss joins and conditional scopes stay at their actual dependency boundaries.
+#[derive(Clone, Copy)]
+pub(super) struct SmallFfn {
+    pub ne: usize,
+    pub nff: usize,
+    pub rows: usize,
+    pub used: usize,
+    pub slots: usize,
+    pub act: Activation,
+    pub weight_before: bool,
+    pub clamp: Option<f32>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SmallBuffers<'a> {
+    pub gate: &'a dyn Buffer,
+    pub up: Option<&'a dyn Buffer>,
+    pub activation: &'a dyn Buffer,
+    pub output: &'a dyn Buffer,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ActivationRows<'a> {
+    All,
+    Scalar(u32),
+    Selected {
+        ids: &'a dyn Buffer,
+        physical_used: usize,
+        misses: bool,
+    },
+}
+
+impl SmallFfn {
+    pub fn inputs(
+        self,
+        b: SmallBuffers<'_>,
+        input: &dyn Buffer,
+        mut project: impl FnMut(
+            ProjectionRole,
+            &dyn Buffer,
+            bool,
+            &dyn Buffer,
+            usize,
+            usize,
+        ) -> Result<()>,
+    ) -> Result<()> {
+        project(
+            ProjectionRole::Gate,
+            input,
+            false,
+            b.gate,
+            self.ne,
+            if b.up.is_none() {
+                2 * self.nff
+            } else {
+                self.nff
+            },
+        )?;
+        if let Some(up) = b.up {
+            project(ProjectionRole::Up, input, false, up, self.ne, self.nff)?;
+        }
+        Ok(())
+    }
+
+    pub fn activate(
+        self,
+        rec: &Recorder<'_>,
+        b: SmallBuffers<'_>,
+        weights: &dyn Buffer,
+        selection: ActivationRows<'_>,
+    ) -> Result<()> {
+        if self.weight_before {
+            rec.moe_weight_scale(
+                b.gate,
+                weights,
+                self.rows * self.used,
+                if b.up.is_none() {
+                    2 * self.nff
+                } else {
+                    self.nff
+                },
+            );
+            if let Some(up) = b.up {
+                rec.moe_weight_scale(up, weights, self.rows * self.used, self.nff);
+            }
+        }
+        if let ActivationRows::Selected {
+            ids,
+            physical_used,
+            misses,
+        } = selection
+        {
+            if !matches!(self.act, Activation::Silu) || self.clamp.is_some() || b.up.is_none() {
+                return Err(be(
+                    "row-selected expert activation requires split unclamped SwiGLU",
+                ));
+            }
+            rec.gpu_resident_silu_bank(
+                b.gate,
+                b.up.unwrap(),
+                ids,
+                b.activation,
+                [
+                    self.rows as u32,
+                    self.used as u32,
+                    physical_used as u32,
+                    self.nff as u32,
+                ],
+                misses,
+            );
+            Ok(())
+        } else {
+            activation(
+                rec,
+                self.act,
+                b.gate,
+                b.up,
+                b.activation,
+                self.slots,
+                self.nff,
+                self.clamp,
+                match selection {
+                    ActivationRows::Scalar(mask) => Some(mask),
+                    _ => None,
+                },
+            )
+        }
+    }
+
+    pub fn down(
+        self,
+        b: SmallBuffers<'_>,
+        mut project: impl FnMut(
+            ProjectionRole,
+            &dyn Buffer,
+            bool,
+            &dyn Buffer,
+            usize,
+            usize,
+        ) -> Result<()>,
+    ) -> Result<()> {
+        project(
+            ProjectionRole::Down,
+            b.activation,
+            true,
+            b.output,
+            self.nff,
+            self.ne,
+        )
+    }
+}
+
+/// Eligibility is a compute/shape property shared by immutable and leased address providers.
+pub(super) fn fused_swiglu_enabled(
+    be_: &VulkanBackend,
+    graph: &Graph,
+    op: &Op,
+    shared: bool,
+) -> bool {
+    let Op::MoeFfn {
+        x,
+        gate_exps,
+        up_exps,
+        ne,
+        n_ff_exp,
+        fused_gate_up,
+        weight_before,
+        swiglu_clamp,
+        act,
+        ..
+    } = op
+    else {
+        return false;
+    };
+    be_.can_run_subgroup32()
+        && graph.desc(*x).numel() / (*ne as usize) == 1
+        && !shared
+        && !*fused_gate_up
+        && !*weight_before
+        && swiglu_clamp.is_none()
+        && matches!(act, Activation::Silu)
+        && graph.desc(*gate_exps).dtype == infr_core::DType::Iq2Xs
+        && graph.desc(*up_exps).dtype == infr_core::DType::Iq2Xs
+        && *ne == 2560
+        && *n_ff_exp == 640
+}
+
+/// Shared weighted reduction. CPU-result injection is an extra contribution, not another FFN.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn accumulate(
+    rec: &Recorder<'_>,
+    projected: &dyn Buffer,
+    weights: &dyn Buffer,
+    ids: &dyn Buffer,
+    down_scale: Option<&dyn Buffer>,
+    shared_gate: Option<&dyn Buffer>,
+    output: &dyn Buffer,
+    ne: usize,
+    used: usize,
+    rows: usize,
+    prescaled: bool,
+) {
+    if let Some(gate) = shared_gate {
+        rec.moe_accumulate_shared(projected, weights, gate, output, ne, used, rows);
+    } else {
+        rec.zero(output, rows * ne);
+        if let Some(scale) = down_scale {
+            rec.moe_accumulate_scaled(projected, weights, ids, scale, output, ne, used, rows);
+        } else {
+            rec.moe_accumulate(projected, weights, output, ne, used, rows, prescaled);
+        }
+    }
+}
+
 /// Shared activation semantics for the resident, leased, hit and miss projections. The
 /// optional mask is only used when a scalar hit-first pass must preserve untouched miss slots.
 #[allow(clippy::too_many_arguments)]
@@ -457,6 +679,21 @@ pub(super) fn record_resident_mmq(
     )
 }
 
+pub(super) fn addresses_ready(bank: &dyn Buffer, experts: usize, stride: usize) -> bool {
+    if !preparing_commands() {
+        return true;
+    }
+    bank.as_any()
+        .downcast_ref::<crate::VkBuffer>()
+        .is_some_and(|weight| {
+            weight
+                .expert_addresses
+                .lock()
+                .unwrap()
+                .contains_key(&(experts, stride))
+        })
+}
+
 /// The table belongs to the immutable weight buffer, not to a token/plan or a raw BDA cache.
 /// Recording aliases share it; dropping the weight retires it with the existing recording epoch.
 pub(super) fn addresses(
@@ -493,4 +730,67 @@ pub(super) fn addresses(
     be_.upload(table.as_ref(), bytemuck::cast_slice(&values))?;
     tables.insert((experts, stride), Arc::clone(&table));
     Ok(table)
+}
+
+/// Common expert projection: address tables may describe fixed banks or mutable slots.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn projection(
+    causal_verify: bool,
+    rec: &Recorder<'_>,
+    dtype: infr_core::DType,
+    arena_addr: u64,
+    slot_bytes: u32,
+    lut: &dyn Buffer,
+    ids: &dyn Buffer,
+    n_used: usize,
+    lut_base: usize,
+    shared: Option<&dyn Buffer>,
+    x: &dyn Buffer,
+    x_per_slot: bool,
+    y: &dyn Buffer,
+    in_f: usize,
+    out_f: usize,
+    rows: usize,
+    active_mask: u32,
+    row_mask_bank: u32,
+) {
+    if let Some(shared) = shared {
+        rec.linear_native_id_multi_paged_shared_for_verify(
+            dtype,
+            arena_addr,
+            slot_bytes,
+            lut,
+            ids,
+            n_used,
+            lut_base,
+            shared,
+            x,
+            x_per_slot,
+            y,
+            in_f,
+            out_f,
+            rows,
+            active_mask,
+            row_mask_bank,
+            causal_verify,
+        );
+    } else {
+        rec.linear_native_id_multi_paged(
+            dtype,
+            arena_addr,
+            slot_bytes,
+            lut,
+            ids,
+            n_used,
+            lut_base,
+            x,
+            x_per_slot,
+            y,
+            in_f,
+            out_f,
+            rows,
+            active_mask,
+            row_mask_bank,
+        );
+    }
 }

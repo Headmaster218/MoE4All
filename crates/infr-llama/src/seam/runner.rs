@@ -1974,6 +1974,7 @@ struct StagePrepared {
     positions: Vec<usize>,
     owners: Vec<usize>,
     sample: bool,
+    decode: bool,
     argmax: bool,
     stochastic: bool,
     sampling: Option<(u32, usize, u32)>,
@@ -2272,6 +2273,7 @@ struct StageForward<'a> {
     end: usize,
     start: usize,
     rows: usize,
+    decode: bool,
     sample: bool,
     input: Option<ActivationFrame>,
     outbound: Option<&'a HostActivationRing>,
@@ -2364,6 +2366,7 @@ pub(crate) fn generate_dense_backend_stage(
     layers: std::ops::Range<usize>,
     start: usize,
     rows: usize,
+    decode: bool,
     sample: bool,
     peers: &mut [StagePeer],
     peer_outputs: &mut Vec<StagePayload>,
@@ -2415,6 +2418,7 @@ pub(crate) fn generate_dense_backend_stage(
         end: layers.end,
         start,
         rows,
+        decode,
         sample,
         input,
         outbound,
@@ -3637,7 +3641,7 @@ fn generate_dense_backend_inner(
 ) -> AResult<(Vec<u32>, GenStats)> {
     let c = cfg;
     let stage_span = stage_forward.as_ref().map(|s| s.first..s.end);
-    let stage_decode = stage_forward.as_ref().is_some_and(|stage| stage.rows == 1);
+    let stage_decode = stage_forward.as_ref().is_some_and(|stage| stage.decode);
     let stage_scope = stage_span
         .clone()
         .map(|layers| super::layer_scope::LayerScope {
@@ -5298,7 +5302,7 @@ fn generate_dense_backend_inner(
         // graph is ever replay-eligible anyway (batched prefill/denoise are rows>1), and DG has
         // no autoregressive decode loop — its per-prefill decode is exactly one token — so this
         // costs nothing while making both modes bit-identical.
-        g.no_decode_replay = c.diffusion_gemma || c.qwen4exp || segmented_kv_enabled;
+        g.no_decode_replay = c.diffusion_gemma || c.qwen4exp;
         let f32d = |n: usize| TensorDesc::new(vec![n], DType::F32);
         // KV cache dtype: f16 by default (halves memory vs f32, tightens CPU↔GPU parity); Q8_0
         // per-side when the runner enabled it (see `k_fmt`/`v_fmt` at the cache alloc). ONLY the
@@ -10149,8 +10153,7 @@ fn generate_dense_backend_inner(
             )?;
             cached.next_positions = positions.iter().map(|position| position + 1).collect();
         }
-        let whole_model = first && last;
-        let full_graph = whole_model
+        let full_graph = stage.decode
             && stage.rows == 1
             && resident_full_graph_decode(
                 c,
@@ -10183,6 +10186,7 @@ fn generate_dense_backend_inner(
         .collect::<Vec<_>>();
         let matches = |prepared: &StagePrepared| {
             prepared.sample == sample
+                && prepared.decode == stage.decode
                 && prepared.argmax == stage_argmax
                 && prepared.stochastic == stage_stochastic
                 && prepared.sampling == stage_sampling
@@ -10251,6 +10255,7 @@ fn generate_dense_backend_inner(
                 .map_err(|e| anyhow!("device compile: {e}"))?;
             plan.prepare().map_err(|e| anyhow!("device prepare: {e}"))?;
             Ok(StagePrepared {
+                decode: stage.decode,
                 next_position: positions[0],
                 positions: positions.to_vec(),
                 owners: owners.clone(),
@@ -10336,8 +10341,8 @@ fn generate_dense_backend_inner(
             }
         }))
         .collect::<Vec<_>>();
-        let command_ahead = stage.rows == 1
-            && stage.sample
+        let command_ahead = stage.decode
+            && stage.rows == 1
             && ec.device.decode_prepare_ahead
             && ec.device.decode_command_ahead
             && be.supports_async_compile()

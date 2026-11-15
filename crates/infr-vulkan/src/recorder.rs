@@ -8611,6 +8611,61 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// One-row replay store using the same segmented code/scale layout as static Prefill.
+    /// `rows` is physical row capacity, independent of attention's sliding-window mask.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn store_segmented_dyn(
+        &self,
+        src: &dyn Buffer,
+        params: &dyn Buffer,
+        dst: &dyn Buffer,
+        n: usize,
+        rows: usize,
+        shift: u32,
+        src_f16: bool,
+        q8: bool,
+    ) {
+        let (name, spv) = match (q8, src_f16) {
+            (true, false) => ("store_q8_seg_dyn", crate::gemm::store_q8_seg_dyn_spv()),
+            (true, true) => (
+                "store_q8_f16_seg_dyn",
+                crate::gemm::store_q8_f16_seg_dyn_spv(),
+            ),
+            (false, false) => ("store_f16_seg_dyn", crate::gemm::store_f16_seg_dyn_spv()),
+            (false, true) => (
+                "store_f16_f16_seg_dyn",
+                crate::gemm::store_f16_f16_seg_dyn_spv(),
+            ),
+        };
+        let portable = self.portable_subgroup_reductions();
+        let (name, spv) = if q8 && portable {
+            crate::gemm::portable_subgroup_spv(name).expect("portable segmented Q8 store")
+        } else {
+            (name, spv)
+        };
+        let k = if q8 && !portable {
+            self.kernel_sg(name, spv, 3, 24, 32)
+        } else {
+            self.kernel(name, spv, 3, 24)
+        };
+        let mut push = [0u8; 24];
+        push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(rows as u32).to_ne_bytes());
+        let shift_offset = if q8 { 8 } else { 12 };
+        push[shift_offset..shift_offset + 4].copy_from_slice(&shift.to_ne_bytes());
+        self.dispatch(
+            k,
+            &[Self::vkb(src), Self::vkb(params), Self::vkb(dst)],
+            1,
+            &push,
+            if q8 {
+                n as u32 / 32
+            } else {
+                (n as u32).div_ceil(64)
+            },
+        );
+    }
+
     /// Record-once decode variant of [`Recorder::store_q8`]: the write offset is `p_pos*n` (one KV
     /// row at the token's position), `p_pos` read from the `params` SSBO so the buffer replays.
     pub fn store_q8_dyn(
@@ -9569,6 +9624,50 @@ impl<'a> Recorder<'a> {
             && self.vk().q8_pv_f16
             && !crate::gemm::attn_decode_disabled(self.vk())
             && !crate::gemm::attn_hd_spec_disabled(self.vk())
+    }
+
+    /// Same measured geometry/capability admission for static and replayed segmented decode.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn segmented_replay_kernel(
+        &self,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        chunk: usize,
+        window: usize,
+        q8: bool,
+        allow_gqa4: bool,
+        segment_shift: u32,
+    ) -> Option<(&'static str, &'static [u32])> {
+        let max_chunk = if self.vk().q8_decode_replay_chunk1024 {
+            1024
+        } else {
+            512
+        };
+        // Full-context, power-of-two chunks must fit wholly inside physical
+        // segments. Other layouts keep the generic table-addressed kernel.
+        let segment_rows = 1usize
+            .checked_shl(segment_shift)?
+            .checked_div(nkv.checked_mul(hd)?)?;
+        (chunk.is_power_of_two()
+            && chunk <= max_chunk
+            && segment_rows.is_power_of_two()
+            && segment_rows >= max_chunk
+            && self.segmented_decode_fast_shape(false, 1, None, q8, q8, hd, nkv, nh, window, chunk))
+        .then(|| {
+            crate::gemm::attn_decode_segmented_replay_kernel(
+                allow_gqa4 && self.vk().q8_decode_gqa4 && (nh / nkv).is_multiple_of(4),
+                self.vk().q8_decode_replay_chunk1024,
+            )
+        })
+    }
+
+    pub(crate) fn replay_chunk_limit(name: Option<&str>, limit: usize) -> usize {
+        if name.is_some_and(|name| name.starts_with("attn_decode_hd256_q8_seg_")) {
+            limit | 0x8000_0000
+        } else {
+            limit
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10571,7 +10670,7 @@ impl<'a> Recorder<'a> {
     ) {
         self.attention_kv_split_dynac_impl(
             q, kc, vc, o, pm, pl, pacc, params, args, nh, nkv, hd, chunk, n_chunks, scale, window,
-            q8, fuse_gqa4, false, cap, None,
+            q8, fuse_gqa4, false, cap, None, None,
         );
     }
 
@@ -10627,6 +10726,7 @@ impl<'a> Recorder<'a> {
             false,
             cap,
             Some((k_addr, v_addr)),
+            None,
         );
     }
 
@@ -10677,6 +10777,58 @@ impl<'a> Recorder<'a> {
             true,
             cap,
             Some((k_addr, v_addr)),
+            None,
+        );
+    }
+
+    /// Segmented and flat replay share scratch, indirect grid, split math and combine.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_kv_split_segmented_dynac(
+        &self,
+        q: &dyn Buffer,
+        kc: &dyn Buffer,
+        vc: &dyn Buffer,
+        o: &dyn Buffer,
+        pm: &dyn Buffer,
+        pl: &dyn Buffer,
+        pacc: &dyn Buffer,
+        params: &dyn Buffer,
+        args: &dyn Buffer,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        chunk: usize,
+        n_chunks: usize,
+        scale: f32,
+        window: usize,
+        q8: bool,
+        gqa4: bool,
+        shift: u32,
+        rows: usize,
+    ) {
+        self.attention_kv_split_dynac_impl(
+            q,
+            kc,
+            vc,
+            o,
+            pm,
+            pl,
+            pacc,
+            params,
+            args,
+            nh,
+            nkv,
+            hd,
+            chunk,
+            n_chunks,
+            scale,
+            window,
+            q8,
+            gqa4,
+            false,
+            shift as usize,
+            None,
+            Some(rows),
         );
     }
 
@@ -10709,35 +10861,57 @@ impl<'a> Recorder<'a> {
         cap: usize,
         // #74 slice 2: Some((k_addr, v_addr)) selects the `-DKV_BDA` twins; None keeps bound SSBOs.
         kv_addr: Option<(u64, u64)>,
+        segmented_rows: Option<usize>,
     ) {
         let portable = self.portable_subgroup_reductions();
-        let bda = kv_addr.is_some();
+        let bda = kv_addr.is_some() || segmented_rows.is_some();
         // pass 1: self-chunking partials, workgroup count from `args` (the caller records ONE
         // `attn_live_prologue` per (nh, chunk, window) key — kv_len is identical for every layer
         // of a token, so the args buffer is shared across same-key attention ops instead of
         // re-derived per layer). Each f16 variant has a `_bda` device-address twin.
-        let (p1name, p1spv) = match (q8, crate::gemm::attn_hd_spec_disabled(self.vk()), bda) {
-            (true, _, false) => (
-                "attn_partial_dynac_q8",
-                crate::gemm::attn_partial_dynac_q8_spv(),
-            ),
-            (true, _, true) => (
-                "attn_partial_dynac_q8_bda",
-                crate::gemm::attn_partial_dynac_q8_bda_spv(),
-            ),
-            (false, true, false) => (
-                "attn_partial_dynac_nohd",
-                crate::gemm::attn_partial_dynac_nohd_spv(),
-            ),
-            (false, true, true) => (
-                "attn_partial_dynac_nohd_bda",
-                crate::gemm::attn_partial_dynac_nohd_bda_spv(),
-            ),
-            (false, false, false) => ("attn_partial_dynac", crate::gemm::attn_partial_dynac_spv()),
-            (false, false, true) => (
-                "attn_partial_dynac_bda",
-                crate::gemm::attn_partial_dynac_bda_spv(),
-            ),
+        let (p1name, p1spv) = if segmented_rows.is_some() {
+            if q8 {
+                (
+                    "attn_partial_seg_dynac_q8",
+                    crate::gemm::attn_partial_seg_dynac_q8_spv(),
+                )
+            } else if crate::gemm::attn_hd_spec_disabled(self.vk()) {
+                (
+                    "attn_partial_seg_dynac_nohd",
+                    crate::gemm::attn_partial_seg_dynac_nohd_spv(),
+                )
+            } else {
+                (
+                    "attn_partial_seg_dynac",
+                    crate::gemm::attn_partial_seg_dynac_spv(),
+                )
+            }
+        } else {
+            match (q8, crate::gemm::attn_hd_spec_disabled(self.vk()), bda) {
+                (true, _, false) => (
+                    "attn_partial_dynac_q8",
+                    crate::gemm::attn_partial_dynac_q8_spv(),
+                ),
+                (true, _, true) => (
+                    "attn_partial_dynac_q8_bda",
+                    crate::gemm::attn_partial_dynac_q8_bda_spv(),
+                ),
+                (false, true, false) => (
+                    "attn_partial_dynac_nohd",
+                    crate::gemm::attn_partial_dynac_nohd_spv(),
+                ),
+                (false, true, true) => (
+                    "attn_partial_dynac_nohd_bda",
+                    crate::gemm::attn_partial_dynac_nohd_bda_spv(),
+                ),
+                (false, false, false) => {
+                    ("attn_partial_dynac", crate::gemm::attn_partial_dynac_spv())
+                }
+                (false, false, true) => (
+                    "attn_partial_dynac_bda",
+                    crate::gemm::attn_partial_dynac_bda_spv(),
+                ),
+            }
         };
         // B7 slice 3a — DECODE-ONLY pass 1 on the REPLAY path (`attn_decode.comp -DUSE_PARAMS
         // -DSELF_CHUNK`). This is the one that matters end-to-end: real decode replays a recorded
@@ -10753,7 +10927,9 @@ impl<'a> Recorder<'a> {
         // cannot check the row bound the static gate does, because the replayed kv_len is not known
         // at record time, so covering the ring is a precondition for covering SWA at all) and to
         // hd 256/512 (the `-DDHD4=64/128` builds). Anything else still falls back.
-        let fast = if !portable
+        let fast = if segmented_rows.is_some() {
+            self.segmented_replay_kernel(nh, nkv, hd, chunk, window, q8, fuse_gqa4, cap as u32)
+        } else if !portable
             && !crate::gemm::attn_decode_disabled(self.vk())
             && bda
             && chunk <= 512
@@ -10828,6 +11004,9 @@ impl<'a> Recorder<'a> {
         p1[24..28].copy_from_slice(&(window as u32).to_ne_bytes());
         p1[28..32].copy_from_slice(&scale.to_ne_bytes());
         p1[32..36].copy_from_slice(&(cap as u32).to_ne_bytes());
+        if let Some(rows) = segmented_rows {
+            p1[36..40].copy_from_slice(&(rows as u32).to_ne_bytes());
+        }
         if let Some((k_addr, v_addr)) = kv_addr {
             p1[44..48].copy_from_slice(&(k_addr as u32).to_ne_bytes());
             p1[48..52].copy_from_slice(&((k_addr >> 32) as u32).to_ne_bytes());
@@ -21877,6 +22056,250 @@ mod tests {
             attention_err <= 3e-4,
             "segmented LDS-GQA12 QSA attention differs across 32K: {attention_err:e}"
         );
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn segmented_replay_stores_attention_growth_and_ring_match_reference() {
+        use infr_core::backend::SegmentedKvSpec;
+        let be = VulkanBackend::new().unwrap();
+        for q8 in [false, true] {
+            for (hd, nh) in [(128usize, 4), (256, 4), (256, 16)] {
+                if nh == 16 && !q8 {
+                    continue;
+                }
+                for window in [0usize, 111] {
+                    let (rows, seg_rows) = if nh == 16 {
+                        (32768usize, 16384usize)
+                    } else {
+                        (512, 256)
+                    };
+                    let nkv = 2;
+                    let width = nkv * hd;
+                    let elements = seg_rows * width;
+                    let bytes = if q8 { elements / 32 * 34 } else { elements * 2 };
+                    let alloc = || {
+                        be.alloc_segmented_kv(SegmentedKvSpec {
+                            logical_bytes: 2 * bytes,
+                            segment_bytes: bytes,
+                            segment_elements: elements,
+                            max_segments: 2,
+                        })
+                        .unwrap()
+                        .unwrap()
+                    };
+                    let (k, v, kr, vr) = (alloc(), alloc(), alloc(), alloc());
+                    be.ensure_segmented_kv_batch(
+                        &[k.as_ref(), v.as_ref(), kr.as_ref(), vr.as_ref()],
+                        2,
+                    )
+                    .unwrap();
+                    let tables = [&k, &v, &kr, &vr]
+                        .map(|b| crate::as_segmented_kv(b.as_ref()).unwrap().table_buffer());
+                    let shift = elements.trailing_zeros();
+                    let gen = |n: usize, salt: usize| -> Vec<f32> {
+                        (0..n)
+                            .map(|i| ((i * 13 + salt) % 43) as f32 / 31.0 - 0.6)
+                            .collect()
+                    };
+                    let mut kh = r16(&gen(rows * width, 3));
+                    let mut vh = r16(&gen(rows * width, 7));
+                    let qh = r16(&gen(nh * hd, 11));
+                    let qb = upf16(&be, &qh);
+                    let ku = upf16(&be, &kh);
+                    let vu = upf16(&be, &vh);
+                    let input_k = r16(&gen(width, 17));
+                    let input_v = gen(width, 23); // f32 V and f16 K both exercised
+                    let ks = upf16(&be, &input_k);
+                    let vs = upf32(&be, &input_v);
+                    let rec = be.recorder().unwrap();
+                    for (source, table) in [
+                        (ku.as_ref(), tables[0]),
+                        (vu.as_ref(), tables[1]),
+                        (ku.as_ref(), tables[2]),
+                        (vu.as_ref(), tables[3]),
+                    ] {
+                        if q8 {
+                            rec.store_q8_segmented(source, table, rows * width, 0, true, 0, shift);
+                        } else {
+                            rec.store_f16_off_segmented(
+                                source,
+                                table,
+                                rows * width,
+                                0,
+                                0,
+                                shift,
+                                true,
+                            );
+                        }
+                    }
+                    rec.finish().unwrap();
+                    let params = be.alloc(8, BufferUsage::Staging).unwrap();
+                    let args = be.alloc(16, BufferUsage::Activations).unwrap();
+                    let nc = rows.div_ceil(64);
+                    let pm = be.alloc(nh * nc * 4, BufferUsage::Activations).unwrap();
+                    let pl = be.alloc(nh * nc * 4, BufferUsage::Activations).unwrap();
+                    let pa = be
+                        .alloc(nh * nc * hd * 4, BufferUsage::Activations)
+                        .unwrap();
+                    let out = be.alloc(nh * hd * 4, BufferUsage::Readback).unwrap();
+                    let rec = be.recorder_persistent().unwrap();
+                    rec.store_segmented_dyn(
+                        ks.as_ref(),
+                        params.as_ref(),
+                        tables[0],
+                        width,
+                        rows,
+                        shift,
+                        true,
+                        q8,
+                    );
+                    rec.store_segmented_dyn(
+                        vs.as_ref(),
+                        params.as_ref(),
+                        tables[1],
+                        width,
+                        rows,
+                        shift,
+                        false,
+                        q8,
+                    );
+                    let selected =
+                        rec.segmented_replay_kernel(nh, nkv, hd, 64, window, q8, true, shift);
+                    let gqa4 = selected.is_some_and(|(name, _)| name.contains("gqa4"));
+                    let max_chunk = if selected.is_some_and(|(name, _)| name.contains("c1024")) {
+                        1024
+                    } else {
+                        512
+                    };
+                    rec.attn_live_prologue(
+                        params.as_ref(),
+                        args.as_ref(),
+                        if gqa4 { nh / 4 } else { nh },
+                        64,
+                        Recorder::replay_chunk_limit(selected.map(|(name, _)| name), max_chunk),
+                        window,
+                    );
+                    rec.attention_kv_split_segmented_dynac(
+                        qb.as_ref(),
+                        tables[0],
+                        tables[1],
+                        out.as_ref(),
+                        pm.as_ref(),
+                        pl.as_ref(),
+                        pa.as_ref(),
+                        params.as_ref(),
+                        args.as_ref(),
+                        nh,
+                        nkv,
+                        hd,
+                        64,
+                        nc,
+                        0.0,
+                        window,
+                        q8,
+                        gqa4,
+                        shift,
+                        rows,
+                    );
+                    let tape = rec.finish_record().unwrap();
+                    let quantize = |values: &[f32]| -> Vec<f32> {
+                        if !q8 {
+                            return r16(values);
+                        }
+                        values
+                            .chunks(32)
+                            .flat_map(|b| {
+                                let a = b.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+                                let d = a / 127.0;
+                                let dh = half::f16::from_f32(d).to_f32();
+                                b.iter().map(move |x| {
+                                    if d > 0.0 {
+                                        (x / d).round().clamp(-127.0, 127.0) * dh
+                                    } else {
+                                        0.0
+                                    }
+                                })
+                            })
+                            .collect()
+                    };
+                    for depth in if nh == 16 {
+                        [1usize, 16383, 16384, 30000, 33000]
+                    } else {
+                        [1, 255, 256, 511, 600]
+                    } {
+                        if window == 0 && depth > rows {
+                            continue;
+                        }
+                        let pos = depth - 1;
+                        be.upload(
+                            params.as_ref(),
+                            bytemuck::cast_slice(&[pos as u32, depth as u32]),
+                        )
+                        .unwrap();
+                        tape.replay().unwrap();
+                        let rec = be.recorder().unwrap();
+                        for (src, table, f16) in [
+                            (ks.as_ref(), tables[2], true),
+                            (vs.as_ref(), tables[3], false),
+                        ] {
+                            let off = (pos % rows) * width;
+                            if q8 {
+                                rec.store_q8_segmented(src, table, width, off, f16, 0, shift);
+                            } else {
+                                rec.store_f16_off_segmented(src, table, width, off, 0, shift, f16);
+                            }
+                        }
+                        rec.finish().unwrap();
+                        for (actual, expected) in [(&k, &kr), (&v, &vr)] {
+                            let mut a = vec![0u8; 2 * bytes];
+                            let mut b = vec![0u8; 2 * bytes];
+                            be.download_range(actual.as_ref(), 0, &mut a).unwrap();
+                            be.download_range(expected.as_ref(), 0, &mut b).unwrap();
+                            assert_eq!(
+                                a, b,
+                                "segmented replay store q8={q8} hd={hd} depth={depth}"
+                            );
+                        }
+                        kh[(pos % rows) * width..(pos % rows + 1) * width]
+                            .copy_from_slice(&input_k);
+                        vh[(pos % rows) * width..(pos % rows + 1) * width]
+                            .copy_from_slice(&r16(&input_v));
+                        // Reconstruct logical history from physical ring rows for the CPU oracle.
+                        let kq = quantize(&kh);
+                        let vq = quantize(&vh);
+                        let history = |values: &[f32]| {
+                            (0..depth)
+                                .flat_map(|j| {
+                                    values[(j % rows) * width..(j % rows + 1) * width]
+                                        .iter()
+                                        .copied()
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        let want = attn_kv_cpu(
+                            &qh,
+                            &history(&kq),
+                            &history(&vq),
+                            1,
+                            nh,
+                            nkv,
+                            hd,
+                            pos,
+                            window,
+                            0.0,
+                        );
+                        let got = download_f32(&be, out.as_ref(), nh * hd);
+                        let err = got
+                            .iter()
+                            .zip(&want)
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(err<8e-3,"segmented replay attention q8={q8} hd={hd} window={window} depth={depth} err={err}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

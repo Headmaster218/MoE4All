@@ -3,6 +3,12 @@ use super::*;
 
 #[cfg(test)]
 impl GpuCopySources {
+    pub(crate) fn test_cpu_only_all_sources(&mut self) {
+        for source in self.words.chunks_exact_mut(4) {
+            source[..2].fill(0);
+        }
+    }
+
     pub(crate) fn test_cpu_only_source(&mut self, block: usize) {
         assert!(self.words[block * 4 + 2] != 0);
         self.words[block * 4..block * 4 + 2].fill(0);

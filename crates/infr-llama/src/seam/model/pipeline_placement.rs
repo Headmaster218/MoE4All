@@ -215,22 +215,16 @@ impl SeamModel {
                         seam::ubatch_candidates(&self.ecfg)
                     };
                     for ubatch in candidates {
-                        let logical = scope.kv_bytes(&self.cfg, max_ctx, ring, ubatch, k, v);
-                        let per_slot =
-                            if seam::segmented_kv_wanted(&self.cfg, &self.ecfg, ring, k, v) {
-                                let mut layout = seam::segmented_kv::SegmentedKvLayout::for_qwen(
-                                    &self.cfg, max_ctx, k, v,
-                                )
-                                .expect("segmented placement has Qwen geometry");
-                                layout
-                                    .planes
-                                    .retain(|plane| scope.layers.contains(&plane.layer));
-                                logical
-                                    .saturating_sub(layout.logical_bytes())
-                                    .saturating_add(layout.committed_bytes(max_ctx))
-                            } else {
-                                logical
-                            };
+                        let per_slot = seam::kv_state_reserve_bytes_scoped(
+                            &self.cfg,
+                            &self.ecfg,
+                            max_ctx,
+                            ring,
+                            ubatch,
+                            k,
+                            v,
+                            Some(&scope),
+                        );
                         let state = per_slot.saturating_mul(slots as u64);
                         let reserved = state
                             .saturating_add(seam::runtime_reserve_at(
@@ -312,10 +306,9 @@ impl SeamModel {
                             }
                         }
                         if self.cfg.moe.is_some() && self.ecfg.paging.cache.is_none() {
-                            // A completely resident stage has flat KV, not the pager's rounded
-                            // 32K segment commitment. Explore every legal ubatch to discover that
-                            // physical topology, and carry the winning load hints to the runner.
-                            let flat_reserved = logical
+                            // Residency changes only expert storage. Price the same KV layout
+                            // and commitment as a pageable stage at this shape and context.
+                            let resident_reserved = per_slot
                                 .saturating_mul(slots as u64)
                                 .saturating_add(seam::runtime_reserve_at(
                                     &self.cfg, &caps, max_ctx, ring, ubatch, k, v,
@@ -324,7 +317,9 @@ impl SeamModel {
                                     &self.cfg, &self.ecfg,
                                 ))
                                 .saturating_add(seam::POST_KV_DEVICE_RESERVE);
-                            if let Some(seconds) = work.resident_seconds(&measured, flat_reserved) {
+                            if let Some(seconds) =
+                                work.resident_seconds(&measured, resident_reserved)
+                            {
                                 if estimate.is_none_or(|best| {
                                     seconds < best.seconds
                                         || (seconds == best.seconds && best.resident_rows.is_none())

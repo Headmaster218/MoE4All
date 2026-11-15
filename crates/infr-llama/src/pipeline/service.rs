@@ -208,10 +208,35 @@ impl MoERuntime {
                 .map(|device| device.index)
                 .ok_or_else(|| anyhow!("no selected Vulkan device"))
         })?;
-        let (max_ctx, opened) = if devices.len() == 1 {
-            let backend = match opened {
-                Some(backend) => backend,
-                None => infr_vulkan::VulkanBackend::new_on_with(devices[0], ec.clone())
+        // Device count changes a partition, never the context-fitting algorithm or
+        // backend preparation path. Keep opened instances/pins through final loading.
+        let counts = ec.multi.pipeline_layers.trim();
+        let provisional = if counts.is_empty()
+            || counts.eq_ignore_ascii_case("auto")
+            || counts.starts_with("auto-resident:")
+        {
+            PipelinePlacement::balanced(devices.clone(), model.config().n_layer)?
+        } else {
+            PipelinePlacement::from_counts_text(devices.clone(), counts, model.config().n_layer)?
+        };
+        let mut primary = opened;
+        let mut opened = Vec::with_capacity(devices.len());
+        let mut max_ctx = model.config().n_ctx_train;
+        for (&index, spec) in devices.iter().zip(&provisional.stages) {
+            let initialized = if primary.as_ref().is_some_and(|b| b.device_index() == index) {
+                primary.take()
+            } else {
+                None
+            };
+            let backend = match initialized {
+                Some(backend) => {
+                    ensure!(
+                        backend.device_index() == index,
+                        "preopened device differs from runtime order"
+                    );
+                    backend
+                }
+                None => infr_vulkan::VulkanBackend::new_on_with(index, ec.clone())
                     .map_err(|error| anyhow!("open runtime device: {error}"))?,
             };
             let caps = backend.capabilities();
@@ -223,26 +248,42 @@ impl MoERuntime {
                 },
             ));
             let _scope = crate::seam::PlacementScope::enter(pins.clone());
-            let context = model.vulkan_slot_ctx(&backend, slots, want_ctx)?;
-            (context, Some((backend, pins)))
-        } else {
-            let context = want_ctx
-                .map(|size| size.resolve(model.config().n_ctx_train as u64) as usize)
-                .unwrap_or_else(|| model.config().n_ctx_train.min(32 * 1024));
-            let opened = opened.map(|backend| {
-                let caps = backend.capabilities();
-                let pins = Arc::new(crate::seam::PlacementPins::for_device_slots(
-                    slots,
-                    infr_vulkan::DeviceClass {
-                        integrated: caps.integrated,
-                        compute_units: caps.compute_units,
-                    },
-                ));
-                (backend, pins)
-            });
-            (context, opened)
-        };
-        let placement = model.plan_vulkan_pipeline(devices, max_ctx, slots)?;
+            let layers = crate::seam::layer_scope::LayerScope {
+                layers: spec.layers.clone(),
+                total_layers: spec.total_layers,
+            };
+            let context = model.vulkan_stage_ctx(&backend, slots, want_ctx, Some(&layers))?;
+            // Explicit token counts retain the existing verbatim semantics, even above
+            // the training window. Automatic/percentage values choose a shared fit.
+            max_ctx = if opened.is_empty() {
+                context
+            } else {
+                max_ctx.min(context)
+            };
+            opened.push((backend, pins));
+        }
+        ensure!(
+            primary.is_none(),
+            "preopened device is not part of the configured runtime"
+        );
+        let mut placement = model.plan_vulkan_pipeline(devices.clone(), max_ctx, slots)?;
+        // Automatic placement can change the provisional spans. Refit the selected
+        // spans with the same function before any weights/state are allocated.
+        if placement.stages != provisional.stages {
+            let placed_context = max_ctx;
+            for ((backend, pins), spec) in opened.iter().zip(&placement.stages) {
+                let _scope = crate::seam::PlacementScope::enter(pins.clone());
+                let layers = crate::seam::layer_scope::LayerScope {
+                    layers: spec.layers.clone(),
+                    total_layers: spec.total_layers,
+                };
+                max_ctx =
+                    max_ctx.min(model.vulkan_stage_ctx(backend, slots, want_ctx, Some(&layers))?);
+            }
+            if max_ctx != placed_context {
+                placement = model.plan_vulkan_pipeline(devices, max_ctx, slots)?;
+            }
+        }
         let (scheduler, modules) = model.vulkan_pipeline_with_preopened(
             placement,
             max_ctx,

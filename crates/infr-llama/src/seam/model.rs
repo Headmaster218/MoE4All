@@ -608,9 +608,19 @@ impl SeamModel {
     /// the backstop for those. MoE expert paging is modeled as its fixed resident bytes plus the
     /// one-layer Expert arena floor; runtime scratch reuses that same elastic arena.
     fn clamp_default_ctx(&self, vk: &infr_vulkan::VulkanBackend, want: usize) -> Result<usize> {
-        let plan = super::vulkan_weight_plan(vk, &self.gguf, &self.cfg, &self.ecfg)?;
+        self.clamp_default_ctx_scoped(vk, want, None)
+    }
+
+    fn clamp_default_ctx_scoped(
+        &self,
+        vk: &infr_vulkan::VulkanBackend,
+        want: usize,
+        scope: Option<&super::layer_scope::LayerScope>,
+    ) -> Result<usize> {
+        let plan = super::vulkan_weight_plan_scoped(vk, &self.gguf, &self.cfg, &self.ecfg, scope)?;
         let room = vk.alloc_room();
-        let Some(fit) = self.kv_fit_ctx_fmt_in_plan(vk, crate::seam::kv_auto_q8(), &plan, room)
+        let Some(fit) =
+            self.kv_fit_ctx_fmt_in_plan(vk, crate::seam::kv_auto_q8(), &plan, room, scope)
         else {
             return Ok(want); // pure recurrent-state arch: no per-token KV to size.
         };
@@ -626,7 +636,7 @@ impl SeamModel {
             && crate::seam::kv_unset(&self.ecfg)
             && crate::seam::kv_q8_layout_ok(&self.cfg);
         let fit_q8 = may_auto_q8
-            .then(|| self.kv_fit_ctx_fmt_in_plan(vk, true, &plan, room))
+            .then(|| self.kv_fit_ctx_fmt_in_plan(vk, true, &plan, room, scope))
             .flatten();
         if fit_q8.is_some_and(|f| f >= want) {
             crate::seam::pin_kv_auto_q8();
@@ -748,7 +758,7 @@ impl SeamModel {
         auto_q8: bool,
     ) -> Result<Option<usize>> {
         let plan = super::vulkan_weight_plan(vk, &self.gguf, &self.cfg, &self.ecfg)?;
-        Ok(self.kv_fit_ctx_fmt_in_plan(vk, auto_q8, &plan, vk.alloc_room()))
+        Ok(self.kv_fit_ctx_fmt_in_plan(vk, auto_q8, &plan, vk.alloc_room(), None))
     }
 
     /// Reuse one device-specific layout and room snapshot across the default/Q8 fit and diagnostics.
@@ -758,20 +768,23 @@ impl SeamModel {
         auto_q8: bool,
         plan: &super::VulkanWeightPlan,
         room: u64,
+        scope: Option<&super::layer_scope::LayerScope>,
     ) -> Option<usize> {
         let (k_fmt, v_fmt) = self.kv_fit_fmts(auto_q8);
         let caps = vk.capabilities();
         if self.cfg.moe.is_some() {
             let (fixed, minimum_elastic) = self.ctx_fit_reserves(plan);
-            crate::seam::kv_fit_ctx_for_moe_in_room(
+            super::kv_fit_ctx_in_budgets_scoped(
                 &self.cfg,
                 &caps,
                 &self.ecfg,
-                fixed,
+                room.saturating_sub(fixed),
+                None,
                 minimum_elastic,
-                room,
+                &super::ubatch_candidates(&self.ecfg),
                 k_fmt,
                 v_fmt,
+                scope,
             )
         } else {
             crate::seam::kv_fit_ctx_for_in_room(
@@ -1043,6 +1056,16 @@ impl SeamModel {
         n_slots: usize,
         want: Option<infr_core::SizeSpec>,
     ) -> Result<usize> {
+        self.vulkan_stage_ctx(vk, n_slots, want, None)
+    }
+
+    pub(crate) fn vulkan_stage_ctx(
+        &self,
+        vk: &infr_vulkan::VulkanBackend,
+        n_slots: usize,
+        want: Option<infr_core::SizeSpec>,
+        scope: Option<&super::layer_scope::LayerScope>,
+    ) -> Result<usize> {
         let n_slots = n_slots.max(1);
         // An explicit token count is the user's demand — honour it verbatim, at any N.
         if let Some(infr_core::SizeSpec::Bytes(c) | infr_core::SizeSpec::FrozenAutomaticBytes(c)) =
@@ -1051,10 +1074,13 @@ impl SeamModel {
             return Ok((c as usize).max(1));
         }
         if n_slots == 1 && want.is_none() {
-            return self.clamp_default_ctx(vk, self.cfg.n_ctx_train);
+            return self.clamp_default_ctx_scoped(vk, self.cfg.n_ctx_train, scope);
         }
         let trained = self.cfg.n_ctx_train;
-        let Some(fit) = self.kv_fit_ctx(vk)? else {
+        let plan = super::vulkan_weight_plan_scoped(vk, &self.gguf, &self.cfg, &self.ecfg, scope)?;
+        let Some(fit) =
+            self.kv_fit_ctx_fmt_in_plan(vk, super::kv_auto_q8(), &plan, vk.alloc_room(), scope)
+        else {
             return Ok(trained); // pure recurrent-state arch: no per-token KV to divide.
         };
         let fitted = match want {

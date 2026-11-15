@@ -109,7 +109,7 @@ pub(super) fn linear(
             return;
         }
     }
-    linear_paged_maybe_shared(
+    moe_compute::projection(
         causal_verify,
         rec,
         dtype,
