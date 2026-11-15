@@ -909,6 +909,126 @@ fn o04_segmented_write_actual_graph_byte_contract() {
 }
 
 #[test]
+#[ignore = "serial XTX; actual Decode replay fusion on/off across a segmented KV boundary"]
+fn segmented_q8_write_replay_uses_live_position_and_preserves_cache_bytes() {
+    for mrope in [false, true] {
+        for gpu_pos in [false, true] {
+            let mut be = backend();
+            let case = Case {
+                rows: 1,
+                pos: 32768,
+                rope: 64,
+                mrope,
+            };
+            let mut c = contract_graph(case);
+            c.graph.no_decode_replay = false;
+            c.graph.ops.truncate(3);
+            c.graph.outputs.clear();
+            let query = c.graph.input(TensorDesc::new([1, WIDTH], DType::F32));
+            let out = c.graph.output(TensorDesc::new([1, WIDTH], DType::F32));
+            c.graph.push(Op::Attention {
+                q: query,
+                k_cache: c.caches[0],
+                v_cache: c.caches[1],
+                dst: out,
+                rows: 1,
+                kv_len: 32769,
+                n_head: 2,
+                n_kv: 2,
+                head_dim: 256,
+                scale: 1.0 / 16.0,
+                mask: infr_core::graph::AttnMask::Causal,
+                pos: 32768,
+                sinks: None,
+            });
+            let caches = [zero_cache(&be, 2), zero_cache(&be, 2)];
+            let x = Data::new(
+                &be,
+                bytemuck::cast_slice(&signal(WIDTH, 211, 3.0)).to_vec(),
+                BufferUsage::Activations,
+            );
+            let norm = Data::new(
+                &be,
+                bytemuck::cast_slice(&vec![1f32; HD]).to_vec(),
+                BufferUsage::Weights,
+            );
+            let pos = Data::new(
+                &be,
+                vec![0; if mrope { 16 } else { 4 }],
+                BufferUsage::Staging,
+            );
+            let value = Data::new(
+                &be,
+                bytemuck::cast_slice(&signal(WIDTH, 227, 1.0)).to_vec(),
+                BufferUsage::Activations,
+            );
+            let q = Data::new(
+                &be,
+                bytemuck::cast_slice(&signal(WIDTH, 233, 1.0)).to_vec(),
+                BufferUsage::Activations,
+            );
+            let y = be.alloc(WIDTH * 4, BufferUsage::Readback).unwrap();
+            for data in [&x, &norm, &value, &q] {
+                data.reset(&be);
+            }
+            let mut bindings = Bindings::new();
+            for (id, buffer) in [
+                (c.x, x.buffer.as_ref()),
+                (c.norm, norm.buffer.as_ref()),
+                (c.positions, pos.buffer.as_ref()),
+                (c.value, value.buffer.as_ref()),
+                (query, q.buffer.as_ref()),
+                (out, y.as_ref()),
+                (c.caches[0], caches[0].as_ref()),
+                (c.caches[1], caches[1].as_ref()),
+            ] {
+                bindings.bind(id, buffer);
+            }
+            let mut reference: Option<(Vec<u8>, Vec<u8>)> = None;
+            for enabled in [false, true] {
+                let mut cfg = be.cfg().clone();
+                cfg.kernels.vulkan.gpu_pos = gpu_pos;
+                cfg.kernels.vulkan.q8_kv_write_segmented = enabled;
+                be.cfg = Arc::new(cfg);
+                for cache in &caches {
+                    reset_cache(&be, cache.as_ref());
+                }
+                let plan = be.compile(&c.graph).unwrap();
+                let plan = plan.as_any().downcast_ref::<VkDecodePlan>().unwrap();
+                if mrope {
+                    assert!(
+                        !plan.eligible,
+                        "MRoPE retains its distinct position semantics"
+                    );
+                    continue;
+                }
+                assert!(plan.eligible, "real replay eligibility");
+                let mut outputs = Vec::new();
+                for p in [32767u32, 32768, 32769] {
+                    let positions = if mrope {
+                        vec![p, p + 17, p + 29, p + 47]
+                    } else {
+                        vec![p]
+                    };
+                    be.upload_range(pos.buffer.as_ref(), 0, bytemuck::cast_slice(&positions))
+                        .unwrap();
+                    execute(&be, plan, &bindings).unwrap();
+                    outputs.extend(read(&be, y.as_ref()));
+                }
+                assert!(plan.replay.lock().unwrap().is_some());
+                let data = (read(&be, caches[0].as_ref()), outputs);
+                if let Some((cache, output)) = &reference {
+                    exact(cache, &data.0, "dynamic-segmented-K", false);
+                    exact(output, &data.1, "dynamic-segmented-attention", false);
+                } else {
+                    reference = Some(data);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn o04_partial_overwrite_preserves_later_f16_observers() {
     for mrope in [false, true] {
         for case in 0..10 {

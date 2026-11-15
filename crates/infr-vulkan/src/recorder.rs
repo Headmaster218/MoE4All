@@ -8191,7 +8191,7 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// Static packed F32 QK norm/RoPE -> typed F16 boundary -> committed segmented planar Q8.
+    /// Packed F32 QK norm/RoPE -> typed F16 boundary -> committed segmented planar Q8.
     /// The LUT remains output-last for the same BDA hazard tracking as store_q8_segmented.
     #[allow(clippy::too_many_arguments)]
     pub fn qk_norm_rope_q8_segmented(
@@ -8209,21 +8209,33 @@ impl<'a> Recorder<'a> {
         pos: usize,
         segment_shift: u32,
         sections: Option<[u32; 4]>,
+        dynamic_position: Option<(&dyn Buffer, usize)>,
     ) {
-        let (name, spv) = if sections.is_some() {
-            (
-                "qk_norm_rope_q8_segmented_mrope_q8",
-                crate::gemm::qk_norm_rope_q8_segmented_mrope_spv(),
-            )
-        } else {
-            (
+        let (name, spv) = match (sections.is_some(), dynamic_position.is_some()) {
+            (false, false) => (
                 "qk_norm_rope_q8_segmented_q8",
                 crate::gemm::qk_norm_rope_q8_segmented_spv(),
-            )
+            ),
+            (true, false) => (
+                "qk_norm_rope_q8_segmented_mrope_q8",
+                crate::gemm::qk_norm_rope_q8_segmented_mrope_spv(),
+            ),
+            (false, true) => (
+                "qk_norm_rope_q8_segmented_dyn_q8",
+                crate::gemm::qk_norm_rope_q8_segmented_dyn_spv(),
+            ),
+            (true, true) => unreachable!("MRoPE has no qualified replay path"),
         };
-        let kernel = self.kernel_sg(name, spv, 4, 48, 32);
+        let dynamic = dynamic_position.is_some();
+        let kernel = self.kernel_sg(
+            name,
+            spv,
+            if dynamic { 5 } else { 4 },
+            if dynamic { 52 } else { 48 },
+            32,
+        );
         let sections = sections.unwrap_or([16; 4]);
-        let push: [u32; 12] = [
+        let push: [u32; 13] = [
             rows as u32,
             nheads as u32,
             hd as u32,
@@ -8236,19 +8248,37 @@ impl<'a> Recorder<'a> {
             sections[1],
             sections[2],
             sections[3],
+            dynamic_position.map_or(0, |(_, rows)| rows as u32),
         ];
-        self.dispatch_wide(
-            kernel,
-            &[
-                Self::vkb(x),
-                Self::vkb(norm),
-                Self::vkb(positions),
-                Self::vkb(table),
-            ],
-            1,
-            bytemuck::cast_slice(&push),
-            (rows * nheads) as u32,
-        );
+        // The LUT is last: BDA write hazard tracking follows the same output contract.
+        if let Some((params, _)) = dynamic_position {
+            self.dispatch_wide(
+                kernel,
+                &[
+                    Self::vkb(x),
+                    Self::vkb(norm),
+                    Self::vkb(positions),
+                    Self::vkb(params),
+                    Self::vkb(table),
+                ],
+                1,
+                bytemuck::cast_slice(&push),
+                (rows * nheads) as u32,
+            );
+        } else {
+            self.dispatch_wide(
+                kernel,
+                &[
+                    Self::vkb(x),
+                    Self::vkb(norm),
+                    Self::vkb(positions),
+                    Self::vkb(table),
+                ],
+                1,
+                bytemuck::cast_slice(&push[..12]),
+                (rows * nheads) as u32,
+            );
+        }
     }
 
     /// `-DKV_BDA` twin of [`Self::qk_norm_rope_interleaved`]: writes the fused K cache at `y_addr`.

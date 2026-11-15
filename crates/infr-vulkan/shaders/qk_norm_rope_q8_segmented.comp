@@ -24,11 +24,19 @@ layout(push_constant) uniform PC {
     float theta; float eps;
     uint pos; uint segment_shift;
     uint s0; uint s1; uint s2; uint s3;
+#ifdef USE_PARAMS
+    uint capacity_rows;
+#endif
 } pc;
 layout(binding = 0) readonly buffer XB { float x[]; };
 layout(binding = 1) readonly buffer NB { float nw[]; };
 layout(binding = 2) readonly buffer PB { int positions[]; };
+#ifdef USE_PARAMS
+layout(binding = 3) readonly buffer Params { uint p_pos; uint p_kvlen; };
+layout(binding = 4) readonly buffer YB { uvec2 segments[]; };
+#else
 layout(binding = 3) readonly buffer YB { uvec2 segments[]; };
+#endif
 #define KV_SEGMENTED
 #include "kv_addr.glsl"
 
@@ -53,6 +61,13 @@ uint rope_plane(uint pair) {
 void main() {
     uint unit = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     if (unit >= pc.rows * pc.nheads) { return; }
+#ifdef USE_PARAMS
+    uint position0 = p_pos;
+    uint cache_row = pc.capacity_rows > 0u ? (position0 % pc.capacity_rows) : position0;
+#else
+    uint position0 = pc.pos;
+    uint cache_row = pc.pos;
+#endif
     uint t = gl_LocalInvocationID.x;
     uint h = unit % pc.nheads;
     uint r = unit / pc.nheads;
@@ -79,7 +94,7 @@ void main() {
 #ifdef MROPE
         float position = float(positions[r * 4u + rope_plane(pair)]);
 #else
-        float position = float(pc.pos + r);
+        float position = float(position0 + r);
 #endif
         float freq = pow(pc.theta, -2.0 * float(pair) / float(pc.rope_dim));
         float angle = position * freq;
@@ -94,7 +109,7 @@ void main() {
     }
     barrier();
 
-    uint out_base = ((pc.pos + r) * pc.nheads + h) * pc.hd;
+    uint out_base = ((cache_row + r) * pc.nheads + h) * pc.hd;
     uint segment_elems = 1u << pc.segment_shift;
 #ifdef DIRECT_Q8
     // Exactly store_q8_f16_seg's subgroup reduction, division, rounding and byte encoding.

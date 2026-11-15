@@ -3638,8 +3638,8 @@ impl Q8SegmentedGraphFacts {
     }
 }
 
-/// Static-only O04 extension. Unlike flat replay, this uses the already committed segmented LUT
-/// and the real per-row position input. Never allocates/commits a cache or changes its lifetime.
+/// Common committed-segment write fusion. Static recordings read row positions; replay reads
+/// its live params. Neither path allocates/commits a cache or changes its lifetime.
 #[cfg(test)]
 fn q8_kv_write_segmented_fusions(
     be_: &VulkanBackend,
@@ -3687,9 +3687,6 @@ fn q8_kv_write_segmented_fusions_from_candidates(
     candidates: impl IntoIterator<Item = usize>,
 ) -> Result<HashMap<usize, Q8SegmentedWrite>> {
     let mut out = HashMap::new();
-    let RopeMode::Static(rope_pos) = mode else {
-        return Ok(out);
-    };
     if !be_.cfg().kernels.vulkan.q8_kv_write_segmented
         || !be_.prefers_segmented_q8_decode()
         || graph.independent_rows
@@ -3832,8 +3829,15 @@ fn q8_kv_write_segmented_fusions_from_candidates(
         {
             continue;
         }
-        if sections.is_none() && rope_pos.get(&positions.0).copied() != Some(*pos as usize) {
-            continue;
+        match mode {
+            RopeMode::Static(rope_pos)
+                if sections.is_none()
+                    && rope_pos.get(&positions.0).copied() != Some(*pos as usize) =>
+            {
+                continue
+            }
+            RopeMode::Dynamic(_) if rows != 1 || sections.is_some() => continue,
+            _ => (),
         }
         out.insert(
             i,
@@ -4274,9 +4278,6 @@ fn lower_op(
         }
     }
     if let Some(pair) = fused_q8_segmented_write.get(&op_idx) {
-        if !matches!(mode, RopeMode::Static(_)) {
-            return Err(be("segmented Q8 K-write fusion requires static recording"));
-        }
         let (table, shift) = segmented_kv_view(r(pair.cache)?)
             .ok_or_else(|| be("segmented Q8 K-write fusion lost its committed LUT"))?;
         rec.qk_norm_rope_q8_segmented(
@@ -4293,6 +4294,10 @@ fn lower_op(
             pair.pos as usize,
             shift,
             pair.sections,
+            match mode {
+                RopeMode::Static(_) => None,
+                RopeMode::Dynamic(params) => Some((*params, graph.desc(pair.cache).numel() / 512)),
+            },
         );
         return Ok(());
     }
@@ -10426,11 +10431,19 @@ fn record_decode_replay(
     } else {
         HashMap::new()
     };
-    let fused_q8_segmented_write = HashMap::new(); // Static-only, never changes flat replay.
+    let fused_q8_segmented_write = analysis.segmented_fusions(
+        be_,
+        graph,
+        &scratch,
+        bindings,
+        &RopeMode::Dynamic(params.as_ref()),
+        &plan.skip,
+    )?;
     let fused_kv_write = plan.kv_write;
     let fused_add = plan.linear_add;
     let mut skip_op = plan.skip;
     skip_op.extend(fused_q8_kv_write.keys().map(|&i| i + 1));
+    skip_op.extend(fused_q8_segmented_write.keys().map(|&i| i + 1));
     analysis.extend_peephole_skips(be_, graph, &scratch, bindings, &mut skip_op);
 
     let shared_ops = analysis.shared_fusions(be_, graph, &scratch, bindings, &mut skip_op)?;

@@ -4949,6 +4949,10 @@ dyn_spv!(
     "qk_norm_rope_q8_segmented_mrope_q8"
 );
 dyn_spv!(
+    qk_norm_rope_q8_segmented_dyn_spv,
+    "qk_norm_rope_q8_segmented_dyn_q8"
+);
+dyn_spv!(
     qk_norm_rope_interleaved_seg_spv,
     "qk_norm_rope_interleaved_seg"
 );

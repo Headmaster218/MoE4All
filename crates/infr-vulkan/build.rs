@@ -5410,6 +5410,12 @@ fn main() {
         let src = format!("shaders/{src_stem}.comp");
         let dst = format!("{out}/{dst_stem}.spv");
         println!("cargo:rerun-if-changed={src}");
+        if matches!(
+            src_stem.as_str(),
+            "gpu_owned_prepare_fused" | "gpu_owned_prepare_linked" | "moe_topk_sigmoid_wave32"
+        ) {
+            println!("cargo:rerun-if-changed=shaders/moe_route_wave32.glsl");
+        }
         if src_stem == "gpu_owned_prepare_fused" || src_stem == "gpu_owned_prepare_linked" {
             println!("cargo:rerun-if-changed=shaders/gpu_owned_topk_route.glsl");
             println!("cargo:rerun-if-changed=shaders/gpu_owned_topk_two_row_route.glsl");
