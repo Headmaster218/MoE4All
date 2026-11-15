@@ -4,7 +4,7 @@
 
 本表是 [MoE 统一运行时架构定义](moe-runtime-definition.md) 的实施核对与验收展开，条目不是任务范围上限；结构目标以定义文档为准。现状列保留上述基准的历史快照，不随实施改写；本轮实现映射见文末，最终实测记录见 [实施记录](unified-device-execution.md)。历史上的“共用 forward”或“上层 N 卡运行时完成”，不能替代逐项验收。
 
-2026-11-16 复核：文末映射表示第三轮已经接入的公共实现，不代表整表验收完成。PLE 分阶段连续执行仍受分页 owner 条件限制，分段 Q8 KV 写入融合尚未覆盖动态重放；旧实现退场审计及最终组合验收仍开放。后续顺序以实施记录顶部的当前状态为准。
+2026-11-16 最终复核：历史现状列保持不改写；文末补充最终公共实现与退场对应。PLE 分阶段连续执行、readonly 完整/受限命令准备及分段 Q8 动态重放融合已收敛，必要模块和 35B/FlashNext 实测见实施记录顶部。真实地址、依赖和设备能力差异保留；未持有硬件不宣称实机验收。
 
 ## 范围与术语
 
@@ -170,3 +170,19 @@
 重放的分段 Attention 现在共用间接 grid、workspace、合并和位置更新机制。合法的全上下文 Q8/hd256 分段形状可使用对齐块和已有 GQA 读取优化；块布局、设备能力或窗口不满足时仍走通用寻址。不能再用“没有 pager”决定公共缓冲是否具备 BDA、分段 KV 或融合能力。
 
 范围边界仍按定义文档：MTP/Lookup、多 token 自主生成和小块专项没有扩展。多 UMA 设备仍需共享物理 RAM 分配器，保持现有明确拒绝；没有把主机激活中转改称 P2P。实机证据只代表记录中的设备，不能代替未持有硬件的验收。
+
+## 2026-11-16 最终实现接管与退场
+
+| 单元 | 公共实现与旧实现处置 | 保留的真实差异 |
+|---|---|---|
+| 入口、会话、准入与调度 | `MoERuntime`、`SessionCatalog`、`PipelineScheduler`；旧普通多卡生成器退场，`ParallelSeam` 仅委托 | dense、CPU/Metal、既定 MTP/Lookup 兼容调用者不在本轮迁移范围 |
+| 启动与放置 | 运行时已持有设备交给同一 planner；有界复用探测结果，退场重复设备初始化与重新探测 | 手动层数/N=1 不强行探测；独立规划入口没有持有设备时自行创建；N=1 UMA 保留合法容量规划 |
+| 图、层与资源 | `StageForward`、`execute_device_forward`、`GraphSetupAnalysis`、物理视图与公共 workspace 合同 | 模型算子、行语义、设备能力、KV 布局和实际来源；不会按 N 或 pager 有无另选完整层计算器 |
+| 专家存储 | 每卡逐层 readonly/pageable 供应；`ExpertBank` 提供地址与就绪条件 | 常驻不可淘汰且无 RAM 镜像；分页目录/LRU 由本卡 GPU 管理，CPU 只服务指定 miss |
+| Router/FFN | `Routing`、`SmallFfn`、公共 MMQ/归并；替换四处路由参数解释和手写 hit FFN，scalar TopK 共用 `moe_route_wave32.glsl` | native/addressed kernel、形状特化、掩码、数据搬运及实际 join，不重复模型数学规则 |
+| 分阶段执行 | `execute_static_continuation` 和 `ForwardExecution`，owner/recovery 可为空 | 已有 params replay 保留；真正非 Decode/辅助图走通用阶段顺序。删除 `staged_continuity_supported`、`execute_static_prepared`、`CpuPreparation`、`overlap_cpu_preparation` |
+| 命令准备 | 同一 `PreparedPrefix`、图融合分析和 epoch/binding/workspace/position 见证；Wide/Bounded/Prefix 共用收窄回退 | readonly 由实际银行证明；分页捕获实际目录/搬运协议。取消不重试，录制不提前执行 |
+| 分段 Q8 KV | 静态与动态重放共用候选、绑定准入、RoPE/写入 shader；动态读取实时位置 | 保留合法设备/hd256/Q8 形状与 MRoPE 能力限制，不关闭既有重放或静态 MRoPE 优化 |
+| Prefill/传输/切换 | 保留有界有序同请求 ubatch 流水、每路传输代次和统一会话/资源租约 | N=1 无传输边；跨卡仍是已有激活中转与完成见证，不宣称未实现的 P2P；PLE、视觉、Embedding 仅在需要时介入 |
+
+最终测试、性能、源码/成品身份及边界集中见[实施记录顶部](unified-device-execution.md)。目标定义和上表验收要求不因当前实现改变。
