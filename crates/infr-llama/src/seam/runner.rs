@@ -1931,6 +1931,7 @@ struct ParallelMtpVerifyRequest<'a> {
 
 pub(crate) struct StageSession {
     prefill_reserve: Option<u64>,
+    pub(crate) prefill_admitted_rows: Option<usize>,
     checkpoint_boundaries: [Option<usize>; super::TURN_CHECKPOINT_COUNT],
     pub(crate) state: Option<SeamKv>,
     io: Option<StageIo>,
@@ -2054,6 +2055,7 @@ impl StageSession {
     pub(crate) fn new(ec: &EngineConfig) -> Self {
         Self {
             prefill_reserve: None,
+            prefill_admitted_rows: None,
             host_selector: None,
             checkpoint_boundaries: [None; super::TURN_CHECKPOINT_COUNT],
             state: None,
@@ -2153,6 +2155,23 @@ impl StageSession {
         })
     }
 
+    pub(crate) fn runtime_prefill_limit(
+        &self,
+        be: &dyn Backend,
+        g: &Gguf,
+        c: &Config,
+        ec: &EngineConfig,
+    ) -> AResult<usize> {
+        let cold = stage_prefill_rows(be, g, c, ec)?;
+        Ok(
+            if cold > 1 && c.moe.is_some() && self.state.as_ref().is_some_and(|s| !s.kv_ring) {
+                super::prefill_ubatch_ceiling(ec)
+            } else {
+                cold
+            },
+        )
+    }
+
     pub(crate) fn plan_runtime_prefill(
         &mut self,
         be: &dyn Backend,
@@ -2163,17 +2182,22 @@ impl StageSession {
         start: usize,
         chosen: Option<usize>,
     ) -> AResult<Option<usize>> {
-        let max_rows = chosen.unwrap_or(stage_prefill_rows(be, g, c, ec)?);
+        let cold_rows = stage_prefill_rows(be, g, c, ec)?;
+        let limit = self.runtime_prefill_limit(be, g, c, ec)?;
+        let max_rows = chosen.unwrap_or(limit).min(limit);
         self.prefill_reserve = None;
+        self.prefill_admitted_rows = None;
         if !prefill_uses_layer_ring(c, prompt.saturating_sub(start), max_rows) {
-            return Ok(None);
+            // Small tails do not need a lane plan, and cannot use a load-only fallback
+            // as permission to increase the row count without a capacity check.
+            return Ok(Some(cold_rows.min(max_rows)));
         }
         let state = self
             .state
             .as_mut()
             .ok_or_else(|| anyhow!("Prefill admission has no state"))?;
         state.ensure_segmented_depth(be, c, prompt)?;
-        let candidates = prefill_runtime_candidates(
+        let mut candidates = prefill_runtime_candidates(
             c,
             ec,
             &be.capabilities(),
@@ -2184,15 +2208,38 @@ impl StageSession {
             state.k_fmt,
             state.v_fmt,
         );
+        if max_rows > cold_rows && super::user_pinned_ubatch(ec) {
+            // A pinned request may still have needed a physical load fallback. Try
+            // recovering its taller rungs, but retain that proven floor if live KV
+            // or another admitted client has consumed the temporary headroom.
+            for rows in super::ubatch_fallbacks_below(max_rows)
+                .into_iter()
+                .filter(|&rows| rows >= cold_rows)
+            {
+                candidates.extend(prefill_runtime_candidates(
+                    c,
+                    ec,
+                    &be.capabilities(),
+                    state.max_ctx,
+                    prompt,
+                    state.kv_ring,
+                    rows,
+                    state.k_fmt,
+                    state.v_fmt,
+                ));
+            }
+        }
         let selected = be
             .prepare_prefill(&candidates)
             .map_err(|error| anyhow!("device Prefill admission: {error}"))?;
+        let rows = selected.unwrap_or(cold_rows.min(max_rows));
         self.prefill_reserve = selected.and_then(|rows| {
             candidates
                 .iter()
                 .find_map(|&(candidate, reserve)| (candidate == rows).then_some(reserve))
         });
-        Ok(Some(selected.unwrap_or(max_rows)))
+        self.prefill_admitted_rows = Some(rows);
+        Ok(Some(rows))
     }
 
     pub(crate) fn release_execution_io(&mut self) {
@@ -2222,6 +2269,7 @@ impl StageSession {
     pub(crate) fn park_runtime_io(&mut self) {
         self.release_execution_io();
         self.prefill_reserve = None;
+        self.prefill_admitted_rows = None;
         self.host_selector = None;
         self.checkpoint_boundaries.fill(None);
     }
@@ -2239,6 +2287,8 @@ impl StageSession {
         layers: std::ops::Range<usize>,
         ec: &EngineConfig,
     ) -> AResult<()> {
+        self.prefill_reserve = None;
+        self.prefill_admitted_rows = None;
         // A replay advances its own position counter. A new request cannot inherit that tape.
         if let Some(io) = self.io.as_mut() {
             io.prepared.take();

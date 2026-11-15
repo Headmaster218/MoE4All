@@ -811,6 +811,86 @@ fn fixed_and_paged_expert_layers_match_full_resident_gpu() -> AResult<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "explicit Vulkan device; validates live Prefill after load-only fallback"]
+fn live_prefill_recovers_load_cap_without_relaxing_ring_layout() -> AResult<()> {
+    let device = std::env::var("MOE4ALL_TEST_PIPELINE_DEVICE")?.parse()?;
+    let (file, c) = fixture_width(true, false, 128);
+    let g = Gguf::open(file.path())?;
+    let mut ec = EngineConfig::default();
+    ec.device.ubatch = Some(16);
+    ec.device.ubatch_specified = true;
+    ec.kv.dynamic = false;
+    ec.kv.type_k = Some(DType::F16);
+    ec.kv.type_v = Some(DType::F16);
+    ec.sampling.temp = 0.;
+    let pins = Arc::new(crate::seam::PlacementPins::default());
+    let _placement = crate::seam::PlacementScope::enter(pins);
+    let backend = infr_vulkan::VulkanBackend::new_on_with(device, Arc::new(ec.clone()))?;
+    let embedding = OnceLock::new();
+    let bind = BindWeight::new(|_name, bytes, dtype, _numel| {
+        let bytes = bytes.materialize();
+        let buffer = backend.alloc(bytes.len().max(4), BufferUsage::Weights)?;
+        backend.upload(buffer.as_ref(), &bytes)?;
+        Ok((buffer, dtype))
+    });
+    let history = (0..17).map(|i| (i % 29 + 2) as u32).collect::<Vec<_>>();
+    let run = |session: &mut StageSession, prompt: &[u32], start, sample| {
+        generate_dense_backend_stage(
+            &backend,
+            &bind,
+            None,
+            &g,
+            &c,
+            &ec,
+            TokenEmbd::new(&embedding, &g),
+            None,
+            prompt,
+            None,
+            None,
+            session,
+            64,
+            0..2,
+            start,
+            prompt.len() - start,
+            false,
+            sample,
+            &mut [],
+            &mut Vec::new(),
+            None,
+            None,
+        )
+    };
+    let mut session = StageSession::new(&ec);
+    run(&mut session, &history[..3], 0, false)?;
+    crate::seam::cap_moe_ubatch(4);
+    assert_eq!(session.runtime_prefill_limit(&backend, &g, &c, &ec)?, 16);
+    assert_eq!(
+        session.plan_runtime_prefill(&backend, &g, &c, &ec, 17, 3, None)?,
+        Some(16)
+    );
+    assert_eq!(
+        crate::seam::ubatch_rows(&ec),
+        4,
+        "live permission must not alter load pins"
+    );
+    assert_eq!(session.prefill_admitted_rows, Some(16));
+    let got = run(&mut session, &history, 3, true)?;
+    let want = run(&mut StageSession::new(&ec), &history, 0, true)?;
+    let (StagePayload::Token(got), StagePayload::Token(want)) = (got, want) else {
+        panic!("expected sampled tokens")
+    };
+    assert_eq!(
+        got, want,
+        "larger admitted chunk must preserve the sequence frontier"
+    );
+    session.state.as_mut().unwrap().kv_ring = true;
+    assert_eq!(session.runtime_prefill_limit(&backend, &g, &c, &ec)?, 4);
+    session.park_runtime_io();
+    assert_eq!(session.prefill_admitted_rows, None);
+    Ok(())
+}
+
 fn check_stage_batches(device: Option<usize>, lane_counts: &[usize]) -> AResult<()> {
     for (qwen35, flashnext) in [(false, false), (true, false), (false, true)] {
         if let Ok(model) = std::env::var("MOE4ALL_TEST_STAGE_MODEL") {

@@ -447,12 +447,18 @@ impl VulkanStageRunner {
                 (self.spec.role() != StageRole::Only).then(|| self.spec.layers.clone()),
             )?;
         }
-        let rows = crate::seam::stage_prefill_rows(
-            &self.backend,
-            self.model.gguf(),
-            self.model.config(),
-            self.model.engine_cfg(),
-        )?;
+        // Transport/scheduler capacity is a ceiling, not the load-time fallback.
+        // Each request still negotiates live rows on every stage before issuing work.
+        let rows = self
+            .idle
+            .first()
+            .ok_or_else(|| anyhow!("warmup left no session"))?
+            .runtime_prefill_limit(
+                &self.backend,
+                self.model.gguf(),
+                self.model.config(),
+                self.model.engine_cfg(),
+            )?;
         tracing::info!(device=%self.device_name(), first_layer=self.spec.layers.start,
             end_layer=self.spec.layers.end, rows, slots=self.max_sessions, "multi-GPU stage initialized");
         Ok(rows)
@@ -755,10 +761,15 @@ impl StageExecutor for VulkanStageRunner {
         self.validate_order(&task, position, token)?;
         let c = self.model.config();
         let rows = task.work.rows();
-        anyhow::ensure!(
-            rows <= crate::seam::ubatch_rows(self.model.engine_cfg()),
-            "stage work exceeds configured ubatch"
-        );
+        let row_limit = if matches!(task.work, WorkKind::Prefill { .. }) {
+            self.runtime
+                .get(&task.session)
+                .and_then(|s| s.prefill_admitted_rows)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| crate::seam::ubatch_rows(self.model.engine_cfg()));
+        anyhow::ensure!(rows <= row_limit, "stage work exceeds its admitted ubatch");
         let sample = task.work.samples();
         if let Some(input) = &task.input {
             anyhow::ensure!(input.hidden() == c.n_embd, "stage hidden width mismatch");

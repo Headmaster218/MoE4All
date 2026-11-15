@@ -1609,26 +1609,30 @@ const QWEN4_PLAN_OVERLAP_RESERVE: u64 = 64 * 1024 * 1024;
 /// carries the presence flag separately and every input — valid value, `0`, garbage, unset — keeps
 /// today's behaviour bit-for-bit (R1).
 pub(crate) fn ubatch_rows(ec: &EngineConfig) -> usize {
+    let selected = prefill_ubatch_ceiling(ec);
+    let cap = with_placement_pins(|p| p.moe_ubatch_cap.load(std::sync::atomic::Ordering::Relaxed));
+    if cap == 0 {
+        selected
+    } else {
+        selected.min(cap)
+    }
+}
+
+/// Requested/adaptive ceiling before the load-only MoE viability fallback. This is not
+/// permission to execute at that height: a full-context stage must obtain live Prefill
+/// admission first. Ring layouts and unadmitted work retain `ubatch_rows`' bound.
+pub(crate) fn prefill_ubatch_ceiling(ec: &EngineConfig) -> usize {
     let configured = ec.device.ubatch.filter(|&v| v > 0);
-    let (placed, moe_cap) = with_placement_pins(|p| {
-        (
-            match p.ubatch.load(std::sync::atomic::Ordering::Relaxed) {
-                0 => None, // nothing pinned
-                rows => Some(rows),
-            },
-            match p.moe_ubatch_cap.load(std::sync::atomic::Ordering::Relaxed) {
+    let placed =
+        with_placement_pins(
+            |p| match p.ubatch.load(std::sync::atomic::Ordering::Relaxed) {
                 0 => None,
                 rows => Some(rows),
             },
-        )
-    });
-    let selected = configured
+        );
+    configured
         .or(placed)
-        .unwrap_or_else(|| default_ubatch_rows(ec.device.auto_profile));
-    match moe_cap {
-        Some(cap) => selected.min(cap),
-        None => selected,
-    }
+        .unwrap_or_else(|| default_ubatch_rows(ec.device.auto_profile))
 }
 
 /// Did the user PIN a prefill chunk height? The PRESENCE half of `INFR_UBATCH` (§6.12) — the dense
@@ -7766,6 +7770,7 @@ mod seam_helper_tests {
         );
         super::cap_moe_ubatch(1024);
         assert_eq!(super::ubatch_rows(&explicit), 1024);
+        assert_eq!(super::prefill_ubatch_ceiling(&explicit), 2048);
         super::cap_moe_ubatch(4096);
         assert_eq!(super::ubatch_rows(&explicit), 1024);
     }
