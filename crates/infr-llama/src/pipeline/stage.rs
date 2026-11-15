@@ -131,7 +131,34 @@ pub struct VulkanStageRunner {
     wake: Option<infr_vulkan::DecodeWake>,
 }
 
+impl Drop for VulkanStageRunner {
+    fn drop(&mut self) {
+        // The worker is drained before its executor is dropped. Report while
+        // device state and its GPU-owned directory are still alive; ordinary
+        // inference performs no additional statistics reads.
+        self.report_paging_stats();
+    }
+}
+
 impl VulkanStageRunner {
+    fn report_paging_stats(&self) {
+        if self.model.engine_cfg().paging.stats && !infr_core::prof::suppressed() {
+            tracing::info!(
+                device = self.backend.device_index(),
+                first_layer = self.spec.layers.start,
+                end_layer = self.spec.layers.end,
+                "stage pager counters"
+            );
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.backend.print_moe_pager_stats();
+                self.backend.print_dense_pager_stats();
+            }));
+            if result.is_err() {
+                tracing::warn!("optional stage pager report failed; preserving inference result");
+            }
+        }
+    }
+
     pub(crate) fn use_placement_pins(&mut self, pins: Arc<crate::seam::PlacementPins>) {
         self.pins = pins;
     }
@@ -692,6 +719,9 @@ impl StageExecutor for VulkanStageRunner {
             self.cached.insert(session, runtime);
             self.idle_since.insert(session, std::time::Instant::now());
         }
+        if self.active.is_empty() {
+            self.report_paging_stats();
+        }
         Ok(())
     }
 
@@ -828,6 +858,9 @@ impl StageExecutor for VulkanStageRunner {
                 self.model.engine_cfg(),
             )?;
             self.idle.push(runtime);
+        }
+        if self.active.is_empty() {
+            self.report_paging_stats();
         }
         Ok(())
     }
