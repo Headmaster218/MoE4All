@@ -4125,7 +4125,7 @@ mod q8_segmented_write_graph_contract;
 mod q8_pair_defensive_contract;
 
 fn deltanet_norm_pair(graph: &Graph, idx: usize) -> Option<DeltaNormPair> {
-    if graph.independent_rows || graph.mtp_verify {
+    if graph.mtp_verify {
         return None;
     }
     let Op::DeltaNet {
@@ -4139,7 +4139,7 @@ fn deltanet_norm_pair(graph: &Graph, idx: usize) -> Option<DeltaNormPair> {
         state,
         dst,
         state_trace: None,
-        rows: 1,
+        rows,
         n_khead: 16,
         n_vhead,
         head_k: 128,
@@ -4149,7 +4149,16 @@ fn deltanet_norm_pair(graph: &Graph, idx: usize) -> Option<DeltaNormPair> {
     else {
         return None;
     };
-    if q != k || k != v || ![32, 48, 64].contains(n_vhead) {
+    // Independent Decode lanes each own one recurrent state. Consecutive rows (Prefill or
+    // Verify) must keep their sequence-aware path, never be treated as parallel tokens.
+    let decode_rows = if graph.independent_rows {
+        sequence_spans(graph, *rows as usize)
+            .ok()
+            .is_some_and(|spans| spans.iter().all(|span| span.rows == 1))
+    } else {
+        *rows == 1
+    };
+    if !decode_rows || q != k || k != v || ![32, 48, 64].contains(n_vhead) {
         return None;
     }
     let Op::GatedRmsNorm {
@@ -4157,7 +4166,7 @@ fn deltanet_norm_pair(graph: &Graph, idx: usize) -> Option<DeltaNormPair> {
         weight,
         gate,
         dst: norm_dst,
-        rows: 1,
+        rows: norm_rows,
         n_head,
         head_dim: 128,
         eps,
@@ -4167,7 +4176,8 @@ fn deltanet_norm_pair(graph: &Graph, idx: usize) -> Option<DeltaNormPair> {
         return None;
     };
     // In-place only: a new output's scratch could alias a source that expires at DeltaNet.
-    if x != dst
+    if norm_rows != rows
+        || x != dst
         || norm_dst != dst
         || n_head != n_vhead
         || gate == dst
@@ -8929,6 +8939,30 @@ fn lower_op(
             );
             if deltanet_norm_enabled(be_) {
                 if let Some(norm) = deltanet_norm_pair(graph, op_idx) {
+                    if graph.independent_rows {
+                        let spans = sequence_spans(graph, rows_)?;
+                        let states = resolve_rows(bindings, *state, spans.len())?;
+                        for (span, &lane_state) in spans.iter().zip(states) {
+                            rec.deltanet_gated_norm(
+                                r(*q)?,
+                                r(*b)?,
+                                r(*a)?,
+                                r(*a_coef)?,
+                                r(*dt_bias)?,
+                                r(norm.weight)?,
+                                r(norm.gate)?,
+                                lane_state,
+                                r(*dst)?,
+                                nv_,
+                                nk_,
+                                *eps,
+                                norm.eps,
+                                norm.sigmoid,
+                                Some(span.row_start as usize),
+                            );
+                        }
+                        return Ok(());
+                    }
                     rec.deltanet_gated_norm(
                         r(*q)?,
                         r(*b)?,
@@ -8944,6 +8978,7 @@ fn lower_op(
                         *eps,
                         norm.eps,
                         norm.sigmoid,
+                        None,
                     );
                     return Ok(());
                 }

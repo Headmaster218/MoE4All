@@ -3,9 +3,15 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Recurrence is unchanged; the norm stage mirrors rmsnorm.comp's GATE build.
-layout(local_size_x = 256) in;
+#ifndef GDN_WORKGROUP_SIZE
+#define GDN_WORKGROUP_SIZE 256
+#endif
+layout(local_size_x = GDN_WORKGROUP_SIZE) in;
 layout(push_constant) uniform PC {
     uint norm_dim; uint nk; float eps; float norm_eps; float qscale;
+#ifdef INDEPENDENT_ROW
+    uint row; uint nv;
+#endif
 } pc;
 layout(binding=0) readonly buffer X { float x[]; };
 layout(binding=1) readonly buffer B { float blog[]; };
@@ -26,13 +32,19 @@ void main() {
     uint kh = h % pc.nk;
     uint col = t;
     bool live = t < 128u;
-    float value = live ? x[(2u * pc.nk + h) * 128u + col] : 0.0;
+    uint xbase = 0u, hbase = 0u, obase = 0u;
+#ifdef INDEPENDENT_ROW
+    xbase = pc.row * (2u * pc.nk + pc.nv) * 128u;
+    hbase = pc.row * pc.nv;
+    obase = hbase * 128u;
+#endif
+    float value = live ? x[xbase + (2u * pc.nk + h) * 128u + col] : 0.0;
     // Preserve the split baseline's FP32 phase order, not a different mathematical rule.
     float qs=0.0, ks=0.0;
     if (t < 32u) {
         for (uint i=t; i<pc.norm_dim; i+=32u) {
-            float qv = x[kh * pc.norm_dim + i];
-            float kv = x[(pc.nk + kh) * pc.norm_dim + i];
+            float qv = x[xbase + kh * pc.norm_dim + i];
+            float kv = x[xbase + (pc.nk + kh) * pc.norm_dim + i];
             qn[i] = qv;
             kn[i] = kv;
             qs += qv * qv;
@@ -62,8 +74,8 @@ void main() {
         }
     }
     barrier();
-    float beta=1.0/(1.0+exp(-blog[h]));
-    float az=alpha[h]+dtbias[h];
+    float beta=1.0/(1.0+exp(-blog[hbase+h]));
+    float az=alpha[hbase+h]+dtbias[h];
     float sp=max(az,0.0)+log(1.0+exp(-abs(az)));
     float decay=exp(acoef[h]*sp);
     float ss[128];
@@ -88,7 +100,7 @@ void main() {
     if (live) norm_input[t] = o;
     barrier();
     float sum = 0.0;
-    for (uint i=t; i<pc.norm_dim; i+=256u) {
+    for (uint i=t; i<pc.norm_dim; i+=uint(GDN_WORKGROUP_SIZE)) {
         float v = norm_input[i];
         sum += v * v;
     }
@@ -99,13 +111,13 @@ void main() {
     uint nsg = gl_NumSubgroups;
     for (uint i=0u; i<nsg; ++i) total += norm_part[i];
     float scale = inversesqrt(total / float(pc.norm_dim) + pc.norm_eps);
-    for (uint i=t; i<pc.norm_dim; i+=256u) {
-        float z = gate_input[h*128u+i];
+    for (uint i=t; i<pc.norm_dim; i+=uint(GDN_WORKGROUP_SIZE)) {
+        float z = gate_input[obase+h*128u+i];
 #ifdef GATE_SIGMOID
         float g = 1.0/(1.0+exp(-z));
 #else
         float g = z/(1.0+exp(-z));
 #endif
-        outp[h*128u+i] = norm_input[i]*scale*norm_weight[i]*g;
+        outp[obase+h*128u+i] = norm_input[i]*scale*norm_weight[i]*g;
     }
 }

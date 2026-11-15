@@ -1493,6 +1493,40 @@ fn main() {
         ("deltanet_fused_chain", "deltanet_fused_norm", &[]),
         (
             "deltanet_fused_chain",
+            "deltanet_fused_norm_wg128",
+            &["-DGDN_WORKGROUP_SIZE=128"],
+        ),
+        (
+            "deltanet_fused_chain",
+            "deltanet_fused_norm_wg128_sigmoid",
+            &["-DGDN_WORKGROUP_SIZE=128", "-DGATE_SIGMOID"],
+        ),
+        (
+            "deltanet_fused_chain",
+            "deltanet_fused_norm_row_wg128",
+            &["-DGDN_WORKGROUP_SIZE=128", "-DINDEPENDENT_ROW"],
+        ),
+        (
+            "deltanet_fused_chain",
+            "deltanet_fused_norm_row_wg128_sigmoid",
+            &[
+                "-DGDN_WORKGROUP_SIZE=128",
+                "-DINDEPENDENT_ROW",
+                "-DGATE_SIGMOID",
+            ],
+        ),
+        (
+            "deltanet_fused_chain",
+            "deltanet_fused_norm_row",
+            &["-DINDEPENDENT_ROW"],
+        ),
+        (
+            "deltanet_fused_chain",
+            "deltanet_fused_norm_row_sigmoid",
+            &["-DINDEPENDENT_ROW", "-DGATE_SIGMOID"],
+        ),
+        (
+            "deltanet_fused_chain",
             "deltanet_fused_norm_sigmoid",
             &["-DGATE_SIGMOID"],
         ),

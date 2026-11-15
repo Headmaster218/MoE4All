@@ -3614,6 +3614,15 @@ impl VulkanBackend {
             && !self.shared.caps.integrated
     }
 
+    pub(crate) fn prefers_deltanet_norm_wg128(&self, nv: usize, sigmoid: bool) -> bool {
+        // Rotating-state ABBA qualification on Windows RX7900XTX. 32-head forms regressed;
+        // the 48-head SiLU result was inconclusive. Keep their original workgroup, and
+        // do not infer a benefit on unmeasured devices from the subgroup contract alone.
+        self.prefers_deltanet_fused_norm()
+            && self.shared.caps.name.contains("Radeon RX 7900 XTX")
+            && (nv == 64 || (nv == 48 && sigmoid))
+    }
+
     pub(crate) fn prefers_kquant_packed_decode(&self) -> bool {
         cfg!(target_os = "windows")
             && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3

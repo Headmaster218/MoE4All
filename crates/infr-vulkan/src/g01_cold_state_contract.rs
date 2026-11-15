@@ -429,6 +429,7 @@ impl Leg {
                 1e-6,
                 1e-6,
                 sigmoid,
+                None,
             );
         } else {
             r.deltanet_strided(
@@ -553,11 +554,12 @@ fn routes(off: &Leg, on: &Leg, sigmoid: bool) {
     } else {
         "rmsnorm_gate"
     };
-    let selected = if sigmoid {
-        "deltanet_fused_norm_sigmoid"
-    } else {
-        "deltanet_fused_norm"
-    };
+    let selected = crate::gemm::deltanet_fused_norm_shape_kernel(
+        sigmoid,
+        false,
+        on.be.prefers_deltanet_norm_wg128(on.banks[0].nv, sigmoid),
+    )
+    .0;
     assert!(
         split.contains(&"deltanet_strided") && split.contains(&norm),
         "actual Graph baseline missing: {split:?}"

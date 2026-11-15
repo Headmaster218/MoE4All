@@ -12610,9 +12610,15 @@ impl<'a> Recorder<'a> {
         delta_eps: f32,
         norm_eps: f32,
         sigmoid: bool,
+        row: Option<usize>,
     ) {
-        let (name, spv) = crate::gemm::deltanet_fused_norm_kernel(sigmoid);
-        let kernel = self.kernel_sg(name, spv, 9, 20, 32);
+        let (name, spv) = crate::gemm::deltanet_fused_norm_shape_kernel(
+            sigmoid,
+            row.is_some(),
+            self.be.prefers_deltanet_norm_wg128(nv, sigmoid),
+        );
+        let push_size = if row.is_some() { 28 } else { 20 };
+        let kernel = self.kernel_sg(name, spv, 9, push_size, 32);
         // The first word was unused nv. A runtime dim mirrors rmsnorm_gate's FP32 arithmetic.
         // The existing matcher fixes head_v/head_dim=128; nv still determines the grid below.
         let kd = 128usize;
@@ -12622,9 +12628,17 @@ impl<'a> Recorder<'a> {
             delta_eps.to_bits(),
             norm_eps.to_bits(),
             (1.0f32 / (kd as f32).sqrt()).to_bits(),
+            row.unwrap_or(0) as u32,
+            nv as u32,
         ];
         let buffers = [qkv, beta, alpha, acoef, dtbias, norm, gate, state, out].map(Self::vkb);
-        self.dispatch(kernel, &buffers, 2, bytemuck::cast_slice(&push), nv as u32);
+        self.dispatch(
+            kernel,
+            &buffers,
+            2,
+            &bytemuck::cast_slice(&push)[..push_size as usize],
+            nv as u32,
+        );
     }
 
     /// Strided DeltaNet: q/k/v read from same source buffer at offsets 0, nk*kd, 2*nk*kd.

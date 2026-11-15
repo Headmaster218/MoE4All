@@ -4153,6 +4153,21 @@ pub(crate) fn kda_spv() -> &'static [u32] {
 /// SPIR-V for DeltaNet reading q/k/v from a single strided source buffer (env-gated).
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn deltanet_fused_norm_kernel(sigmoid: bool) -> (&'static str, &'static [u32]) {
+    deltanet_fused_norm_row_kernel(sigmoid, false)
+}
+
+pub(crate) fn deltanet_fused_norm_row_kernel(
+    sigmoid: bool,
+    independent: bool,
+) -> (&'static str, &'static [u32]) {
+    deltanet_fused_norm_shape_kernel(sigmoid, independent, false)
+}
+
+pub(crate) fn deltanet_fused_norm_shape_kernel(
+    sigmoid: bool,
+    independent: bool,
+    wg128: bool,
+) -> (&'static str, &'static [u32]) {
     macro_rules! variant {
         ($name:literal) => {{
             static SPV: OnceLock<Vec<u32>> = OnceLock::new();
@@ -4165,7 +4180,19 @@ pub(crate) fn deltanet_fused_norm_kernel(sigmoid: bool) -> (&'static str, &'stat
             )
         }};
     }
-    if sigmoid {
+    if wg128 && independent && sigmoid {
+        variant!("deltanet_fused_norm_row_wg128_sigmoid")
+    } else if wg128 && independent {
+        variant!("deltanet_fused_norm_row_wg128")
+    } else if wg128 && sigmoid {
+        variant!("deltanet_fused_norm_wg128_sigmoid")
+    } else if wg128 {
+        variant!("deltanet_fused_norm_wg128")
+    } else if independent && sigmoid {
+        variant!("deltanet_fused_norm_row_sigmoid")
+    } else if independent {
+        variant!("deltanet_fused_norm_row")
+    } else if sigmoid {
         variant!("deltanet_fused_norm_sigmoid")
     } else {
         variant!("deltanet_fused_norm")

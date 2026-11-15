@@ -62,6 +62,59 @@ fn deltanet_norm_v2b_embedded_push_abi_is_twenty_bytes() {
     assert_eq!((1.0f32 / (kd as f32).sqrt()).to_bits(), 0x3db5_04f3);
 }
 
+#[test]
+fn row_and_workgroup_variants_keep_their_declared_shader_abi() {
+    for sigmoid in [false, true] {
+        for independent in [false, true] {
+            for small in [false, true] {
+                let (name, words) =
+                    crate::gemm::deltanet_fused_norm_shape_kernel(sigmoid, independent, small);
+                let mut at = 5;
+                let mut inst = Vec::new();
+                while at < words.len() {
+                    let len = (words[at] >> 16) as usize;
+                    assert!(len > 0 && at + len <= words.len(), "malformed {name}");
+                    inst.push((words[at] & 0xffff, &words[at..at + len]));
+                    at += len;
+                }
+                let variable = inst
+                    .iter()
+                    .find(|(op, w)| *op == 59 && w.len() >= 4 && w[3] == 9)
+                    .unwrap();
+                let pointer = inst
+                    .iter()
+                    .find(|(op, w)| *op == 32 && w.len() == 4 && w[1] == variable.1[1])
+                    .unwrap();
+                let structure = inst
+                    .iter()
+                    .find(|(op, w)| *op == 30 && w[1] == pointer.1[3])
+                    .unwrap();
+                let fields = if independent { 7 } else { 5 };
+                assert_eq!(structure.1.len(), fields + 2, "{name}: push fields");
+                for member in 0..fields {
+                    assert!(
+                        inst.iter().any(|(op, w)| *op == 72
+                            && w.len() == 5
+                            && w[1] == structure.1[1]
+                            && w[2] == member as u32
+                            && w[3] == 35
+                            && w[4] == member as u32 * 4),
+                        "{name}: member offset {member}"
+                    );
+                }
+                let group = if small { 128 } else { 256 };
+                assert!(
+                    inst.iter().any(|(op, w)| *op == 16
+                        && w.len() == 6
+                        && w[2] == 17
+                        && w[3..] == [group, 1, 1]),
+                    "{name}: local workgroup"
+                );
+            }
+        }
+    }
+}
+
 fn graph(nv: u32, act: Activation) -> Graph {
     let mut g = Graph::new();
     let qkv = g.input(TensorDesc::new(vec![(32 + nv as usize) * 128], DType::F32));
@@ -116,6 +169,306 @@ fn all_measured_head_ratios_and_both_gates_match() {
             assert_eq!(matched.eps, 1e-6);
             assert!(deltanet_norm_pair(&g, 1).is_none());
             assert!(deltanet_norm_pair(&g, usize::MAX).is_none());
+        }
+    }
+}
+
+fn independent_graph(nv: u32, act: Activation, lanes: u32) -> Graph {
+    let mut g = graph(nv, act);
+    g.independent_rows = true;
+    g.sequence_spans = (0..lanes)
+        .map(|row| SequenceSpan {
+            row_start: row,
+            rows: 1,
+            start_pos: row * 37,
+        })
+        .collect();
+    for id in [0, 1, 2, 6, 7] {
+        g.tensors[id].desc.shape[0] *= lanes as usize;
+    }
+    if let Op::DeltaNet { rows, .. } = &mut g.ops[0] {
+        *rows = lanes;
+    }
+    if let Op::GatedRmsNorm { rows, .. } = &mut g.ops[1] {
+        *rows = lanes;
+    }
+    g
+}
+
+#[test]
+fn independent_decode_only_accepts_complete_single_token_spans() {
+    for lanes in [1, 2, 4, 8] {
+        let g = independent_graph(48, Activation::Sigmoid, lanes);
+        assert!(deltanet_norm_pair(&g, 0).is_some());
+        let mut bad = g.clone();
+        bad.sequence_spans[0].rows = 2;
+        assert!(deltanet_norm_pair(&bad, 0).is_none());
+        let mut bad = g.clone();
+        bad.sequence_spans[0].row_start = 1;
+        assert!(deltanet_norm_pair(&bad, 0).is_none());
+        let mut bad = g.clone();
+        bad.sequence_spans.pop();
+        assert!(deltanet_norm_pair(&bad, 0).is_none());
+        let mut bad = g;
+        bad.mtp_verify = true;
+        assert!(deltanet_norm_pair(&bad, 0).is_none());
+    }
+}
+
+#[test]
+#[ignore = "serialized XTX rotating-state module benchmark"]
+fn independent_recurrent_norm_rotating_module() {
+    let index = std::env::var("INFR_TEST_DEVICE")
+        .unwrap_or_else(|_| "0".into())
+        .parse()
+        .unwrap();
+    let be = VulkanBackend::new_on(index).unwrap();
+    assert!(be.capabilities().name.contains("7900 XTX"));
+    let upload = |n: usize, seed: usize, usage| {
+        let values: Vec<_> = (0..n)
+            .map(|i| ((i * 13 + seed * 31) as f32 * 0.021).sin() * 0.3)
+            .collect();
+        let b = be.alloc(n * 4, usage).unwrap();
+        be.upload(b.as_ref(), bytemuck::cast_slice(&values))
+            .unwrap();
+        b
+    };
+    for (nv, sigmoid) in [(32usize, false), (48, true), (64, false)] {
+        for lanes in [1usize, 2, 4, 8] {
+            let stride = (32 + nv) * 128;
+            let x = upload(lanes * stride, 0, BufferUsage::Activations);
+            let beta = upload(lanes * nv, 1, BufferUsage::Activations);
+            let alpha = upload(lanes * nv, 2, BufferUsage::Activations);
+            let ac = upload(nv, 3, BufferUsage::Activations);
+            be.upload(ac.as_ref(), bytemuck::cast_slice(&vec![-0.2f32; nv]))
+                .unwrap();
+            let dt = upload(nv, 4, BufferUsage::Activations);
+            let norm = upload(128, 5, BufferUsage::Activations);
+            let gate = upload(lanes * nv * 128, 6, BufferUsage::Activations);
+            let out = upload(lanes * nv * 128, 7, BufferUsage::Activations);
+            let states: Vec<_> = (0..64)
+                .map(|bank| upload(nv * 16384, bank + 8, BufferUsage::KvCache))
+                .collect();
+            let stages = 64 / lanes;
+            let cmds: Vec<_> = (0..2)
+                .map(|side| {
+                    let rec = be.recorder_persistent().unwrap();
+                    for stage in 0..stages {
+                        for lane in 0..lanes {
+                            let state = states[stage * lanes + lane].as_ref();
+                            if side == 0 {
+                                rec.deltanet_strided_off(
+                                    x.as_ref(),
+                                    x.as_ref(),
+                                    x.as_ref(),
+                                    beta.as_ref(),
+                                    alpha.as_ref(),
+                                    ac.as_ref(),
+                                    dt.as_ref(),
+                                    state,
+                                    out.as_ref(),
+                                    1,
+                                    nv,
+                                    16,
+                                    128,
+                                    128,
+                                    1e-6,
+                                    stride,
+                                    lane * stride,
+                                    lane * nv,
+                                    lane * nv,
+                                    lane * nv * 128,
+                                );
+                            } else {
+                                rec.deltanet_gated_norm(
+                                    x.as_ref(),
+                                    beta.as_ref(),
+                                    alpha.as_ref(),
+                                    ac.as_ref(),
+                                    dt.as_ref(),
+                                    norm.as_ref(),
+                                    gate.as_ref(),
+                                    state,
+                                    out.as_ref(),
+                                    nv,
+                                    16,
+                                    1e-6,
+                                    1e-6,
+                                    sigmoid,
+                                    Some(lane),
+                                );
+                            }
+                        }
+                        if side == 0 {
+                            if sigmoid {
+                                rec.rmsnorm_gate_sigmoid(
+                                    out.as_ref(),
+                                    norm.as_ref(),
+                                    gate.as_ref(),
+                                    out.as_ref(),
+                                    lanes * nv,
+                                    128,
+                                    1e-6,
+                                );
+                            } else {
+                                rec.rmsnorm_gate(
+                                    out.as_ref(),
+                                    norm.as_ref(),
+                                    gate.as_ref(),
+                                    out.as_ref(),
+                                    lanes * nv,
+                                    128,
+                                    1e-6,
+                                );
+                            }
+                        }
+                    }
+                    rec.finish_record().unwrap()
+                })
+                .collect();
+            for cmd in &cmds {
+                cmd.replay().unwrap();
+            }
+            let mut samples = [Vec::new(), Vec::new()];
+            for _ in 0..5 {
+                for side in [0, 1, 1, 0] {
+                    let start = std::time::Instant::now();
+                    cmds[side].replay_n(3).unwrap();
+                    samples[side].push(start.elapsed().as_secs_f64() * 1e6 / (stages as f64 * 3.0));
+                }
+            }
+            for sample in &mut samples {
+                sample.sort_by(f64::total_cmp);
+            }
+            let old = samples[0][5];
+            let new = samples[1][5];
+            eprintln!("GDN_COLD_ROWS nv={nv} sigmoid={sigmoid} lanes={lanes} state_bytes={} split_us={old:.3} fused_us={new:.3} gain_pct={:.2} samples={samples:?}",64*nv*16384*4,(old/new-1.0)*100.0);
+        }
+    }
+}
+
+#[test]
+#[ignore = "serialized XTX numerical and untraced module qualification"]
+fn independent_recurrent_norm_matches_split_and_measures() {
+    use std::time::Instant;
+    let index = std::env::var("INFR_TEST_DEVICE")
+        .unwrap_or_else(|_| "0".into())
+        .parse()
+        .unwrap();
+    let mut cfg = (*VulkanBackend::cfg_from_env().unwrap()).clone();
+    cfg.spec.mtp = false;
+    cfg.kernels.vulkan.delta_strided = true;
+    cfg.kernels.vulkan.delta_fused_norm = false;
+    let baseline = VulkanBackend::new_on_with(index, Arc::new(cfg.clone())).unwrap();
+    cfg.kernels.vulkan.delta_fused_norm = true;
+    let candidate = VulkanBackend::new_on_with(index, Arc::new(cfg)).unwrap();
+    assert!(candidate.capabilities().name.contains("7900 XTX"));
+    assert!(deltanet_norm_enabled(&candidate));
+    for nv in [32usize, 48, 64] {
+        for act in [Activation::Silu, Activation::Sigmoid] {
+            for lanes in [1usize, 2, 4, 8] {
+                let mut g = independent_graph(nv as u32, act, lanes as u32);
+                let normal = TensorId(6);
+                let output = g.output(g.desc(normal).clone());
+                g.push(Op::Copy {
+                    src: normal,
+                    src_off: 0,
+                    dst: output,
+                    dst_off: 0,
+                    n: (lanes * nv * 128) as u32,
+                });
+                let mut all_buffers = Vec::new();
+                let mut plans = Vec::new();
+                for be in [&baseline, &candidate] {
+                    let mut inputs = Vec::new();
+                    for (id, tensor) in g.tensors.iter().enumerate() {
+                        if tensor.kind == TensorKind::Internal || id == 5 {
+                            continue;
+                        }
+                        let data: Vec<_> = (0..tensor.desc.numel())
+                            .map(|i| {
+                                if id == 3 {
+                                    -0.2
+                                } else if id == 8 {
+                                    1.0 + (i as f32 * 0.19).sin() * 0.3
+                                } else {
+                                    ((i * 17 + id * 79) as f32 * 0.021).sin() * 0.7
+                                }
+                            })
+                            .collect();
+                        let buffer = be.alloc(data.len() * 4, BufferUsage::Activations).unwrap();
+                        be.upload(buffer.as_ref(), bytemuck::cast_slice(&data))
+                            .unwrap();
+                        inputs.push((TensorId(id as u32), buffer));
+                    }
+                    let mut states = Vec::new();
+                    for lane in 0..lanes {
+                        let data: Vec<_> = (0..nv * 128 * 128)
+                            .map(|i| ((i * 7 + lane * 67) as f32 * 0.012).sin() * 0.3)
+                            .collect();
+                        let buffer = be.alloc(data.len() * 4, BufferUsage::KvCache).unwrap();
+                        be.upload(buffer.as_ref(), bytemuck::cast_slice(&data))
+                            .unwrap();
+                        states.push(buffer);
+                    }
+                    plans.push(be.compile(&g).unwrap());
+                    all_buffers.push((inputs, states));
+                }
+                let binds: Vec<_> = all_buffers
+                    .iter()
+                    .map(|(inputs, states)| {
+                        let mut bindings = Bindings::new();
+                        for (id, buffer) in inputs {
+                            bindings.bind(*id, buffer.as_ref());
+                        }
+                        bindings
+                            .bind_rows(TensorId(5), states.iter().map(|b| b.as_ref()).collect());
+                        bindings
+                    })
+                    .collect();
+                // Repeated mutation catches wrong lane bindings and cumulative state drift.
+                for step in 0..8 {
+                    baseline.execute(plans[0].as_ref(), &binds[0]).unwrap();
+                    candidate.execute(plans[1].as_ref(), &binds[1]).unwrap();
+                    for id in [output, TensorId(5)] {
+                        let count = if id == output { 1 } else { lanes };
+                        for lane in 0..count {
+                            let a = if id == output {
+                                binds[0].get(output).unwrap()
+                            } else {
+                                binds[0].get_rows(id).unwrap()[lane]
+                            };
+                            let b = if id == output {
+                                binds[1].get(output).unwrap()
+                            } else {
+                                binds[1].get_rows(id).unwrap()[lane]
+                            };
+                            let mut expected = vec![0u8; a.len_bytes()];
+                            let mut actual = vec![0u8; b.len_bytes()];
+                            baseline.download(a, &mut expected).unwrap();
+                            candidate.download(b, &mut actual).unwrap();
+                            assert_eq!(actual, expected, "nv={nv} act={act:?} lanes={lanes} step={step} tensor={id:?} lane={lane}");
+                        }
+                    }
+                }
+                let mut samples = [Vec::new(), Vec::new()];
+                for _ in 0..3 {
+                    for side in [0, 1, 1, 0] {
+                        let be = [&baseline, &candidate][side];
+                        let start = Instant::now();
+                        for _ in 0..24 {
+                            be.execute(plans[side].as_ref(), &binds[side]).unwrap();
+                        }
+                        samples[side].push(start.elapsed().as_secs_f64() * 1e6 / 24.0);
+                    }
+                }
+                for s in &mut samples {
+                    s.sort_by(f64::total_cmp);
+                }
+                let old = samples[0][3];
+                let new = samples[1][3];
+                eprintln!("GDN_ROWS nv={nv} gate={act:?} lanes={lanes} split_us={old:.3} fused_us={new:.3} gain_pct={:.2} output_state_bit_exact=true samples={samples:?}", (old/new-1.0)*100.0);
+            }
         }
     }
 }
@@ -307,11 +660,12 @@ fn deltanet_norm_complete_graph_matches_split() {
                 } else {
                     "rmsnorm_gate"
                 };
-                let fused_gate = if act == Activation::Sigmoid {
-                    "deltanet_fused_norm_sigmoid"
-                } else {
-                    "deltanet_fused_norm"
-                };
+                let fused_gate = crate::gemm::deltanet_fused_norm_shape_kernel(
+                    act == Activation::Sigmoid,
+                    false,
+                    candidate.prefers_deltanet_norm_wg128(nv, act == Activation::Sigmoid),
+                )
+                .0;
                 let split_names = baseline.built_kernel_names();
                 let fused_names = candidate.built_kernel_names();
                 assert!(split_names.contains(&"deltanet_strided"));
