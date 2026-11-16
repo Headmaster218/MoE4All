@@ -1641,7 +1641,10 @@ impl UnifiedVramPool {
         if shard_sizes.is_empty() || shard_sizes.contains(&0) {
             return Err(be("unified VRAM arena needs non-empty physical shards"));
         }
-        let arena = DeviceArena::new(vk, shard_sizes)?;
+        let runtime_bytes = expert_layout
+            .as_ref()
+            .map_or(0, |layout| layout.runtime_reserve_bytes);
+        let arena = DeviceArena::new(vk, shard_sizes, runtime_bytes)?;
         let backing = arena.backing();
         let ranges = UnifiedRangePool::new(arena.shard_sizes())
             .ok_or_else(|| be("unified VRAM arena has no physical shards"))?;
