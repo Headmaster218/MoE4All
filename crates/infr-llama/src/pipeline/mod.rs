@@ -14,6 +14,7 @@ use anyhow::Result;
 pub(crate) mod benchmark;
 mod host_sampling;
 mod placement;
+mod prefill;
 pub(crate) mod profile;
 #[cfg(test)]
 mod runtime_tests;

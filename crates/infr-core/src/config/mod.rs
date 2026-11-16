@@ -133,6 +133,10 @@ cfg_struct! {
         /// `INFR_UBATCH`: prefill micro-batch rows. `None` = no usable value; the profile /
         /// iGPU-adaptive fallback chain stays at its call site (R5).
         ubatch: Option<usize> = None,
+        /// Compute rows for an ordinary MoE stage whose routed experts are all resident.
+        /// Logical Prefill blocks keep `ubatch` rows and are accumulated before handoff.
+        /// Values below two disable local tiling. Paged stages and Decode batches are unchanged.
+        resident_prefill_ubatch: usize = 256,
         /// Was `INFR_UBATCH` / `--ubatch` supplied AT ALL, usable or not? The PRESENCE half of
         /// §6.12's two-consumer knob, and — like [`KvCfg::type_k_specified`] — a SEPARATE flag
         /// rather than `ubatch.is_some()`, because the two consumers disagree about an unusable

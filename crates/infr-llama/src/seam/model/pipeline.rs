@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, ensure, Result};
+use infr_core::WeightSource;
 
 use super::{open_backend, SeamModel};
 use crate::pipeline::{
@@ -10,6 +11,33 @@ use crate::pipeline::{
 use crate::seam::{layer_scope::LayerScope, StageSession};
 
 impl SeamModel {
+    /// Load-time proof only: every routed bank in this stage was explicitly pinned.
+    /// Automatic residency can be confirmed from the loaded backend after warmup.
+    pub(crate) fn stage_experts_are_pinned(&self, layers: &std::ops::Range<usize>) -> Result<bool> {
+        if self.cfg.moe.is_none() {
+            return Ok(false);
+        }
+        let pinned = crate::seam::expert_placement::ResidentLayers::parse(
+            &self.ecfg.paging.resident_layers,
+            self.cfg.n_layer,
+        )?;
+        let mut found = false;
+        for tensor in self.gguf.tensors() {
+            if crate::seam::moe_role_of(&tensor.name).is_none() {
+                continue;
+            }
+            if let Some(layer) =
+                crate::seam::exps_layer(&tensor.name).filter(|l| layers.contains(l))
+            {
+                found = true;
+                if !pinned.contains(layer) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// CLI one-shot frontend for the same persistent coordinator available to service integrations.
     pub fn generate_stage_pipeline(
         self: &Arc<Self>,

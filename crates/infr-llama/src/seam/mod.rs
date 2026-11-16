@@ -1635,6 +1635,15 @@ pub(crate) fn prefill_ubatch_ceiling(ec: &EngineConfig) -> usize {
         .unwrap_or_else(|| default_ubatch_rows(ec.device.auto_profile))
 }
 
+/// The resident compute shape is independent of the scheduler's logical block.
+/// Pageable stages do not use this cap: they amortize expert uploads over their admitted block.
+pub(crate) fn resident_prefill_compute_rows(ec: &EngineConfig, ceiling: usize) -> usize {
+    match ec.device.resident_prefill_ubatch {
+        0 | 1 => ceiling,
+        tile => ceiling.min(tile),
+    }
+}
+
 /// Did the user PIN a prefill chunk height? The PRESENCE half of `INFR_UBATCH` (§6.12) — the dense
 /// placement sweeps skip themselves when it is true, because the user's height is authoritative.
 /// True even for a value this reader cannot use (`0`, garbage): see [`ubatch_rows`].

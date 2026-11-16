@@ -257,6 +257,7 @@ impl SeamModel {
                 let candidates = seam::moe_ubatch_fallback_candidates(&self.ecfg)
                     .into_iter()
                     .map(|ubatch| {
+                        let ubatch = seam::resident_prefill_compute_rows(&self.ecfg, ubatch);
                         let state = seam::kv_state_reserve_bytes_scoped(
                             &self.cfg,
                             &self.ecfg,
@@ -466,16 +467,32 @@ impl SeamModel {
                             }
                         }
                         if self.cfg.moe.is_some() && self.ecfg.paging.cache.is_none() {
-                            // Residency changes only expert storage. Price the same KV layout
-                            // and commitment as a pageable stage at this shape and context.
-                            if let Some(seconds) = work.resident_seconds(&measured, reserved) {
+                            // Logical blocks remain large, but resident compute uses its own
+                            // smaller scratch and SWA capacity. No expert-upload lane is needed.
+                            let resident_rows =
+                                seam::resident_prefill_compute_rows(&self.ecfg, ubatch);
+                            let resident_state = seam::kv_state_reserve_bytes_scoped(
+                                &self.cfg,
+                                &self.ecfg,
+                                max_ctx,
+                                ring,
+                                resident_rows,
+                                k,
+                                v,
+                                Some(&scope),
+                            )
+                            .saturating_mul(slots as u64);
+                            let resident_reserved = reserve_at(resident_state, resident_rows);
+                            if let Some(seconds) =
+                                work.resident_seconds(&measured, resident_reserved)
+                            {
                                 if estimate.is_none_or(|best| {
                                     seconds < best.seconds
                                         || (seconds == best.seconds && best.resident_rows.is_none())
                                 }) {
                                     estimate = Some(StageCandidate {
                                         seconds,
-                                        resident_rows: Some(ubatch),
+                                        resident_rows: Some(resident_rows),
                                     });
                                 }
                             }

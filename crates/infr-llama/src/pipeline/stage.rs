@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
+use infr_core::backend::Backend;
 
 use super::{
     HostActivationRing, Sequence, SessionId, StageExecutor, StagePayload, StageResult, StageRole,
@@ -129,6 +130,9 @@ pub struct VulkanStageRunner {
     pins: Arc<crate::seam::PlacementPins>,
     transport: super::DeviceStageTransport,
     wake: Option<infr_vulkan::DecodeWake>,
+    /// Local compute capacity; scheduler/transport blocks retain their own larger row bound.
+    resident_prefill_rows: Option<usize>,
+    prefill_logical_ceiling: usize,
 }
 
 impl Drop for VulkanStageRunner {
@@ -161,11 +165,42 @@ impl VulkanStageRunner {
 
     pub(crate) fn use_placement_pins(&mut self, pins: Arc<crate::seam::PlacementPins>) {
         self.pins = pins;
+        if let Some(rows) = self.resident_prefill_rows {
+            let _placement = crate::seam::PlacementScope::enter(self.pins.clone());
+            crate::seam::cap_moe_ubatch(rows);
+        }
     }
 
     pub(crate) fn cap_resident_prefill(&mut self, rows: usize) {
         let _scope = crate::seam::PlacementScope::enter(self.pins.clone());
         crate::seam::cap_moe_ubatch(rows);
+        self.enable_resident_prefill(rows);
+    }
+
+    fn enable_resident_prefill(&mut self, rows: usize) {
+        let configured = self.model.engine_cfg().device.resident_prefill_ubatch;
+        if configured <= 1 || self.model.config().moe.is_none() {
+            return;
+        }
+        if !crate::seam::stage_prefill_rows(
+            &self.backend,
+            self.model.gguf(),
+            self.model.config(),
+            self.model.engine_cfg(),
+        )
+        .is_ok_and(|rows| rows > 1)
+        {
+            return;
+        }
+        let rows = crate::seam::resident_prefill_compute_rows(self.model.engine_cfg(), rows).max(1);
+        self.resident_prefill_rows = Some(rows);
+        let _placement = crate::seam::PlacementScope::enter(self.pins.clone());
+        crate::seam::cap_moe_ubatch(rows);
+    }
+
+    fn logical_prefill_rows(&self) -> usize {
+        self.prefill_logical_ceiling
+            .min(self.max_ctx.saturating_sub(1).max(1))
     }
 
     pub(crate) fn max_ctx(&self) -> usize {
@@ -187,6 +222,10 @@ impl VulkanStageRunner {
                 compute_units: caps.compute_units,
             },
         ));
+        let prefill_logical_ceiling = {
+            let _placement = crate::seam::PlacementScope::enter(pins.clone());
+            crate::seam::prefill_ubatch_ceiling(model.engine_cfg())
+        };
         // Record before device workers and auxiliary clients start. Recording lazily in a
         // handoff could contend with an auxiliary recorder using the shared command pool.
         let wake = if spec.role() != StageRole::Only
@@ -205,7 +244,10 @@ impl VulkanStageRunner {
         } else {
             None
         };
-        Self {
+        let pinned = model
+            .stage_experts_are_pinned(&spec.layers)
+            .unwrap_or(false);
+        let mut runner = Self {
             model,
             backend,
             spec,
@@ -224,7 +266,15 @@ impl VulkanStageRunner {
             pins,
             transport: Default::default(),
             wake,
+            resident_prefill_rows: None,
+            prefill_logical_ceiling,
+        };
+        if pinned {
+            let _placement = crate::seam::PlacementScope::enter(runner.pins.clone());
+            let rows = crate::seam::ubatch_rows(runner.model.engine_cfg());
+            runner.enable_resident_prefill(rows);
         }
+        runner
     }
 
     pub fn with_outbound_host_ring(mut self, ring: HostActivationRing) -> Result<Self> {
@@ -325,6 +375,14 @@ impl VulkanStageRunner {
             token_history: tokens,
             input,
         })?;
+        // An automatic all-resident load may not have had an explicit layer mask. Confirm
+        // the provider before enabling tiling; never shrink a pageable stage's upload block.
+        if self.model.config().moe.is_some()
+            && !self.backend.moe_paged()
+            && !self.backend.dense_paged()
+        {
+            self.enable_resident_prefill(crate::seam::ubatch_rows(self.model.engine_cfg()));
+        }
         self.max_ctx = self
             .runtime
             .get(&session)
@@ -459,8 +517,14 @@ impl VulkanStageRunner {
                 self.model.config(),
                 self.model.engine_cfg(),
             )?;
+        let rows = if self.resident_prefill_rows.is_some() {
+            self.logical_prefill_rows()
+        } else {
+            rows
+        };
         tracing::info!(device=%self.device_name(), first_layer=self.spec.layers.start,
-            end_layer=self.spec.layers.end, rows, slots=self.max_sessions, "multi-GPU stage initialized");
+            end_layer=self.spec.layers.end, rows, compute_rows=?self.resident_prefill_rows,
+            slots=self.max_sessions, "multi-GPU stage initialized");
         Ok(rows)
     }
 
@@ -692,15 +756,28 @@ impl StageExecutor for VulkanStageRunner {
                 self.model.engine_cfg(),
                 &request,
             )?;
-            prepared.prefill_rows = target.plan_runtime_prefill(
+            let logical_rows = self.resident_prefill_rows.map(|_| {
+                request
+                    .prefill_rows
+                    .unwrap_or_else(|| self.logical_prefill_rows())
+                    .min(self.logical_prefill_rows())
+            });
+            let compute_rows = match (logical_rows, self.resident_prefill_rows) {
+                (Some(logical), Some(compute)) => Some(logical.min(compute)),
+                _ => request.prefill_rows,
+            };
+            let admitted_rows = target.plan_runtime_prefill(
                 &self.backend,
                 self.model.gguf(),
                 self.model.config(),
                 self.model.engine_cfg(),
                 request.prompt.len(),
                 prepared.cached_tokens,
-                request.prefill_rows,
+                compute_rows,
             )?;
+            prepared.prefill_rows = logical_rows
+                .filter(|_| admitted_rows.is_some_and(|n| n > 1))
+                .or(admitted_rows);
             Ok(prepared)
         })();
         if let Ok(prepared) = &result {
@@ -769,7 +846,20 @@ impl StageExecutor for VulkanStageRunner {
             None
         }
         .unwrap_or_else(|| crate::seam::ubatch_rows(self.model.engine_cfg()));
-        anyhow::ensure!(rows <= row_limit, "stage work exceeds its admitted ubatch");
+        let compute_rows = if matches!(task.work, WorkKind::Prefill { .. }) {
+            self.resident_prefill_rows.map(|tile| tile.min(row_limit))
+        } else {
+            None
+        };
+        let logical_limit = if compute_rows.is_some() {
+            self.logical_prefill_rows()
+        } else {
+            row_limit
+        };
+        anyhow::ensure!(
+            rows <= logical_limit,
+            "stage work exceeds its admitted ubatch"
+        );
         let sample = task.work.samples();
         if let Some(input) = &task.input {
             anyhow::ensure!(input.hidden() == c.n_embd, "stage hidden width mismatch");
@@ -804,23 +894,52 @@ impl StageExecutor for VulkanStageRunner {
                     );
             }
         }
-        let payload = self.model.execute_vulkan_pipeline_stage(
-            &self.backend,
-            &self.spec,
-            self.runtime.get_mut(&task.session).unwrap(),
-            &task.token_history,
-            task.input,
-            self.outbound.as_ref(),
-            self.max_ctx,
-            position,
-            rows,
-            matches!(task.work, WorkKind::Decode { .. }),
-            sample,
-            &mut [],
-            &mut Vec::new(),
-            task.multimodal.as_deref(),
-            &self.transport,
-        )?;
+        let runtime = self.runtime.get_mut(&task.session).unwrap();
+        // Internal tiles are not separate handoffs. A one-row tail must return host rows,
+        // while ordinary one-row Prefill and Decode retain the existing device transport.
+        let tile_transport = super::DeviceStageTransport::default();
+        let mut forward = |range: std::ops::Range<usize>,
+                           input,
+                           sample,
+                           outbound: Option<&HostActivationRing>,
+                           tiled: bool| {
+            self.model.execute_vulkan_pipeline_stage(
+                &self.backend,
+                &self.spec,
+                runtime,
+                &task.token_history[..position + range.end],
+                input,
+                outbound,
+                self.max_ctx,
+                position + range.start,
+                range.end - range.start,
+                matches!(task.work, WorkKind::Decode { .. }),
+                sample,
+                &mut [],
+                &mut Vec::new(),
+                task.multimodal.as_deref(),
+                if tiled {
+                    &tile_transport
+                } else {
+                    &self.transport
+                },
+            )
+        };
+        let payload = if let Some(tile) = compute_rows.filter(|&tile| rows > tile) {
+            super::prefill::execute_tiles(
+                rows,
+                tile,
+                c.n_embd,
+                (c.qwen4exp || c.deepseek4).then_some(c.hc_mult * c.n_embd),
+                task.input.as_ref(),
+                self.outbound.as_ref(),
+                matches!(self.spec.role(), StageRole::Last | StageRole::Only),
+                sample,
+                |range, input, sample| forward(range, input, sample, None, true),
+            )?
+        } else {
+            forward(0..rows, task.input, sample, self.outbound.as_ref(), false)?
+        };
         self.idle.extend(
             self.runtime
                 .get_mut(&task.session)
