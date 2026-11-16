@@ -1047,17 +1047,6 @@ pub(super) fn next_token_ready(
         && kv_depth_ready(graph, scratch, bindings, positions)
 }
 
-fn prepared_fusions(plan: &VkDecodePlan, fuse_add: bool) -> infr_core::fusion::FusionPlan {
-    let mut fusions = plan.setup_analysis.fusions(fuse_add);
-    if plan.graph.independent_rows {
-        fusions.kv_write.clear();
-        for index in &plan.setup_analysis.write_kv {
-            fusions.skip.remove(index);
-        }
-    }
-    fusions
-}
-
 #[cfg(test)]
 fn predicted_position_matches(graph: &Graph, position: usize) -> bool {
     next_positions_supported(graph, &[position])
@@ -1719,6 +1708,22 @@ fn record_with_horizon(
             }
         }
     }
+    // A fused Linear may consume the strided input belonging to the following op,
+    // even when the recording horizon ends just after that Linear.
+    for &index in &plan.setup_analysis.e2b {
+        if index < end && e2b_gate_candidate(be_, graph, index, scratch, bindings).is_some() {
+            let (reads, writes) = graph.ops[index + 1].io_inline();
+            ids.extend(reads.into_iter().chain(writes));
+        }
+    }
+    for &index in &plan.setup_analysis.q8_candidates {
+        if index < end {
+            if let Some(op) = graph.ops.get(index + 1) {
+                let (reads, writes) = op.io_inline();
+                ids.extend(reads.into_iter().chain(writes));
+            }
+        }
+    }
     let tensors = ids
         .into_iter()
         .map(|id| {
@@ -1756,42 +1761,25 @@ fn record_with_horizon(
     // identities are already in `tensors` via io_inline; do not replace those positions with
     // the predicted token index (multimodal RoPE positions need not equal cache offsets).
     let analysis = &plan.setup_analysis;
-    let fusions = prepared_fusions(plan, be_.cfg().kernels.vulkan.fuse_add);
+    let fusions = plan.setup_analysis.fusions(linear_add_fusion_enabled(be_));
     let mut skip = fusions.skip;
     let shared_ops = analysis.shared_fusions(be_, graph, scratch, bindings, &mut skip)?;
-    if be_.cfg().kernels.vulkan.hc_up_mix {
-        recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
-        skip.extend(
-            analysis
-                .hc
-                .iter()
-                .filter(|(i, _)| *i < end)
-                .filter_map(|&(i, pair)| {
-                    hc_up_mix_candidate(be_, pair, scratch, bindings).map(|_| i + 1)
-                }),
-        );
-    }
-    if be_.cfg().kernels.vulkan.ple_gate_norm_lds {
-        recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
-        skip.extend(
-            analysis
-                .ple
-                .iter()
-                .filter(|(i, _)| *i < end)
-                .filter_map(|&(i, pair)| {
-                    ple_gate_norm_candidate(be_, graph, i, pair, scratch, bindings).map(|_| i + 1)
-                }),
-        );
-    }
-    if deltanet_norm_enabled(be_) {
-        skip.extend(analysis.delta.iter().filter(|&&i| i < end).map(|&i| i + 1));
-    }
+    recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
+    analysis.extend_peephole_skips(be_, graph, scratch, bindings, &mut skip, end);
     recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
     let mode = RopeMode::Static(&rope_positions);
     let segmented = analysis.segmented_fusions(be_, graph, scratch, bindings, &mode, &skip)?;
     recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
     skip.extend(segmented.keys().map(|&i| i + 1));
-    let empty = HashMap::new();
+    let flat_q8 = q8_kv_write_fusions(
+        be_,
+        graph,
+        scratch,
+        bindings,
+        &mode,
+        analysis.q8_candidates.iter().copied().filter(|&i| i < end),
+    )?;
+    skip.extend(flat_q8.keys().map(|&i| i + 1));
     let mut transient = Vec::new();
     let mut dynamic = Vec::new();
     let mut memo = None;
@@ -1909,7 +1897,7 @@ fn record_with_horizon(
             scratch,
             bindings,
             &fusions.kv_write,
-            &empty,
+            &flat_q8,
             &segmented,
             &fusions.linear_add,
             &mode,
@@ -3339,11 +3327,8 @@ mod tests {
         );
         let plan = VkDecodePlan::new_cpu(&graph, false, true);
         let original = plan.setup_analysis.fusions(true);
-        assert!(!original.kv_write.is_empty());
-        assert!(original.skip.contains(&1));
-        let prepared = prepared_fusions(&plan, true);
-        assert!(prepared.kv_write.is_empty());
-        assert!(!prepared.skip.contains(&1));
+        assert!(original.kv_write.is_empty());
+        assert!(!original.skip.contains(&1));
         let states = [CpuBuffer::new(256, 0x1000), CpuBuffer::new(256, 0x2000)];
         let scratch = cpu_scratch(&graph);
         let mut bindings = Bindings::new();

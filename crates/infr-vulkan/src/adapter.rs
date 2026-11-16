@@ -35,6 +35,13 @@ mod deferred_prepare_tests;
 #[cfg(test)]
 #[path = "adapter_dense_mmq_fallback_tests.rs"]
 mod dense_mmq_fallback_tests;
+#[cfg(test)]
+#[path = "adapter_e2b_fusion_contract.rs"]
+mod e2b_fusion_contract;
+
+#[cfg(test)]
+#[path = "adapter_flat_q8_fusion_contract.rs"]
+mod flat_q8_fusion_contract;
 #[path = "adapter_moe_compute.rs"]
 mod moe_compute;
 #[cfg(test)]
@@ -3111,18 +3118,35 @@ pub(crate) const MLA_MAX_KEY_LEN: u32 = 576;
 /// MIRRORS `#define MLA_MAX_KV_LORA_RANK` in `shaders/mla.comp`; see [`MLA_MAX_KEY_LEN`].
 pub(crate) const MLA_MAX_KV_LORA_RANK: u32 = 512;
 
-/// Record-once-only Q8 K-write fusion. The shared core peephole deliberately covers f16 caches;
+/// Flat Q8 K-write fusion, shared by static, prepared and params replay recording.
+/// The shared core peephole deliberately covers f16 caches;
 /// this Vulkan extension additionally recognizes QkNormRope -> WriteKv(Q8_0) when the destination
 /// is a flat BDA cache and the one-row decode kernel can quantize the rotated row in LDS.
-fn q8_kv_write_replay_fusions(
+fn q8_kv_write_fusions(
+    be_: &VulkanBackend,
     graph: &Graph,
     scratch: &[Option<Box<dyn Buffer>>],
     bindings: &Bindings,
+    mode: &RopeMode<'_>,
+    candidates: impl IntoIterator<Item = usize>,
 ) -> Result<HashMap<usize, TensorId>> {
     let mut out = HashMap::new();
-    for (i, op) in graph.ops.iter().enumerate() {
+    if !be_.cfg().kernels.vulkan.q8_kv_write_fusion
+        || graph.independent_rows
+        || !graph.sequence_spans.is_empty()
+        || graph.no_decode_replay
+    {
+        // The producer's exact-arithmetic opt-out also preserves the original f16 frontier.
+        return Ok(out);
+    }
+    for i in candidates {
+        let op = &graph.ops[i];
         let Op::QkNormRope {
             dst,
+            positions,
+            n_head,
+            head_dim,
+            rope_dim,
             rows: 1,
             x_stride: 0,
             freq_factors: None,
@@ -3139,21 +3163,58 @@ fn q8_kv_write_replay_fusions(
         let Some(Op::WriteKv {
             src,
             cache,
+            row_stride,
+            pos,
             rows: 1,
             ..
         }) = graph.ops.get(i + 1)
         else {
             continue;
         };
+        let width = *n_head as usize * *head_dim as usize;
         if src != dst
+            || *n_head == 0
+            || *head_dim == 0
+            || *head_dim > 512
+            || !head_dim.is_multiple_of(32)
+            || *rope_dim > *head_dim
+            || !rope_dim.is_multiple_of(2)
+            || *row_stride as usize != width
+            || graph.desc(*cache).numel() == 0
+            || !graph.desc(*cache).numel().is_multiple_of(width)
             || !matches!(graph.desc(*cache).dtype, infr_core::DType::Q8_0)
             || !infr_core::fusion::dst_only_read_by_next(graph, i + 2, *dst)
         {
             continue;
         }
+        if let RopeMode::Static(positions0) = mode {
+            let capacity = graph.desc(*cache).numel() / width;
+            let Some(&absolute) = positions0.get(&positions.0) else {
+                continue;
+            };
+            // RoPE is absolute, while WriteKv may already carry a ring-relative row.
+            if absolute % capacity != *pos as usize % capacity {
+                continue;
+            }
+        }
         let cache_buf = resolve(scratch, bindings, *cache)?;
         if cache_buf.device_addr().is_some() && segmented_kv_view(cache_buf).is_none() {
-            out.insert(i, *cache);
+            let Op::QkNormRope { x, weight, .. } = op else {
+                unreachable!()
+            };
+            let cache_bytes = graph.desc(*cache).numel() / 32 * 34;
+            let inputs = [
+                (*x, width * 4),
+                (*weight, *head_dim as usize * 4),
+                (*positions, 4),
+            ];
+            if inputs.into_iter().all(|(id, bytes)| {
+                resolve(scratch, bindings, id).is_ok_and(|input| {
+                    physical_views_disjoint(cache_buf, cache_bytes, input, bytes)
+                })
+            }) {
+                out.insert(i, *cache);
+            }
         }
     }
     Ok(out)
@@ -4555,6 +4616,20 @@ fn lower_op(
             out_f,
             w_off,
         } => {
+            if let Some(pair) = e2b_gate_candidate(be_, graph, op_idx, scratch, bindings) {
+                rec.e2b_gate(
+                    r(pair.weight)?,
+                    r(pair.x)?,
+                    r(pair.up)?,
+                    pair.offset,
+                    pair.stride,
+                    r(pair.dst)?,
+                    pair.rows,
+                    pair.input,
+                    pair.output,
+                );
+                return Ok(());
+            }
             let (m, in_f, out_f, w_off) = (
                 *m as usize,
                 *in_f as usize,
@@ -6886,8 +6961,9 @@ fn lower_op(
             ..
         } => {
             if let Some(&cache) = fused_q8_kv_write.get(&op_idx) {
-                let RopeMode::Dynamic(params) = mode else {
-                    return Err(be("Q8 K-write fusion requires record-once decode"));
+                let params = match mode {
+                    RopeMode::Dynamic(params) => *params,
+                    RopeMode::Static(_) => r(*positions)?,
                 };
                 let out = r(cache)?;
                 let addr = out
@@ -6898,7 +6974,7 @@ fn lower_op(
                 rec.qk_norm_rope_q8_dyn_at(
                     r(*x)?,
                     r(*weight)?,
-                    *params,
+                    params,
                     out,
                     addr,
                     *rows as usize,
@@ -10380,11 +10456,14 @@ fn record_decode_replay(
         plan.kv_write.remove(&op);
         plan.skip.remove(&(op + 1));
     }
-    let fused_q8_kv_write = if be_.cfg().kernels.vulkan.q8_kv_write_fusion {
-        q8_kv_write_replay_fusions(graph, &scratch, bindings)?
-    } else {
-        HashMap::new()
-    };
+    let fused_q8_kv_write = q8_kv_write_fusions(
+        be_,
+        graph,
+        &scratch,
+        bindings,
+        &RopeMode::Dynamic(params.as_ref()),
+        analysis.q8_candidates.iter().copied(),
+    )?;
     let fused_q8_segmented_write = analysis.segmented_fusions(
         be_,
         graph,
@@ -10398,7 +10477,14 @@ fn record_decode_replay(
     let mut skip_op = plan.skip;
     skip_op.extend(fused_q8_kv_write.keys().map(|&i| i + 1));
     skip_op.extend(fused_q8_segmented_write.keys().map(|&i| i + 1));
-    analysis.extend_peephole_skips(be_, graph, &scratch, bindings, &mut skip_op);
+    analysis.extend_peephole_skips(
+        be_,
+        graph,
+        &scratch,
+        bindings,
+        &mut skip_op,
+        graph.ops.len(),
+    );
 
     let shared_ops = analysis.shared_fusions(be_, graph, &scratch, bindings, &mut skip_op)?;
 
@@ -10454,56 +10540,6 @@ fn record_decode_replay(
                     .end_segment()
                     .map_err(|e| be(e.to_string()))?,
             );
-        }
-        // Peephole: fuse Op::Linear (f32, m<=4) + Op::GatedAct (Gelu, strided up) into one
-        // e2b_gate dispatch for E2B per-layer inp_gate projections.
-        if let Op::Linear {
-            x,
-            weight,
-            dst,
-            m,
-            in_f,
-            out_f,
-            ..
-        } = op
-        {
-            if graph.desc(*weight).dtype == infr_core::DType::F32
-                && *m <= 4
-                && op_idx + 1 < graph.ops.len()
-            {
-                if let Op::GatedAct {
-                    gate: g_gate,
-                    up: g_up,
-                    dst: g_dst,
-                    act: Activation::Gelu,
-                    up_off: g_off,
-                    up_stride: g_stride,
-                    ..
-                } = &graph.ops[op_idx + 1]
-                {
-                    if *g_gate == *dst && *g_dst == *dst && *g_stride > 0 {
-                        let (w_, x_, up_, y_) = (
-                            resolve(&scratch, bindings, *weight)?,
-                            resolve(&scratch, bindings, *x)?,
-                            resolve(&scratch, bindings, *g_up)?,
-                            resolve(&scratch, bindings, *dst)?,
-                        );
-                        rec.e2b_gate(
-                            w_,
-                            x_,
-                            up_,
-                            *g_off as usize,
-                            *g_stride as usize,
-                            y_,
-                            *m as usize,
-                            *in_f as usize,
-                            *out_f as usize,
-                        );
-                        skip_op.insert(op_idx + 1);
-                        continue;
-                    }
-                }
-            }
         }
         lower_op(
             be_,
@@ -11270,14 +11306,103 @@ fn preflight_stages<'a>(
 
 /// Immutable topology only. Bound positions, KV commits, addresses, paging and device gates
 /// deliberately remain execute-time decisions; the two fusion plans cover either config value.
+#[derive(Clone, Copy)]
+struct E2bGatePair {
+    x: TensorId,
+    weight: TensorId,
+    up: TensorId,
+    dst: TensorId,
+    rows: usize,
+    input: usize,
+    output: usize,
+    offset: usize,
+    stride: usize,
+}
+fn e2b_gate_at(graph: &Graph, i: usize) -> Option<E2bGatePair> {
+    let Op::Linear {
+        x,
+        weight,
+        dst,
+        m,
+        in_f,
+        out_f,
+        w_off: 0,
+    } = *graph.ops.get(i)?
+    else {
+        return None;
+    };
+    if graph.desc(weight).dtype != infr_core::DType::F32 || !(1..=4).contains(&m) {
+        return None;
+    }
+    let Op::GatedAct {
+        gate,
+        up,
+        dst: out,
+        rows,
+        nff,
+        act: Activation::Gelu,
+        up_off,
+        up_stride,
+        gate_stride: 0,
+        gate_block_width: 0,
+        swiglu_clamp: None,
+    } = *graph.ops.get(i + 1)?
+    else {
+        return None;
+    };
+    if gate != dst || out != dst || rows != m || nff != out_f || up_stride == 0 {
+        return None;
+    }
+    Some(E2bGatePair {
+        x,
+        weight,
+        up,
+        dst,
+        rows: m as usize,
+        input: in_f as usize,
+        output: out_f as usize,
+        offset: up_off as usize,
+        stride: up_stride as usize,
+    })
+}
+fn e2b_gate_candidate(
+    be_: &VulkanBackend,
+    graph: &Graph,
+    i: usize,
+    scratch: &[Option<Box<dyn Buffer>>],
+    bindings: &Bindings,
+) -> Option<E2bGatePair> {
+    // Dense-streamed weights use a separately supplied address; leave that legacy ABI alone.
+    let pair = e2b_gate_at(graph, i)?;
+    if be_.dense_paged() {
+        return None;
+    }
+    let dst = crate::as_vk_buf(resolve(scratch, bindings, pair.dst).ok()?).ok()?;
+    let end = dst.sub_offset.checked_add(dst.size)?;
+    for id in [pair.x, pair.weight, pair.up] {
+        let value = resolve(scratch, bindings, id).ok()?;
+        if id == pair.weight && value.device_addr().is_none() {
+            return None;
+        }
+        let value = crate::as_vk_buf(value).ok()?;
+        if value.buffer == dst.buffer
+            && value.sub_offset < end
+            && dst.sub_offset < value.sub_offset.checked_add(value.size)?
+        {
+            return None;
+        }
+    }
+    Some(pair)
+}
+
 struct GraphSetupAnalysis {
     rope_ids: Vec<TensorId>,
     rope_ops: Vec<(usize, TensorId)>,
-    write_kv: Vec<usize>,
     q8_candidates: Vec<usize>,
     q8_facts: Q8SegmentedGraphFacts,
     shared: [Vec<(usize, PagedMoeShared)>; 2],
     hc: Vec<(usize, HcUpMixPair)>,
+    e2b: Vec<usize>,
     ple: Vec<(usize, PleGateNormPair)>,
     delta: Vec<usize>,
     token_rows_match: bool,
@@ -11292,6 +11417,7 @@ impl GraphSetupAnalysis {
         let mut write_kv = Vec::new();
         let mut q8_candidates = Vec::new();
         let mut hc = Vec::new();
+        let mut e2b = Vec::new();
         let mut ple = Vec::new();
         let mut delta = Vec::new();
         for (i, op) in graph.ops.iter().enumerate() {
@@ -11307,6 +11433,9 @@ impl GraphSetupAnalysis {
             match op {
                 Op::WriteKv { .. } => write_kv.push(i),
                 Op::Linear { .. } => {
+                    if e2b_gate_at(graph, i).is_some() {
+                        e2b.push(i);
+                    }
                     if let Some(pair) = hc_up_mix_at(graph, i) {
                         hc.push((i, pair));
                     }
@@ -11344,18 +11473,27 @@ impl GraphSetupAnalysis {
         Self {
             rope_ids,
             rope_ops,
-            write_kv,
             q8_candidates,
             q8_facts: Q8SegmentedGraphFacts::analyze(graph),
             shared: std::array::from_fn(|verify| {
                 paged_moe_shared_candidates_with_policy(graph, false, verify != 0).collect()
             }),
             hc,
+            e2b,
             ple,
             delta,
             token_rows_match,
             fusions: std::array::from_fn(|add| {
-                infr_core::fusion::plan_fusions(graph, &graph_fusion_cfg(add != 0))
+                let mut plan = infr_core::fusion::plan_fusions(graph, &graph_fusion_cfg(add != 0));
+                // Independent sequences have separate cache bindings. This is a graph fact,
+                // shared by ordinary, prepared and replay analysis rather than reinterpreted.
+                if graph.independent_rows {
+                    plan.kv_write.clear();
+                    for index in &write_kv {
+                        plan.skip.remove(index);
+                    }
+                }
+                plan
             }),
         }
     }
@@ -11379,19 +11517,36 @@ impl GraphSetupAnalysis {
         scratch: &ScratchSet,
         bindings: &Bindings,
         skip: &mut HashSet<usize>,
+        end: usize,
     ) {
+        skip.extend(
+            self.e2b.iter().filter(|&&i| i < end).filter_map(|&i| {
+                e2b_gate_candidate(be_, graph, i, scratch, bindings).map(|_| i + 1)
+            }),
+        );
         if deltanet_norm_enabled(be_) {
-            skip.extend(self.delta.iter().map(|&i| i + 1));
+            skip.extend(self.delta.iter().filter(|&&i| i < end).map(|&i| i + 1));
         }
         if be_.can_run_subgroup32() && be_.cfg().kernels.vulkan.hc_up_mix {
-            skip.extend(self.hc.iter().filter_map(|&(i, pair)| {
-                hc_up_mix_candidate(be_, pair, scratch, bindings).map(|_| i + 1)
-            }));
+            skip.extend(
+                self.hc
+                    .iter()
+                    .filter(|(i, _)| *i < end)
+                    .filter_map(|&(i, pair)| {
+                        hc_up_mix_candidate(be_, pair, scratch, bindings).map(|_| i + 1)
+                    }),
+            );
         }
         if be_.cfg().kernels.vulkan.ple_gate_norm_lds {
-            skip.extend(self.ple.iter().filter_map(|&(i, pair)| {
-                ple_gate_norm_candidate(be_, graph, i, pair, scratch, bindings).map(|_| i + 1)
-            }));
+            skip.extend(
+                self.ple
+                    .iter()
+                    .filter(|(i, _)| *i < end)
+                    .filter_map(|&(i, pair)| {
+                        ple_gate_norm_candidate(be_, graph, i, pair, scratch, bindings)
+                            .map(|_| i + 1)
+                    }),
+            );
         }
     }
 
@@ -11483,6 +11638,7 @@ impl GraphSetupAnalysis {
 struct StageSetup {
     rope_pos: HashMap<u32, usize>,
     fused_kv_write: HashMap<usize, (TensorId, usize)>,
+    fused_q8_kv_write: HashMap<usize, TensorId>,
     fused_q8_segmented_write: HashMap<usize, Q8SegmentedWrite>,
     fused_add: HashMap<usize, (TensorId, TensorId)>,
     skip_op: HashSet<usize>,
@@ -11566,14 +11722,6 @@ impl StageSetup {
                 }
             }
         }
-        if graph.independent_rows {
-            // A fused K write targets one cache binding, while independent rows own distinct caches.
-            // Leave every WriteKv explicit so its row-aware lowering can select the right sequence.
-            plan.kv_write.clear();
-            for idx in &analysis.write_kv {
-                plan.skip.remove(idx);
-            }
-        }
         if let Some(elapsed) = infr_core::pager_profile::elapsed(setup_part_t0) {
             infr_core::pager_profile::record_backend_setup_part(
                 infr_core::pager_profile::BackendSetupKind::Fusion,
@@ -11583,6 +11731,14 @@ impl StageSetup {
         drop(fusion_trace);
         let kv_trace = infr_core::timeline::span("backend_setup_kv_bindings");
         let fused_kv_write = plan.kv_write;
+        let fused_q8_kv_write = q8_kv_write_fusions(
+            be_,
+            graph,
+            scratch,
+            bindings,
+            &RopeMode::Static(&rope_pos),
+            analysis.q8_candidates.iter().copied(),
+        )?;
         let fused_q8_segmented_write = analysis.segmented_fusions(
             be_,
             graph,
@@ -11593,6 +11749,7 @@ impl StageSetup {
         )?;
         let fused_add = plan.linear_add;
         let mut skip_op = plan.skip;
+        skip_op.extend(fused_q8_kv_write.keys().map(|&i| i + 1));
         skip_op.extend(fused_q8_segmented_write.keys().map(|&i| i + 1));
         drop(kv_trace);
         // Qwen small-m peephole, with exact-shape Verify fusion explicitly opt-in. Only suppress the
@@ -11616,10 +11773,18 @@ impl StageSetup {
         // still carry one routed row per draft token and can use the same resident continuation
         // protocol once that exact row count is recognized here.
         let token_row_moe = analysis.token_rows_match;
-        analysis.extend_peephole_skips(be_, graph, scratch, bindings, &mut skip_op);
+        analysis.extend_peephole_skips(
+            be_,
+            graph,
+            scratch,
+            bindings,
+            &mut skip_op,
+            graph.ops.len(),
+        );
         Ok(Self {
             rope_pos,
             fused_kv_write,
+            fused_q8_kv_write,
             fused_q8_segmented_write,
             fused_add,
             skip_op,
@@ -11643,6 +11808,19 @@ impl StageSetup {
             *position = actual;
         }
         if changed {
+            for &index in self.fused_q8_kv_write.keys() {
+                self.skip_op.remove(&(index + 1));
+            }
+            self.fused_q8_kv_write = q8_kv_write_fusions(
+                be_,
+                graph,
+                scratch,
+                bindings,
+                &RopeMode::Static(&self.rope_pos),
+                compiled.setup_analysis.q8_candidates.iter().copied(),
+            )?;
+            self.skip_op
+                .extend(self.fused_q8_kv_write.keys().map(|&i| i + 1));
             for &index in self.fused_q8_segmented_write.keys() {
                 self.skip_op.remove(&(index + 1));
             }
@@ -12715,13 +12893,13 @@ fn execute_static_walk(
     let StageSetup {
         rope_pos,
         fused_kv_write,
+        fused_q8_kv_write,
         fused_q8_segmented_write,
         fused_add,
         skip_op,
         paged_moe_shared,
         token_row_moe,
     } = setup;
-    let fused_q8_kv_write = HashMap::new();
     // Transient buffers allocated inside the op loop (GEMM/attention/MoE scratch) must outlive the
     // recorder — hold them here so they drop only after `rec.finish()` submits.
     let transient = &mut forward.transient;
@@ -12901,7 +13079,7 @@ fn execute_static_walk(
     // submit splitter, the shutdown poll, the paged-MoE hand-off, the dense-streaming stage) is
     // device-specific and stays here, so this path keeps its own loop body rather than an
     // `OpDispatch`. `record_decode_replay` can't even use this much — its skip set is MUTATED
-    // mid-walk by the E2B `Linear`+`GatedAct` peephole.
+    // by binding-sensitive fusion admission before recording.
     let live_ops: Vec<_> = infr_core::exec::live_ops(&graph.ops, &skip_op).collect();
     let mut live_pos = live_ops.partition_point(|(index, _)| *index < prepared_end);
     let prepared_complete_forward = prepared_end == graph.ops.len()

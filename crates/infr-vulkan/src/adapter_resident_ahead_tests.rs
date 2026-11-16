@@ -186,7 +186,6 @@ fn graph_setup_cached_candidates_match_original_scans_and_config() {
         assert_eq!(cached.q8_facts.peers, facts.peers);
         assert_eq!(cached.q8_facts.dead_scratch, facts.dead_scratch);
         assert_eq!(cached.rope_ids.len(), 1);
-        assert_eq!(cached.write_kv, [5]);
         for disabled in [false, true] {
             for verify in [false, true] {
                 assert_eq!(
