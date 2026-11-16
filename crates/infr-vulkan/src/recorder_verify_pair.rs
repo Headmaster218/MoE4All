@@ -13,7 +13,7 @@ pub(crate) fn shared_iq2_verify_fusion_allowed(backend: &VulkanBackend) -> bool 
         true,
         cfg.gemv.id_grid_nr,
         native_id_sg_choice(infr_core::DType::Iq2S, 2560, 640, &cfg.gemv).is_some(),
-        backend.use_paged_grid_buffer(2560, 640, 4),
+        backend.use_expert_grid_buffer(2560, 640, 4),
     ) {
         return false;
     }
@@ -38,14 +38,14 @@ pub(crate) fn baseline_policy(
             }
         }
     }
-    if backend.use_paged_grid_buffer(k, n, rows) {
+    if backend.use_expert_grid_buffer(k, n, rows) {
         let grid = match dtype {
             infr_core::DType::Iq2S => &backend.iq2s_grid,
             infr_core::DType::Iq3S => &backend.iq3s_grid,
             _ => return None,
         };
         if grid.is_some() {
-            let nr = backend.paged_grid_buffer_nr();
+            let nr = backend.expert_grid_buffer_nr();
             let build = if cohort.shared_q8 {
                 crate::gemm::native_idm_grid_buffer_shared_spv(dtype, nr)
             } else {

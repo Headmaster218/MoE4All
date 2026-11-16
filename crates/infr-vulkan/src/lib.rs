@@ -392,7 +392,7 @@ fn automatic_device_vram_budget_cap(
 }
 
 const AUTO_SUBMIT_INITIAL_CAP: usize = 16;
-fn use_paged_grid_buffer(
+fn use_expert_grid_buffer(
     requested: Option<bool>,
     measured_device: bool,
     k: usize,
@@ -3696,8 +3696,8 @@ impl VulkanBackend {
         cfg!(target_os = "windows") && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3
     }
 
-    pub(crate) fn use_paged_grid_buffer(&self, k: usize, n: usize, rows: usize) -> bool {
-        use_paged_grid_buffer(
+    pub(crate) fn use_expert_grid_buffer(&self, k: usize, n: usize, rows: usize) -> bool {
+        use_expert_grid_buffer(
             self.cfg().kernels.vulkan.gemv.id_grid_buffer,
             self.measured_decode_kernel_device(),
             k,
@@ -3706,7 +3706,7 @@ impl VulkanBackend {
         )
     }
 
-    pub(crate) fn paged_grid_buffer_nr(&self) -> u32 {
+    pub(crate) fn expert_grid_buffer_nr(&self) -> u32 {
         self.cfg()
             .kernels
             .vulkan
@@ -10274,17 +10274,17 @@ mod tests {
                 (2560, 641, 1),
             ] {
                 assert_eq!(
-                    use_paged_grid_buffer(None, measured_device, k, n, rows),
+                    use_expert_grid_buffer(None, measured_device, k, n, rows),
                     measured_device && k == 2560 && n == 640 && (1..=3).contains(&rows)
                 );
-                assert!(!use_paged_grid_buffer(
+                assert!(!use_expert_grid_buffer(
                     Some(false),
                     measured_device,
                     k,
                     n,
                     rows
                 ));
-                assert!(use_paged_grid_buffer(
+                assert!(use_expert_grid_buffer(
                     Some(true),
                     measured_device,
                     k,

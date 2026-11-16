@@ -5157,6 +5157,47 @@ fn main() {
             ));
         }
     }
+    // Pair compute variants across weight address providers; only their ABI differs.
+    let expert_twins: Vec<_> = builds
+        .iter()
+        .filter_map(|(src, dst, defs)| {
+            if src == "native_gemv_id_multi"
+                && defs.iter().any(|d| d == "-DPAGED")
+                && !defs.iter().any(|d| d == "-DSHARED_Q8")
+                && defs
+                    .iter()
+                    .any(|d| d.starts_with("-DNR=") || d.contains("GRID_BUFFER"))
+            {
+                Some((
+                    src.clone(),
+                    dst.strip_suffix("_paged").unwrap().to_owned(),
+                    defs.iter().filter(|d| *d != "-DPAGED").cloned().collect(),
+                ))
+            } else if src.starts_with("native_gemm_mmq_")
+                && defs.iter().any(|d| d == "-DPAGED")
+                && defs.iter().any(|d| d == "-DPACKED_DECODE")
+                && !defs.iter().any(|d| d == "-DBN_TILE=128u")
+            {
+                Some((
+                    src.clone(),
+                    dst.replace("_xpg", "_xp"),
+                    defs.iter().filter(|d| *d != "-DPAGED").cloned().collect(),
+                ))
+            } else if src.starts_with("native_gemm_mmq_")
+                && defs.iter().any(|d| d == "-DBN_TILE=128u")
+                && defs.iter().any(|d| d == "-DEXPERT_GRID")
+                && !defs.iter().any(|d| d == "-DPAGED")
+            {
+                let mut paged = defs.clone();
+                paged.push("-DPAGED".to_owned());
+                Some((src.clone(), dst.replace("_xp", "_xpg"), paged))
+            } else {
+                None
+            }
+        })
+        .filter(|(_, dst, _)| !builds.iter().any(|(_, existing, _)| existing == dst))
+        .collect();
+    builds.extend(expert_twins);
     // Portable workgroup-reduction twins for the matrix/expert kernels whose fast builds use
     // subgroup arithmetic. Keep the original names and SPIR-V untouched: wave32 continues to
     // select those byte-for-byte, while subgroup-incompatible devices resolve the `_portable`

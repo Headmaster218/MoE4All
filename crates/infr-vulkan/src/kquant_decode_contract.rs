@@ -49,8 +49,8 @@ impl Profile {
                 "native_gemm_mmq_q6k_packed_xpg32",
             ),
             (DType::Q6K, false) => (
-                "native_gemm_mmq_q6k_xp32w",
-                "native_gemm_mmq_q6k_packed_xp32w",
+                "native_gemm_mmq_q6k_xp32",
+                "native_gemm_mmq_q6k_packed_xp32",
             ),
             _ => unreachable!(),
         }

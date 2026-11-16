@@ -86,8 +86,8 @@ fn exact_native_gu(nr: usize) {
             println!(
                 "TREE64_WIDE_NR_ORACLE profile={} rows={rows} native_kernels={names:?} grid_buffer_policy={} grid_buffer_nr={} id_grid_nr={} candidate_nr={nr} artifact=builtin_sdk_spv",
                 p.name,
-                be.use_paged_grid_buffer(p.ne, p.nff, rows),
-                be.paged_grid_buffer_nr(),
+                be.use_expert_grid_buffer(p.ne, p.nff, rows),
+                be.expert_grid_buffer_nr(),
                 be.cfg().kernels.vulkan.gemv.id_grid_nr
             );
             assert!(

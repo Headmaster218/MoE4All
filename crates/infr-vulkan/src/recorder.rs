@@ -71,6 +71,10 @@ mod pair_verify_contract;
 #[cfg(test)]
 #[path = "portable_kernel_ab_tests.rs"]
 mod portable_kernel_ab_tests;
+
+#[cfg(test)]
+#[path = "expert_address_contract.rs"]
+mod expert_address_contract;
 #[path = "recorder_verify_pair.rs"]
 mod verify_pairs;
 pub(crate) use verify_pairs::baseline_policy as verify_pair_baseline_policy;
@@ -302,9 +306,34 @@ const MOE_EXPERT_SMALL_TILE_AVG_ROWS: usize = 24;
 ///   65.0ms → 69.2ms (+6.5%, a LOSS).
 ///
 /// 1024 sits between the two (768 vs 2048) with room on both sides. The `small_tile` (BM=32)
-/// path keeps its own unconditional n%128 wide-N rule — at 256 threads it has no occupancy
-/// penalty to trade against, so it wants wide-N at every K.
+/// path uses wide-N when its output groups fill the device; the common rule below
+/// also keeps indexed BM64 on its measured faster narrow variant.
 const MOE_EXPERT_WIDE_BN_MAX_K: usize = 1024;
+
+// Both address providers share this rule. Indexed BM64/BN128 is numerically
+// qualified but slower in the measured Q4_K/Q6_K matrix, so it keeps BN64.
+// Contiguous BM64 retains its existing fast variant; BM32 wide is shared.
+// This is a shader/address-ABI distinction, not a resident/pageable layer test.
+fn expert_wide_tile(
+    rows: usize,
+    used: usize,
+    experts: usize,
+    k: usize,
+    n: usize,
+    compute_units: u32,
+    max_threads: u32,
+    indexed: bool,
+) -> bool {
+    let avg = rows.saturating_mul(used) / experts.max(1);
+    let small = avg <= MOE_EXPERT_SMALL_TILE_AVG_ROWS;
+    let groups = experts
+        .min(rows.saturating_mul(used))
+        .saturating_mul(n / 128);
+    n.is_multiple_of(128)
+        && max_threads >= if small { 256 } else { 512 }
+        && (small || (!indexed && k <= MOE_EXPERT_WIDE_BN_MAX_K))
+        && (compute_units == 0 || groups >= compute_units as usize)
+}
 
 /// Dense A_GLOBAL warp-GEMM `matmul_native_f16a` (n128_ag, non-split-K family) BM=64 → BM=32
 /// row-tile crossover, in real batched-prefill rows `m`. MTP verify's draft window runs a batched
@@ -674,7 +703,7 @@ fn kquant_packed_applies(
             (infr_core::DType::Q3K, _, false) => {
                 matches!((k, n), (3072, 1024) | (1024, 3072))
             }
-            (infr_core::DType::Q6K, true, false) | (infr_core::DType::Q6K, false, true) => {
+            (infr_core::DType::Q6K, _, _) => {
                 matches!((k, n), (2048, 512) | (512, 2048))
             }
             _ => false,
@@ -713,7 +742,7 @@ fn packed_mmq_preserves_wide_and_unmeasured_fallbacks() {
                                 };
                                 let route = match dtype {
                                     DType::Q3K => !wide_bn,
-                                    DType::Q6K => paged != wide_bn,
+                                    DType::Q6K => true,
                                     _ => false,
                                 };
                                 assert_eq!(
@@ -770,6 +799,26 @@ fn iq4_pair_lut_keeps_unmeasured_devices_and_shapes_on_fallback() {
     }
 }
 
+/// Physical weight addressing; an indexed bank may also be immutable.
+enum ExpertWeights<'a> {
+    Contiguous {
+        address: u64,
+        stride: u32,
+        offset: usize,
+    },
+    Indexed {
+        address: u64,
+        stride: u32,
+        lut: &'a dyn Buffer,
+        base: usize,
+    },
+}
+impl ExpertWeights<'_> {
+    fn indexed(&self) -> bool {
+        matches!(self, Self::Indexed { .. })
+    }
+}
+
 /// ONE dtype-keyed source of truth for batched-MoE expert-GEMM kernel selection, driving BOTH the
 /// resident (`_xp`) dispatch in [`Recorder::matmul_mmq_experts`] and the paged (`_xpg`) one in
 /// [`Recorder::matmul_mmq_experts_paged`]. Each previously carried its own ~180-line dtype→kernel
@@ -785,9 +834,9 @@ struct MoeMmqDesc {
     /// Resident non-wide: `_xp` (big BM=64 tile) / `_xp32` (small BM=32 tile).
     xp: MmqKern,
     xp32: MmqKern,
-    /// Resident wide-BN (`_xp128` big-tile / `_xp32w` small-tile) — Q4_K/Q6_K only, else `None`.
+    /// Wide-BN big/small tiles, paired as [contiguous, indexed] for Q4_K/Q6_K.
     /// The caller only reads this when `wide_bn`, which it only sets for Q4_K/Q6_K.
-    xp_wide: Option<(MmqKern, MmqKern)>,
+    wide: Option<[(MmqKern, MmqKern); 2]>,
     /// Paged: `_xpg` (big-tile) / `_xpg32` (small-tile).
     xpg: MmqKern,
     xpg32: MmqKern,
@@ -805,16 +854,28 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_q4k_xp32",
                 g::native_gemm_mmq_q4k_xp32_spv(),
             ),
-            xp_wide: Some((
+            wide: Some([
                 (
-                    "native_gemm_mmq_q4k_xp128",
-                    g::native_gemm_mmq_q4k_xp128_spv(),
+                    (
+                        "native_gemm_mmq_q4k_xp128",
+                        g::native_gemm_mmq_q4k_xp128_spv(),
+                    ),
+                    (
+                        "native_gemm_mmq_q4k_xp32w",
+                        g::native_gemm_mmq_q4k_xp32w_spv(),
+                    ),
                 ),
                 (
-                    "native_gemm_mmq_q4k_xp32w",
-                    g::native_gemm_mmq_q4k_xp32w_spv(),
+                    (
+                        "native_gemm_mmq_q4k_xpg128",
+                        g::native_gemm_mmq_q4k_xpg128_spv(),
+                    ),
+                    (
+                        "native_gemm_mmq_q4k_xpg32w",
+                        g::native_gemm_mmq_q4k_xpg32w_spv(),
+                    ),
                 ),
-            )),
+            ]),
             xpg: ("native_gemm_mmq_q4k_xpg", g::native_gemm_mmq_q4k_xpg_spv()),
             xpg32: (
                 "native_gemm_mmq_q4k_xpg32",
@@ -828,16 +889,28 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_q6k_xp32",
                 g::native_gemm_mmq_q6k_xp32_spv(),
             ),
-            xp_wide: Some((
+            wide: Some([
                 (
-                    "native_gemm_mmq_q6k_xp128",
-                    g::native_gemm_mmq_q6k_xp128_spv(),
+                    (
+                        "native_gemm_mmq_q6k_xp128",
+                        g::native_gemm_mmq_q6k_xp128_spv(),
+                    ),
+                    (
+                        "native_gemm_mmq_q6k_xp32w",
+                        g::native_gemm_mmq_q6k_xp32w_spv(),
+                    ),
                 ),
                 (
-                    "native_gemm_mmq_q6k_xp32w",
-                    g::native_gemm_mmq_q6k_xp32w_spv(),
+                    (
+                        "native_gemm_mmq_q6k_xpg128",
+                        g::native_gemm_mmq_q6k_xpg128_spv(),
+                    ),
+                    (
+                        "native_gemm_mmq_q6k_xpg32w",
+                        g::native_gemm_mmq_q6k_xpg32w_spv(),
+                    ),
                 ),
-            )),
+            ]),
             xpg: ("native_gemm_mmq_q6k_xpg", g::native_gemm_mmq_q6k_xpg_spv()),
             xpg32: (
                 "native_gemm_mmq_q6k_xpg32",
@@ -851,7 +924,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_q8_0_xp32",
                 g::native_gemm_mmq_q8_0_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_q8_0_xpg",
                 g::native_gemm_mmq_q8_0_xpg_spv(),
@@ -868,7 +941,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_q5_0_xp32",
                 g::native_gemm_mmq_q5_0_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_q5_0_xpg",
                 g::native_gemm_mmq_q5_0_xpg_spv(),
@@ -885,7 +958,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_q5k_xp32",
                 g::native_gemm_mmq_q5k_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: ("native_gemm_mmq_q5k_xpg", g::native_gemm_mmq_q5k_xpg_spv()),
             xpg32: (
                 "native_gemm_mmq_q5k_xpg32",
@@ -899,7 +972,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_q5_1_xp32",
                 g::native_gemm_mmq_q5_1_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_q5_1_xpg",
                 g::native_gemm_mmq_q5_1_xpg_spv(),
@@ -916,7 +989,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_q2_k_xp32",
                 g::native_gemm_mmq_q2_k_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_q2_k_xpg",
                 g::native_gemm_mmq_q2_k_xpg_spv(),
@@ -933,7 +1006,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_q3_k_xp32",
                 g::native_gemm_mmq_q3_k_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_q3_k_xpg",
                 g::native_gemm_mmq_q3_k_xpg_spv(),
@@ -950,7 +1023,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_q4_0_xp32",
                 g::native_gemm_mmq_q4_0_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_q4_0_xpg",
                 g::native_gemm_mmq_q4_0_xpg_spv(),
@@ -967,7 +1040,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_q4_1_xp32",
                 g::native_gemm_mmq_q4_1_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_q4_1_xpg",
                 g::native_gemm_mmq_q4_1_xpg_spv(),
@@ -987,7 +1060,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_iq4_nl_xp32",
                 g::native_gemm_mmq_iq4_nl_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_iq4_nl_xpg",
                 g::native_gemm_mmq_iq4_nl_xpg_spv(),
@@ -1007,7 +1080,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_iq4_xs_xp32",
                 g::native_gemm_mmq_iq4_xs_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_iq4_xs_xpg",
                 g::native_gemm_mmq_iq4_xs_xpg_spv(),
@@ -1027,7 +1100,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_iq2_s_xp32",
                 g::native_gemm_mmq_iq2_s_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_iq2_s_xpg",
                 g::native_gemm_mmq_iq2_s_xpg_spv(),
@@ -1047,7 +1120,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_iq2_xs_xp32",
                 g::native_gemm_mmq_iq2_xs_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_iq2_xs_xpg",
                 g::native_gemm_mmq_iq2_xs_xpg_spv(),
@@ -1067,7 +1140,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_iq3_s_xp32",
                 g::native_gemm_mmq_iq3_s_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_iq3_s_xpg",
                 g::native_gemm_mmq_iq3_s_xpg_spv(),
@@ -1087,7 +1160,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_iq3_xxs_xp32",
                 g::native_gemm_mmq_iq3_xxs_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_iq3_xxs_xpg",
                 g::native_gemm_mmq_iq3_xxs_xpg_spv(),
@@ -1107,7 +1180,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_mxfp4_xp32",
                 g::native_gemm_mmq_mxfp4_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_mxfp4_xpg",
                 g::native_gemm_mmq_mxfp4_xpg_spv(),
@@ -1127,7 +1200,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_nvfp4_xp32",
                 g::native_gemm_mmq_nvfp4_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_nvfp4_xpg",
                 g::native_gemm_mmq_nvfp4_xpg_spv(),
@@ -1144,7 +1217,7 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 "native_gemm_mmq_q2_0_xp32",
                 g::native_gemm_mmq_q2_0_xp32_spv(),
             ),
-            xp_wide: None,
+            wide: None,
             xpg: (
                 "native_gemm_mmq_q2_0_xpg",
                 g::native_gemm_mmq_q2_0_xpg_spv(),
@@ -15960,99 +16033,26 @@ impl<'a> Recorder<'a> {
         n_expert: usize,
         n_used: usize,
     ) {
-        // The stacked expert bank is read from its resident-BDA arena address, never a bound SSBO.
-        // `pc.m` is REPURPOSED as the per-expert BYTE stride applied on the pointer
-        // (`w_addr += uint64_t(ex) * uint64_t(pc.m)`, see the shaders' STREAMED EXPERT_GRID arm) —
-        // [`expert_stride_bytes`] converts the caller's element-space `stride` using the dtype's
-        // GGUF block layout. `w_base` passes through unchanged (the small within-bank element
-        // offset the shader still adds). The vacated weight-SSBO slot takes a small FILLER (`qa`,
-        // same convention as [`Self::matmul_mmq`]) so the binding count/order matches the shader's
-        // layout. Push layout matches the shaders' STREAMED PC struct: `m(=stride bytes), n, k,
-        // w_base, arena_lo, arena_hi`.
-        let arena_addr = w
-            .device_addr()
-            .expect("resident-BDA weight: matmul_mmq_experts requires a u64 BDA device address");
-        self.label_next(stage);
-        let avg_rows = rows.saturating_mul(n_used) / n_expert.max(1);
-        let small_tile = avg_rows <= MOE_EXPERT_SMALL_TILE_AVG_ROWS;
-        let wide_bn = n.is_multiple_of(128)
-            && (small_tile || k <= MOE_EXPERT_WIDE_BN_MAX_K)
-            && matches!(dtype, infr_core::DType::Q4K | infr_core::DType::Q6K);
-        let bm: usize = if small_tile { 32 } else { 64 };
-        let bn: usize = if wide_bn { 128 } else { 64 };
-        // Kernel selection from the SINGLE dtype→kernel table shared with the paged twin (see
-        // [`moe_mmq_desc`]) — resident suffix + tile picked here, byte-identical to the old inline
-        // match. `wide_bn` is only ever set for Q4_K/Q6_K (see its definition above), which are the
-        // only dtypes carrying `xp_wide`.
-        let desc = moe_mmq_desc(dtype).unwrap_or_else(|| {
-            unreachable!(
-                "batched MoE expert GEMM (streamed): the MOE_MMQ_DTYPES set only (Q4_0/Q4_1/Q4_K/\
-                 Q5_K/Q6_K/Q8_0/Q5_0/Q5_1/Q2_K/Q3_K/Q2_0/IQ4_NL/IQ4_XS/IQ2_S/IQ3_S/MXFP4/NVFP4)"
-            )
-        });
-        let (name, spv) = if wide_bn {
-            let (w128, w32w) = desc
-                .xp_wide
-                .expect("wide_bn is set only for Q4_K/Q6_K, which carry xp_wide");
-            if small_tile {
-                w32w
-            } else {
-                w128
-            }
-        } else if small_tile {
-            desc.xp32
-        } else {
-            desc.xp
-        };
-        let nb = desc.resident_nb;
-        let (name, spv) = if kquant_packed_applies(
-            self.vk().kquant_packed_decode,
-            self.be.prefers_kquant_packed_decode(),
-            small_tile,
-            false,
-            wide_bn,
+        self.matmul_mmq_expert_bank(
             dtype,
+            stage,
+            qa,
+            dact,
+            sact,
+            ExpertWeights::Contiguous {
+                address: w.device_addr().expect("expert BDA"),
+                stride: expert_stride_bytes(dtype, stride),
+                offset: w_base,
+            },
+            counts,
+            offsets,
+            c,
+            rows,
             k,
             n,
-        ) {
-            crate::gemm::kquant_packed_kernel(dtype, false, wide_bn)
-        } else {
-            (name, spv)
-        };
-        let (name, spv) = if iq4_pair_lut_applies(
-            self.vk().iq4_pair_lut,
-            self.be.prefers_iq4_pair_lut(),
-            dtype,
-            k,
-            n,
-        ) {
-            crate::gemm::iq4_pair_lut_kernel(small_tile, false)
-        } else {
-            (name, spv)
-        };
-        let kern = self.kernel(name, spv, nb, 24);
-        let mut push = [0u8; 24];
-        let stride_bytes = expert_stride_bytes(dtype, stride);
-        push[0..4].copy_from_slice(&stride_bytes.to_ne_bytes()); // pc.m = per-expert BYTE stride
-        push[4..8].copy_from_slice(&(n as u32).to_ne_bytes());
-        push[8..12].copy_from_slice(&(k as u32).to_ne_bytes());
-        push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
-        push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
-        push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
-        let gx = (rows.div_ceil(bm) * (n / bn)) as u32;
-        let mut bufs = vec![Self::vkb(qa), Self::vkb(dact)];
-        if let Some(sa) = sact {
-            bufs.push(Self::vkb(sa));
-        }
-        // The vacated weight-SSBO slot takes a small FILLER (`qa`) — same convention as
-        // `matmul_mmq_at`'s dense twin; the arena is read by device address, not this slot.
-        bufs.extend_from_slice(&[
-            Self::vkb(qa),
-            Self::vkb(counts),
-            Self::vkb(offsets),
-            Self::vkb(c),
-        ]);
-        self.dispatch3(kern, &bufs, 1, &push, gx, n_expert as u32, 1);
+            n_expert,
+            n_used,
+        );
     }
 
     /// [`Self::matmul_mmq_experts`]'s paged twin: `arena` is a `GpuPager` arena (uniform slots)
@@ -16094,33 +16094,120 @@ impl<'a> Recorder<'a> {
         n_expert: usize,
         n_used: usize,
     ) {
+        self.matmul_mmq_expert_bank(
+            dtype,
+            stage,
+            qa,
+            dact,
+            sact,
+            ExpertWeights::Indexed {
+                address: arena_addr,
+                stride: slot_bytes,
+                lut,
+                base: lut_base,
+            },
+            counts,
+            offsets,
+            c,
+            rows,
+            k,
+            n,
+            n_expert,
+            n_used,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_mmq_expert_bank(
+        &self,
+        dtype: infr_core::DType,
+        stage: &'static str,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: Option<&dyn Buffer>,
+        weights: ExpertWeights<'_>,
+        counts: &dyn Buffer,
+        offsets: &dyn Buffer,
+        c: &dyn Buffer,
+        rows: usize,
+        k: usize,
+        n: usize,
+        n_expert: usize,
+        n_used: usize,
+    ) {
+        let paged = weights.indexed();
         self.label_next(stage);
         let avg_rows = rows.saturating_mul(n_used) / n_expert.max(1);
         let small_tile = avg_rows <= MOE_EXPERT_SMALL_TILE_AVG_ROWS;
+        // The indexed packed Q6_K narrow tile remains faster in the measured small-M
+        // matrix. Keep its wide twin available without enabling a known regression.
+        let indexed_packed_q6 = paged
+            && dtype == infr_core::DType::Q6K
+            && kquant_packed_applies(
+                self.vk().kquant_packed_decode,
+                self.be.prefers_kquant_packed_decode(),
+                small_tile,
+                true,
+                false,
+                dtype,
+                k,
+                n,
+            );
+        let wide_bn = !indexed_packed_q6
+            && expert_wide_tile(
+                rows,
+                n_used,
+                n_expert,
+                k,
+                n,
+                self.be.caps().compute_units,
+                self.be
+                    .shared
+                    .max_compute_workgroup_invocations
+                    .min(self.be.shared.max_compute_workgroup_size_x),
+                weights.indexed(),
+            )
+            && matches!(dtype, infr_core::DType::Q4K | infr_core::DType::Q6K);
         let bm: usize = if small_tile { 32 } else { 64 };
-        // Kernel selection from the SAME dtype→kernel table as the resident twin (see
-        // [`moe_mmq_desc`]): paged uses the `_xpg`/`_xpg32` variants and one MORE binding than
-        // resident (the LUT slot — `nb = resident_nb + 1`). Min-carrying dtypes (Q4_K/Q5_K/Q5_1/
-        // Q4_1) thus land at 8 bindings, the rest at 7; byte-identical to the old inline match.
+        let bn: usize = if wide_bn { 128 } else { 64 };
+        // Kernel selection from the SINGLE dtype→kernel table shared with the paged twin (see
+        // [`moe_mmq_desc`]); both address providers use this same tile and feature
+        // selection. `wide_bn` is only set for Q4_K/Q6_K, which are the
+        // only dtypes carrying `wide`.
         let desc = moe_mmq_desc(dtype).unwrap_or_else(|| {
             unreachable!(
-                "paged batched MoE expert GEMM: the MOE_MMQ_PAGED_DTYPES set only \
-                 (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q2_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/IQ2_S/\
-                 IQ3_S/MXFP4/NVFP4)"
+                "batched MoE expert GEMM (streamed): the MOE_MMQ_DTYPES set only (Q4_0/Q4_1/Q4_K/\
+                 Q5_K/Q6_K/Q8_0/Q5_0/Q5_1/Q2_K/Q3_K/Q2_0/IQ4_NL/IQ4_XS/IQ2_S/IQ3_S/MXFP4/NVFP4)"
             )
         });
-        let (name, spv) = if small_tile { desc.xpg32 } else { desc.xpg };
+        let (name, spv) = if wide_bn {
+            let (w128, w32w) =
+                desc.wide.expect("wide_bn requires paired wide tiles")[usize::from(paged)];
+            if small_tile {
+                w32w
+            } else {
+                w128
+            }
+        } else {
+            match (paged, small_tile) {
+                (false, false) => desc.xp,
+                (false, true) => desc.xp32,
+                (true, false) => desc.xpg,
+                (true, true) => desc.xpg32,
+            }
+        };
+        let nb = desc.resident_nb + usize::from(paged);
         let (name, spv) = if kquant_packed_applies(
             self.vk().kquant_packed_decode,
             self.be.prefers_kquant_packed_decode(),
             small_tile,
-            true,
-            false,
+            paged,
+            wide_bn,
             dtype,
             k,
             n,
         ) {
-            crate::gemm::kquant_packed_kernel(dtype, true, false)
+            crate::gemm::kquant_packed_kernel(dtype, paged, wide_bn)
         } else {
             (name, spv)
         };
@@ -16131,39 +16218,51 @@ impl<'a> Recorder<'a> {
             k,
             n,
         ) {
-            crate::gemm::iq4_pair_lut_kernel(small_tile, true)
+            crate::gemm::iq4_pair_lut_kernel(small_tile, paged)
         } else {
             (name, spv)
         };
-        let nb = desc.resident_nb + 1;
-        let kern = self.kernel(name, spv, nb, 28);
         let mut push = [0u8; 28];
-        // pc.m unused in the PAGED build (slot bases come from the LUT); pc.w_base carries the
-        // layer's LUT window base.
         push[4..8].copy_from_slice(&(n as u32).to_ne_bytes());
         push[8..12].copy_from_slice(&(k as u32).to_ne_bytes());
-        push[12..16].copy_from_slice(&(lut_base as u32).to_ne_bytes());
-        // Arena base address (lo/hi) + per-slot byte stride: the `-DPAGED` mmq shader reads the
-        // arena by device address (native_weight_addr.glsl), not through the old WB binding.
-        push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
-        push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
-        push[24..28].copy_from_slice(&slot_bytes.to_ne_bytes());
-        let gx = (rows.div_ceil(bm) * (n / 64)) as u32;
+        let (address, stride, base, filler) = match weights {
+            ExpertWeights::Contiguous {
+                address,
+                stride,
+                offset,
+            } => (address, stride, offset, qa),
+            ExpertWeights::Indexed {
+                address,
+                stride,
+                lut,
+                base,
+            } => (address, stride, base, lut),
+        };
+        push[0..4].copy_from_slice(&(if paged { 0 } else { stride }).to_ne_bytes());
+        push[12..16].copy_from_slice(&(base as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(address as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&((address >> 32) as u32).to_ne_bytes());
+        push[24..28].copy_from_slice(&stride.to_ne_bytes());
+        let push = &push[..if paged { 28 } else { 24 }];
+        let kern = self.kernel(name, spv, nb, push.len() as u32);
         let mut bufs = vec![Self::vkb(qa), Self::vkb(dact)];
         if let Some(sa) = sact {
             bufs.push(Self::vkb(sa));
         }
-        // The old arena WB binding is now unread by the shader (arena is device-address addressed);
-        // its descriptor slot takes a harmless filler (`lut` — a valid, small, read-only buffer),
-        // keeping the binding count and every subsequent binding number unchanged.
-        bufs.extend_from_slice(&[
-            Self::vkb(lut),
-            Self::vkb(lut),
-            Self::vkb(counts),
-            Self::vkb(offsets),
-            Self::vkb(c),
-        ]);
-        self.dispatch3(kern, &bufs, 1, &push, gx, n_expert as u32, 1);
+        bufs.push(Self::vkb(filler));
+        if paged {
+            bufs.push(Self::vkb(filler));
+        }
+        bufs.extend_from_slice(&[Self::vkb(counts), Self::vkb(offsets), Self::vkb(c)]);
+        self.dispatch3(
+            kern,
+            &bufs,
+            1,
+            push,
+            (rows.div_ceil(bm) * (n / bn)) as u32,
+            n_expert as u32,
+            1,
+        );
     }
 
     /// Batched-MoE epilogue: `dst[t] = Σ_s bucket_wts[p]·y_all[p]` over the token's `n_used`
@@ -16350,34 +16449,24 @@ impl<'a> Recorder<'a> {
         out_f: usize,
         rows: usize,
     ) {
-        assert_native_k("linear_native_id_multi_at", in_f);
-        let mut push = [0u8; 32];
-        push[0..4].copy_from_slice(&(in_f as u32).to_ne_bytes());
-        push[4..8].copy_from_slice(&(out_f as u32).to_ne_bytes());
-        push[8..12].copy_from_slice(&(n_used as u32).to_ne_bytes());
-        push[12..16].copy_from_slice(&stride_bytes.to_ne_bytes());
-        push[16..20].copy_from_slice(&(x_per_slot as u32).to_ne_bytes());
-        push[20..24].copy_from_slice(&(rows as u32).to_ne_bytes());
-        push[24..28].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
-        push[28..32].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
-        let bufs = [Self::vkb(x), Self::vkb(x), Self::vkb(ids), Self::vkb(y)];
-        if rows == 1 && self.fixed_decode_subgroup() {
-            if let Some(nr) = native_id_sg_choice(dtype, in_f, out_f, self.gemv()) {
-                if let Some((name, spv)) =
-                    crate::gemm::native_idm_sg_build_spv(dtype, nr, self.sg16())
-                {
-                    let k = self.kernel_sg(name, spv, 4, 32, self.sgp());
-                    let groups = (n_used * out_f.div_ceil(nr as usize)) as u32;
-                    self.dispatch_wide(k, &bufs, 1, &push, groups);
-                    return;
-                }
-            }
-        }
-        let (name, spv) =
-            crate::gemm::native_idm_build_spv(dtype).expect("native idm streamed spv");
-        let (name, spv) = self.portable_matrix_kernel(name, spv);
-        let k = self.kernel(name, spv, 4, 32);
-        self.dispatch_wide(k, &bufs, 1, &push, (rows * n_used * out_f) as u32);
+        self.linear_native_id_expert_bank(
+            dtype,
+            ExpertWeights::Contiguous {
+                address: arena_addr,
+                stride: stride_bytes,
+                offset: 0,
+            },
+            ids,
+            n_used,
+            x,
+            x_per_slot,
+            y,
+            in_f,
+            out_f,
+            rows,
+            u32::MAX,
+            0,
+        );
     }
 
     /// [`linear_native_id`]'s paged twin: `w` is a `GpuPager` arena (fixed uniform slots, not one
@@ -16467,84 +16556,165 @@ impl<'a> Recorder<'a> {
         active_mask: u32,
         row_mask_bank: u32,
     ) {
-        assert_native_k("linear_native_id_multi_paged", in_f);
+        self.linear_native_id_expert_bank(
+            dtype,
+            ExpertWeights::Indexed {
+                address: arena_addr,
+                stride: slot_bytes,
+                lut,
+                base: lut_base,
+            },
+            ids,
+            n_used,
+            x,
+            x_per_slot,
+            y,
+            in_f,
+            out_f,
+            rows,
+            active_mask,
+            row_mask_bank,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_native_id_expert_bank(
+        &self,
+        dtype: infr_core::DType,
+        weights: ExpertWeights<'_>,
+        ids: &dyn Buffer,
+        n_used: usize,
+        x: &dyn Buffer,
+        x_per_slot: bool,
+        y: &dyn Buffer,
+        in_f: usize,
+        out_f: usize,
+        rows: usize,
+        active_mask: u32,
+        row_mask_bank: u32,
+    ) {
+        assert_native_k("linear_native_id_expert_bank", in_f);
+        let paged = weights.indexed();
+        let (address, stride, base, lut) = match weights {
+            ExpertWeights::Contiguous {
+                address, stride, ..
+            } => (address, stride, stride, x),
+            ExpertWeights::Indexed {
+                address,
+                stride,
+                lut,
+                base,
+            } => (address, stride, base as u32, lut),
+        };
         let mut push = [0u8; 44];
-        push[0..4].copy_from_slice(&(in_f as u32).to_ne_bytes());
-        push[4..8].copy_from_slice(&(out_f as u32).to_ne_bytes());
-        push[8..12].copy_from_slice(&(n_used as u32).to_ne_bytes());
-        push[12..16].copy_from_slice(&(lut_base as u32).to_ne_bytes());
-        push[16..20].copy_from_slice(&(x_per_slot as u32).to_ne_bytes());
-        push[20..24].copy_from_slice(&(rows as u32).to_ne_bytes());
-        // Arena base address (lo/hi) + per-slot byte stride — see `linear_native_id_paged`.
-        push[24..28].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
-        push[28..32].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
-        push[32..36].copy_from_slice(&slot_bytes.to_ne_bytes());
-        push[36..40].copy_from_slice(&active_mask.to_ne_bytes());
-        push[40..44].copy_from_slice(&row_mask_bank.to_ne_bytes());
-        // `y` last — see `linear_native_id_paged`'s doc on why binding order matters for
-        // `dispatch3`'s hazard tracking. Binding 0 (old arena SSBO) is unread; `lut` fills it.
-        let bufs = [
+        for (i, value) in [
+            in_f as u32,
+            out_f as u32,
+            n_used as u32,
+            base,
+            x_per_slot as u32,
+            rows as u32,
+            address as u32,
+            (address >> 32) as u32,
+            stride,
+            active_mask,
+            row_mask_bank,
+        ]
+        .iter()
+        .enumerate()
+        {
+            push[i * 4..i * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        let push = &push[..if paged { 44 } else { 32 }];
+        let mut bufs = [
             Self::vkb(lut),
             Self::vkb(x),
             Self::vkb(ids),
             Self::vkb(lut),
             Self::vkb(y),
         ];
+        let nb = if paged { 5 } else { 4 };
+        if !paged {
+            bufs[3] = Self::vkb(y);
+        }
         if matches!(dtype, infr_core::DType::Iq2S | infr_core::DType::Iq3S)
-            && self.be.use_paged_grid_buffer(in_f, out_f, rows)
+            // The measured automatic grid-buffer tier is qualified for the indexed ABI.
+            // In particular its new contiguous IQ3S twin loses to the established tree kernel.
+            // Keep explicit experimentation available without slowing immutable layers by default.
+            && (paged || self.gemv().id_grid_buffer == Some(true))
+            && self.be.use_expert_grid_buffer(in_f, out_f, rows)
         {
-            let nr = self.be.paged_grid_buffer_nr();
+            let nr = self.be.expert_grid_buffer_nr();
             let grid = if dtype == infr_core::DType::Iq2S {
                 &self.be.iq2s_grid
             } else {
                 &self.be.iq3s_grid
             };
-            if let Some(grid) = grid.as_ref() {
-                let build = crate::gemm::native_idm_grid_buffer_paged_spv(dtype, nr);
-                if let Some((name, spv)) = build {
-                    let (name, spv) = self.portable_matrix_kernel(name, spv);
-                    let k = self.kernel(name, spv, 5, 44);
-                    let mut grid_bufs = bufs;
-                    grid_bufs[0] = Self::vkb(grid.as_ref());
-                    self.dispatch_wide(
-                        k,
-                        &grid_bufs,
-                        1,
-                        &push,
-                        (rows * n_used * out_f.div_ceil(nr as usize)) as u32,
-                    );
-                    return;
-                }
+            if let (Some(grid), Some((name, spv))) = (
+                grid.as_ref(),
+                crate::gemm::native_idm_optimized_spv(dtype, nr, true, paged),
+            ) {
+                let (name, spv) = self.portable_matrix_kernel(name, spv);
+                let kern = self.kernel(name, spv, nb, push.len() as u32);
+                bufs[0] = Self::vkb(grid.as_ref());
+                self.dispatch_wide(
+                    kern,
+                    &bufs[..nb],
+                    1,
+                    push,
+                    (rows * n_used * out_f.div_ceil(nr as usize)) as u32,
+                );
+                return;
             }
         }
         if rows > 1 {
             let nr = self.gemv().id_grid_nr;
-            if let Some((name, spv)) = crate::gemm::native_idm_grid_nr_paged_build_spv(dtype, nr) {
+            if let Some((name, spv)) =
+                crate::gemm::native_idm_optimized_spv(dtype, nr, false, paged)
+            {
                 let (name, spv) = self.portable_matrix_kernel(name, spv);
-                let k = self.kernel(name, spv, 5, 44);
-                let groups = (rows * n_used * out_f.div_ceil(nr as usize)) as u32;
-                self.dispatch_wide(k, &bufs, 1, &push, groups);
+                let kern = self.kernel(name, spv, nb, push.len() as u32);
+                self.dispatch_wide(
+                    kern,
+                    &bufs[..nb],
+                    1,
+                    push,
+                    (rows * n_used * out_f.div_ceil(nr as usize)) as u32,
+                );
                 return;
             }
         }
         if rows == 1 && self.fixed_decode_subgroup() {
             if let Some(nr) = native_id_sg_choice(dtype, in_f, out_f, self.gemv()) {
-                if let Some((name, spv)) =
+                let variant = if paged {
                     crate::gemm::native_idm_sg_paged_build_spv(dtype, nr, self.sg16())
-                {
-                    let k = self.kernel_sg(name, spv, 5, 44, self.sgp());
-                    let groups = (n_used * out_f.div_ceil(nr as usize)) as u32;
-                    self.dispatch_wide(k, &bufs, 1, &push, groups);
+                } else {
+                    crate::gemm::native_idm_sg_build_spv(dtype, nr, self.sg16())
+                };
+                if let Some((name, spv)) = variant {
+                    let kern = self.kernel_sg(name, spv, nb, push.len() as u32, self.sgp());
+                    self.dispatch_wide(
+                        kern,
+                        &bufs[..nb],
+                        1,
+                        push,
+                        (n_used * out_f.div_ceil(nr as usize)) as u32,
+                    );
                     return;
                 }
             }
         }
-        let name =
-            crate::linear::native_idm_paged_kernel_name(dtype).expect("native idm paged kernel");
-        let spv = crate::gemm::native_idm_paged_build_spv(dtype).expect("native idm paged spv");
+        let (name, spv) = if paged {
+            (
+                crate::linear::native_idm_paged_kernel_name(dtype).expect("id expert kernel"),
+                crate::gemm::native_idm_paged_build_spv(dtype).expect("id expert SPV"),
+            )
+        } else {
+            crate::gemm::native_idm_build_spv(dtype).expect("id expert SPV")
+        };
         let (name, spv) = self.portable_matrix_kernel(name, spv);
-        let k = self.kernel(name, spv, 5, 44);
-        self.dispatch_wide(k, &bufs, 1, &push, (rows * n_used * out_f) as u32);
+        let kern = self.kernel(name, spv, nb, push.len() as u32);
+        self.dispatch_wide(kern, &bufs[..nb], 1, push, (rows * n_used * out_f) as u32);
     }
 
     /// Qwen decode hybrid of [`Self::linear_native_id_multi_paged`]: `routed_used` slots resolve
@@ -16656,9 +16826,9 @@ impl<'a> Recorder<'a> {
             }
         }
         if matches!(dtype, infr_core::DType::Iq2S | infr_core::DType::Iq3S)
-            && self.be.use_paged_grid_buffer(in_f, out_f, rows)
+            && self.be.use_expert_grid_buffer(in_f, out_f, rows)
         {
-            let nr = self.be.paged_grid_buffer_nr();
+            let nr = self.be.expert_grid_buffer_nr();
             let grid = if dtype == infr_core::DType::Iq2S {
                 &self.be.iq2s_grid
             } else {
@@ -21191,7 +21361,7 @@ mod tests {
                 "{dt:?} xpg32"
             );
             if wide.contains(&dt) {
-                let (w128, w32w) = d.xp_wide.expect("Q4_K/Q6_K carry xp_wide");
+                let (w128, w32w) = d.wide.expect("Q4_K/Q6_K carry wide")[0];
                 assert_eq!(
                     w128.0,
                     format!("native_gemm_mmq_{stem}_xp128").as_str(),
@@ -21203,7 +21373,7 @@ mod tests {
                     "{dt:?} xp32w"
                 );
             } else {
-                assert!(d.xp_wide.is_none(), "{dt:?} must not carry xp_wide");
+                assert!(d.wide.is_none(), "{dt:?} must not carry wide");
             }
         }
         // A dtype outside the mmq set maps to None (drives the callers' `unreachable!`).

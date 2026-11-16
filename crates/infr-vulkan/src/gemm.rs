@@ -503,63 +503,110 @@ pub(crate) fn native_idm_paged_build_spv(dtype: infr_core::DType) -> Option<&'st
     })
 }
 
-/// Multi-output-row 64-thread tree variant for paged IQ2_S. It keeps the established reduction
-/// order while amortizing one grid-codebook initialization across `nr` output rows.
+pub(crate) fn native_gemm_mmq_q4k_xpg128_spv() -> &'static [u32] {
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/native_gemm_mmq_q4k_xpg128.spv"
+        )))
+    })
+    .as_slice()
+}
+pub(crate) fn native_gemm_mmq_q4k_xpg32w_spv() -> &'static [u32] {
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/native_gemm_mmq_q4k_xpg32w.spv"
+        )))
+    })
+    .as_slice()
+}
+pub(crate) fn native_gemm_mmq_q6k_xpg128_spv() -> &'static [u32] {
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/native_gemm_mmq_q6k_xpg128.spv"
+        )))
+    })
+    .as_slice()
+}
+pub(crate) fn native_gemm_mmq_q6k_xpg32w_spv() -> &'static [u32] {
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/native_gemm_mmq_q6k_xpg32w.spv"
+        )))
+    })
+    .as_slice()
+}
+
+/// One optimized expert GEMV table for contiguous and LUT-addressed weights.
+/// NR/reduction/codebook choices are identical; only descriptor/push ABI differs.
+pub(crate) fn native_idm_optimized_spv(
+    dtype: infr_core::DType,
+    nr: u32,
+    buffer: bool,
+    paged: bool,
+) -> Option<(&'static str, &'static [u32])> {
+    use infr_core::DType::*;
+    macro_rules! v {
+        ($stem:literal) => {{
+            if paged {
+                static S: OnceLock<Vec<u32>> = OnceLock::new();
+                Some((
+                    concat!($stem, "_paged"),
+                    S.get_or_init(|| {
+                        spv_words(include_bytes!(concat!(
+                            env!("OUT_DIR"),
+                            "/",
+                            $stem,
+                            "_paged.spv"
+                        )))
+                    })
+                    .as_slice(),
+                ))
+            } else {
+                static S: OnceLock<Vec<u32>> = OnceLock::new();
+                Some((
+                    $stem,
+                    S.get_or_init(|| {
+                        spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $stem, ".spv")))
+                    })
+                    .as_slice(),
+                ))
+            }
+        }};
+    }
+    match (dtype, nr, buffer) {
+        (Iq2S, 2, false) => v!("native_idm_iq2s_nr2"),
+        (Iq2S, 4, false) => v!("native_idm_iq2s_nr4"),
+        (Iq2S, 8, false) => v!("native_idm_iq2s_nr8"),
+        (Iq2S, 1, true) => v!("native_idm_iq2s_buffer"),
+        (Iq2S, 2, true) => v!("native_idm_iq2s_buffer_nr2"),
+        (Iq2S, 4, true) => v!("native_idm_iq2s_buffer_nr4"),
+        (Iq2S, 8, true) => v!("native_idm_iq2s_buffer_nr8"),
+        (Iq3S, 1, true) => v!("native_idm_iq3s_buffer"),
+        (Iq3S, 2, true) => v!("native_idm_iq3s_buffer_nr2"),
+        (Iq3S, 4, true) => v!("native_idm_iq3s_buffer_nr4"),
+        (Iq3S, 8, true) => v!("native_idm_iq3s_buffer_nr8"),
+        _ => None,
+    }
+}
 pub(crate) fn native_idm_grid_nr_paged_build_spv(
     dtype: infr_core::DType,
     nr: u32,
 ) -> Option<(&'static str, &'static [u32])> {
-    use infr_core::DType::*;
-    macro_rules! v {
-        ($name:literal) => {{
-            static S: OnceLock<Vec<u32>> = OnceLock::new();
-            let s = S
-                .get_or_init(|| {
-                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
-                })
-                .as_slice();
-            Some(($name, s))
-        }};
-    }
-    match (dtype, nr) {
-        (Iq2S, 2) => v!("native_idm_iq2s_nr2_paged"),
-        (Iq2S, 4) => v!("native_idm_iq2s_nr4_paged"),
-        (Iq2S, 8) => v!("native_idm_iq2s_nr8_paged"),
-        _ => None,
-    }
+    native_idm_optimized_spv(dtype, nr, false, true)
 }
-
-/// Hybrid paged-Qwen decode GEMV: routed slots use `dtype`, while the final slot reads a fixed
-/// dense Q8_0 shared-expert matrix. Kept separate from the ordinary paged table so unsupported
-/// graphs cannot accidentally select the larger push-constant ABI.
 pub(crate) fn native_idm_grid_buffer_paged_spv(
     dtype: infr_core::DType,
     nr: u32,
 ) -> Option<(&'static str, &'static [u32])> {
-    use infr_core::DType::*;
-    macro_rules! variant {
-        ($name:literal) => {{
-            static S: OnceLock<Vec<u32>> = OnceLock::new();
-            Some((
-                $name,
-                S.get_or_init(|| {
-                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
-                })
-                .as_slice(),
-            ))
-        }};
-    }
-    match (dtype, nr) {
-        (Iq2S, 1) => variant!("native_idm_iq2s_buffer_paged"),
-        (Iq2S, 2) => variant!("native_idm_iq2s_buffer_nr2_paged"),
-        (Iq2S, 4) => variant!("native_idm_iq2s_buffer_nr4_paged"),
-        (Iq2S, 8) => variant!("native_idm_iq2s_buffer_nr8_paged"),
-        (Iq3S, 1) => variant!("native_idm_iq3s_buffer_paged"),
-        (Iq3S, 2) => variant!("native_idm_iq3s_buffer_nr2_paged"),
-        (Iq3S, 4) => variant!("native_idm_iq3s_buffer_nr4_paged"),
-        (Iq3S, 8) => variant!("native_idm_iq3s_buffer_nr8_paged"),
-        _ => None,
-    }
+    native_idm_optimized_spv(dtype, nr, true, true)
 }
 
 pub(crate) fn native_idm_paged_shared_build_spv(
@@ -3491,7 +3538,9 @@ pub(crate) fn kquant_packed_kernel(
         (DType::Q3K, false, false) => variant!("native_gemm_mmq_q3_k_packed_xp32"),
         (DType::Q3K, true, false) => variant!("native_gemm_mmq_q3_k_packed_xpg32"),
         (DType::Q6K, true, false) => variant!("native_gemm_mmq_q6k_packed_xpg32"),
+        (DType::Q6K, false, false) => variant!("native_gemm_mmq_q6k_packed_xp32"),
         (DType::Q6K, false, true) => variant!("native_gemm_mmq_q6k_packed_xp32w"),
+        (DType::Q6K, true, true) => variant!("native_gemm_mmq_q6k_packed_xpg32w"),
         _ => unreachable!("packed MMQ selected outside measured format/route gate"),
     }
 }
