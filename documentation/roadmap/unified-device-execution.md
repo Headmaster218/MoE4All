@@ -843,3 +843,70 @@ Existing boundaries remain: no P2P claim, no multi-UMA admission without a share
 physical-RAM allocator, and no new MTP/Lookup, autonomous multi-token generation
 or small-Prefill specialization. Hardware evidence here is two Windows XTXs;
 portable shader/contracts do not replace physical ARM/wave64 qualification.
+
+## 2026-11-16 — layer-local Prefill compute blocks
+
+This scoped follow-up replaces the whole-resident-stage host tile loop with
+one layer-plan loop in the common stage runner. Logical delivery rows and
+compute rows are independent for N=1 and N>1: adjacent resident layers use
+the configured small compute block, while pageable layers consume the
+admitted large block. Same-device hidden/HC accumulation remains on the GPU;
+only actual device boundaries publish an activation frame. The default
+resident compute block remains 256, with 512 measured as a comparison.
+
+Compared with `c676432af`, excluding indentation-only changes: production
+code adds 463/removes 215 lines; tests add 215/remove 84, a combined net
+increase of 379 source lines. The old host tile loop is removed. The added
+capacity accounting and device-local accumulation are new capability, not
+claimed as a reduction in the remaining unification backlog.
+
+Internal tiles do not create scheduler sequences, commit partial prefixes,
+or sample intermediate results. Position-dependent state advances in token
+order. Failed partial execution invalidates the state rather than replaying
+already executed tiles. Prefill/Decode switches and independent Decode rows
+retain their existing session ownership. Decode skips the tile planner and
+accumulation allocations entirely.
+
+The accumulation block is charged by the same formula during cold arena
+planning, physical ubatch fallback and live admission. This fixes the initial
+18GiB mixed-layer admission failure without increasing its budget. Drained
+Prefill scratch can be rebound across graph topologies only at exactly equal
+capacities; unused allocations are released before growth, and genuine
+read-before-write scratch retains its zero-reset contract.
+
+The integration passes 494 library tests, the targeted workspace tests, and
+explicit GPU tests for mixed fixed/pageable experts and one-to-eight independent
+session states. Real workloads cover 35B two-device full residency, one-device
+mixed layers with two slots, and FlashNext two-device mixed layers with PLE.
+The experiment and build identities are retained under task
+`20261116-171000-layer-prefill-64b2` in local evidence/results.
+
+| Final scoped comparison, tok/s | Prefill old / 256 | Decode old / 256 |
+| --- | ---: | ---: |
+| 35B, N=2 fully resident, 6K | 2924.8 / 2919.1 | 147.35 / 144.97 |
+| 35B, N=1 mixed layers, 6K, two slots | 2076.4 / 1792.7 | 115.45 / 112.67 |
+| FlashNext, N=2 mixed layers, 30K | 1992.0 / 1711.4 | 41.50 / 41.65 |
+
+The final FlashNext 512 comparison reaches 1844.5 Prefill tok/s, 7.8% above
+256, with essentially equal Decode. Both final FlashNext configurations and
+the refreshed old control use the same 10.43GiB measured expert arena and
+three upload lanes; the earlier 11.55GiB-arena round remains separate evidence.
+Each real workload emits 768 tokens twice; Decode is total tokens divided by
+total engine-reported time. The 35B small Decode differences are retained in
+the table rather than represented as a measured speedup. A final real-weight
+1025-Prefill / Decode / 257-append / Decode check compares 179,200 hidden/HC
+values against identical tile geometry: bit-exact, maximum error zero.
+
+Performance is a deliberate remaining policy discussion: fixed 256 reduces
+Prefill throughput in the tested mixed layouts. The user explicitly retained
+256 after reviewing that regression and requested a 512 comparison. This
+follow-up completes the scoped capability integration; it does not satisfy
+the overall no-regression acceptance requirement or declare the remaining
+runtime-unification work complete. No new MTP/Lookup, P2P, expert placement or
+automatic layer-allocation policy is included.
+
+An appended-activation oracle using independently partitioned real-model
+stages also differs with this feature disabled. Its failed controls remain
+recorded separately; it is not counted as a passing numerical test or a new
+failure proven to originate in this change. Hardware performance qualification
+here remains limited to the two Windows XTX devices.

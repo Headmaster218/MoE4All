@@ -27,6 +27,7 @@ mod ple;
 mod runner;
 mod sc;
 mod segmented_kv;
+mod stage_prefill;
 #[path = "../parallel_token_delivery.rs"]
 pub(crate) mod token_delivery;
 pub(crate) use segmented_kv::KV_GROW_ROWS;
@@ -4088,6 +4089,37 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
                 scope.as_ref(),
             )
         };
+        // A mixed span retains its logical activation block while smaller resident
+        // tiles run. Freeze enough corridor for it, using the live admission formula.
+        let runtime_at = |rows| -> AResult<u64> {
+            let extra = if caps.graph_input_inplace {
+                if let Some(scope) = &scope {
+                    let resident = !eligible_paged_layers.iter().any(|&paged| paged);
+                    let logical = if resident {
+                        prefill_ubatch_ceiling(ec)
+                    } else {
+                        rows
+                    }
+                    .min(want_ctx.saturating_sub(1));
+                    stage_prefill::required_bytes(
+                        cfg,
+                        ec,
+                        scope.layers.clone(),
+                        logical,
+                        rows,
+                        resident,
+                    )?
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            Ok(
+                runtime_reserve_at(cfg, &caps, want_ctx, ring, rows, k_fmt, v_fmt)
+                    .saturating_add(extra),
+            )
+        };
         let initial_ubatch = ubatch_rows(ec);
         let mut selected_ubatch = initial_ubatch;
         let kv_bytes = total_slot_state_bytes(kv_bytes_at(selected_ubatch));
@@ -4097,8 +4129,7 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
         // 4096 rows still gets the full 4K reserve; a lower selected rung no longer strands the
         // difference behind a permanent 2 GiB/4K assumption. Prefill's layer ring already borrows
         // only cold Decode arena ranges and returns them on `enter_decode`.
-        let runtime_reserve =
-            runtime_reserve_at(cfg, &caps, want_ctx, ring, selected_ubatch, k_fmt, v_fmt);
+        let runtime_reserve = runtime_at(selected_ubatch)?;
         let packing_margin = 0; // exact fixed allocation geometry is already in weight_plan.fixed_bytes
         let load_driver_reserve = session_load_driver_reserve(cfg, ec);
         let Some(mut plan) = ModelMemoryPlan::new_with_dynamic_reserve(
@@ -4140,8 +4171,7 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
                 let candidate_kv = total_slot_state_bytes(kv_bytes_at(candidate));
                 let candidate_persistent = candidate_kv
                     .saturating_sub(total_slot_state_bytes(dynamic_kv_reserve_per_slot));
-                let candidate_runtime =
-                    runtime_reserve_at(cfg, &caps, want_ctx, ring, candidate, k_fmt, v_fmt);
+                let candidate_runtime = runtime_at(candidate)?;
                 let Some(candidate_plan) = ModelMemoryPlan::new_with_dynamic_reserve(
                     room,
                     weight_plan.fixed_bytes,
@@ -4170,13 +4200,8 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
         provisional_moe_ubatch = selected_ubatch;
         measured_moe_ubatch_candidates = moe_ubatch_fallback_candidates(ec)
             .into_iter()
-            .map(|rows| {
-                (
-                    rows,
-                    runtime_reserve_at(cfg, &caps, want_ctx, ring, rows, k_fmt, v_fmt),
-                )
-            })
-            .collect();
+            .map(|rows| Ok((rows, runtime_at(rows)?)))
+            .collect::<AResult<Vec<_>>>()?;
 
         let auto_budget = plan.expert_cache_bytes;
         match cache_override {

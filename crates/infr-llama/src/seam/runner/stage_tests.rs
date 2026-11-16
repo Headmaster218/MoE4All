@@ -683,6 +683,8 @@ fn fixed_and_paged_expert_layers_match_full_resident_gpu() -> AResult<()> {
         for pinned in ["0", "1", "all"] {
             let mut ec = EngineConfig::default();
             ec.device.ubatch = Some(8);
+            // Exercise resident microtiles on both sides of a same-device paged span.
+            ec.device.resident_prefill_ubatch = 2;
             ec.device.ram_budget = Some(infr_core::SizeSpec::Bytes(128 * 1024 * 1024));
             // Keep both simultaneously live backends bounded now that resident MoE also owns
             // an elastic arena; the fixture must not consume all physical room before its peer.
@@ -695,7 +697,10 @@ fn fixed_and_paged_expert_layers_match_full_resident_gpu() -> AResult<()> {
             ec.kv.type_v = Some(DType::F16);
             ec.sampling.temp = 0.;
             ec.sampling.seed = Some(1);
-            let reference = infr_vulkan::VulkanBackend::new_on_with(device, Arc::new(ec.clone()))?;
+            let mut reference_ec = ec.clone();
+            reference_ec.device.resident_prefill_ubatch = 0;
+            let reference =
+                infr_vulkan::VulkanBackend::new_on_with(device, Arc::new(reference_ec.clone()))?;
             let mixed = infr_vulkan::VulkanBackend::new_on_with(device, Arc::new(ec.clone()))?;
             let memory_plan = crate::seam::vulkan_weight_plan_scoped(&mixed, &g, &c, &ec, None)?;
             assert_eq!(
@@ -707,6 +712,11 @@ fn fixed_and_paged_expert_layers_match_full_resident_gpu() -> AResult<()> {
             let mut history = vec![2, 7, 11];
             for step in 0..8 {
                 let start = if step == 0 { 0 } else { history.len() - 1 };
+                if step == 2 || step == 5 {
+                    // Odd Prefill tails after Decode, then back to Decode. The final tile
+                    // samples once and must commit the entire logical block, not just its tail.
+                    history.extend_from_slice(&[19, 23, 31, 37]);
+                }
                 let rows = history.len() - start;
                 let raw_bind = BindWeight::new(|_name, bytes, dtype, _numel| {
                     let bytes = bytes.materialize();
@@ -720,7 +730,7 @@ fn fixed_and_paged_expert_layers_match_full_resident_gpu() -> AResult<()> {
                     None,
                     &g,
                     &c,
-                    &ec,
+                    &reference_ec,
                     TokenEmbd::new(&embedding, &g),
                     None,
                     &history,
@@ -866,7 +876,7 @@ fn live_prefill_recovers_load_cap_without_relaxing_ring_layout() -> AResult<()> 
     crate::seam::cap_moe_ubatch(4);
     assert_eq!(session.runtime_prefill_limit(&backend, &g, &c, &ec)?, 16);
     assert_eq!(
-        session.plan_runtime_prefill(&backend, &g, &c, &ec, 17, 3, None)?,
+        session.plan_runtime_prefill(&backend, &g, &c, &ec, 17, 3, None, None)?,
         Some(16)
     );
     assert_eq!(

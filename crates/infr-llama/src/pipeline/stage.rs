@@ -774,6 +774,7 @@ impl StageExecutor for VulkanStageRunner {
                 request.prompt.len(),
                 prepared.cached_tokens,
                 compute_rows,
+                logical_rows,
             )?;
             prepared.prefill_rows = logical_rows
                 .filter(|_| admitted_rows.is_some_and(|n| n > 1))
@@ -895,51 +896,23 @@ impl StageExecutor for VulkanStageRunner {
             }
         }
         let runtime = self.runtime.get_mut(&task.session).unwrap();
-        // Internal tiles are not separate handoffs. A one-row tail must return host rows,
-        // while ordinary one-row Prefill and Decode retain the existing device transport.
-        let tile_transport = super::DeviceStageTransport::default();
-        let mut forward = |range: std::ops::Range<usize>,
-                           input,
-                           sample,
-                           outbound: Option<&HostActivationRing>,
-                           tiled: bool| {
-            self.model.execute_vulkan_pipeline_stage(
-                &self.backend,
-                &self.spec,
-                runtime,
-                &task.token_history[..position + range.end],
-                input,
-                outbound,
-                self.max_ctx,
-                position + range.start,
-                range.end - range.start,
-                matches!(task.work, WorkKind::Decode { .. }),
-                sample,
-                &mut [],
-                &mut Vec::new(),
-                task.multimodal.as_deref(),
-                if tiled {
-                    &tile_transport
-                } else {
-                    &self.transport
-                },
-            )
-        };
-        let payload = if let Some(tile) = compute_rows.filter(|&tile| rows > tile) {
-            super::prefill::execute_tiles(
-                rows,
-                tile,
-                c.n_embd,
-                (c.qwen4exp || c.deepseek4).then_some(c.hc_mult * c.n_embd),
-                task.input.as_ref(),
-                self.outbound.as_ref(),
-                matches!(self.spec.role(), StageRole::Last | StageRole::Only),
-                sample,
-                |range, input, sample| forward(range, input, sample, None, true),
-            )?
-        } else {
-            forward(0..rows, task.input, sample, self.outbound.as_ref(), false)?
-        };
+        let payload = self.model.execute_vulkan_pipeline_stage(
+            &self.backend,
+            &self.spec,
+            runtime,
+            &task.token_history,
+            task.input,
+            self.outbound.as_ref(),
+            self.max_ctx,
+            position,
+            rows,
+            matches!(task.work, WorkKind::Decode { .. }),
+            sample,
+            &mut [],
+            &mut Vec::new(),
+            task.multimodal.as_deref(),
+            &self.transport,
+        )?;
         self.idle.extend(
             self.runtime
                 .get_mut(&task.session)
