@@ -1433,6 +1433,33 @@ impl RuntimePhaseArena {
             return false;
         }
 
+        // Layer-local Prefill tiles change graph tensor IDs at resident/paged boundaries. Reuse
+        // drained allocations of exactly the required size, reassigning their bindings to the new
+        // topology. No old topology or oversized capacity survives: the new graph's byte envelope
+        // remains sufficient, and read-before-write tensors are reset by scratch_reset_indices.
+        if phase == RuntimePhase::Prefill {
+            let mut available = HashMap::<usize, Vec<Box<dyn Buffer>>>::new();
+            for (capacity, buffer) in self.scratch_layout.drain(..).zip(self.scratch.drain(..)) {
+                if let (Some(capacity), Some(buffer)) = (capacity, buffer) {
+                    available.entry(capacity).or_default().push(buffer);
+                }
+            }
+            self.scratch = layout
+                .iter()
+                .map(|required| {
+                    required.and_then(|bytes| available.get_mut(&bytes).and_then(Vec::pop))
+                })
+                .collect();
+            self.scratch_layout = layout
+                .iter()
+                .zip(&self.scratch)
+                .map(|(&bytes, buffer)| buffer.as_ref().and(bytes))
+                .collect();
+            self.scratch_topology = topology;
+            self.parked_scratch.clear();
+            return true;
+        }
+
         // Alternating graph retention is a Decode-only optimization. Other workspaces can be
         // several GiB at a wide ubatch, so carrying the previous topology into the next allocation
         // creates an artificial old+new peak. The preceding execute has drained before this call,
@@ -24298,6 +24325,36 @@ mod tests {
             arena.parked_scratch.len(),
             RuntimePhaseArena::MAX_DECODE_SCRATCH_TOPOLOGIES - 1
         );
+    }
+
+    #[test]
+    fn prefill_rebinds_exact_sized_scratch_without_retaining_an_extra_topology() {
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut arena = RuntimePhaseArena::default();
+        let old = vec![Some(8), None, Some(16), Some(8)];
+        arena.begin_execute(RuntimePhase::Prefill, &old);
+        arena.install_scratch(
+            &old,
+            old.iter()
+                .map(|bytes| {
+                    bytes.map(|bytes| {
+                        Box::new(DropCountBuffer {
+                            bytes,
+                            drops: std::sync::Arc::clone(&drops),
+                        }) as Box<dyn Buffer>
+                    })
+                })
+                .collect(),
+        );
+        let changed = vec![None, Some(8), Some(8)];
+        let start = arena.begin_execute(RuntimePhase::Prefill, &changed);
+        assert!(start.scratch_reused);
+        assert!(start.reset_retained_scratch);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(arena.scratch_layout, changed);
+        assert!(arena.parked_scratch.is_empty());
+        arena.release_phase();
+        assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 3);
     }
 
     #[test]
