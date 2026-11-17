@@ -40,23 +40,33 @@
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 layout(push_constant) uniform PC {
     uint rows; uint k; uint do_clamp; float limit;
+#ifdef PARTITION
+    uint phase;
+#endif
 } pc;
 
-#ifdef FUSED_GU
-layout(binding = 0) readonly buffer GUB { float gu[]; };
-#define QB 1
-#define DB 2
-#define SB 3
+#ifdef PARTITION
+#define IB 1
+layout(binding = 0) readonly buffer CompactRows { uint row_indices[]; };
 #else
-layout(binding = 0) readonly buffer GB { float gate[]; };
-layout(binding = 1) readonly buffer UB { float up[]; };
-#define QB 2
-#define DB 3
-#define SB 4
+#define IB 0
+#endif
+#ifdef FUSED_GU
+layout(binding = IB) readonly buffer GUB { float gu[]; };
+#define QB (IB+1)
+#define DB (IB+2)
+#define SB (IB+3)
+#else
+layout(binding = IB) readonly buffer GB { float gate[]; };
+layout(binding = IB+1) readonly buffer UB { float up[]; };
+#define QB (IB+2)
+#define DB (IB+3)
+#define SB (IB+4)
 #endif
 layout(binding = QB) writeonly buffer QA { int8_t qa[]; };
 layout(binding = DB) writeonly buffer DA { float16_t dact[]; };
 layout(binding = SB) writeonly buffer SA { float16_t sact[]; };
+
 
 float silu_reciprocal(float g) {
     return 1.0 / (1.0 + exp(-g));
@@ -66,8 +76,14 @@ void main() {
     if (gl_SubgroupSize != 32u || pc.k == 0u || pc.k % 32u != 0u) { return; }
     uint nblk = pc.k / 32u;
     uint gid = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+#ifdef PARTITION
+    uint count = row_indices[pc.phase];
+    if (gid >= count * nblk) { return; }
+    uint row = row_indices[2u + (pc.phase == 0u ? 0u : row_indices[0]) + gid/nblk];
+#else
     if (gid >= pc.rows * nblk) { return; }
-    uint row = gid / nblk;
+    uint row = gid/nblk;
+#endif
     uint blk = gid % nblk;
     uint t = gl_LocalInvocationID.x;
     uint col = blk * 32u + t;

@@ -1,0 +1,42 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x=256) in;
+layout(push_constant) uniform PC { uint experts; uint hit_count; uint gate_base; uint up_base; uint down_base; uint nff; uint mask[16]; } pc;
+layout(binding=0) readonly buffer Counts { uint counts[]; };
+layout(binding=1) readonly buffer Offsets { uint offsets[]; };
+layout(binding=2) readonly buffer Tape { uint64_t tape[]; };
+layout(binding=3) writeonly buffer HC { uint hc[]; };
+layout(binding=4) writeonly buffer HO { uint ho[]; };
+layout(binding=5) writeonly buffer MC { uint mc[]; };
+layout(binding=6) writeonly buffer MO { uint mo[]; };
+// Header H/M assignment counts, followed by compact original-row indices (H then M).
+layout(binding=7) buffer Rows { uint row_indices[]; };
+layout(binding=8) writeonly buffer LUT { uint64_t lut[]; };
+layout(binding=9) writeonly buffer Args { uint args[]; };
+shared uint local_counts[512];
+shared uint prefix[512];
+shared uint hit_rows;
+bool is_hit(uint e) { return (pc.mask[e/32]&(1u<<(e%32)))!=0; }
+void main() {
+ uint t=gl_LocalInvocationID.x;
+ for(uint e=t;e<pc.experts;e+=256)local_counts[e]=counts[e];
+ barrier();
+ if(t==0) {
+  uint h=0,m=0;
+  for(uint e=0;e<pc.experts;++e) { if(is_hit(e)) {prefix[e]=h;h+=local_counts[e];} else {prefix[e]=m;m+=local_counts[e];} }
+  hit_rows=h;row_indices[0]=h;row_indices[1]=m;
+  for(uint phase=0;phase<2;++phase) {uint groups=(phase==0?h:m)*(pc.nff/32);uint gy=max(1u,(groups+65534u)/65535u);args[phase*3]=(groups+gy-1)/gy;args[phase*3+1]=gy;args[phase*3+2]=1;}
+ }
+ barrier();
+ for(uint e=t;e<pc.experts;e+=256) {
+  bool hit=is_hit(e);uint before=0;
+  for(uint i=0;i<e/32;++i)before+=bitCount(pc.mask[i]);
+  before+=bitCount(pc.mask[e/32]&((1u<<(e%32))-1u));
+  uint p=hit?before:e-before;
+  if(hit){hc[p]=local_counts[e];ho[p]=offsets[e];}else{mc[p]=local_counts[e];mo[p]=offsets[e];}
+  uint index=hit?p:pc.hit_count+p;
+  lut[index]=tape[pc.gate_base+e];lut[pc.experts+index]=tape[pc.up_base+e];lut[2*pc.experts+index]=tape[pc.down_base+e];
+  uint dst=2+(hit?0:hit_rows)+prefix[e];
+  for(uint row=0;row<local_counts[e];++row)row_indices[dst+row]=offsets[e]+row;
+ }
+}

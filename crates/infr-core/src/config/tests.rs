@@ -2216,3 +2216,15 @@ fn resident_expert_layer_selection_survives_configuration_merges() {
     ]);
     assert_eq!(cfg.paging.resident_layers, "0-3,12,24-27");
 }
+
+#[test]
+fn prefill_hit_first_and_lane_modes_are_mutually_exclusive() {
+    let mut cfg = Config::default();
+    assert!(cfg.paging.uses_prefill_lanes());
+    cfg.paging.prefill_hit_first = true;
+    assert!(!cfg.paging.uses_prefill_lanes());
+    cfg.paging.moe_layer_stream = false;
+    assert!(!cfg.paging.uses_prefill_lanes());
+    cfg.paging.prefill_hit_first = false;
+    assert!(!cfg.paging.uses_prefill_lanes());
+}

@@ -6400,5 +6400,25 @@ pub(crate) fn qsa_rows_topk_kernel(ordered: bool, mask: bool) -> (&'static str, 
         variant!("qsa_indexer_topk_rows")
     }
 }
+qsa_spv!(prefill_partition_spv, "moe_prefill_partition");
+pub(crate) fn silu_partition_kernel(fused: bool) -> (&'static str, &'static [u32]) {
+    macro_rules! variant {
+        ($name:literal) => {{
+            static SPV: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                $name,
+                SPV.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            )
+        }};
+    }
+    if fused {
+        variant!("silu_mul_quant_q8_gu_partition")
+    } else {
+        variant!("silu_mul_quant_q8_partition")
+    }
+}
 
 qsa_spv!(qwen_hc_up_mix_rows_spv, "qwen_hc_up_mix_rows_wave32");

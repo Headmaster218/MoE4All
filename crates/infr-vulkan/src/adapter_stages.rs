@@ -613,7 +613,7 @@ pub(crate) fn prepare_decode_workspaces(
         if pager_static_transition(
             start.previous,
             RuntimePhase::Decode,
-            be_.cfg().paging.moe_layer_stream,
+            be_.cfg().paging.uses_prefill_lanes(),
         ) == Some(RuntimePhase::Decode)
         {
             if let Some(session) = be_.moe_pager().lock().unwrap().as_mut() {

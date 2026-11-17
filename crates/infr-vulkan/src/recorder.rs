@@ -75,6 +75,9 @@ mod portable_kernel_ab_tests;
 #[cfg(test)]
 #[path = "expert_address_contract.rs"]
 mod expert_address_contract;
+#[cfg(test)]
+#[path = "prefill_hitfirst_contract.rs"]
+mod prefill_hitfirst_contract;
 #[path = "recorder_verify_pair.rs"]
 mod verify_pairs;
 pub(crate) use verify_pairs::baseline_policy as verify_pair_baseline_policy;
@@ -3484,6 +3487,81 @@ impl<'a> Recorder<'a> {
             ]),
             None => record(&[Self::vkb(gate), Self::vkb(qa), Self::vkb(da), Self::vkb(sa)]),
         }
+    }
+
+    /// Compact GPU partition; row positions and the final deterministic reduction stay unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_prefill_partition(
+        &self,
+        counts: &dyn Buffer,
+        offsets: &dyn Buffer,
+        tape: &dyn Buffer,
+        scratch: [&dyn Buffer; 7],
+        experts: usize,
+        hits: usize,
+        bases: [usize; 3],
+        mask: [u32; 16],
+        nff: usize,
+    ) {
+        assert!(experts <= 512 && hits > 0 && hits < experts);
+        let mut pc = [0u32; 22];
+        pc[..6].copy_from_slice(&[
+            experts as u32,
+            hits as u32,
+            bases[0] as u32,
+            bases[1] as u32,
+            bases[2] as u32,
+            nff as u32,
+        ]);
+        pc[6..].copy_from_slice(&mask);
+        let k = self.kernel(
+            "moe_prefill_partition",
+            crate::gemm::prefill_partition_spv(),
+            10,
+            88,
+        );
+        let mut buffers = vec![Self::vkb(counts), Self::vkb(offsets), Self::vkb(tape)];
+        buffers.extend(scratch.map(Self::vkb));
+        self.dispatch(k, &buffers, 7, bytemuck::cast_slice(&pc), 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn silu_mul_quant_q8_partition(
+        &self,
+        gate: &dyn Buffer,
+        up: Option<&dyn Buffer>,
+        qa: &dyn Buffer,
+        da: &dyn Buffer,
+        sa: &dyn Buffer,
+        flags: &dyn Buffer,
+        args: &dyn Buffer,
+        rows: usize,
+        k: usize,
+        clamp: Option<f32>,
+        phase: u32,
+    ) {
+        let (name, spv) = crate::gemm::silu_partition_kernel(up.is_none());
+        let kernel = self.kernel_sg(name, spv, if up.is_some() { 6 } else { 5 }, 20, 32);
+        let pc = [
+            rows as u32,
+            k as u32,
+            u32::from(clamp.is_some()),
+            clamp.unwrap_or(0.0).to_bits(),
+            phase,
+        ];
+        let mut buffers = vec![Self::vkb(flags), Self::vkb(gate)];
+        if let Some(up) = up {
+            buffers.push(Self::vkb(up));
+        }
+        buffers.extend([Self::vkb(qa), Self::vkb(da), Self::vkb(sa)]);
+        self.dispatch_indirect(
+            kernel,
+            &buffers,
+            3,
+            bytemuck::cast_slice(&pc),
+            Self::vk_handle(args),
+            Self::vk_of(args).sub_offset as u64 + u64::from(phase) * 12,
+        );
     }
 
     pub(crate) fn linear_q8_pair(
@@ -16168,17 +16246,17 @@ impl<'a> Recorder<'a> {
             n,
             n_expert,
             n_used,
+            n_expert,
         );
     }
 
-    /// [`Self::matmul_mmq_experts`]'s paged twin: `arena` is a `GpuPager` arena (uniform slots)
-    /// and `lut` a buffer of resident SLOT INDICES; the kernel resolves each bucket's arena
-    /// address as `arena_base + uint64_t(lut[lut_base + expert]) * slot_bytes` instead of
-    /// `w_base + expert·stride` (the shaders' `-DPAGED` build — slot indirection through
-    /// `w_addr`/`arena_word()` at the `rb()` chokepoint, replacing the old u32-element-space
-    /// multiply that overflowed past ~102 Scout-sized slots). `lut`/`lut_base` name a run of
-    /// `n_expert` slot indices for exactly this layer — the session's write-once LUT tape window
-    /// (`MoePagerSession::lut_window`), frozen at
+    /// [`Self::matmul_mmq_experts`]'s indexed twin. `lut` contains absolute u64 device addresses,
+    /// one per expert; `lut_base` is an entry offset, not a u32-word or byte offset. Each expert
+    /// resolves its weight base through that address table in the `-DPAGED` shader. Resident
+    /// and pageable experts therefore share the same address contract, including fragmented
+    /// banks. The legacy `arena_addr`/`slot_bytes` arguments do not turn this table into slot IDs.
+    /// `lut`/`lut_base` name a frozen run of `n_expert` addresses for exactly this role/layer,
+    /// captured at
     /// record time so later staging can't mutate what an in-flight segment reads. The caller must
     /// have staged every ROUTED expert of this layer resident (all of them simultaneously —
     /// buckets run in one dispatch) before recording this; buckets with count 0 exit before any
@@ -16210,6 +16288,35 @@ impl<'a> Recorder<'a> {
         n_expert: usize,
         n_used: usize,
     ) {
+        self.matmul_mmq_experts_partition(
+            dtype, stage, qa, dact, sact, arena_addr, slot_bytes, lut, lut_base, counts, offsets,
+            c, rows, k, n, n_expert, n_used, n_expert,
+        );
+    }
+
+    /// Compact partitions keep the complete routing density for row-tile selection.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matmul_mmq_experts_partition(
+        &self,
+        dtype: infr_core::DType,
+        stage: &'static str,
+        qa: &dyn Buffer,
+        dact: &dyn Buffer,
+        sact: Option<&dyn Buffer>,
+        arena_addr: u64,
+        slot_bytes: u32,
+        lut: &dyn Buffer,
+        lut_base: usize,
+        counts: &dyn Buffer,
+        offsets: &dyn Buffer,
+        c: &dyn Buffer,
+        rows: usize,
+        k: usize,
+        n: usize,
+        n_expert: usize,
+        n_used: usize,
+        tile_experts: usize,
+    ) {
         self.matmul_mmq_expert_bank(
             dtype,
             stage,
@@ -16230,6 +16337,7 @@ impl<'a> Recorder<'a> {
             n,
             n_expert,
             n_used,
+            tile_experts,
         );
     }
 
@@ -16250,10 +16358,11 @@ impl<'a> Recorder<'a> {
         n: usize,
         n_expert: usize,
         n_used: usize,
+        tile_experts: usize,
     ) {
         let paged = weights.indexed();
         self.label_next(stage);
-        let avg_rows = rows.saturating_mul(n_used) / n_expert.max(1);
+        let avg_rows = rows.saturating_mul(n_used) / tile_experts.max(1);
         let small_tile = avg_rows <= MOE_EXPERT_SMALL_TILE_AVG_ROWS;
         // The indexed packed Q6_K narrow tile remains faster in the measured small-M
         // matrix. Keep its wide twin available without enabling a known regression.

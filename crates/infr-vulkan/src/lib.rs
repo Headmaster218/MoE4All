@@ -9605,7 +9605,7 @@ impl Backend for VulkanBackend {
                 .claim_with_reclaim(self.unified_phase_id, || {
                     let mut guard = self.moe_pager().lock().unwrap();
                     if let Some(session) = guard.as_mut() {
-                        if !self.cfg().paging.moe_layer_stream {
+                        if !self.cfg().paging.uses_prefill_lanes() {
                             return Ok(None);
                         }
                         session.plan_prefill(candidates).map(Some)

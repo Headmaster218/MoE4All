@@ -4449,7 +4449,11 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
             let physical_pool_floors = moe_pool_slot_floors(&logical_pools, n_expert);
             let physical_pool_floor = moe_pool_physical_floor_bytes(&logical_pools, n_expert)
                 .ok_or_else(|| anyhow!("MoE physical pool floor size overflow"))?;
-            let prefill_min_lane_bytes = moe_prefill_min_lane_for_layers(g, cfg, &paged_layers);
+            let prefill_min_lane_bytes = if ec.paging.prefill_hit_first {
+                0
+            } else {
+                moe_prefill_min_lane_for_layers(g, cfg, &paged_layers)
+            };
             let planned_pager_budget = pager_budget_bytes;
             let adaptive_arena = cache_override.is_none();
             // Resolve the Host tier only after the physical device arena exists. In particular,

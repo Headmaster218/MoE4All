@@ -674,6 +674,16 @@ impl SessionTransferPlan {
         Ok(())
     }
 
+    /// Resolve and retain imported sources without ever falling back to a host payload write.
+    pub(crate) fn prepare_imported_only(
+        &self,
+        src: &[u8],
+        target: &DeviceTransferTarget,
+        prepared: &mut PreparedTransfer,
+    ) -> bool {
+        self.append_imported(src, target, prepared)
+    }
+
     fn append_imported(
         &self,
         src: &[u8],
@@ -709,6 +719,11 @@ impl SessionTransferPlan {
             .iter()
             .find(|import| import.contains(src.as_ptr(), src.len()))
             .and_then(|import| import.ranges(src.as_ptr(), src.len()))
+    }
+
+    /// Transfer commands accept several imported shards; a CU vector source requires one BDA.
+    pub(crate) fn source_is_imported(&self, src: &[u8]) -> bool {
+        self.imported_ranges(src).is_some()
     }
 
     pub(crate) fn imported_device_source(&self, src: &[u8]) -> Option<(Arc<dyn Buffer>, u64)> {
@@ -981,11 +996,20 @@ impl PreparedTransfer {
         self.copies.append(&mut other.copies);
     }
 
-    pub(crate) fn record(mut self, rec: &crate::Recorder<'_>) -> Result<()> {
+    pub(crate) fn record(self, rec: &crate::Recorder<'_>) -> Result<()> {
+        self.record_routed(rec, true)
+    }
+
+    /// Copies ordered within the current compute stream, without a submit-wide DMA wait.
+    pub(crate) fn record_ordered(self, rec: &crate::Recorder<'_>) -> Result<()> {
+        self.record_routed(rec, false)
+    }
+
+    fn record_routed(mut self, rec: &crate::Recorder<'_>, allow_dedicated: bool) -> Result<()> {
         let mut dedicated_groups: Vec<TransferCopyBatch> = Vec::new();
         let mut main_groups: Vec<TransferCopyBatch> = Vec::new();
         for copy in &self.copies {
-            let groups = if copy.dedicated {
+            let groups = if copy.dedicated && allow_dedicated {
                 &mut dedicated_groups
             } else {
                 &mut main_groups
@@ -1902,6 +1926,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(16, 16), (0, 16)]
         );
+        assert!(plan.source_is_imported(&host[16..48]));
+        assert!(!plan.source_is_imported(&host[64..80]));
         assert!(plan.imported_ranges(&host[64..80]).is_none());
 
         let unrelated = vec![0u8; 16];

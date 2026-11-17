@@ -1275,6 +1275,17 @@ fn main() {
         ("silu_mul_quant_q8", "silu_mul_quant_q8", &[]),
         ("silu_mul_quant_q8", "silu_mul_quant_q8_gu", &["-DFUSED_GU"]),
         (
+            "silu_mul_quant_q8",
+            "silu_mul_quant_q8_partition",
+            &["-DPARTITION"],
+        ),
+        (
+            "silu_mul_quant_q8",
+            "silu_mul_quant_q8_gu_partition",
+            &["-DFUSED_GU", "-DPARTITION"],
+        ),
+        ("moe_prefill_partition", "moe_prefill_partition", &[]),
+        (
             "qwen_hc_up_mix_e14_wave32",
             "qwen_hc_up_mix_e14_wave32",
             &[],

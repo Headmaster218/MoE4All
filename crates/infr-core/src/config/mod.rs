@@ -277,6 +277,8 @@ cfg_struct! {
         /// Upload future streamed MoE layers on the host worker while the GPU computes the current
         /// layer. `INFR_SYNC_PREFILL_UPLOAD` disables the overlap for diagnostics.
         prefill_upload_async: bool = true,
+        /// Experimental expert-LRU Prefill hit-first; mutually exclusive with whole-layer lane streaming.
+        prefill_hit_first: bool = false,
         /// Keep the streamed-MoE lane pipeline warm across consecutive Prefill chunks. The final
         /// layers upload the next chunk's opening layers without executing that chunk early.
         prefill_cross_chunk: bool = true,
@@ -1533,5 +1535,12 @@ fn resident_iq3_splitk_default_off_and_explicitly_independent_of_splitk_hit() {
                 assert_eq!(cfg.kernels.vulkan.decode_gpu_resident_splitk_hit, splitk);
             }
         }
+    }
+}
+
+impl PagingCfg {
+    /// A request selects either the layer-lane corridor or expert-cache hit-first.
+    pub fn uses_prefill_lanes(&self) -> bool {
+        self.moe_layer_stream && !self.prefill_hit_first
     }
 }

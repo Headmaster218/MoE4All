@@ -380,6 +380,7 @@ impl ExpertBank<'_> {
         n: usize,
         experts: usize,
         used: usize,
+        tile_experts: usize,
     ) {
         match *self {
             Self::Resident(bank) => rec.matmul_mmq_experts(
@@ -405,9 +406,25 @@ impl ExpertBank<'_> {
                 stride,
                 tape,
                 window,
-            } => rec.matmul_mmq_experts_paged(
-                dtype, stage, qa, da, sa, arena, stride, tape, window, counts, offsets, output,
-                rows, k, n, experts, used,
+            } => rec.matmul_mmq_experts_partition(
+                dtype,
+                stage,
+                qa,
+                da,
+                sa,
+                arena,
+                stride,
+                tape,
+                window,
+                counts,
+                offsets,
+                output,
+                rows,
+                k,
+                n,
+                experts,
+                used,
+                tile_experts,
             ),
         }
     }
@@ -444,7 +461,19 @@ pub(super) fn workspace(
         dda: next(),
         dsa: next(),
         ye: next(),
+        hit_first: be_
+            .cfg()
+            .paging
+            .prefill_hit_first
+            .then(|| std::array::from_fn(|_| next())),
     })
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MmqPart {
+    All,
+    Hits { mask: [u32; 16], count: usize },
+    Misses { hits: usize },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -461,6 +490,39 @@ pub(super) fn record_mmq(
     weights: &dyn Buffer,
     down_scale: Option<&dyn Buffer>,
     n_expert: usize,
+) -> Result<()> {
+    record_mmq_part(
+        graph,
+        op,
+        rec,
+        pool,
+        scratch,
+        banks,
+        input,
+        output,
+        ids,
+        weights,
+        down_scale,
+        n_expert,
+        MmqPart::All,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_mmq_part(
+    graph: &Graph,
+    op: &Op,
+    rec: &Recorder<'_>,
+    pool: &ScratchPool,
+    scratch: &PagedMmqScratch,
+    banks: [ExpertBank<'_>; 3],
+    input: &dyn Buffer,
+    output: &dyn Buffer,
+    ids: &dyn Buffer,
+    weights: &dyn Buffer,
+    down_scale: Option<&dyn Buffer>,
+    n_expert: usize,
+    part: MmqPart,
 ) -> Result<()> {
     let Op::MoeFfn {
         x,
@@ -507,67 +569,120 @@ pub(super) fn record_mmq(
     let ye = scratch.ye;
 
     let xb = input;
-    rec.zero(pool[&counts].as_ref(), n_expert);
-    // Clear the scatter's `fill` counters here (independent of `counts`) so the parallel
-    // clear overlaps the count/scan rather than riding the 1-lane serial scan.
-    rec.zero(pool[&fill].as_ref(), n_expert);
-    rec.moe_bucket_count(ids, pool[&counts].as_ref(), n_pairs);
-    rec.moe_bucket_scan(pool[&counts].as_ref(), pool[&offsets].as_ref(), n_expert);
-    let dsb = down_scale;
-    rec.moe_bucket_scatter(
-        ids,
-        weights,
-        pool[&offsets].as_ref(),
-        pool[&fill].as_ref(),
-        pool[&bucket_rows].as_ref(),
-        pool[&bucket_wts].as_ref(),
-        pool[&inv_pos].as_ref(),
-        dsb,
-        n_pairs,
-        n_used,
-    );
-    rec.quant_q8_gather(
-        xb,
-        pool[&bucket_rows].as_ref(),
-        pool[&qa].as_ref(),
-        pool[&qda].as_ref(),
-        pool[&qsa].as_ref(),
-        n_pairs,
-        ne,
-    );
-    banks[0].mmq(
+    if !matches!(part, MmqPart::Misses { .. }) {
+        rec.zero(pool[&counts].as_ref(), n_expert);
+        // Clear the scatter's `fill` counters here (independent of `counts`) so the parallel
+        // clear overlaps the count/scan rather than riding the 1-lane serial scan.
+        rec.zero(pool[&fill].as_ref(), n_expert);
+        rec.moe_bucket_count(ids, pool[&counts].as_ref(), n_pairs);
+        rec.moe_bucket_scan(pool[&counts].as_ref(), pool[&offsets].as_ref(), n_expert);
+        let dsb = down_scale;
+        rec.moe_bucket_scatter(
+            ids,
+            weights,
+            pool[&offsets].as_ref(),
+            pool[&fill].as_ref(),
+            pool[&bucket_rows].as_ref(),
+            pool[&bucket_wts].as_ref(),
+            pool[&inv_pos].as_ref(),
+            dsb,
+            n_pairs,
+            n_used,
+        );
+        rec.quant_q8_gather(
+            xb,
+            pool[&bucket_rows].as_ref(),
+            pool[&qa].as_ref(),
+            pool[&qda].as_ref(),
+            pool[&qsa].as_ref(),
+            n_pairs,
+            ne,
+        );
+    }
+    let hf = scratch
+        .hit_first
+        .map(|keys| keys.map(|key| pool[&key].as_ref()));
+    if let MmqPart::Hits { mask, count } = part {
+        let hf = hf.expect("hit-first scratch is admitted before recording");
+        let bases = banks.map(|bank| match bank {
+            ExpertBank::Paged { window, .. } => window,
+            _ => unreachable!("hit-first uses indexed weights"),
+        });
+        let ExpertBank::Paged { tape, .. } = banks[0] else {
+            unreachable!()
+        };
+        rec.moe_prefill_partition(
+            pool[&counts].as_ref(),
+            pool[&offsets].as_ref(),
+            tape,
+            hf,
+            n_expert,
+            count,
+            bases,
+            mask,
+            nff,
+        );
+    }
+    let (phase_experts, phase_counts, phase_offsets, phase_banks) = match part {
+        MmqPart::All => (
+            n_expert,
+            pool[&counts].as_ref(),
+            pool[&offsets].as_ref(),
+            banks,
+        ),
+        MmqPart::Hits { count, .. } | MmqPart::Misses { hits: count } => {
+            let hf = hf.expect("hit-first scratch");
+            let miss = matches!(part, MmqPart::Misses { .. });
+            let count_offset = if miss { 2 } else { 0 };
+            let banks = std::array::from_fn(|role| ExpertBank::Paged {
+                arena: 0,
+                stride: 0,
+                tape: hf[5],
+                window: role * n_expert + if miss { count } else { 0 },
+            });
+            (
+                if miss { n_expert - count } else { count },
+                hf[count_offset],
+                hf[count_offset + 1],
+                banks,
+            )
+        }
+    };
+    phase_banks[0].mmq(
         rec,
         gdt,
         "expert_gateup",
         pool[&qa].as_ref(),
         pool[&qda].as_ref(),
         infr_core::tensor::moe_mmq_needs_sact(gdt).then(|| pool[&qsa].as_ref()),
-        pool[&counts].as_ref(),
-        pool[&offsets].as_ref(),
+        phase_counts,
+        phase_offsets,
         pool[&ge].as_ref(),
         rows,
         ne,
         gu_width,
-        n_expert,
+        phase_experts,
         n_used,
+        n_expert,
     );
     if let Some(ue) = &ue {
         rec.suppress_sync(true);
-        banks[1].mmq(
+        phase_banks[1].mmq(
             rec,
             udt,
             "expert_gateup",
             pool[&qa].as_ref(),
             pool[&qda].as_ref(),
             infr_core::tensor::moe_mmq_needs_sact(udt).then(|| pool[&qsa].as_ref()),
-            pool[&counts].as_ref(),
-            pool[&offsets].as_ref(),
+            phase_counts,
+            phase_offsets,
             pool[ue].as_ref(),
             rows,
             ne,
             nff,
-            n_expert,
+            phase_experts,
             n_used,
+            n_expert,
         );
         rec.suppress_sync(false);
     }
@@ -584,16 +699,32 @@ pub(super) fn record_mmq(
         }
     }
     if *act == Activation::Silu && rec.can_silu_quant_q8(n_pairs, nff) {
-        rec.silu_mul_quant_q8(
-            pool[&ge].as_ref(),
-            ue.as_ref().map(|id| pool[id].as_ref()),
-            pool[&dqa].as_ref(),
-            pool[&dda].as_ref(),
-            pool[&dsa].as_ref(),
-            n_pairs,
-            nff,
-            *swiglu_clamp,
-        );
+        if matches!(part, MmqPart::All) {
+            rec.silu_mul_quant_q8(
+                pool[&ge].as_ref(),
+                ue.as_ref().map(|id| pool[id].as_ref()),
+                pool[&dqa].as_ref(),
+                pool[&dda].as_ref(),
+                pool[&dsa].as_ref(),
+                n_pairs,
+                nff,
+                *swiglu_clamp,
+            );
+        } else {
+            rec.silu_mul_quant_q8_partition(
+                pool[&ge].as_ref(),
+                ue.as_ref().map(|id| pool[id].as_ref()),
+                pool[&dqa].as_ref(),
+                pool[&dda].as_ref(),
+                pool[&dsa].as_ref(),
+                hf.unwrap()[4],
+                hf.unwrap()[6],
+                n_pairs,
+                nff,
+                *swiglu_clamp,
+                u32::from(matches!(part, MmqPart::Misses { .. })),
+            );
+        }
     } else {
         let ae = ae.expect("unfused activation workspace follows the kernel selector");
         activation(
@@ -616,23 +747,27 @@ pub(super) fn record_mmq(
             nff,
         );
     }
-    banks[2].mmq(
+    phase_banks[2].mmq(
         rec,
         ddt,
         "expert_down",
         pool[&dqa].as_ref(),
         pool[&dda].as_ref(),
         infr_core::tensor::moe_mmq_needs_sact(ddt).then(|| pool[&dsa].as_ref()),
-        pool[&counts].as_ref(),
-        pool[&offsets].as_ref(),
+        phase_counts,
+        phase_offsets,
         pool[&ye].as_ref(),
         rows,
         nff,
         ne,
-        n_expert,
+        phase_experts,
         n_used,
+        n_expert,
     );
 
+    if matches!(part, MmqPart::Hits { .. }) {
+        return Ok(());
+    }
     rec.moe_scatter_reduce(
         pool[&ye].as_ref(),
         pool[&bucket_wts].as_ref(),
