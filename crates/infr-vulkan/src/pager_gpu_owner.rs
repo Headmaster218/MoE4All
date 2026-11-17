@@ -7,6 +7,10 @@ mod linked;
 #[path = "pager_gpu_owner_ram.rs"]
 mod ram;
 
+pub(super) fn linked_requested() -> bool {
+    linked::requested()
+}
+
 const NONE: u32 = u32::MAX;
 const FREE: u32 = 0;
 const READY: u32 = 1;
@@ -1248,6 +1252,30 @@ impl super::gpu_copy::GpuCopyBuffers {
             let _read = infr_core::timeline::background_span("resident_owned_upload_jobs_read");
             read_mapped_range(self.jobs.as_ref(), start, count * 8)?
         };
+        self.plan_owned_upload_jobs(session, generation, &jobs)
+    }
+
+    /// Shared exact-destination validation for Decode notices and bulk Prefill CPU misses.
+    pub(crate) fn plan_owned_upload_jobs(
+        &self,
+        session: &MoePagerSession,
+        generation: u64,
+        jobs: &[u32],
+    ) -> Result<OwnedUploadPlan> {
+        let state = self
+            .owned
+            .as_ref()
+            .ok_or_else(|| be("CPU upload has no GPU owner"))?;
+        if !state.active.load(Ordering::Acquire)
+            || !state.in_forward.load(Ordering::Acquire)
+            || generation != state.generation.load(Ordering::Acquire)
+        {
+            return Err(be("CPU upload received a stale GPU generation"));
+        }
+        let count = jobs.len() / 8;
+        if !jobs.len().is_multiple_of(8) || count == 0 || count > 1536 {
+            return Err(be("GPU bulk upload job count exceeds bounds"));
+        }
         let total = state
             .pool_starts
             .last()
