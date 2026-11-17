@@ -813,6 +813,13 @@ impl StageExecutor for VulkanStageRunner {
         self.wake.as_ref().map(|_| std::time::Duration::ZERO)
     }
 
+    fn decode_wake_lead(&self) -> Option<std::time::Duration> {
+        let micros = self.model.engine_cfg().device.decode_prewake_lead_us;
+        self.wake.as_ref().and_then(|_| {
+            (micros > 0).then(|| std::time::Duration::from_micros(micros.min(100_000) as u64))
+        })
+    }
+
     fn decode_wake(&mut self) -> Result<()> {
         if let Some(wake) = &mut self.wake {
             wake.run(&self.backend)?;

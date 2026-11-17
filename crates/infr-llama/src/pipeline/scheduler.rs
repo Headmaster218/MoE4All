@@ -129,6 +129,8 @@ enum WorkerReply {
     Executed {
         stage: usize,
         results: Vec<(SessionId, Result<StageResult>)>,
+        decode_rows: Option<usize>,
+        elapsed: std::time::Duration,
     },
     Released {
         stage: usize,
@@ -157,10 +159,47 @@ impl WorkerReplies {
     }
 }
 
+#[derive(Clone)]
+struct WorkerSender {
+    inner: SyncSender<WorkerCommand>,
+    wake: Option<std::sync::Arc<super::wake_timer::WakeSignal>>,
+}
+// Match std channels: return the owned command on backpressure without a heap allocation.
+#[allow(clippy::result_large_err)]
+impl WorkerSender {
+    #[cfg(test)]
+    fn send(
+        &self,
+        command: WorkerCommand,
+    ) -> std::result::Result<(), mpsc::SendError<WorkerCommand>> {
+        let result = self.inner.send(command);
+        if result.is_ok() {
+            if let Some(wake) = &self.wake {
+                wake.notify();
+            }
+        }
+        result
+    }
+    fn try_send(
+        &self,
+        command: WorkerCommand,
+    ) -> std::result::Result<(), TrySendError<WorkerCommand>> {
+        let result = self.inner.try_send(command);
+        if result.is_ok() {
+            if let Some(wake) = &self.wake {
+                wake.notify();
+            }
+        }
+        result
+    }
+}
+
 struct StageWorker {
-    tx: Option<SyncSender<WorkerCommand>>,
+    tx: Option<WorkerSender>,
     join: Option<JoinHandle<()>>,
     wake_delay: Option<std::time::Duration>,
+    wake_lead: Option<std::time::Duration>,
+    decode_estimates: [Option<std::time::Duration>; 9],
     session_cache: bool,
     prefill_outputs: usize,
 }
@@ -175,6 +214,21 @@ impl StageWorker {
         let replies = replies.into();
         let (tx, rx) = mpsc::sync_channel(queue_depth);
         let wake_delay = executor.decode_wake_delay();
+        let mut wake_lead = executor.decode_wake_lead();
+        let signal = wake_lead
+            .and_then(|_| super::wake_timer::WakeSignal::new())
+            .map(std::sync::Arc::new);
+        if wake_lead.is_some() && signal.is_none() {
+            wake_lead = None;
+            tracing::warn!(
+                stage,
+                "precise wake timer unavailable; retaining immediate wake hints"
+            );
+        }
+        let tx = WorkerSender {
+            inner: tx,
+            wake: signal.clone(),
+        };
         let session_cache = executor.supports_session_cache();
         let prefill_outputs = executor.prefill_output_capacity().max(1);
         let join = std::thread::Builder::new()
@@ -188,7 +242,10 @@ impl StageWorker {
                     let mut command = command;
                     loop {
                         let WorkerCommand::Wake { at, expires } = command else { break; };
-                        match rx.recv_timeout(at.saturating_duration_since(std::time::Instant::now())) {
+                        match signal.as_ref().map_or_else(
+                            || rx.recv_timeout(at.saturating_duration_since(std::time::Instant::now())),
+                            |signal| signal.recv_until(&rx, at),
+                        ) {
                             Ok(next) => {
                                 if replies.send(WorkerReply::WakeCompleted).is_err() { return; }
                                 command = next;
@@ -227,6 +284,8 @@ impl StageWorker {
                                 .unwrap_or_else(|_| Err(anyhow!("stage {stage} idle maintenance panicked"))),
                         },
                         WorkerCommand::Execute(tasks) => {
+                            let decode_rows = tasks.iter().all(|task| matches!(task.work, WorkKind::Decode {..})).then_some(tasks.len());
+                            let clock = std::time::Instant::now();
                             let sessions =
                                 tasks.iter().map(|task| task.session).collect::<Vec<_>>();
                             let count = sessions.len();
@@ -251,6 +310,7 @@ impl StageWorker {
                             WorkerReply::Executed {
                                 stage,
                                 results: sessions.into_iter().zip(results).collect(),
+                                decode_rows, elapsed: clock.elapsed(),
                             }
                         }
                         WorkerCommand::Release(session) => WorkerReply::Released {
@@ -288,6 +348,8 @@ impl StageWorker {
             tx: Some(tx),
             join: Some(join),
             wake_delay,
+            wake_lead,
+            decode_estimates: [None; 9],
             session_cache,
             prefill_outputs,
         })
@@ -353,6 +415,17 @@ fn decode_batch_rows(active: usize, stages: usize, requested: usize, supported: 
         .rev()
         .find(|rows| active.is_multiple_of(*rows))
         .unwrap_or(1)
+}
+
+fn predicted_wake_delay(
+    estimate: Option<std::time::Duration>,
+    lead: Option<std::time::Duration>,
+    fallback: std::time::Duration,
+) -> std::time::Duration {
+    match (estimate, lead) {
+        (Some(estimate), Some(lead)) => estimate.saturating_sub(lead),
+        _ => fallback,
+    }
 }
 
 fn wake_successor(stage: usize, stages: usize) -> Option<usize> {
@@ -1479,10 +1552,17 @@ impl PipelineScheduler {
                                     && wake_has_pipeline_slack(active, self.workers.len(), rows)
                                 {
                                     let now = std::time::Instant::now();
+                                    let delay = predicted_wake_delay(
+                                        self.workers[stage].decode_estimates[rows.min(8)],
+                                        self.workers[next].wake_lead,
+                                        delay,
+                                    );
                                     if tx
                                         .try_send(WorkerCommand::Wake {
                                             at: now + delay,
-                                            expires: now + std::time::Duration::from_millis(25),
+                                            expires: now
+                                                + delay
+                                                + std::time::Duration::from_millis(25),
                                         })
                                         .is_ok()
                                     {
@@ -1788,7 +1868,20 @@ impl PipelineScheduler {
                 self.submitted -= 1;
                 self.prepared_reply(stage, session, result)?;
             }
-            WorkerReply::Executed { stage, results } => {
+            WorkerReply::Executed {
+                stage,
+                results,
+                decode_rows,
+                elapsed,
+            } => {
+                if let Some(rows) = decode_rows.filter(|rows| (1..=8).contains(rows)) {
+                    if results.iter().all(|(_, result)| result.is_ok()) {
+                        let slot = &mut self.workers[stage].decode_estimates[rows];
+                        *slot = Some(
+                            slot.map_or(elapsed, |old| old.mul_f64(0.75) + elapsed.mul_f64(0.25)),
+                        );
+                    }
+                }
                 self.submitted -= 1;
                 self.executing_batches[stage] = self.executing_batches[stage]
                     .checked_sub(1)
@@ -1954,6 +2047,27 @@ mod tests {
                 other => return other,
             }
         }
+    }
+
+    #[test]
+    fn predictive_wake_uses_time_and_keeps_short_or_unknown_shapes_immediate() {
+        use std::time::Duration as D;
+        assert_eq!(
+            predicted_wake_delay(Some(D::from_millis(17)), Some(D::from_millis(2)), D::ZERO),
+            D::from_millis(15)
+        );
+        assert_eq!(
+            predicted_wake_delay(Some(D::from_millis(1)), Some(D::from_millis(2)), D::ZERO),
+            D::ZERO
+        );
+        assert_eq!(
+            predicted_wake_delay(None, Some(D::from_millis(2)), D::ZERO),
+            D::ZERO
+        );
+        assert_eq!(
+            predicted_wake_delay(Some(D::from_millis(17)), None, D::ZERO),
+            D::ZERO
+        );
     }
 
     #[test]

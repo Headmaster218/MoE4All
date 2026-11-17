@@ -158,6 +158,8 @@ cfg_struct! {
         /// Opt-in idle-device wake experiment. One private one-element dispatch is repeated
         /// this many times before an expected Decode handoff. Zero leaves scheduling unchanged.
         decode_prewake_dispatches: usize = 0,
+        /// Optional stage-duration prediction: wake this many microseconds before handoff. Zero retains immediate hints.
+        decode_prewake_lead_us: usize = 0,
         /// `INFR_SG`: subgroup-size preference, exactly 16 or 32. `None` = vendor-derived.
         subgroup_pref: Option<u32> = None,
         /// Worker threads. Sourced from the CLI's `-t`; still PUBLISHED as `RAYON_NUM_THREADS`

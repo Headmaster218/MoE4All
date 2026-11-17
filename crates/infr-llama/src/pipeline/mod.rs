@@ -26,6 +26,7 @@ mod session_tests;
 mod simulated;
 mod stage;
 mod transport;
+mod wake_timer;
 pub(crate) use placement::StageEstimate;
 pub use placement::{PipelinePlacement, PlacementGoal};
 pub use scheduler::{PipelineEvent, PipelineScheduler, SessionStatus};
@@ -535,6 +536,10 @@ pub trait StageExecutor: Send + 'static {
     /// Optional, bounded work on an idle successor before an expected Decode handoff.
     /// CPU/reference devices retain the zero-cost default.
     fn decode_wake_delay(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// Optional remaining-time wake policy, measured independently for each batch row count.
+    fn decode_wake_lead(&self) -> Option<std::time::Duration> {
         None
     }
     fn decode_wake(&mut self) -> Result<()> {
