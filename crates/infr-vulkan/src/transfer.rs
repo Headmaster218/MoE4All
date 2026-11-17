@@ -674,16 +674,6 @@ impl SessionTransferPlan {
         Ok(())
     }
 
-    /// Resolve and retain imported sources without ever falling back to a host payload write.
-    pub(crate) fn prepare_imported_only(
-        &self,
-        src: &[u8],
-        target: &DeviceTransferTarget,
-        prepared: &mut PreparedTransfer,
-    ) -> bool {
-        self.append_imported(src, target, prepared)
-    }
-
     fn append_imported(
         &self,
         src: &[u8],
@@ -711,7 +701,7 @@ impl SessionTransferPlan {
         true
     }
 
-    fn imported_ranges(&self, src: &[u8]) -> Option<Vec<crate::ImportedHostRange>> {
+    pub(crate) fn imported_ranges(&self, src: &[u8]) -> Option<Vec<crate::ImportedHostRange>> {
         let _lookup = infr_core::timeline::background_span("resident_producer_import_lookup");
         self.imports
             .read()
@@ -721,7 +711,8 @@ impl SessionTransferPlan {
             .and_then(|import| import.ranges(src.as_ptr(), src.len()))
     }
 
-    /// Transfer commands accept several imported shards; a CU vector source requires one BDA.
+    /// Whether an entire source range is covered by the retained imported shards.
+    #[cfg(test)]
     pub(crate) fn source_is_imported(&self, src: &[u8]) -> bool {
         self.imported_ranges(src).is_some()
     }
@@ -998,11 +989,6 @@ impl PreparedTransfer {
 
     pub(crate) fn record(self, rec: &crate::Recorder<'_>) -> Result<()> {
         self.record_routed(rec, true)
-    }
-
-    /// Copies ordered within the current compute stream, without a submit-wide DMA wait.
-    pub(crate) fn record_ordered(self, rec: &crate::Recorder<'_>) -> Result<()> {
-        self.record_routed(rec, false)
     }
 
     fn record_routed(mut self, rec: &crate::Recorder<'_>, allow_dedicated: bool) -> Result<()> {

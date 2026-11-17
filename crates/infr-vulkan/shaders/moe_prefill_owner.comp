@@ -1,0 +1,74 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Same linked nodes/overlay and phase handoff as Decode; bulk requests come from GPU buckets.
+layout(local_size_x=64) in;
+layout(binding=0) readonly buffer Counts { uint counts[]; };
+layout(binding=3) buffer Nodes { uvec4 nodes[]; };
+layout(binding=4) buffer Overlay { uvec4 overlay[]; };
+layout(binding=1) readonly buffer Sources { uvec4 sources[]; };
+layout(binding=2) readonly buffer Legacy { uvec4 legacy[]; };
+layout(binding=5) buffer Work { uint work[]; };
+layout(binding=6) buffer Jobs { uvec4 jobs[]; };
+layout(binding=7) buffer Tape { uvec2 tape[]; };
+layout(binding=8) buffer Logs { uvec4 logs[]; };
+layout(push_constant) uniform PC { uint experts; uint pairs; uint ordinal; uint unused; uint blocks[3]; uint tapes[3]; uint geometry[12]; } p;
+const uint NONE=0xffffffffu, FREE=0u, READY=1u, COPYING=2u, PROTECTED=0x80000001u;
+uint pool_base,slot_base,address_base;
+#include "gpu_owned_linked_ops.glsl"
+bool writer(uint r){for(uint s=0u;s<r;++s)if(p.blocks[s]==p.blocks[r])return false;return true;}
+uvec4 geo(uint r){return uvec4(p.geometry[r*4u],p.geometry[r*4u+1u],p.geometry[r*4u+2u],p.geometry[r*4u+3u]);}
+bool fits(uint a,uint n,uint len){return a<=len&&n<=len-a;}
+bool local_slot(uint s,uvec4 g){return s>=g.z&&s-g.z<g.w&&s<nodes[0].z;}
+void fail(){work[0]=3u;if(p.ordinal<uint(logs.length())/4u)logs[p.ordinal*4u].x=3u;}
+void prepend_slot(uint s,inout uint head,inout uint tail){nodes[slot_base+s].xy=uvec2(NONE,head);if(head==NONE)tail=s;else nodes[slot_base+head].x=s;head=s;}
+void main(){
+ if(any(notEqual(gl_WorkGroupID,uvec3(0u)))||gl_LocalInvocationIndex!=0u)return;
+ if(work.length()<32)return;
+ for(uint i=0u;i<32u;++i)work[i]=0u;
+ if(p.ordinal>=uint(logs.length())/4u||p.experts==0u||p.experts>512u||p.experts>uint(counts.length())||uint(nodes.length())<3u||nodes[0].x!=5u||p.experts>uint(jobs.length())/6u){fail();return;}
+ pool_base=nodes[1].y;slot_base=nodes[1].z;address_base=nodes[1].w;
+ if(!fits(pool_base,nodes[0].y*2u,uint(nodes.length()))||!fits(slot_base,nodes[0].z,uint(nodes.length()))||!fits(address_base,nodes[0].z,uint(nodes.length()))){fail();return;}
+ uint total=0u,unique=0u,hu=0u,ha=0u;
+ if(nodes[0].y>(uint(nodes.length())-3u)/2u||pool_base<3u||slot_base!=pool_base+nodes[0].y*2u||address_base!=slot_base+nodes[0].z){fail();return;}
+ for(uint r=0u;r<3u;++r){uvec4 g=geo(r);if(g.x>=nodes[0].y||g.y==0u||(g.y&15u)!=0u||!fits(g.z,g.w,nodes[0].z)||!fits(p.blocks[r],p.experts,uint(overlay.length()))||!fits(p.blocks[r],p.experts,uint(sources.length()))||!fits(p.blocks[r],p.experts,uint(legacy.length()))||!fits(p.tapes[r],p.experts,uint(tape.length()))){fail();return;}}
+ for(uint r=0u;r<3u;++r)for(uint s=0u;s<r;++s){
+  if(geo(r).x==geo(s).x&&any(notEqual(geo(r),geo(s)))){fail();return;}
+  if(p.blocks[r]!=p.blocks[s]&&(p.blocks[r]>p.blocks[s]?p.blocks[r]-p.blocks[s]:p.blocks[s]-p.blocks[r])<p.experts){fail();return;}
+ }
+ // Validate the entire union before modifying either list or residency.
+ for(uint e=0u;e<p.experts;++e){
+  if(counts[e]>p.pairs-total){fail();return;}total+=counts[e];if(counts[e]==0u)continue;
+  ++unique;bool hit=true;
+  for(uint r=0u;r<3u;++r){uvec4 g=geo(r);uint b=p.blocks[r]+e;uvec4 v=overlay[b],src=sources[b];
+   if(src.z!=g.y||src.w!=g.x||legacy[b].z!=g.y||legacy[b].w!=g.x){fail();return;}
+   if(v.z==FREE){hit=false;continue;}
+   if(v.z!=READY||!local_slot(v.w,g)||nodes[slot_base+v.w].z!=b||nodes[slot_base+v.w].w!=READY||any(notEqual(nodes[address_base+v.w].xy,v.xy))||nodes[address_base+v.w].z!=g.x){fail();return;}
+  }
+  if(hit){work[16u+e/32u]|=1u<<(e%32u);++hu;ha+=counts[e];}
+ }
+ if(total!=p.pairs){fail();return;}
+ for(uint r=0u;r<3u;++r){if(!writer(r))continue;uvec4 g=geo(r);uint n=0u;for(uint s=0u;s<3u;++s)if(writer(s)&&geo(s).x==g.x)n+=unique;
+  if(n>nodes[pool_base+2u*g.x].w){fail();return;}
+ }
+ // Prefill preserves Decode heat: tag every requested resident role before cold admission.
+ for(uint r=0u;r<3u;++r)if(writer(r))for(uint e=0u;e<p.experts;++e)if(counts[e]!=0u){uvec4 v=overlay[p.blocks[r]+e];if(v.z==READY)nodes[slot_base+v.w].w=PROTECTED;}
+ uint jc=0u,cpu=0u,gpu=0u;uvec2 gb=uvec2(0u),cb=uvec2(0u);
+ for(uint r=0u;r<3u;++r){if(!writer(r))continue;uvec4 g=geo(r);uint pn=pool_base+2u*g.x;uvec4 list=nodes[pn];uint head=list.x,tail=list.y,free_head=list.z,miss=0u,evicted=0u;
+  for(uint e=0u;e<p.experts;++e){if(counts[e]==0u)continue;uint b=p.blocks[r]+e;uvec4 v=overlay[b];if(v.z==READY)continue;
+   uint s=free_head;
+   if(s!=NONE)free_head=nodes[slot_base+s].y;
+   else{ s=head;while(s!=NONE&&nodes[slot_base+s].w!=READY)s=nodes[slot_base+s].y;
+    // Capacity and complete union validation guarantee a victim. Reject rather than dereference NONE.
+    if(s==NONE){fail();return;}uint old=nodes[slot_base+s].z;unlink_slot(s,head,tail);overlay[old]=uvec4(0u,0u,0u,NONE);++evicted;
+   }
+   uvec2 dst=nodes[address_base+s].xy;nodes[slot_base+s].zw=uvec2(b,COPYING);prepend_slot(s,head,tail);overlay[b]=uvec4(dst,COPYING,s);
+   jobs[jc*2u]=uvec4(legacy[b].xy,dst);jobs[jc*2u+1u]=uvec4(g.y,b,s,NONE);++jc;++miss;
+   bool mapped=sources[b].y!=0u;if(mapped){++gpu;uint old=gb.x;gb.x+=g.y;gb.y+=uint(gb.x<old);}else{++cpu;uint old=cb.x;cb.x+=g.y;cb.y+=uint(cb.x<old);}
+  }
+  nodes[pn]=uvec4(head,tail,free_head,list.w);nodes[pn+1u].xyz+=uvec3(unique-miss,miss,evicted);nodes[2].xy+=uvec2(unique-miss,miss);
+ }
+ // Restore READY tags and publish addresses only for the routed union.
+ for(uint r=0u;r<3u;++r)for(uint e=0u;e<p.experts;++e){uvec4 v=overlay[p.blocks[r]+e];if(counts[e]!=0u){tape[p.tapes[r]+e]=v.xy;if(v.z==READY)nodes[slot_base+v.w].w=READY;}else tape[p.tapes[r]+e]=uvec2(0u);}
+ work[0]=1u;work[1]=jc;work[2]=cpu;work[3]=gpu;work[4]=unique;work[5]=hu;work[6]=unique-hu;work[7]=ha;work[8]=total-ha;work[9]=total;work[10]=nodes[0].w;work[11]=nodes[1].x;work[12]=gb.x;work[13]=gb.y;work[14]=cb.x;work[15]=cb.y;
+ uint lb=p.ordinal*4u;logs[lb]=uvec4(1u,unique,hu,unique-hu);logs[lb+1u]=uvec4(total,ha,total-ha,jc);logs[lb+2u]=uvec4(gb,cb);logs[lb+3u]=uvec4(cpu,gpu,0u,0u);
+}

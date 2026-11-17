@@ -52,6 +52,8 @@ mod pair_admission;
 #[cfg(test)]
 #[path = "pr146_prefill_integration_tests.rs"]
 mod pr146_prefill_integration_tests;
+#[path = "adapter_prefill_gpu.rs"]
+mod prefill_gpu;
 #[path = "adapter_pure_mapped_coalesce.rs"]
 mod pure_mapped_coalesce;
 #[path = "adapter_qsa_workspace.rs"]
@@ -1685,11 +1687,11 @@ fn pager_static_transition(
     next: RuntimePhase,
     moe_layer_stream: bool,
 ) -> Option<RuntimePhase> {
-    if !moe_layer_stream || previous == Some(next) {
+    if previous == Some(next) {
         return None;
     }
     match (previous, next) {
-        (_, RuntimePhase::Prefill) => Some(RuntimePhase::Prefill),
+        (_, RuntimePhase::Prefill) if moe_layer_stream => Some(RuntimePhase::Prefill),
         (Some(RuntimePhase::Prefill), RuntimePhase::Decode) => Some(RuntimePhase::Decode),
         _ => None,
     }
@@ -2328,8 +2330,8 @@ fn paged_mmq_scratch_requests(
             ("moe_hf_mc", n_expert * 4),
             ("moe_hf_mo", n_expert * 4),
             ("moe_hf_flags", (n_pairs + 2) * 4),
-            ("moe_hf_lut", n_expert * 3 * 8),
-            ("moe_hf_args", 24),
+            ("moe_hf_lut", n_expert * 6 * 8),
+            ("moe_hf_args", 128),
         ]);
     }
     Some(requests)
@@ -11384,6 +11386,18 @@ fn execute_static_next(
             ))),
         },
     };
+    // Bulk Prefill acquired GPU ownership only for its drained execution. Return it before
+    // the next phase frees scratch and restores Expert filler; ordinary Decode still keeps
+    // ownership across consecutive tokens. The inner scope has dropped every GPU user here.
+    let result = result.and_then(|()| {
+        if be_.cfg().paging.prefill_hit_first
+            && !stages::staged_forward_active()
+            && paged_static_phase(&plan.graph) == Some(RuntimePhase::Prefill)
+        {
+            be_.handoff_gpu_decode()?;
+        }
+        Ok(())
+    });
     if let Some(elapsed) = infr_core::pager_profile::elapsed(profile_t0) {
         infr_core::pager_profile::record_backend_execute(elapsed);
     }
@@ -14299,6 +14313,9 @@ fn execute_static_walk(
                         }
                     }
                     pstream.drain()?;
+                    if let Some(gpu) = pstream.prefill_gpu.as_ref() {
+                        gpu.validate_completed(pstream.prefill_gpu_layers)?;
+                    }
                     if final_stage {
                         pstream.wait_cpu_promotion(be_)?;
                         if pstream.cpu_transfer_wait != 0 {
@@ -17816,6 +17833,7 @@ type OwnedPending = (
 
 #[derive(Default)]
 struct PagedStream {
+    // Objects below compute_pending must outlive every submitted Prefill command.
     owned_pending: Option<OwnedPending>,
     gpu_route: Option<GpuRoute>,
     resume_ids: Option<Vec<u32>>,
@@ -17860,6 +17878,11 @@ struct PagedStream {
     tape_cursor: usize,
     /// Prefill compute segments that do not consume a staging-ring region.
     compute_pending: std::collections::VecDeque<crate::recorder::PendingSegment>,
+    prefill_gpu: Option<crate::pager::PrefillGpu>,
+    prefill_gpu_declined: bool,
+    prefill_gpu_layers: usize,
+    prefill_gpu_notices: Option<ResidentNotices>,
+    prefill_gpu_host_leases: Vec<crate::pager::OwnedHostLease>,
     /// Dedicated producer for whole-layer Host -> mapped-device-arena copies. It owns the layer fence
     /// while waiting for a ring lane to become reusable, so upload progress is independent from
     /// graph recording and from whether the active layer is Attention or DeltaNet.
@@ -20292,8 +20315,7 @@ fn execute_paged_moe<'a>(
     } else {
         None
     };
-    // Mutually exclusive with lane mode: resolve ordinary LRU destinations once per expert,
-    // retain the original GPU routing/bucketing, and keep imported transfers in one GPU stream.
+    // GPU-first, demand-only Prefill; whole-layer lanes stay disabled in this mode.
     if touch_all
         && be_.cfg().paging.prefill_hit_first
         && *act == Activation::Silu
@@ -20303,163 +20325,38 @@ fn execute_paged_moe<'a>(
         && be_.can_silu_quant_q8(n_slots, nff)
         && paged_mmq_scratch_requests(be_, graph, op).is_some()
     {
-        let roles = if *fused_gate_up {
-            vec![gate_id, down_id]
-        } else {
-            vec![gate_id, up_id, down_id]
-        };
-        // Admit scratch before resolving any LRU destination or capturing its addresses.
         let workspace = moe_compute::workspace(be_, graph, op, pool)?;
-        let prepared = be_
-            .moe_pager()
-            .lock()
-            .unwrap()
-            .as_mut()
-            .expect("Prefill session")
-            .prepare_prefill_experts(be_, &roles, n_expert)?;
-        if let Some((mask, hits, job)) = prepared {
-            let (tape, coordinates) = {
-                let mut guard = be_.moe_pager().lock().unwrap();
-                let sess = guard.as_mut().unwrap();
-                let all_ids: Vec<u32> = (0..n_expert as u32).collect();
-                for &role in &roles {
-                    sess.protect_lut_ids(role, &all_ids)?;
-                }
-                let gate = sess.lut_window(&mut ps.tape_cursor, gate_id, n_expert)?;
-                let up = if *fused_gate_up {
-                    gate
-                } else {
-                    sess.lut_window(&mut ps.tape_cursor, up_id, n_expert)?
-                };
-                let down = sess.lut_window(&mut ps.tape_cursor, down_id, n_expert)?;
-                (
-                    sess.retained_tape(),
-                    [gate as usize, up as usize, down as usize],
-                )
-            };
-            let banks = std::array::from_fn(|role| moe_compute::ExpertBank::Paged {
-                arena: 0,
-                stride: 0,
-                tape: tape.as_ref(),
-                window: coordinates[role],
-            });
-            let record = |rc: &Recorder<'_>, part| {
-                moe_compute::record_mmq_part(
-                    graph,
-                    op,
-                    rc,
-                    pool,
-                    &workspace,
-                    banks,
-                    r(*x)?,
-                    r(*dst)?,
-                    pool[&ids_key].as_ref(),
-                    pool[&wts].as_ref(),
-                    down_scale.map(&r).transpose()?,
-                    n_expert,
-                    part,
-                )
-            };
-            let mixed = hits > 0 && hits < n_expert;
-            let copies = job.has_copies();
-            tracing::debug!(
-                layer = current_layer,
-                hits,
-                experts = n_expert,
-                missing_bytes = job.transfer_bytes(),
-                "Prefill expert-cache plan; no lane"
-            );
-            if job.gpu_sources_ready() {
-                let rc = rec.as_ref().unwrap();
-                // Prior BDA readers and the newly written LUT precede this layer.
-                rc.arena_stream_barrier();
-                if mixed {
-                    record(rc, moe_compute::MmqPart::Hits { mask, count: hits })?;
-                }
-                let overlap = copies && mixed && be_.cfg().paging.prefill_upload_async;
-                if copies && !overlap {
-                    rc.arena_stream_barrier();
-                }
-                // Miss destinations are disjoint from every protected hit/runtime range.
-                // Avoid a whole-buffer hazard between their independent compute/copy engines.
-                if overlap {
-                    rc.suppress_sync(true);
-                }
-                let copied = job.record_ordered(be_, rc);
-                if overlap {
-                    rc.suppress_sync(false);
-                }
-                copied?;
-                if copies {
-                    rc.arena_stream_barrier();
-                }
-                record(
-                    rc,
-                    if mixed {
-                        moe_compute::MmqPart::Misses { hits }
-                    } else {
-                        moe_compute::MmqPart::All
-                    },
-                )?;
-            } else {
-                // Host writes cannot overwrite an earlier in-flight layer. Only this actual
-                // assistance path drains its prefix; hit computation then overlaps the producer.
-                sync_stream(be_, rec, ps, pool)?;
-                let executor = crate::transfer::BackgroundTransferExecutor::from_backend(be_);
-                std::thread::scope(|scope| -> Result<()> {
-                    let upload = scope.spawn(move || {
-                        if job.can_run_on_host_worker() {
-                            job.execute_on_host_worker().map(|_| None)
-                        } else {
-                            if let Some(executor) = executor {
-                                job.execute_on_background(&executor)
-                            } else {
-                                job.execute(be_).map(|_| None)
-                            }
-                        }
-                    });
-                    if mixed {
-                        record(
-                            rec.as_ref().unwrap(),
-                            moe_compute::MmqPart::Hits { mask, count: hits },
-                        )?;
-                        submit_prefill_compute(be_, rec, ps, pool)?;
-                    }
-                    let value = upload
-                        .join()
-                        .map_err(|_| be("Prefill expert upload worker panicked"))??;
-                    if rec.is_none() {
-                        let next = be_.recorder()?;
-                        next.seed_barrier();
-                        *rec = Some(next);
-                    }
-                    let rc = rec.as_ref().unwrap();
-                    if let Some(value) = value {
-                        rc.wait_for_dedicated_transfer(value);
-                    }
-                    rc.arena_stream_barrier();
-                    record(
-                        rc,
-                        if mixed {
-                            moe_compute::MmqPart::Misses { hits }
-                        } else {
-                            moe_compute::MmqPart::All
-                        },
-                    )
-                })?;
-            }
-            tracing::debug!(
-                layer = current_layer,
-                hits,
-                experts = n_expert,
-                "Prefill hit-first expert LRU; no lane reservation"
-            );
-            submit_prefill_compute(be_, rec, ps, pool)?;
-            let next = be_.recorder()?;
-            next.seed_barrier();
-            *rec = Some(next);
+        if prefill_gpu::record(
+            be_,
+            graph,
+            op,
+            rec,
+            ps,
+            pool,
+            &workspace,
+            [gate_id, up_id, down_id],
+            n_expert,
+            r(*x)?,
+            r(*dst)?,
+            pool[&ids_key].as_ref(),
+            pool[&wts].as_ref(),
+            down_scale.map(&r).transpose()?,
+        )? {
             return Ok(current_layer);
         }
+    }
+    if touch_all && be_.cfg().paging.prefill_hit_first {
+        // Unsupported GPU source/cache geometry is a real CPU fallback. Fetch only routed IDs;
+        // never substitute all experts, including on bounded RAM/SSD and non-native shapes.
+        sync_stream(be_, rec, ps, pool)?;
+        stream_synced_for_cpu_push = true;
+        stage_ids.resize(n_slots, 0);
+        be_.download(
+            pool[&ids_key].as_ref(),
+            bytemuck::cast_slice_mut(stage_ids.as_mut_slice()),
+        )?;
+        stage_ids.sort_unstable();
+        stage_ids.dedup();
     }
 
     // CPU writes are not commands in the ambient recorder. The non-layer compatibility path must
@@ -25003,6 +24900,14 @@ mod tests {
         );
         assert_eq!(
             pager_static_transition(None, RuntimePhase::Prefill, false),
+            None
+        );
+        assert_eq!(
+            pager_static_transition(Some(RuntimePhase::Prefill), RuntimePhase::Decode, false),
+            Some(RuntimePhase::Decode)
+        );
+        assert_eq!(
+            pager_static_transition(Some(RuntimePhase::Decode), RuntimePhase::Decode, false),
             None
         );
     }

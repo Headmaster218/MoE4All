@@ -1,0 +1,3 @@
+#version 460
+layout(local_size_x=1)in;layout(binding=0)buffer Args{uint args[];};layout(push_constant)uniform PC{uint x;uint phase;uint slot;}p;
+void main(){uint off=14u+(p.phase*3u+p.slot)*3u;args[off]=p.x;args[off+1u]=args[2u+p.phase];args[off+2u]=1u;}

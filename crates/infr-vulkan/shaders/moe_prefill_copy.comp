@@ -1,0 +1,20 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x=256) in;
+layout(binding=0) readonly buffer Work { uint work[]; };
+layout(binding=1) readonly buffer Jobs { uvec4 jobs[]; };
+layout(binding=2) readonly buffer Sources { uvec4 sources[]; };
+// Each span: BDA lo/hi, byte count, logical byte offset within this expert role.
+layout(binding=3) readonly buffer Spans { uvec4 spans[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Src {uvec4 v[];};
+layout(buffer_reference,std430,buffer_reference_align=16) writeonly buffer Dst {uvec4 v[];};
+uint64_t addr(uvec2 a){return uint64_t(a.x)|(uint64_t(a.y)<<32u);}
+void main(){
+ if(work.length()<2||work[0]!=1u||work[1]>uint(jobs.length())/2u)return;
+ uint lane=gl_GlobalInvocationID.x,stride=gl_NumWorkGroups.x*gl_WorkGroupSize.x;
+ for(uint j=0u;j<work[1];++j){uvec4 a=jobs[j*2u],b=jobs[j*2u+1u];if(b.y>=uint(sources.length()))return;uvec4 src=sources[b.y];if(src.y==0u)continue;
+  if(src.x>uint(spans.length())||src.y>uint(spans.length())-src.x||src.z!=b.x||(a.z&15u)!=0u)return;
+  for(uint part=0u;part<src.y;++part){uvec4 sp=spans[src.x+part];Src s=Src(addr(sp.xy));Dst d=Dst(addr(a.zw)+uint64_t(sp.w));for(uint i=lane;i<sp.z/16u;i+=stride)d.v[i]=s.v[i];}
+ }
+}

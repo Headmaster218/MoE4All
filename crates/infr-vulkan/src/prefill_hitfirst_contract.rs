@@ -798,8 +798,8 @@ fn prefill_hitfirst_compact_partition_contract() {
             make(&be, EXPERTS * 4),
             make(&be, EXPERTS * 4),
             make(&be, (PAIRS + 2) * 4),
-            make(&be, EXPERTS * 3 * 8),
-            make(&be, 24),
+            make(&be, EXPERTS * 6 * 8),
+            make(&be, 128),
         ];
         let table: Vec<u64> = (0..3)
             .flat_map(|role| {
@@ -818,156 +818,215 @@ fn prefill_hitfirst_compact_partition_contract() {
         base.publish_host_reads();
         let baseline = base.finish_record().unwrap();
         baseline.replay().unwrap();
-        for pattern in [1usize, 2, 3, 7, 8, 9] {
-            let mut mask = [0u32; 16];
-            let mut hits = 0;
-            for e in 0..EXPERTS {
-                if if pattern == 8 {
-                    e >= 64
-                } else if pattern == 9 {
-                    e < 64
-                } else {
-                    (e * 37 + 13) % 8 < pattern
-                } {
-                    mask[e / 32] |= 1 << (e % 32);
-                    hits += 1;
-                }
-            }
-            if pattern >= 8 {
-                let ids: Vec<u32> = (0..PAIRS).map(|i| (i % USED) as u32).collect();
+        for gpu_layout in [false, true] {
+            for pattern in [1usize, 2, 3, 7, 8, 9] {
+                let ids: Vec<u32> = (0..PAIRS).map(|i| (i % EXPERTS) as u32).collect();
                 be.upload(f.ids.as_ref(), bytemuck::cast_slice(&ids))
                     .unwrap();
-            }
-            baseline.replay().unwrap();
-            let expected = f.output();
-            let rec = be.recorder_persistent().unwrap();
-            rec.seed_barrier();
-            f.prefix(&rec);
-            rec.moe_prefill_partition(
-                f.counts.as_ref(),
-                f.offsets.as_ref(),
-                tape.as_ref(),
-                hf.each_ref().map(|b| b.as_ref()),
-                EXPERTS,
-                hits,
-                [0, EXPERTS, EXPERTS * 2],
-                mask,
-                NFF,
-            );
-            for miss in [false, true] {
-                let count = if miss { EXPERTS - hits } else { hits };
-                let counts = hf[if miss { 2 } else { 0 }].as_ref();
-                let offsets = hf[if miss { 3 } else { 1 }].as_ref();
-                for role in 0..2 {
-                    if role == 1 {
-                        rec.suppress_sync(true);
-                    }
-                    rec.matmul_mmq_experts_partition(
-                        dtypes[role],
-                        "hf_gu",
-                        f.scratch[0].as_ref(),
-                        f.scratch[1].as_ref(),
-                        infr_core::tensor::moe_mmq_needs_sact(dtypes[role])
-                            .then_some(f.scratch[2].as_ref()),
-                        0,
-                        0,
-                        hf[5].as_ref(),
-                        role * EXPERTS + if miss { hits } else { 0 },
-                        counts,
-                        offsets,
-                        f.scratch[3 + role].as_ref(),
-                        ROWS,
-                        NE,
-                        NFF,
-                        count,
-                        USED,
-                        EXPERTS,
-                    );
-                    if role == 1 {
-                        rec.suppress_sync(false);
-                    }
-                }
-                rec.silu_mul_quant_q8_partition(
-                    f.scratch[3].as_ref(),
-                    Some(f.scratch[4].as_ref()),
-                    f.scratch[5].as_ref(),
-                    f.scratch[6].as_ref(),
-                    f.scratch[7].as_ref(),
-                    hf[4].as_ref(),
-                    hf[6].as_ref(),
-                    PAIRS,
-                    NFF,
-                    None,
-                    u32::from(miss),
-                );
-                rec.matmul_mmq_experts_partition(
-                    dtypes[2],
-                    "hf_down",
-                    f.scratch[5].as_ref(),
-                    f.scratch[6].as_ref(),
-                    infr_core::tensor::moe_mmq_needs_sact(dtypes[2])
-                        .then_some(f.scratch[7].as_ref()),
-                    0,
-                    0,
-                    hf[5].as_ref(),
-                    2 * EXPERTS + if miss { hits } else { 0 },
-                    counts,
-                    offsets,
-                    f.scratch[8].as_ref(),
-                    ROWS,
-                    NFF,
-                    NE,
-                    count,
-                    USED,
-                    EXPERTS,
-                );
-            }
-            f.reduce(&rec);
-            rec.publish_host_reads();
-            let candidate = rec.finish_record().unwrap();
-            candidate.replay().unwrap();
-            let got = f.output();
-            let err = got
-                .chunks_exact(4)
-                .zip(expected.chunks_exact(4))
-                .map(|(a, b)| {
-                    (f32::from_le_bytes(a.try_into().unwrap())
-                        - f32::from_le_bytes(b.try_into().unwrap()))
-                    .abs()
-                })
-                .fold(0f32, f32::max);
-            assert!(
-                err < 1e-7,
-                "partition output dtypes={dtypes:?} hits={hits} error={err}"
-            );
-            for buffer in &hf {
-                let mut bytes = vec![0u8; buffer.len_bytes()];
-                be.download(buffer.as_ref(), &mut bytes).unwrap();
-                assert!(
-                    bytes[bytes.len() - GUARD..].iter().all(|&b| b == 0xa5),
-                    "compact metadata guard"
-                );
-            }
-            if pattern >= 8 {
-                println!("PREFILL_EMPTY_PHASE pattern={pattern} dtypes={dtypes:?} exact={} max_abs={err}",got==expected);
-                continue;
-            }
-            let mut times = [Vec::new(), Vec::new()];
-            for _ in 0..4 {
-                for arm in [0, 1, 1, 0] {
-                    let start = Instant::now();
-                    if arm == 0 {
-                        baseline.replay().unwrap()
+                let mut mask = [0u32; 16];
+                let mut hits = 0;
+                for e in 0..EXPERTS {
+                    if if pattern == 8 {
+                        e >= 64
+                    } else if pattern == 9 {
+                        e < 64
                     } else {
-                        candidate.replay().unwrap()
-                    };
-                    times[arm].push(start.elapsed().as_secs_f64() * 1e6);
+                        (e * 37 + 13) % 8 < pattern
+                    } {
+                        mask[e / 32] |= 1 << (e % 32);
+                        hits += 1;
+                    }
                 }
+                if pattern >= 8 {
+                    let ids: Vec<u32> = (0..PAIRS).map(|i| (i % USED) as u32).collect();
+                    be.upload(f.ids.as_ref(), bytemuck::cast_slice(&ids))
+                        .unwrap();
+                }
+                baseline.replay().unwrap();
+                let expected = f.output();
+                let mut work = vec![0u32; 32];
+                work[0] = 1;
+                work[16..32].copy_from_slice(&mask);
+                let work = upload(&be, &work);
+                let rec = be.recorder_persistent().unwrap();
+                rec.seed_barrier();
+                f.prefix(&rec);
+                rec.moe_prefill_partition(
+                    f.counts.as_ref(),
+                    f.offsets.as_ref(),
+                    tape.as_ref(),
+                    hf.each_ref().map(|b| b.as_ref()),
+                    EXPERTS,
+                    hits,
+                    [0, EXPERTS, EXPERTS * 2],
+                    mask,
+                    NFF,
+                    gpu_layout.then_some(work.as_ref()),
+                );
+                for prepare_only in [true, false] {
+                    if prepare_only && !gpu_layout {
+                        continue;
+                    }
+                    for miss in [false, true] {
+                        let count = if gpu_layout {
+                            EXPERTS
+                        } else if miss {
+                            EXPERTS - hits
+                        } else {
+                            hits
+                        };
+                        let counts = hf[if miss { 2 } else { 0 }].as_ref();
+                        let offsets = hf[if miss { 3 } else { 1 }].as_ref();
+                        for role in 0..2 {
+                            if role == 1 && !prepare_only {
+                                rec.suppress_sync(true);
+                            }
+                            rec.matmul_mmq_experts_partition(
+                                dtypes[role],
+                                "hf_gu",
+                                f.scratch[0].as_ref(),
+                                f.scratch[1].as_ref(),
+                                infr_core::tensor::moe_mmq_needs_sact(dtypes[role])
+                                    .then_some(f.scratch[2].as_ref()),
+                                0,
+                                0,
+                                hf[5].as_ref(),
+                                role * EXPERTS
+                                    + if miss {
+                                        if gpu_layout {
+                                            3 * EXPERTS
+                                        } else {
+                                            hits
+                                        }
+                                    } else {
+                                        0
+                                    },
+                                counts,
+                                offsets,
+                                f.scratch[3 + role].as_ref(),
+                                ROWS,
+                                NE,
+                                NFF,
+                                count,
+                                USED,
+                                EXPERTS,
+                                gpu_layout.then_some((
+                                    hf[6].as_ref(),
+                                    u32::from(miss),
+                                    role as u32,
+                                    prepare_only,
+                                )),
+                            );
+                            if role == 1 {
+                                rec.suppress_sync(false);
+                            }
+                        }
+                        if !prepare_only {
+                            rec.silu_mul_quant_q8_partition(
+                                f.scratch[3].as_ref(),
+                                Some(f.scratch[4].as_ref()),
+                                f.scratch[5].as_ref(),
+                                f.scratch[6].as_ref(),
+                                f.scratch[7].as_ref(),
+                                hf[4].as_ref(),
+                                hf[6].as_ref(),
+                                PAIRS,
+                                NFF,
+                                None,
+                                u32::from(miss),
+                                gpu_layout,
+                            );
+                        }
+                        rec.matmul_mmq_experts_partition(
+                            dtypes[2],
+                            "hf_down",
+                            f.scratch[5].as_ref(),
+                            f.scratch[6].as_ref(),
+                            infr_core::tensor::moe_mmq_needs_sact(dtypes[2])
+                                .then_some(f.scratch[7].as_ref()),
+                            0,
+                            0,
+                            hf[5].as_ref(),
+                            2 * EXPERTS
+                                + if miss {
+                                    if gpu_layout {
+                                        3 * EXPERTS
+                                    } else {
+                                        hits
+                                    }
+                                } else {
+                                    0
+                                },
+                            counts,
+                            offsets,
+                            f.scratch[8].as_ref(),
+                            ROWS,
+                            NFF,
+                            NE,
+                            count,
+                            USED,
+                            EXPERTS,
+                            gpu_layout.then_some((
+                                hf[6].as_ref(),
+                                u32::from(miss),
+                                2,
+                                prepare_only,
+                            )),
+                        );
+                    }
+                }
+                f.reduce(&rec);
+                rec.publish_host_reads();
+                let candidate = rec.finish_record().unwrap();
+                candidate.replay().unwrap();
+                let got = f.output();
+                let err = got
+                    .chunks_exact(4)
+                    .zip(expected.chunks_exact(4))
+                    .map(|(a, b)| {
+                        (f32::from_le_bytes(a.try_into().unwrap())
+                            - f32::from_le_bytes(b.try_into().unwrap()))
+                        .abs()
+                    })
+                    .fold(0f32, f32::max);
+                assert!(
+                    err < 1e-7,
+                    "partition output dtypes={dtypes:?} hits={hits} error={err}"
+                );
+                for buffer in &hf {
+                    let mut bytes = vec![0u8; buffer.len_bytes()];
+                    be.download(buffer.as_ref(), &mut bytes).unwrap();
+                    assert!(
+                        bytes[bytes.len() - GUARD..].iter().all(|&b| b == 0xa5),
+                        "compact metadata guard"
+                    );
+                }
+                if gpu_layout {
+                    println!("PREFILL_GPU_COMPACT pattern={pattern} dtypes={dtypes:?} exact={} max_abs={err}",got==expected);
+                    f.check_guard();
+                    continue;
+                }
+                if pattern >= 8 {
+                    println!("PREFILL_EMPTY_PHASE pattern={pattern} dtypes={dtypes:?} exact={} max_abs={err}",got==expected);
+                    continue;
+                }
+                let mut times = [Vec::new(), Vec::new()];
+                for _ in 0..4 {
+                    for arm in [0, 1, 1, 0] {
+                        let start = Instant::now();
+                        if arm == 0 {
+                            baseline.replay().unwrap()
+                        } else {
+                            candidate.replay().unwrap()
+                        };
+                        times[arm].push(start.elapsed().as_secs_f64() * 1e6);
+                    }
+                }
+                let a = median(&mut times[0]);
+                let b = median(&mut times[1]);
+                println!("PREFILL_COMPACT dtypes={dtypes:?} hits={hits} base_us={a} split_us={b} delta_us={} exact={} max_abs={err} no_mid_cpu=true",b-a,got==expected);
+                f.check_guard();
             }
-            let a = median(&mut times[0]);
-            let b = median(&mut times[1]);
-            println!("PREFILL_COMPACT dtypes={dtypes:?} hits={hits} base_us={a} split_us={b} delta_us={} exact={} max_abs={err} no_mid_cpu=true",b-a,got==expected);
-            f.check_guard();
         }
     }
 }

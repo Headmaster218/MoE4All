@@ -1,0 +1,16 @@
+#version 460
+layout(local_size_x=64) in;
+layout(binding=1) buffer Work {uint work[];};
+layout(binding=0) readonly buffer Jobs {uvec4 jobs[];};
+layout(binding=2) buffer Nodes {uvec4 nodes[];};
+layout(binding=3) buffer Overlay {uvec4 overlay[];};
+layout(binding=4) buffer Logs {uvec4 logs[];};
+layout(push_constant)uniform PC{uint ordinal;}p;
+void main(){if(gl_GlobalInvocationID.x!=0u||work.length()<2||work[0]!=1u)return;
+ if(nodes.length()<3||nodes[0].x!=5u||work[1]>uint(jobs.length())/2u||p.ordinal>=uint(logs.length())/4u){work[0]=3u;return;}
+ uint sb=nodes[1].z,ab=nodes[1].w;
+ if(sb>uint(nodes.length())||nodes[0].z>uint(nodes.length())-sb||ab>uint(nodes.length())||nodes[0].z>uint(nodes.length())-ab){work[0]=3u;logs[p.ordinal*4u].x=3u;return;}
+ for(uint j=0u;j<work[1];++j){uvec4 a=jobs[j*2u],b=jobs[j*2u+1u];if(b.y>=uint(overlay.length())||b.z>=nodes[0].z||nodes[sb+b.z].z!=b.y||nodes[sb+b.z].w!=2u||overlay[b.y].w!=b.z||any(notEqual(nodes[ab+b.z].xy,a.zw))){work[0]=3u;logs[p.ordinal*4u].x=3u;return;}}
+ for(uint j=0u;j<work[1];++j){uvec4 b=jobs[j*2u+1u];nodes[sb+b.z].w=1u;overlay[b.y].z=1u;}
+ work[0]=2u;logs[p.ordinal*4u].x=2u;
+}

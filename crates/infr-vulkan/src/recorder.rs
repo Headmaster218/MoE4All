@@ -3489,6 +3489,93 @@ impl<'a> Recorder<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prefill_owned_prepare(
+        &self,
+        counts: &dyn Buffer,
+        tape: &dyn Buffer,
+        state: &crate::pager::PrefillGpu,
+        experts: usize,
+        pairs: usize,
+        ordinal: usize,
+        blocks: [u32; 3],
+        tapes: [u32; 3],
+        geometry: [u32; 12],
+    ) {
+        let mut pc = [0u32; 22];
+        pc[..4].copy_from_slice(&[experts as u32, pairs as u32, ordinal as u32, 0]);
+        pc[4..7].copy_from_slice(&blocks);
+        pc[7..10].copy_from_slice(&tapes);
+        pc[10..].copy_from_slice(&geometry);
+        let k = self.kernel("moe_prefill_owner", crate::gemm::prefill_owner_spv(), 9, 88);
+        self.arena_stream_barrier();
+        self.dispatch(
+            k,
+            &[
+                Self::vkb(counts),
+                Self::vkb(state.directory.as_ref()),
+                Self::vkb(state.owner.sources.as_ref()),
+                Self::vkb(state.owner.candidates.as_ref()),
+                Self::vkb(state.owner.overlay.as_ref()),
+                Self::vkb(state.work.as_ref()),
+                Self::vkb(state.jobs.as_ref()),
+                Self::vkb(tape),
+                Self::vkb(state.log.as_ref()),
+            ],
+            6,
+            bytemuck::cast_slice(&pc),
+            1,
+        );
+    }
+    pub(crate) fn prefill_owned_payload(&self, state: &crate::pager::PrefillGpu) {
+        let k = self.kernel("moe_prefill_copy", crate::gemm::prefill_copy_spv(), 4, 0);
+        self.dispatch(
+            k,
+            &[
+                Self::vkb(state.work.as_ref()),
+                Self::vkb(state.jobs.as_ref()),
+                Self::vkb(state.directory.as_ref()),
+                Self::vkb(state.spans.as_ref()),
+            ],
+            0,
+            &[],
+            state.owner.copy_groups.max(1),
+        );
+    }
+    pub(crate) fn prefill_owned_publish(&self, state: &crate::pager::PrefillGpu, ordinal: usize) {
+        let k = self.kernel(
+            "moe_prefill_publish",
+            crate::gemm::prefill_publish_spv(),
+            5,
+            4,
+        );
+        self.arena_stream_barrier();
+        self.dispatch(
+            k,
+            &[
+                Self::vkb(state.jobs.as_ref()),
+                Self::vkb(state.work.as_ref()),
+                Self::vkb(state.owner.candidates.as_ref()),
+                Self::vkb(state.owner.overlay.as_ref()),
+                Self::vkb(state.log.as_ref()),
+            ],
+            4,
+            bytemuck::cast_slice(&[ordinal as u32]),
+            1,
+        );
+        self.publish_host_reads();
+    }
+    pub(crate) fn prefill_route_notice(&self, event: vk::Event) {
+        self.publish_host_reads();
+        unsafe {
+            self.be.shared.device.cmd_set_event(
+                self.cmd,
+                event,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+            );
+        }
+    }
+
     /// Compact GPU partition; row positions and the final deterministic reduction stay unchanged.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn moe_prefill_partition(
@@ -3502,8 +3589,9 @@ impl<'a> Recorder<'a> {
         bases: [usize; 3],
         mask: [u32; 16],
         nff: usize,
+        gpu_work: Option<&dyn Buffer>,
     ) {
-        assert!(experts <= 512 && hits > 0 && hits < experts);
+        assert!(experts > 0 && experts <= 512 && hits <= experts);
         let mut pc = [0u32; 22];
         pc[..6].copy_from_slice(&[
             experts as u32,
@@ -3514,14 +3602,23 @@ impl<'a> Recorder<'a> {
             nff as u32,
         ]);
         pc[6..].copy_from_slice(&mask);
-        let k = self.kernel(
-            "moe_prefill_partition",
-            crate::gemm::prefill_partition_spv(),
-            10,
-            88,
-        );
+        let (name, spv) = if gpu_work.is_some() {
+            (
+                "moe_prefill_partition_gpu",
+                crate::gemm::prefill_partition_gpu_spv(),
+            )
+        } else {
+            (
+                "moe_prefill_partition",
+                crate::gemm::prefill_partition_spv(),
+            )
+        };
+        let k = self.kernel(name, spv, 10 + usize::from(gpu_work.is_some()), 88);
         let mut buffers = vec![Self::vkb(counts), Self::vkb(offsets), Self::vkb(tape)];
         buffers.extend(scratch.map(Self::vkb));
+        if let Some(work) = gpu_work {
+            buffers.insert(0, Self::vkb(work));
+        }
         self.dispatch(k, &buffers, 7, bytemuck::cast_slice(&pc), 1);
     }
 
@@ -3539,6 +3636,7 @@ impl<'a> Recorder<'a> {
         k: usize,
         clamp: Option<f32>,
         phase: u32,
+        gpu_layout: bool,
     ) {
         let (name, spv) = crate::gemm::silu_partition_kernel(up.is_none());
         let kernel = self.kernel_sg(name, spv, if up.is_some() { 6 } else { 5 }, 20, 32);
@@ -3560,7 +3658,9 @@ impl<'a> Recorder<'a> {
             3,
             bytemuck::cast_slice(&pc),
             Self::vk_handle(args),
-            Self::vk_of(args).sub_offset as u64 + u64::from(phase) * 12,
+            Self::vk_of(args).sub_offset as u64
+                + if gpu_layout { 32 } else { 0 }
+                + u64::from(phase) * 12,
         );
     }
 
@@ -16247,6 +16347,7 @@ impl<'a> Recorder<'a> {
             n_expert,
             n_used,
             n_expert,
+            None,
         );
     }
 
@@ -16290,7 +16391,7 @@ impl<'a> Recorder<'a> {
     ) {
         self.matmul_mmq_experts_partition(
             dtype, stage, qa, dact, sact, arena_addr, slot_bytes, lut, lut_base, counts, offsets,
-            c, rows, k, n, n_expert, n_used, n_expert,
+            c, rows, k, n, n_expert, n_used, n_expert, None,
         );
     }
 
@@ -16316,6 +16417,7 @@ impl<'a> Recorder<'a> {
         n_expert: usize,
         n_used: usize,
         tile_experts: usize,
+        indirect: Option<(&dyn Buffer, u32, u32, bool)>,
     ) {
         self.matmul_mmq_expert_bank(
             dtype,
@@ -16338,6 +16440,7 @@ impl<'a> Recorder<'a> {
             n_expert,
             n_used,
             tile_experts,
+            indirect,
         );
     }
 
@@ -16359,6 +16462,7 @@ impl<'a> Recorder<'a> {
         n_expert: usize,
         n_used: usize,
         tile_experts: usize,
+        indirect: Option<(&dyn Buffer, u32, u32, bool)>,
     ) {
         let paged = weights.indexed();
         self.label_next(stage);
@@ -16479,15 +16583,31 @@ impl<'a> Recorder<'a> {
             bufs.push(Self::vkb(filler));
         }
         bufs.extend_from_slice(&[Self::vkb(counts), Self::vkb(offsets), Self::vkb(c)]);
-        self.dispatch3(
-            kern,
-            &bufs,
-            1,
-            push,
-            (rows.div_ceil(bm) * (n / bn)) as u32,
-            n_expert as u32,
-            1,
-        );
+        let gx = (rows.div_ceil(bm) * (n / bn)) as u32;
+        if let Some((args, phase, slot, prepare_only)) = indirect {
+            if prepare_only {
+                let a = self.kernel(
+                    "moe_prefill_dispatch_args",
+                    crate::gemm::prefill_dispatch_args_spv(),
+                    1,
+                    12,
+                );
+                for phase in [0u32, 1] {
+                    self.dispatch(
+                        a,
+                        &[Self::vkb(args)],
+                        1,
+                        bytemuck::cast_slice(&[gx, phase, slot]),
+                        1,
+                    );
+                }
+                return;
+            }
+            let off = Self::vk_of(args).sub_offset as u64 + 56 + u64::from(phase * 3 + slot) * 12;
+            self.dispatch_indirect(kern, &bufs, 1, push, Self::vk_handle(args), off);
+        } else {
+            self.dispatch3(kern, &bufs, 1, push, gx, n_expert as u32, 1);
+        }
     }
 
     /// Batched-MoE epilogue: `dst[t] = Σ_s bucket_wts[p]·y_all[p]` over the token's `n_used`

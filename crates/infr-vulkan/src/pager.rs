@@ -1787,46 +1787,6 @@ impl PrefillCopyJob {
             .sum()
     }
 
-    /// No host payload writes: all source ranges are already imported for this device.
-    pub(crate) fn gpu_sources_ready(&self) -> bool {
-        self.copies.iter().all(|copy| match copy {
-            PrefillCopy::Memory { src, len, .. } => {
-                let bytes = unsafe { std::slice::from_raw_parts(*src as *const u8, *len) };
-                self.transfer_plan.source_is_imported(bytes)
-            }
-            PrefillCopy::Tiered { .. } => false,
-        })
-    }
-
-    pub(crate) fn record_ordered<E: TransferExecutor>(
-        self,
-        _executor: &E,
-        rec: &crate::Recorder<'_>,
-    ) -> Result<()> {
-        if !self.gpu_sources_ready() {
-            return Err(be("Prefill GPU copy requires imported source ranges"));
-        }
-        let mut transfer = PreparedTransfer::default();
-        for copy in &self.copies {
-            let PrefillCopy::Memory {
-                src, len, target, ..
-            } = copy
-            else {
-                return Err(be("Prefill GPU source is not imported"));
-            };
-            let bytes = unsafe { std::slice::from_raw_parts(*src as *const u8, *len) };
-            if !self
-                .transfer_plan
-                .prepare_imported_only(bytes, target, &mut transfer)
-            {
-                return Err(be(
-                    "Prefill import changed before recording; no payload was written",
-                ));
-            }
-        }
-        transfer.record_ordered(rec)
-    }
-
     pub(crate) fn can_run_on_host_worker(&self) -> bool {
         self.copies.iter().all(|copy| match copy {
             PrefillCopy::Memory { target, .. } | PrefillCopy::Tiered { target, .. } => {
@@ -2273,6 +2233,9 @@ pub struct MoePagerSession {
 mod gpu_copy;
 #[path = "pager_gpu_owner.rs"]
 mod gpu_owner;
+#[path = "pager_prefill_gpu.rs"]
+mod prefill_gpu;
+pub(crate) use prefill_gpu::PrefillGpu;
 #[cfg(test)]
 pub(crate) use gpu_copy::completed_copies;
 pub(crate) use gpu_copy::GpuCopyBuffers;
@@ -3544,111 +3507,6 @@ impl MoePagerSession {
         Ok(self.mode == MoeArenaMode::PrefillLayer
             && !self.prefill_loaded.contains(&buf_id)
             && self.prefill_lane_layer[placement.lane] == Some(placement.layer_base))
-    }
-
-    /// Hit-first uses ordinary expert LRU destinations, never a lane or whole-layer corridor.
-    /// Full-RAM sources can be recorded as GPU copies; bounded host tiers use the existing
-    /// inclusive promotion contract instead (the caller selects that expert-mode fallback).
-    pub(crate) fn prepare_prefill_experts<E: TransferExecutor>(
-        &mut self,
-        executor: &E,
-        banks: &[usize],
-        experts: usize,
-    ) -> Result<Option<([u32; 16], usize, PrefillCopyJob)>> {
-        if experts == 0 || experts > 512 || banks.is_empty() {
-            return Ok(None);
-        }
-        executor.handoff_gpu_decode(self)?;
-        self.enter_decode();
-        for &id in banks {
-            let (_, pool, source) = self
-                .sources
-                .get(&id)
-                .ok_or_else(|| be("Prefill expert bank missing"))?;
-            if self.pools[*pool].host.is_some()
-                || source.host_chunk.is_none()
-                || source.bank_bytes / source.stride_bytes != experts
-            {
-                return Ok(None);
-            }
-        }
-        for (pool, item) in self.pools.iter().enumerate() {
-            let roles = banks.iter().filter(|id| self.sources[id].1 == pool).count();
-            if roles * experts > item.pager.enabled_slots() {
-                return Ok(None);
-            }
-        }
-        self.begin_role_batches(banks)?;
-        let mut mask = [0u32; 16];
-        let mut count = 0;
-        // Protect each present role without promoting scan hits, including incomplete triplets.
-        // Misses must not evict
-        // a later hit of this same layer in a shared size-class LRU.
-        for e in 0..experts {
-            let complete = banks.iter().all(|id| {
-                let (_, pool, src) = &self.sources[id];
-                self.pools[*pool]
-                    .pager
-                    .lut_words(src.block_base as usize, experts)[e]
-                    != NOT_RESIDENT
-            });
-            if complete {
-                mask[e / 32] |= 1 << (e % 32);
-                count += 1;
-            }
-        }
-        for &id in banks {
-            let (_, pool, source) = &self.sources[&id];
-            let (pool, base) = (*pool, source.block_base);
-            let present: Vec<_> = self.pools[pool]
-                .pager
-                .lut_words(base as usize, experts)
-                .iter()
-                .enumerate()
-                .filter_map(|(e, &slot)| (slot != NOT_RESIDENT).then_some(base + e as u32))
-                .collect();
-            for block in present {
-                self.pools[pool].pager.plan_cpu_push(block, true)?;
-            }
-        }
-        let mut copies = Vec::new();
-        for &id in banks {
-            let (_, pool, src) = &self.sources[&id];
-            let (pool, base, stride, host_chunk, host_offset) = (
-                *pool,
-                src.block_base,
-                src.stride_bytes,
-                src.host_chunk.unwrap(),
-                src.host_offset,
-            );
-            for e in 0..experts {
-                if let Some(plan) = self.pools[pool]
-                    .pager
-                    .plan_cpu_push(base + e as u32, true)?
-                {
-                    let source = self.host_store[host_chunk]
-                        .range(host_offset + e * stride, stride)
-                        .ok_or_else(|| be("Prefill expert source range missing"))?;
-                    copies.push(PrefillCopy::Memory {
-                        bank: id,
-                        src: source.as_ptr() as usize,
-                        len: stride,
-                        target: plan.target,
-                        _owner: Arc::clone(&self.host_store[host_chunk].bytes),
-                    });
-                }
-            }
-        }
-        Ok(Some((
-            mask,
-            count,
-            PrefillCopyJob {
-                buf_id: banks[0],
-                transfer_plan: Arc::clone(&self.transfer_plan),
-                copies,
-                _allocations: Vec::new(),
-            },
-        )))
     }
 
     /// Reserve a layer's ring lane and resolve stable host/device ranges. `None` means the layer

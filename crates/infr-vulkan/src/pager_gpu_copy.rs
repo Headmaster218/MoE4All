@@ -243,7 +243,7 @@ fn direct_metadata_mapping(mapped: bool, properties: vk::MemoryPropertyFlags) ->
         )
 }
 
-fn coherent_metadata_mapping(buffer: &dyn Buffer) -> Result<bool> {
+pub(super) fn coherent_metadata_mapping(buffer: &dyn Buffer) -> Result<bool> {
     let buffer = as_vk_buf(buffer)?;
     let properties = match &buffer.backing {
         crate::Backing::Pooled(allocation) => allocation.memory_properties(),
@@ -311,7 +311,7 @@ fn metadata_upload_layout(entries: &[(usize, bool)]) -> Result<(usize, Vec<Optio
     Ok((bytes, offsets))
 }
 
-fn new_metadata_staging(
+pub(super) fn new_metadata_staging(
     backend: &VulkanBackend,
     buffers: &[&dyn Buffer],
 ) -> Result<Option<std::sync::Mutex<crate::VkBuffer>>> {
@@ -341,7 +341,7 @@ fn new_metadata_staging(
     Ok(Some(std::sync::Mutex::new(staging)))
 }
 
-fn upload_metadata_batch(
+pub(super) fn upload_metadata_batch(
     backend: &VulkanBackend,
     retained: Option<&std::sync::Mutex<crate::VkBuffer>>,
     uploads: &[(&dyn Buffer, &[u8])],
