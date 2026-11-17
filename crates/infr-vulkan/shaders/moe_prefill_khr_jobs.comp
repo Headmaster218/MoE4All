@@ -1,0 +1,25 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x=256) in;
+layout(binding=0) readonly buffer Work {uint work[];};
+layout(binding=1) readonly buffer Jobs {uvec4 jobs[];};
+layout(binding=2) readonly buffer Sources {uvec4 sources[];};
+layout(binding=3) readonly buffer Spans {uvec4 spans[];};
+layout(binding=4) writeonly buffer Commands {uint commands[];};
+layout(push_constant) uniform PC {uint parts;uint capacity;uint src_lo;uint src_hi;uint dst_lo;uint dst_hi;}p;
+void main(){
+ uint i=gl_GlobalInvocationID.x;if(i>=p.capacity||p.parts==0u||i>=uint(commands.length())/6u)return;
+ uint64_t src=uint64_t(p.src_lo)|(uint64_t(p.src_hi)<<32u);
+ uint64_t dst=(uint64_t(p.dst_lo)|(uint64_t(p.dst_hi)<<32u))+uint64_t(i)*4ul;
+ uint bytes=4u;uint j=i/p.parts,part=i%p.parts;
+ if(work.length()>=2&&work[0]==1u&&j<work[1]&&j<uint(jobs.length())/2u){
+  uvec4 a=jobs[j*2u],b=jobs[j*2u+1u];
+  if(b.y<uint(sources.length())){uvec4 meta=sources[b.y];
+   if(part<meta.y&&meta.x<uint(spans.length())&&part<uint(spans.length())-meta.x){
+    uvec4 sp=spans[meta.x+part];src=uint64_t(sp.x)|(uint64_t(sp.y)<<32u);
+    dst=(uint64_t(a.z)|(uint64_t(a.w)<<32u))+uint64_t(sp.w);bytes=sp.z;
+   }
+  }
+ }
+ uint q=i*6u;commands[q]=uint(src);commands[q+1u]=uint(src>>32u);commands[q+2u]=uint(dst);commands[q+3u]=uint(dst>>32u);commands[q+4u]=bytes;commands[q+5u]=0u;
+}

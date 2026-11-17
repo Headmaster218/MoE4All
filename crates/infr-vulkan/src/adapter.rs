@@ -54,6 +54,8 @@ mod pair_admission;
 mod pr146_prefill_integration_tests;
 #[path = "adapter_prefill_gpu.rs"]
 mod prefill_gpu;
+#[path = "adapter_prefill_producer.rs"]
+mod prefill_producer;
 #[path = "adapter_pure_mapped_coalesce.rs"]
 mod pure_mapped_coalesce;
 #[path = "adapter_qsa_workspace.rs"]
@@ -13810,7 +13812,23 @@ fn execute_static_walk(
                                 chunk.recording = true;
                             }
                         }
-                        if live_pos == live_ops.len() {
+                        let prefill_paused = pstream
+                            .prefill_gpu_producer
+                            .as_ref()
+                            .is_some_and(|p| p.announced.load(Ordering::Acquire) != usize::MAX);
+                        // Submit already encoded successors before recovery: their accepted
+                        // notice jobs still need events, even though all model work is predicated off.
+                        if live_pos == live_ops.len() || prefill_paused {
+                            if let Some(index) =
+                                prefill_gpu::recover(be_, &mut rec, pstream, pool, segments)?
+                            {
+                                live_pos = live_ops
+                                    .iter()
+                                    .position(|&(i, _)| i == index)
+                                    .ok_or_else(|| be("Prefill recovery op missing"))?;
+                                mmv_memo = None;
+                                continue;
+                            }
                             break;
                         }
                         let (op_idx, op) = live_ops[live_pos];
@@ -13874,6 +13892,7 @@ fn execute_static_walk(
                             // order on the queue, so this one barrier orders the whole segment after everything
                             // already submitted.
                             fresh.seed_barrier();
+                            prefill_gpu::begin_pending(&fresh, pstream);
                             rec = Some(fresh);
                         }
                         if let Op::MoeFfn { gate_exps, .. } = op {
@@ -17891,7 +17910,11 @@ struct PagedStream {
     tape_cursor: usize,
     /// Prefill compute segments that do not consume a staging-ring region.
     compute_pending: std::collections::VecDeque<crate::recorder::PendingSegment>,
-    prefill_gpu: Option<crate::pager::PrefillGpu>,
+    prefill_gpu: Option<Arc<crate::pager::PrefillGpu>>,
+    prefill_gpu_entries: Vec<prefill_gpu::Entry>,
+    prefill_gpu_producer: Option<prefill_producer::Producer>,
+    prefill_gpu_results: HashMap<usize, prefill_producer::Response>,
+    prefill_gpu_resume: Option<usize>,
     prefill_gpu_declined: bool,
     prefill_gpu_layers: usize,
     prefill_gpu_notices: Option<ResidentNotices>,
@@ -20342,6 +20365,7 @@ fn execute_paged_moe<'a>(
         if prefill_gpu::record(
             be_,
             graph,
+            op_idx,
             op,
             rec,
             ps,

@@ -6423,8 +6423,12 @@ pub(crate) fn silu_partition_kernel(fused: bool) -> (&'static str, &'static [u32
 
 qsa_spv!(qwen_hc_up_mix_rows_spv, "qwen_hc_up_mix_rows_wave32");
 
-qsa_spv!(prefill_partition_gpu_spv,"moe_prefill_partition_gpu");
-qsa_spv!(prefill_owner_spv,"moe_prefill_owner");
-qsa_spv!(prefill_copy_spv,"moe_prefill_copy");
-qsa_spv!(prefill_publish_spv,"moe_prefill_publish");
-qsa_spv!(prefill_dispatch_args_spv,"moe_prefill_dispatch_args");
+qsa_spv!(prefill_partition_gpu_spv, "moe_prefill_partition_gpu");
+qsa_spv!(prefill_owner_spv, "moe_prefill_owner");
+qsa_spv!(prefill_copy_spv, "moe_prefill_copy");
+qsa_spv!(prefill_publish_spv, "moe_prefill_publish");
+qsa_spv!(prefill_dispatch_args_spv, "moe_prefill_dispatch_args");
+
+qsa_spv!(prefill_khr_jobs_spv, "moe_prefill_khr_jobs");
+
+qsa_spv!(prefill_continue_spv, "moe_prefill_continue");

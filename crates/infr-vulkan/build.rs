@@ -1285,11 +1285,21 @@ fn main() {
             &["-DFUSED_GU", "-DPARTITION"],
         ),
         ("moe_prefill_partition", "moe_prefill_partition", &[]),
-        ("moe_prefill_partition", "moe_prefill_partition_gpu", &["-DGPU_MASK"]),
+        (
+            "moe_prefill_partition",
+            "moe_prefill_partition_gpu",
+            &["-DGPU_MASK"],
+        ),
         ("moe_prefill_owner", "moe_prefill_owner", &[]),
         ("moe_prefill_copy", "moe_prefill_copy", &[]),
+        ("moe_prefill_khr_jobs", "moe_prefill_khr_jobs", &[]),
+        ("moe_prefill_continue", "moe_prefill_continue", &[]),
         ("moe_prefill_publish", "moe_prefill_publish", &[]),
-        ("moe_prefill_dispatch_args", "moe_prefill_dispatch_args", &[]),
+        (
+            "moe_prefill_dispatch_args",
+            "moe_prefill_dispatch_args",
+            &[],
+        ),
         (
             "qwen_hc_up_mix_e14_wave32",
             "qwen_hc_up_mix_e14_wave32",

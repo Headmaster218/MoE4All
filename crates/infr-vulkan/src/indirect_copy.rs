@@ -16,8 +16,11 @@ const ST_PROPERTIES: i32 = 1_000_426_001;
 const ST_COPY_INFO: i32 = 1_000_549_002;
 
 pub(crate) type AddressCopyFlagsKHR = vk::Flags;
+#[cfg(test)]
 pub(crate) const ADDRESS_COPY_DEVICE_LOCAL_BIT_KHR: AddressCopyFlagsKHR = 0x0000_0001;
+#[cfg(test)]
 pub(crate) const ADDRESS_COPY_SPARSE_BIT_KHR: AddressCopyFlagsKHR = 0x0000_0002;
+#[cfg(test)]
 pub(crate) const ADDRESS_COPY_PROTECTED_BIT_KHR: AddressCopyFlagsKHR = 0x0000_0004;
 pub(crate) const COPY_INDIRECT_STAGE_KHR: vk::PipelineStageFlags2 =
     vk::PipelineStageFlags2::from_raw(0x4000_0000_0000);

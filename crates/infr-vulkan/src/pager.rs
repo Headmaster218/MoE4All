@@ -2235,12 +2235,13 @@ mod gpu_copy;
 mod gpu_owner;
 #[path = "pager_prefill_gpu.rs"]
 mod prefill_gpu;
-pub(crate) use prefill_gpu::PrefillGpu;
+pub(crate) use crate::recorder::PrefillKhrCopy;
 #[cfg(test)]
 pub(crate) use gpu_copy::completed_copies;
 pub(crate) use gpu_copy::GpuCopyBuffers;
 pub(crate) use gpu_owner::seed as owned_seed;
 pub(crate) use gpu_owner::OwnedHostLease;
+pub(crate) use prefill_gpu::{PrefillContinuation, PrefillGpu};
 
 struct ResidentLutCache {
     addresses: Vec<Vec<u64>>,

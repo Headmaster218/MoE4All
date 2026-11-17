@@ -22,7 +22,6 @@ pub use decode_wake::DecodeWake;
 mod gemm;
 #[cfg(test)]
 mod host_ready_combined_test_support;
-#[cfg(test)]
 pub(crate) mod indirect_copy;
 pub mod linear;
 mod matmul;
@@ -749,8 +748,9 @@ struct VulkanShared {
     device: ash::Device,
     queue: vk::Queue,
     queue_family_index: u32,
-    /// Optional KHR indirect-copy ABI; availability alone never selects a recorder policy.
     #[cfg(test)]
+    test_aux_compute_family: Option<u32>,
+    /// Optional KHR indirect-copy ABI; availability alone never selects a recorder policy.
     indirect_copy: Option<crate::indirect_copy::Device>,
     /// Optional transfer-only queue for imported host-RAM to unified-arena copies. Its absence
     /// preserves the established main-queue path on devices without the required family or
@@ -1118,11 +1118,27 @@ impl VulkanShared {
         }
     }
 
+    #[cfg(not(test))]
     fn dedicated_transfer_families(&self) -> Option<[u32; 2]> {
         self.dedicated_transfer.as_ref().map(|queue| {
-            let family = queue.lock().unwrap().family_index();
-            [self.queue_family_index, family]
+            [
+                self.queue_family_index,
+                queue.lock().unwrap().family_index(),
+            ]
         })
+    }
+    #[cfg(test)]
+    fn dedicated_transfer_families(&self) -> Option<Vec<u32>> {
+        let mut families = vec![self.queue_family_index];
+        if let Some(queue) = &self.dedicated_transfer {
+            families.push(queue.lock().unwrap().family_index());
+        }
+        if let Some(family) = self.test_aux_compute_family {
+            if !families.contains(&family) {
+                families.push(family);
+            }
+        }
+        (families.len() > 1).then_some(families)
     }
 
     pub(crate) fn submit_dedicated_transfer(
@@ -4221,12 +4237,30 @@ impl VulkanBackend {
             .map(|i| i as u32)
             .ok_or_else(|| be("no compute queue family found"))?;
         #[cfg(test)]
-        let test_aux_compute = std::env::var("MOE4ALL_TEST_AUX_COMPUTE_QUEUE")
-            .ok()
-            .as_deref()
-            == Some("1");
+        let test_aux_mode = std::env::var("MOE4ALL_TEST_AUX_COMPUTE_QUEUE").unwrap_or_default();
         #[cfg(test)]
-        if test_aux_compute && qf_props[queue_family_index as usize].queue_count < 2 {
+        let test_aux_compute = matches!(test_aux_mode.as_str(), "1" | "ace");
+        #[cfg(test)]
+        let test_aux_compute_family = if test_aux_mode == "ace" {
+            Some(
+                qf_props
+                    .iter()
+                    .position(|q| {
+                        q.queue_count > 0
+                            && q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                            && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                    })
+                    .ok_or_else(|| be("test requires a dedicated compute family"))?
+                    as u32,
+            )
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if test_aux_compute
+            && test_aux_compute_family.is_none()
+            && qf_props[queue_family_index as usize].queue_count < 2
+        {
             return Err(be(
                 "test auxiliary compute queue requires main-family queue_count >= 2",
             ));
@@ -4254,7 +4288,6 @@ impl VulkanBackend {
                 .any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) == name })
         };
 
-        #[cfg(test)]
         let indirect_copy_support = unsafe {
             crate::indirect_copy::query(
                 &instance,
@@ -4262,9 +4295,9 @@ impl VulkanBackend {
                 has_ext(crate::indirect_copy::EXTENSION_NAME),
             )
         };
-        #[cfg(test)]
-        let enable_indirect_copy =
-            indirect_copy_support.supports_queue(qf_props[queue_family_index as usize].queue_flags);
+        let enable_indirect_copy = (cfg!(test) || cfg.paging.prefill_hit_first)
+            && indirect_copy_support
+                .supports_queue(qf_props[queue_family_index as usize].queue_flags);
 
         #[cfg(test)]
         let test_shader_clock =
@@ -4788,7 +4821,6 @@ impl VulkanBackend {
         // C `char` is signed on some targets (such as x86_64 Linux and Windows) and
         // unsigned on others (such as AArch64 Linux). Match Vulkan's C ABI on both.
         let mut ext_ptrs: Vec<*const std::ffi::c_char> = Vec::new();
-        #[cfg(test)]
         if enable_indirect_copy {
             ext_ptrs.push(crate::indirect_copy::EXTENSION_NAME.as_ptr());
         }
@@ -4881,12 +4913,20 @@ impl VulkanBackend {
         #[cfg(test)]
         let test_main_priorities = [1.0f32, 1.0f32];
         #[cfg(test)]
-        let queue_ci = if test_aux_compute {
+        let queue_ci = if test_aux_compute && test_aux_compute_family.is_none() {
             queue_ci.queue_priorities(&test_main_priorities)
         } else {
             queue_ci
         };
         let mut queue_cis = vec![queue_ci];
+        #[cfg(test)]
+        if let Some(family) = test_aux_compute_family {
+            queue_cis.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family)
+                    .queue_priorities(&priorities),
+            );
+        }
         if let Some(family) = dedicated_transfer_family_index {
             queue_cis.push(
                 vk::DeviceQueueCreateInfo::default()
@@ -4934,9 +4974,7 @@ impl VulkanBackend {
             vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
         let mut conditional_ci = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default()
             .conditional_rendering(true);
-        #[cfg(test)]
         let mut indirect_copy_ci = indirect_copy_support.enable_features();
-        #[cfg(test)]
         let mut indirect_copy_sync2_ci = vk::PhysicalDeviceSynchronization2Features::default()
             .synchronization2(indirect_copy_support.synchronization2);
 
@@ -4976,7 +5014,6 @@ impl VulkanBackend {
         if has_conditional {
             device_ci = device_ci.push_next(&mut conditional_ci);
         }
-        #[cfg(test)]
         if enable_indirect_copy && indirect_copy_support.synchronization2 {
             device_ci = device_ci.push_next(&mut indirect_copy_sync2_ci);
         }
@@ -4995,7 +5032,6 @@ impl VulkanBackend {
         if coopmat_f8.is_some() {
             unsafe { crate::vkext::chain_into_device_ci(&mut device_ci, &mut f8_ci) };
         }
-        #[cfg(test)]
         if enable_indirect_copy {
             unsafe { crate::vkext::chain_into_device_ci(&mut device_ci, &mut indirect_copy_ci) };
         }
@@ -5005,7 +5041,6 @@ impl VulkanBackend {
         // Register the device so any Err below (subgroup-32/env guards, allocator build) destroys
         // it instead of leaking it — see `InstanceCleanup` above.
         cleanup.device = Some(device.clone());
-        #[cfg(test)]
         let indirect_copy = if enable_indirect_copy {
             unsafe {
                 crate::indirect_copy::Device::load(
@@ -5545,8 +5580,9 @@ impl VulkanBackend {
                 queue_family_index,
                 dedicated_transfer,
                 dedicated_transfer_keepalive_pending: AtomicBool::new(false),
-                #[cfg(test)]
                 indirect_copy,
+                #[cfg(test)]
+                test_aux_compute_family,
                 queue_access,
                 vram_keepalive,
                 queue_submit_failure: AtomicI32::new(vk::Result::SUCCESS.as_raw()),

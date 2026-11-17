@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x=1) in;
+layout(binding=0) readonly buffer Work { uint work[]; };
+layout(binding=1) buffer Control { uint control[]; };
+layout(binding=2) buffer Flags { uint flags[]; };
+layout(binding=3) buffer Notices {uvec4 notices[];};
+layout(push_constant) uniform PC { uint ordinal; uint mode; } p;
+void main(){
+ if(p.mode==0u){ flags[p.ordinal]=control[0]; return; }
+ notices[p.ordinal]=uvec4(work[0],work[2],work[10],work[11]);
+ if(work[0]!=1u || work[2]!=0u){ control[0]=0u; control[1]=p.ordinal+1u; control[2]=work[0]; }
+}

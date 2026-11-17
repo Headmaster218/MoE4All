@@ -259,3 +259,31 @@ fn prefill_demand_owner_payload_and_handoff() {
         be.with_unified_exclusive(|| run_case(&be, mapped));
     }
 }
+
+#[test]
+#[ignore = "explicit idle GPU; real routed pause, preserved hit results and immutable skip predicates"]
+fn prefill_partial_imports_continue_until_actual_cpu_job() {
+    let be = backend();
+    be.with_unified_exclusive(|| {
+  let mut s=session(&be,6*S+S/2);let gpu=PrefillGpu::new(&be,s.prefill_gpu_input().unwrap().unwrap()).unwrap().unwrap();
+  let c=gpu.continuation.as_ref().expect("conditional capable test device");
+  let bases=ROLES.map(|id|s.sources[&id].2.block_base);let geometry=gpu.owner.owned_role_geometry(bases,E as u32).unwrap();let mut cursor=0;let windows=ROLES.map(|id|s.resident_lut_coordinates(&mut cursor,id,E).unwrap());let tape=s.retained_tape();
+  let counts=[count_buffer(&be,&[0,7,0,0]),count_buffer(&be,&[0,0,5,0]),count_buffer(&be,&[0,0,0,3])];
+  let marks=(0..3).map(|_|count_buffer(&be,&[99;4])).collect::<Vec<_>>();
+  gpu.owner.begin(&be,&mut s).unwrap();
+  let r=be.recorder().unwrap();
+  for ordinal in 0..3 {
+   r.end_conditional();r.prefill_continue(c,gpu.work.as_ref(),ordinal,0);r.begin_immutable_conditional_at(c.flags.as_ref(),ordinal);
+   r.prefill_owned_prepare(counts[ordinal].as_ref(),tape.as_ref(),&gpu,E,[7,5,3][ordinal],ordinal,bases,windows,geometry);r.prefill_continue(c,gpu.work.as_ref(),ordinal,1);r.prefill_owned_payload(&gpu);
+   r.zero_bytes(marks[ordinal].as_ref(),4,8);r.zero(marks[ordinal].as_ref(),1);r.end_conditional();r.begin_conditional(c.control.as_ref());r.prefill_owned_publish(&gpu,ordinal);
+  }
+  r.end_conditional();r.publish_host_reads();r.finish().unwrap();
+  assert_eq!(gpu.read_words(c.control.as_ref(),3).unwrap(),[0,2,1]);
+  let mut out=[0u32;4];for (i,mark) in marks.iter().enumerate(){be.download(mark.as_ref(),bytemuck::cast_slice_mut(&mut out)).unwrap();assert_eq!(out,if i==2 {[99;4]}else{[0,0,0,99]});}
+  let logs=gpu.read_words(gpu.log.as_ref(),48).unwrap();assert_eq!(logs[0],2);assert!(logs[7]>0);assert_eq!(logs[12],0);assert_eq!(logs[16],1);assert_eq!(logs[32],0);
+  let header=gpu.read_words(gpu.work.as_ref(),16).unwrap();assert_eq!(header[2],1);
+  let (upload,leases)=gpu.cpu_upload_plan(&s,&header).unwrap().execute(&be).unwrap();let r=be.recorder().unwrap();upload.record(&r).unwrap();r.prefill_owned_publish(&gpu,1);r.finish().unwrap();drop(leases);
+  gpu.validate_completed(2).unwrap();gpu.owner.finish_owned_forward();gpu.owner.handoff_owned(&mut s,&be).unwrap();
+  println!("PREFILL_CONTINUE partial_imports=true gpu_only_layer_no_cpu_stop=true hit_survives_stop=true later_layer_skipped=true exact_cpu_jobs=1 resumed=true");
+ });
+}

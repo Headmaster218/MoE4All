@@ -186,6 +186,10 @@ fn gpu_owned_notice_ranges_cover_only_current_ordinal() {
     );
 }
 
+#[path = "pager_prefill_khr.rs"]
+mod prefill_khr;
+pub(crate) use prefill_khr::PrefillKhrCopy;
+
 const RESIDENT_DISPATCH_CAPACITY: usize = 8192;
 const RESIDENT_REGION_CAPACITY: usize = 4096;
 const RESIDENT_DIMENSIONS_BASE: usize = RESIDENT_REGION_CAPACITY * 4;
@@ -3565,6 +3569,33 @@ impl<'a> Recorder<'a> {
         );
         self.publish_host_reads();
     }
+    pub(crate) fn prefill_continue(
+        &self,
+        c: &crate::pager::PrefillContinuation,
+        work: &dyn Buffer,
+        ordinal: usize,
+        mode: u32,
+    ) {
+        let k = self.kernel(
+            "moe_prefill_continue",
+            crate::gemm::prefill_continue_spv(),
+            4,
+            8,
+        );
+        self.dispatch(
+            k,
+            &[
+                Self::vkb(work),
+                Self::vkb(c.control.as_ref()),
+                Self::vkb(c.flags.as_ref()),
+                Self::vkb(c.notices.as_ref()),
+            ],
+            3,
+            bytemuck::cast_slice(&[ordinal as u32, mode]),
+            1,
+        );
+    }
+
     pub(crate) fn prefill_route_notice(&self, event: vk::Event) {
         self.publish_host_reads();
         unsafe {
@@ -16058,12 +16089,12 @@ impl<'a> Recorder<'a> {
     /// Zero the first `n` words, using a predicated compute fill inside conditional regions.
     pub fn zero(&self, buf: &dyn Buffer, n: usize) {
         if self.conditional_active.get() {
-            let kernel = self.kernel("zero_words", crate::gemm::zero_words_spv(), 1, 4);
+            let kernel = self.kernel("zero_words", crate::gemm::zero_words_spv(), 1, 8);
             self.dispatch(
                 kernel,
                 &[Self::vkb(buf)],
                 1,
-                &(n as u32).to_ne_bytes(),
+                bytemuck::cast_slice(&[n as u32, 0]),
                 (n as u32).div_ceil(256),
             );
             return;
@@ -16088,16 +16119,13 @@ impl<'a> Recorder<'a> {
     }
 
     /// Zero one byte range with `vkCmdFillBuffer`. This is used for small tile-padding tails after
-    /// a compute writer filled the valid prefix; unlike [`Self::zero`], it is deliberately not
-    /// available inside a conditional region because transfer commands are not conditional.
+    /// a compute writer filled the valid prefix. Conditional regions use the same predicated
+    /// compute fill as zero(), so skipped Prefill tails cannot alter preserved scratch.
     pub fn zero_bytes(&self, buf: &dyn Buffer, byte_offset: usize, bytes: usize) {
         if bytes == 0 {
             return;
         }
-        assert!(
-            !self.conditional_active.get(),
-            "zero_bytes cannot be recorded inside a conditional region"
-        );
+
         assert!(
             byte_offset.is_multiple_of(4) && bytes.is_multiple_of(4),
             "zero_bytes requires four-byte aligned offset and length"
@@ -16111,6 +16139,22 @@ impl<'a> Recorder<'a> {
             "zero_bytes range {byte_offset}..{end} exceeds {}-byte buffer",
             vkbuf.size
         );
+        if self.conditional_active.get() {
+            let kernel = self.kernel("zero_words", crate::gemm::zero_words_spv(), 1, 8);
+            self.dispatch(
+                kernel,
+                &[Self::vkb(buf)],
+                1,
+                bytemuck::cast_slice(&[
+                    u32::try_from(bytes / 4).expect("conditional fill length exceeds u32"),
+                    u32::try_from(byte_offset / 4).expect("conditional fill offset exceeds u32"),
+                ]),
+                u32::try_from(bytes / 4)
+                    .expect("conditional fill length exceeds u32")
+                    .div_ceil(256),
+            );
+            return;
+        }
         self.stamp("zero_fill_range");
         self.sync(&[], &[vkbuf.buffer], true);
         unsafe {

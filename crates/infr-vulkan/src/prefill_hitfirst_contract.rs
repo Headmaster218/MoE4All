@@ -30,7 +30,7 @@ fn upload<T: bytemuck::Pod>(be: &VulkanBackend, values: &[T]) -> Box<dyn Buffer>
     b
 }
 
-fn bank(be: &VulkanBackend, dtype: DType, seed: u32) -> Box<dyn Buffer> {
+fn bank_bytes(dtype: DType, seed: u32) -> Vec<u8> {
     let spec = block_spec(dtype);
     let stride = NE * NFF / spec.block_elems * spec.block_bytes;
     let pattern_blocks = 64;
@@ -41,7 +41,20 @@ fn bank(be: &VulkanBackend, dtype: DType, seed: u32) -> Box<dyn Buffer> {
             chunk.copy_from_slice(&pattern[..chunk.len()]);
         }
     }
-    let b = be.upload_weight_bytes(&bytes).unwrap();
+    bytes
+}
+
+fn bank(be: &VulkanBackend, dtype: DType, seed: u32) -> Box<dyn Buffer> {
+    let bytes = bank_bytes(dtype, seed);
+    let b = if be.shared.test_aux_compute_family.is_some() {
+        // Raw test arena buffers use the same explicit concurrent families as the imported sources.
+        // Static packed weight blocks are intentionally exclusive in the production allocator.
+        let (b, _) = be.alloc_arena_bda(bytes.len()).unwrap();
+        be.upload(b.as_ref(), &bytes).unwrap();
+        b
+    } else {
+        be.upload_weight_bytes(&bytes).unwrap()
+    };
     fn local(b: &VkBuffer) -> bool {
         match &b.backing {
             Backing::BdaSub(block) => local(&block.buf),
@@ -655,7 +668,7 @@ fn hc_up_mix_multirow_contract() {
         let gate = make(&be, rows * 10240 * 4);
         let dst = [make(&be, rows * 2560 * 4), make(&be, rows * 2560 * 4)];
         let mut tapes = Vec::new();
-        for arm in 0..2 {
+        for (arm, destination) in dst.iter().enumerate() {
             let rec = be.recorder_persistent().unwrap();
             rec.seed_barrier();
             for _ in 0..128 {
@@ -686,7 +699,7 @@ fn hc_up_mix_multirow_contract() {
                     rec.qwen_hc_mix(
                         x.as_ref(),
                         gate.as_ref(),
-                        dst[arm].as_ref(),
+                        destination.as_ref(),
                         rows as u32,
                         4,
                         2560,
@@ -696,7 +709,7 @@ fn hc_up_mix_multirow_contract() {
                         low.as_ref(),
                         w.as_ref(),
                         x.as_ref(),
-                        dst[arm].as_ref(),
+                        destination.as_ref(),
                         rows,
                     );
                 }
@@ -877,16 +890,16 @@ fn prefill_hitfirst_compact_partition_contract() {
                         };
                         let counts = hf[if miss { 2 } else { 0 }].as_ref();
                         let offsets = hf[if miss { 3 } else { 1 }].as_ref();
-                        for role in 0..2 {
+                        for (role, &dtype) in dtypes.iter().take(2).enumerate() {
                             if role == 1 && !prepare_only {
                                 rec.suppress_sync(true);
                             }
                             rec.matmul_mmq_experts_partition(
-                                dtypes[role],
+                                dtype,
                                 "hf_gu",
                                 f.scratch[0].as_ref(),
                                 f.scratch[1].as_ref(),
-                                infr_core::tensor::moe_mmq_needs_sact(dtypes[role])
+                                infr_core::tensor::moe_mmq_needs_sact(dtype)
                                     .then_some(f.scratch[2].as_ref()),
                                 0,
                                 0,
@@ -1030,3 +1043,6 @@ fn prefill_hitfirst_compact_partition_contract() {
         }
     }
 }
+
+#[path = "prefill_overlap_contract.rs"]
+mod overlap;

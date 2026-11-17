@@ -1,10 +1,22 @@
 //! GPU-first Prefill; only inaccessible payloads enter the existing CPU upload service.
 use super::*;
 
+#[derive(Clone)]
+pub(super) struct Entry {
+    op: usize,
+    ordinal: usize,
+    blocks: [u32; 3],
+    windows: [u32; 3],
+    geometry: [u32; 12],
+    cursor: usize,
+    _notice: Option<Arc<prefill_producer::Notice>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record<'a>(
     be_: &'a VulkanBackend,
     graph: &Graph,
+    op_idx: usize,
     op: &Op,
     rec: &mut Option<Recorder<'a>>,
     ps: &mut PagedStream,
@@ -19,13 +31,41 @@ pub(super) fn record<'a>(
     down_scale: Option<&dyn Buffer>,
 ) -> Result<bool> {
     if ps.prefill_gpu.is_none() && !ps.prefill_gpu_declined {
+        // A CPU-only MoE later in this graph must not mutate a still-GPU-owned pager.
+        // Decline before the first admission, so heterogeneous graphs keep a clean fallback.
+        let compatible = !be_.dense_paged()
+            && graph.ops.iter().all(|op| {
+                let Op::MoeFfn {
+                    x,
+                    ne,
+                    n_used,
+                    n_ff_exp,
+                    n_expert,
+                    act,
+                    weight_before,
+                    ..
+                } = op
+                else {
+                    return true;
+                };
+                let rows = graph.desc(*x).numel() / (*ne as usize);
+                *act == infr_core::graph::Activation::Silu
+                    && !*weight_before
+                    && *n_expert <= 512
+                    && be_.can_silu_quant_q8(rows * *n_used as usize, *n_ff_exp as usize)
+                    && paged_mmq_scratch_requests(be_, graph, op).is_some()
+            });
+        if !compatible {
+            ps.prefill_gpu_declined = true;
+            return Ok(false);
+        }
         let input = {
             let guard = be_.moe_pager().lock().unwrap();
             let session = guard.as_ref().unwrap();
             session.prefill_gpu_input()?
         };
         ps.prefill_gpu = match input {
-            Some(input) => crate::pager::PrefillGpu::new(be_, input)?,
+            Some(input) => crate::pager::PrefillGpu::new(be_, input)?.map(Arc::new),
             None => None,
         };
         if let Some(gpu) = ps.prefill_gpu.as_ref() {
@@ -39,15 +79,32 @@ pub(super) fn record<'a>(
             }
         }
         ps.prefill_gpu_declined = ps.prefill_gpu.is_none();
+        if ps
+            .prefill_gpu
+            .as_ref()
+            .is_some_and(|g| g.continuation.is_some())
+        {
+            ps.prefill_gpu_producer = prefill_producer::Producer::new(be_)?;
+        }
     }
-    let Some(gpu) = ps.prefill_gpu.as_ref() else {
+    let Some(gpu) = ps.prefill_gpu.clone() else {
         return Ok(false);
     };
-    let ordinal = ps.prefill_gpu_layers;
+    let resumed = ps.prefill_gpu_resume.take();
+    let ordinal = resumed.unwrap_or(ps.prefill_gpu_layers);
     if ordinal >= crate::recorder::RESIDENT_MAX_LAYERS {
         return Err(be("Prefill GPU layer log exhausted"));
     }
-    let (blocks, windows, tape, geometry) = {
+    let (blocks, windows, tape, geometry) = if resumed.is_some() {
+        let e = &ps.prefill_gpu_entries[ordinal];
+        let guard = be_.moe_pager().lock().unwrap();
+        (
+            e.blocks,
+            e.windows,
+            guard.as_ref().unwrap().retained_tape(),
+            e.geometry,
+        )
+    } else {
         let mut guard = be_.moe_pager().lock().unwrap();
         let session = guard.as_mut().unwrap();
         let params = gpu.owner.role_params(session, &roles)?;
@@ -90,7 +147,7 @@ pub(super) fn record<'a>(
     let hf = scratch.hit_first.unwrap().map(|key| pool[&key].as_ref());
     let cpu_possible = !gpu.banks_mapped(blocks, experts);
     // Private per-layer event objects outlive all pending segments, including errors.
-    let event = if cpu_possible {
+    let event = if cpu_possible && gpu.continuation.is_none() {
         if ps.prefill_gpu_notices.is_none() {
             ps.prefill_gpu_notices = Some(ResidentNotices::new(be_, 0)?);
         }
@@ -106,12 +163,43 @@ pub(super) fn record<'a>(
     } else {
         None
     };
+    let notice = if resumed.is_none() && cpu_possible {
+        if let Some(producer) = &ps.prefill_gpu_producer {
+            let (notice, result) = producer.enqueue(Arc::clone(&gpu), ordinal)?;
+            ps.prefill_gpu_results.insert(ordinal, result);
+            Some(notice)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let rc = rec.as_ref().unwrap();
+    if resumed.is_some() {
+        rc.prefill_owned_publish(&gpu, ordinal);
+        record(rc, moe_compute::MmqPart::GpuMisses)?;
+        begin_pending(rc, ps);
+        return Ok(true);
+    }
+    if let Some(c) = &gpu.continuation {
+        rc.end_conditional();
+        rc.prefill_continue(c, gpu.work.as_ref(), ordinal, 0);
+        rc.begin_immutable_conditional_at(c.flags.as_ref(), ordinal);
+        ps.prefill_gpu_entries.push(Entry {
+            op: op_idx,
+            ordinal,
+            blocks,
+            windows,
+            geometry,
+            cursor: ps.tape_cursor,
+            _notice: notice.clone(),
+        });
+    }
     record(rc, moe_compute::MmqPart::GpuRoute)?;
     rc.prefill_owned_prepare(
         pool[&scratch.counts].as_ref(),
         tape.as_ref(),
-        gpu,
+        &gpu,
         experts,
         pairs,
         ordinal,
@@ -132,18 +220,45 @@ pub(super) fn record<'a>(
         Some(gpu.work.as_ref()),
     );
     record(rc, moe_compute::MmqPart::GpuArgs)?;
+    if let Some(c) = &gpu.continuation {
+        rc.prefill_continue(c, gpu.work.as_ref(), ordinal, 1);
+    }
     rc.arena_stream_barrier();
     if let Some(event) = event {
         rc.prefill_route_notice(event);
     }
+    if let Some(notice) = &notice {
+        rc.prefill_route_notice(notice.event);
+    }
     let copy_hits = rc.independent_dispatch_scope();
-    rc.prefill_owned_payload(gpu);
+    let khr = (!cpu_possible).then_some(gpu.khr.as_ref()).flatten();
+    if let Some(copy) = khr {
+        copy.record(
+            rc,
+            gpu.work.as_ref(),
+            gpu.jobs.as_ref(),
+            gpu.directory.as_ref(),
+            gpu.spans.as_ref(),
+        );
+    } else {
+        rc.prefill_owned_payload(&gpu);
+    }
     if !be_.cfg().paging.prefill_upload_async {
+        if let Some(copy) = khr {
+            copy.join(rc);
+        }
         rc.arena_stream_barrier();
     }
     record(rc, moe_compute::MmqPart::GpuHits)?;
     drop(copy_hits);
+    if let Some(copy) = khr {
+        copy.join(rc);
+    }
     ps.prefill_gpu_layers += 1;
+    if gpu.continuation.is_some() {
+        rc.end_conditional();
+        begin_pending(rc, ps);
+    }
     if let Some(event) = event {
         // The same command buffer is already computing H and copying every mapped M.
         submit_prefill_compute(be_, rec, ps, pool)?;
@@ -194,4 +309,110 @@ pub(super) fn record<'a>(
     rc.prefill_owned_publish(gpu, ordinal);
     record(rc, moe_compute::MmqPart::GpuMisses)?;
     Ok(true)
+}
+
+pub(super) fn begin_pending(rc: &Recorder<'_>, ps: &PagedStream) {
+    if let Some(c) = ps
+        .prefill_gpu
+        .as_ref()
+        .and_then(|g| g.continuation.as_ref())
+    {
+        rc.begin_conditional(c.control.as_ref());
+    }
+}
+
+/// Retire a predicated epoch only at its end. Actual GPU-only layers never need a CPU checkpoint.
+pub(super) fn recover<'a>(
+    be_: &'a VulkanBackend,
+    rec: &mut Option<Recorder<'a>>,
+    ps: &mut PagedStream,
+    pool: &ScratchPool,
+    segments: &mut std::collections::VecDeque<crate::recorder::PendingSegment>,
+) -> Result<Option<usize>> {
+    let Some(gpu) = ps.prefill_gpu.clone() else {
+        return Ok(None);
+    };
+    let Some(c) = &gpu.continuation else {
+        return Ok(None);
+    };
+    if let Some(r) = rec.as_ref() {
+        r.end_conditional();
+        r.publish_host_reads();
+    }
+    if rec.is_some() {
+        submit_prefill_compute(be_, rec, ps, pool)?;
+    }
+    for s in segments.drain(..) {
+        s.wait()?;
+    }
+    ps.drain()?;
+    let control = gpu.read_words(c.control.as_ref(), 4)?;
+    if control[1] == 0 {
+        for (_, result) in ps.prefill_gpu_results.drain() {
+            if result
+                .recv()
+                .map_err(|_| be("Prefill CPU producer disconnected"))??
+                .is_some()
+            {
+                return Err(be("Unexpected Prefill CPU job without stop"));
+            }
+        }
+        return Ok(None);
+    }
+    let ordinal = control[1] as usize - 1;
+    let entry = ps
+        .prefill_gpu_entries
+        .get(ordinal)
+        .cloned()
+        .ok_or_else(|| be("Invalid Prefill pause ordinal"))?;
+    if entry.ordinal != ordinal || control[2] != 1 {
+        return Err(be("GPU Prefill admission failed before CPU recovery"));
+    }
+    let header = gpu.read_words(gpu.work.as_ref(), 16)?;
+    let mut completion = None;
+    for (index, result) in ps.prefill_gpu_results.drain() {
+        if let Some(value) = result
+            .recv()
+            .map_err(|_| be("Prefill CPU producer disconnected"))??
+        {
+            if index != ordinal || completion.is_some() {
+                return Err(be("Prefill CPU response differs from stop ordinal"));
+            }
+            completion = Some(value);
+        }
+    }
+    let completion = match completion {
+        Some(v) => v,
+        None => {
+            let plan = {
+                let guard = be_.moe_pager().lock().unwrap();
+                gpu.cpu_upload_plan(guard.as_ref().unwrap(), &header)?
+            };
+            let (upload, leases) = plan.execute(be_)?;
+            prefill_producer::Completion {
+                upload: Some(upload),
+                transfer: 0,
+                leases,
+            }
+        }
+    };
+    be_.upload(c.control.as_ref(), bytemuck::cast_slice(&[1u32, 0, 0, 0]))?;
+    let next = be_.recorder()?;
+    next.seed_barrier();
+    if let Some(upload) = completion.upload {
+        upload.record(&next)?;
+    }
+    if completion.transfer != 0 {
+        next.wait_for_dedicated_transfer(completion.transfer);
+    }
+    ps.prefill_gpu_host_leases.extend(completion.leases);
+    if let Some(producer) = &ps.prefill_gpu_producer {
+        producer.announced.store(usize::MAX, Ordering::Release);
+    }
+    ps.prefill_gpu_entries.truncate(ordinal + 1);
+    ps.prefill_gpu_layers = ordinal + 1;
+    ps.tape_cursor = entry.cursor;
+    ps.prefill_gpu_resume = Some(ordinal);
+    *rec = Some(next);
+    Ok(Some(entry.op))
 }

@@ -11,6 +11,8 @@ pub(crate) struct PrefillGpuInput {
     keepalive: Vec<Arc<dyn Buffer>>,
 }
 pub(crate) struct PrefillGpu {
+    pub(crate) continuation: Option<PrefillContinuation>,
+    pub(crate) khr: Option<super::PrefillKhrCopy>,
     pub(crate) owner: Arc<GpuCopyBuffers>,
     pub(crate) directory: Arc<dyn Buffer>,
     pub(crate) spans: Arc<dyn Buffer>,
@@ -19,6 +21,11 @@ pub(crate) struct PrefillGpu {
     pub(crate) log: Arc<dyn Buffer>,
     pub(crate) source_directory: Vec<u32>,
     _keepalive: Vec<Arc<dyn Buffer>>,
+}
+pub(crate) struct PrefillContinuation {
+    pub(crate) control: Arc<dyn Buffer>,
+    pub(crate) flags: Arc<dyn Buffer>,
+    pub(crate) notices: Arc<dyn Buffer>,
 }
 impl MoePagerSession {
     pub(crate) fn prefill_gpu_capacity(&self) -> bool {
@@ -175,7 +182,41 @@ impl PrefillGpu {
                 (log.as_ref(), &vec![0u8; log.len_bytes()]),
             ],
         )?;
+        let mixed = input
+            .directory
+            .chunks_exact(4)
+            .any(|s| s[2] != 0 && s[1] == 0);
+        let continuation = if mixed && be_.shared.conditional_rendering.is_some() {
+            let control = Arc::<dyn Buffer>::from(be_.alloc(16, BufferUsage::Readback)?);
+            let flags = alloc(crate::recorder::RESIDENT_MAX_LAYERS * 4)?;
+            be_.upload(control.as_ref(), bytemuck::cast_slice(&[1u32, 0, 0, 0]))?;
+            let notices = Arc::<dyn Buffer>::from(be_.alloc(
+                crate::recorder::RESIDENT_MAX_LAYERS * 16,
+                BufferUsage::Readback,
+            )?);
+            be_.upload(notices.as_ref(), &vec![0u8; notices.len_bytes()])?;
+            if gpu_copy::coherent_metadata_mapping(control.as_ref())?
+                && gpu_copy::coherent_metadata_mapping(notices.as_ref())?
+            {
+                Some(PrefillContinuation {
+                    control,
+                    flags,
+                    notices,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let khr = if mixed {
+            None
+        } else {
+            super::PrefillKhrCopy::new(be_, &input.directory, 512)?
+        };
         Ok(Some(Self {
+            khr,
+            continuation,
             owner,
             directory,
             spans,
