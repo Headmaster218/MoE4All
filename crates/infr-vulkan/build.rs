@@ -1304,6 +1304,31 @@ fn main() {
             "qsa_indexer_topk_scan",
             &["-DPARALLEL_SCAN"],
         ),
+        (
+            "qsa_indexer_topk",
+            "qsa_indexer_topk_rows",
+            &["-DINDEPENDENT_ROWS", "-DPARALLEL_SCAN"],
+        ),
+        (
+            "qsa_indexer_topk",
+            "qsa_indexer_topk_rows_ordered",
+            &["-DINDEPENDENT_ROWS", "-DPARALLEL_SCAN", "-DORDERED_COLLECT"],
+        ),
+        (
+            "qsa_indexer_topk",
+            "qsa_indexer_topk_rows_mask",
+            &[
+                "-DINDEPENDENT_ROWS",
+                "-DPARALLEL_SCAN",
+                "-DORDERED_COLLECT",
+                "-DCOLLECT_MASK",
+            ],
+        ),
+        (
+            "qwen_hc_up_mix_e14_wave32",
+            "qwen_hc_up_mix_rows_wave32",
+            &["-DMULTIROW"],
+        ),
         ("qsa_indexer_topk_hist", "qsa_indexer_topk_hist", &[]),
         ("qsa_indexer_topk_select", "qsa_indexer_topk_select", &[]),
         (

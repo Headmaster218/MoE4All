@@ -41,6 +41,8 @@ impl Case {
         matches!(
             self,
             Self::Eligible
+                | Self::Multirow
+                | Self::IndependentRows
                 | Self::GateFullCopy
                 | Self::GateFullStrided
                 | Self::GatePartialThenFull
@@ -293,6 +295,11 @@ fn exact(got: &[u32], expected: &[u32], case: Case, output: usize) {
 
 fn run_case(be: &mut VulkanBackend, case: Case, seed: u32) -> Vec<u32> {
     let c = contract_graph(case);
+    let fused_name = if c.rows == 1 {
+        FUSED
+    } else {
+        "qwen_hc_up_mix_rows_wave32"
+    };
     let weight = if case == Case::F32Weight {
         signal(WIDE * K, seed ^ 55)
     } else {
@@ -374,29 +381,29 @@ fn run_case(be: &mut VulkanBackend, case: Case, seed: u32) -> Vec<u32> {
                 (c.low, c.weight, c.x, c.dst)
             );
         }
-        let was_built = be.shared.kernels.lock().unwrap().contains_key(FUSED);
+        let was_built = be.shared.kernels.lock().unwrap().contains_key(fused_name);
         let plan = be.compile(&c.graph).unwrap();
         be.execute(plan.as_ref(), &bindings).unwrap();
         if !enabled && !was_built {
-            assert!(!be.shared.kernels.lock().unwrap().contains_key(FUSED));
+            assert!(!be.shared.kernels.lock().unwrap().contains_key(fused_name));
         }
         if enabled && !case.fuses() && !was_built {
             assert!(
-                !be.shared.kernels.lock().unwrap().contains_key(FUSED),
+                !be.shared.kernels.lock().unwrap().contains_key(fused_name),
                 "fallback unexpectedly built HC fusion for {case:?}"
             );
         }
         if enabled && case.fuses() {
             let kernels = be.shared.kernels.lock().unwrap();
             let fused = kernels
-                .get(FUSED)
+                .get(fused_name)
                 .expect("actual execute(Graph) never built production HC fusion");
             assert_eq!(
                 fused.subgroup_contract,
                 crate::ops::SubgroupContract::Fixed(32)
             );
             assert!(
-                kernels.contains_key("native_q8_0_wave32_nr4"),
+                c.rows > 1 || kernels.contains_key("native_q8_0_wave32_nr4"),
                 "split baseline did not use current NR4"
             );
         }
@@ -436,7 +443,7 @@ fn run_case(be: &mut VulkanBackend, case: Case, seed: u32) -> Vec<u32> {
             expected = Some(got);
         }
     }
-    eprintln!("HC_GRAPH case={case:?} seed={seed} exact=true canary=true physical_alias={} eligible={} actual_execute_graph=true", out_index < 3, case.fuses());
+    eprintln!("HC_GRAPH case={case:?} seed={seed} precision_gate=true canary=true physical_alias={} eligible={} actual_execute_graph=true", out_index < 3, case.fuses());
     expected.unwrap().remove(0)
 }
 

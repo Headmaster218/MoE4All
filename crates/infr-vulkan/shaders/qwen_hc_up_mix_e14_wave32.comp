@@ -1,5 +1,6 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
 #extension GL_EXT_control_flow_attributes : require
 // O06 candidate only: Q8_0 HC up + ordered four-stream mix. Pin subgroup size 32.
@@ -22,15 +23,26 @@ shared float gate_part[16];
 float dqsub(uint gstart, float xv[32]) {
     float v[32];
     dqblk(gstart, v);
+#ifdef MULTIROW
+    {
+        vec4 a = vec4(v[0],v[1],v[2],v[3])*vec4(xv[0],xv[1],xv[2],xv[3]) + vec4(v[4],v[5],v[6],v[7])*vec4(xv[4],xv[5],xv[6],xv[7]);
+        a += vec4(v[8],v[9],v[10],v[11])*vec4(xv[8],xv[9],xv[10],xv[11]) + vec4(v[12],v[13],v[14],v[15])*vec4(xv[12],xv[13],xv[14],xv[15]);
+        a += vec4(v[16],v[17],v[18],v[19])*vec4(xv[16],xv[17],xv[18],xv[19]) + vec4(v[20],v[21],v[22],v[23])*vec4(xv[20],xv[21],xv[22],xv[23]);
+        a += vec4(v[24],v[25],v[26],v[27])*vec4(xv[24],xv[25],xv[26],xv[27]) + vec4(v[28],v[29],v[30],v[31])*vec4(xv[28],xv[29],xv[30],xv[31]);
+        return a.x + a.y + a.z + a.w;
+    }
+#else
     float a = 0.0;
     for (uint w = 0u; w < 32u; w++) { a += v[w] * xv[w]; }
     return a;
+#endif
 }
 
 void main() {
     uint o0 = gl_WorkGroupID.x * 4u;
     if (o0 >= pc.n_embd) { return; }
     uint stream = gl_SubgroupID;
+    uint row = gl_WorkGroupID.y;
     uint lane = gl_SubgroupInvocationID;
     uint nsub = pc.in_f / 32u;
     w_addr = arena_base(pc.weight_lo, pc.weight_hi);
@@ -39,7 +51,7 @@ void main() {
     [[unroll]] for (uint p = 0u; p < 4u; ++p) { lo[p] = 0.0; hi[p] = 0.0; }
     for (uint s = lane; s < nsub; s += 64u) {
         float xv[32];
-        for (uint w = 0u; w < 32u; ++w) { xv[w] = low[s * 32u + w]; }
+        for (uint w = 0u; w < 32u; ++w) { xv[w] = low[row * pc.in_f + s * 32u + w]; }
         [[unroll]] for (uint p = 0u; p < 4u; ++p) {
             uint d = o0 + p;
             if (d < pc.n_embd) {
@@ -49,7 +61,7 @@ void main() {
     }
     for (uint s = lane + 32u; s < nsub; s += 64u) {
         float xv[32];
-        for (uint w = 0u; w < 32u; ++w) { xv[w] = low[s * 32u + w]; }
+        for (uint w = 0u; w < 32u; ++w) { xv[w] = low[row * pc.in_f + s * 32u + w]; }
         [[unroll]] for (uint p = 0u; p < 4u; ++p) {
             uint d = o0 + p;
             if (d < pc.n_embd) {
@@ -59,10 +71,14 @@ void main() {
     }
     [[unroll]] for (uint p = 0u; p < 4u; ++p) {
         float acc = lo[p] + hi[p];
+#ifdef MULTIROW
+        acc = subgroupAdd(acc);
+#else
         for (uint stride = 16u; stride > 0u; stride /= 2u) {
             float rhs = subgroupShuffleDown(acc, stride);
             if (lane < stride) { acc += rhs; }
         }
+ #endif
         if (lane == 0u) { gate_part[stream * 4u + p] = acc; }
     }
     barrier();
@@ -71,8 +87,8 @@ void main() {
         float acc = 0.0;
         for (uint h = 0u; h < 4u; ++h) {
             float s = 1.0 / (1.0 + exp(-gate_part[h * 4u + lane]));
-            acc += x[h * pc.n_embd + d] * s;
+            acc += x[(row * 4u + h) * pc.n_embd + d] * s;
         }
-        dst[d] = acc / 4.0;
+        dst[row * pc.n_embd + d] = acc / 4.0;
     }
 }

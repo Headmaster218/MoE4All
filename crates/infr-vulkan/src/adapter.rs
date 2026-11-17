@@ -2184,7 +2184,7 @@ fn paged_qsa_scratch_requests(graph: &Graph) -> Result<Vec<(&'static str, usize)
         let blocks = qsa_indexer_blocks(*kv_len, independent_spans, ratio);
         // Keep one score width for the complete current transaction, not a width that grows on
         // every chunk or the full configured context. Decode/verify keep the capacity fallback.
-        score_bytes = score_bytes.max(qsa_indexer_score_capacity_bytes(
+        let mut required = qsa_indexer_score_capacity_bytes(
             *rows,
             blocks,
             graph.desc(*block_cache).numel(),
@@ -2192,7 +2192,15 @@ fn paged_qsa_scratch_requests(graph: &Graph) -> Result<Vec<(&'static str, usize)
             graph
                 .prefill_target_tokens
                 .map(|tokens| tokens / ratio as usize),
-        ));
+        );
+        if (2..=8).contains(rows)
+            && independent_spans.is_some_and(|spans| {
+                spans.len() == *rows as usize && spans.iter().all(|span| span.rows == 1)
+            })
+        {
+            required = (required / *rows as usize).next_multiple_of(256) * *rows as usize;
+        }
+        score_bytes = score_bytes.max(required);
         needs_topk_work |= qsa_topk_workspace_needed(*rows, blocks, independent_spans, ratio);
     }
 
@@ -4038,6 +4046,7 @@ struct HcUpMixPair {
     weight: TensorId,
     x: TensorId,
     dst: TensorId,
+    rows: usize,
 }
 
 fn hc_up_mix_gate_unobserved(graph: &Graph, start: usize, gate: TensorId) -> bool {
@@ -4104,7 +4113,7 @@ fn hc_up_mix_at(graph: &Graph, idx: usize) -> Option<HcUpMixPair> {
         x: low,
         weight,
         dst: gate,
-        m: 1,
+        m: rows,
         in_f: 320,
         out_f: 10240,
         w_off: 0,
@@ -4116,14 +4125,14 @@ fn hc_up_mix_at(graph: &Graph, idx: usize) -> Option<HcUpMixPair> {
         x,
         gate: mix_gate,
         dst,
-        rows: 1,
+        rows: mix_rows,
         hc: 4,
         n_embd: 2560,
     } = graph.ops.get(idx + 1)?
     else {
         return None;
     };
-    if graph.independent_rows || graph.mtp_verify {
+    if graph.mtp_verify || !(1..=4).contains(rows) || rows != mix_rows {
         return None;
     }
     if gate != mix_gate
@@ -4142,6 +4151,7 @@ fn hc_up_mix_at(graph: &Graph, idx: usize) -> Option<HcUpMixPair> {
         weight: *weight,
         x: *x,
         dst: *dst,
+        rows: *rows as usize,
     })
 }
 
@@ -4152,6 +4162,7 @@ fn hc_up_mix_candidate(
     bindings: &Bindings,
 ) -> Option<HcUpMixPair> {
     if !be_.cfg().kernels.vulkan.hc_up_mix
+        || (pair.rows > 1 && !be_.cfg().kernels.vulkan.hc_up_mix_multirow)
         || !be_.prefers_hc_up_mix()
         || !be_.use_q8_wave32()
         || be_.dense_paged()
@@ -4171,12 +4182,12 @@ fn hc_up_mix_buffers(
     // The unfused scratch plan may recycle the final-read low row for Mix's output.
     // A fused dispatch extends that read: only disjoint physical views are eligible.
     for (id, bytes) in [
-        (pair.low, 320 * 4),
-        (pair.x, 10240 * 4),
+        (pair.low, pair.rows * 320 * 4),
+        (pair.x, pair.rows * 10240 * 4),
         (pair.weight, 10240 * 320 / 32 * 34),
     ] {
         let buffer = resolve(scratch, bindings, id).ok()?;
-        if !physical_views_disjoint(output, 2560 * 4, buffer, bytes) {
+        if !physical_views_disjoint(output, pair.rows * 2560 * 4, buffer, bytes) {
             return None;
         }
     }
@@ -4395,7 +4406,13 @@ fn lower_op(
         && matches!(op, Op::Linear { .. })
     {
         if let Some(pair) = hc_up_mix_pair(be_, graph, op_idx, scratch, bindings) {
-            rec.qwen_hc_up_mix(r(pair.low)?, r(pair.weight)?, r(pair.x)?, r(pair.dst)?);
+            rec.qwen_hc_up_mix_rows(
+                r(pair.low)?,
+                r(pair.weight)?,
+                r(pair.x)?,
+                r(pair.dst)?,
+                pair.rows,
+            );
             return Ok(());
         }
     }
@@ -6425,11 +6442,30 @@ fn lower_op(
                      rows={rows} kv_len={kv_len}"
                 )));
             }
+
+            let batched_topk = be_.cfg().kernels.vulkan.qsa_topk_batch
+                && *top_blocks == 512
+                && blocks <= 65536
+                && be_.prefers_qsa_topk_ordered()
+                && be_.can_run_subgroup32()
+                && (2..=8).contains(rows)
+                && independent_spans.is_some_and(|spans| {
+                    spans.len() == *rows as usize
+                        && spans
+                            .iter()
+                            .enumerate()
+                            .all(|(i, span)| span.rows == 1 && span.row_start as usize == i)
+                });
+            let score_stride = if batched_topk {
+                blocks.next_multiple_of(64)
+            } else {
+                blocks
+            };
             let sk = pooled(
                 pool,
                 be_,
                 "qsa_indexer_scores",
-                *rows as usize * blocks as usize * 4,
+                *rows as usize * score_stride as usize * 4,
             )?;
             let topk_work =
                 if qsa_topk_workspace_needed(*rows, blocks, independent_spans, ratio_safe) {
@@ -6477,7 +6513,7 @@ fn lower_op(
                             ));
                         }
                     };
-                    rec.qsa_indexer_off(
+                    rec.qsa_indexer_score_off(
                         r(*q)?,
                         raw_binding,
                         block_binding,
@@ -6500,6 +6536,25 @@ fn lower_op(
                         position_rows.map(|rows| (rows[lane], *sections)),
                         span.row_start as usize * q_row_bytes,
                         span.row_start as usize * dst_row_bytes,
+                        if batched_topk {
+                            lane * score_stride as usize * 4
+                        } else {
+                            0
+                        },
+                        batched_topk,
+                    );
+                }
+                if batched_topk {
+                    let visible: Vec<u32> = spans
+                        .iter()
+                        .map(|span| (span.start_pos + span.rows) / ratio_safe)
+                        .collect();
+                    rec.qsa_indexer_topk_rows(
+                        pool[&sk].as_ref(),
+                        r(*dst)?,
+                        score_stride,
+                        *top_blocks,
+                        &visible,
                     );
                 }
                 return Ok(());

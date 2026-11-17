@@ -144,6 +144,7 @@ fn setup_cache_graph() -> (Graph, HcUpMixPair) {
     (
         g,
         HcUpMixPair {
+            rows: 1,
             low,
             weight,
             x,

@@ -6214,21 +6214,43 @@ impl<'a> Recorder<'a> {
         x: &dyn Buffer,
         dst: &dyn Buffer,
     ) {
+        self.qwen_hc_up_mix_rows(low, weight, x, dst, 1);
+    }
+
+    pub(crate) fn qwen_hc_up_mix_rows(
+        &self,
+        low: &dyn Buffer,
+        weight: &dyn Buffer,
+        x: &dyn Buffer,
+        dst: &dyn Buffer,
+        rows: usize,
+    ) {
+        assert!((1..=8).contains(&rows));
         let addr = weight.device_addr().expect("fixed HC up weight address");
         let pc = [320, 2560, addr as u32, (addr >> 32) as u32];
         let kernel = self.kernel_sg(
-            "qwen_hc_up_mix_e14_wave32",
-            crate::gemm::qwen_hc_up_mix_wave32_spv(),
+            if rows == 1 {
+                "qwen_hc_up_mix_e14_wave32"
+            } else {
+                "qwen_hc_up_mix_rows_wave32"
+            },
+            if rows == 1 {
+                crate::gemm::qwen_hc_up_mix_wave32_spv()
+            } else {
+                crate::gemm::qwen_hc_up_mix_rows_spv()
+            },
             3,
             16,
             32,
         );
-        self.dispatch(
+        self.dispatch3(
             kernel,
             &[Self::vkb(low), Self::vkb(x), Self::vkb(dst)],
             1,
             bytemuck::cast_slice(&pc),
             640,
+            rows as u32,
+            1,
         );
     }
 
@@ -12026,6 +12048,62 @@ impl<'a> Recorder<'a> {
         q_byte_off: usize,
         dst_byte_off: usize,
     ) {
+        self.qsa_indexer_score_off(
+            q,
+            k_cache,
+            block_cache,
+            k_norm,
+            scores,
+            topk_work,
+            dst,
+            rows,
+            kv_len,
+            compress_from,
+            n_head,
+            head_dim,
+            top_blocks,
+            ratio,
+            rope_dim,
+            theta,
+            eps,
+            scale,
+            segment_shifts,
+            mrope,
+            q_byte_off,
+            dst_byte_off,
+            0,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qsa_indexer_score_off(
+        &self,
+        q: &dyn Buffer,
+        k_cache: &dyn Buffer,
+        block_cache: &dyn Buffer,
+        k_norm: &dyn Buffer,
+        scores: &dyn Buffer,
+        topk_work: Option<&dyn Buffer>,
+        dst: &dyn Buffer,
+        rows: u32,
+        kv_len: u32,
+        compress_from: u32,
+        n_head: u32,
+        head_dim: u32,
+        top_blocks: u32,
+        ratio: u32,
+        rope_dim: u32,
+        theta: f32,
+        eps: f32,
+        scale: f32,
+        segment_shifts: Option<(u32, u32)>,
+        mrope: Option<(&dyn Buffer, [u32; 4])>,
+        q_byte_off: usize,
+        dst_byte_off: usize,
+        score_byte_off: usize,
+        defer_topk: bool,
+    ) {
         let blocks = kv_len / ratio;
         let first_new = compress_from.min(blocks);
         let new_blocks = blocks - first_new;
@@ -12220,7 +12298,7 @@ impl<'a> Recorder<'a> {
             &[
                 Self::vkb_byte_off(q, q_byte_off),
                 Self::vkb(block_cache),
-                Self::vkb(scores),
+                Self::vkb_byte_off(scores, score_byte_off),
             ],
             1,
             &push[..score_push_bytes as usize],
@@ -12229,21 +12307,60 @@ impl<'a> Recorder<'a> {
             1,
         );
 
-        self.qsa_indexer_topk(
-            scores,
-            topk_work,
-            dst,
-            blocks,
-            top_blocks,
-            rows,
-            kv_len,
-            ratio,
-            dst_byte_off,
-            self.be.use_qsa_topk_scan(
-                rows as usize,
-                top_blocks as usize,
-                topk_work.is_some() && self.vk().qsa_topk_parallel,
-            ),
+        if !defer_topk {
+            self.qsa_indexer_topk(
+                scores,
+                topk_work,
+                dst,
+                blocks,
+                top_blocks,
+                rows,
+                kv_len,
+                ratio,
+                dst_byte_off,
+                self.be.use_qsa_topk_scan(
+                    rows as usize,
+                    top_blocks as usize,
+                    topk_work.is_some() && self.vk().qsa_topk_parallel,
+                ),
+            );
+        }
+    }
+
+    /// One exact top-k workgroup per independent row; no causal-row inference.
+    pub(crate) fn qsa_indexer_topk_rows(
+        &self,
+        scores: &dyn Buffer,
+        dst: &dyn Buffer,
+        stride: u32,
+        top: u32,
+        visible: &[u32],
+    ) {
+        assert!((2..=8).contains(&visible.len()) && self.be.can_run_subgroup32());
+        let blocks = *visible.iter().max().unwrap();
+        let ordered = self.vk().qsa_topk_ordered
+            && self.be.prefers_qsa_topk_ordered()
+            && top == 512
+            && blocks <= 65536;
+        let (name, spv) =
+            crate::gemm::qsa_rows_topk_kernel(ordered, (7680..=65536).contains(&blocks));
+        let kernel = self.kernel_sg(name, spv, 2, 52, 32);
+        let mut push = [0u8; 52];
+        for (i, value) in [stride, top, visible.len() as u32, 0, 1]
+            .into_iter()
+            .enumerate()
+        {
+            push[i * 4..i * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        for (i, value) in visible.iter().enumerate() {
+            push[20 + i * 4..24 + i * 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        self.dispatch(
+            kernel,
+            &[Self::vkb(scores), Self::vkb(dst)],
+            1,
+            &push,
+            visible.len() as u32,
         );
     }
 
@@ -12261,7 +12378,6 @@ impl<'a> Recorder<'a> {
         dst_byte_off: usize,
         scan: bool,
     ) {
-        let scan = scan && self.be.can_run_subgroup32();
         let scan = scan && self.be.can_run_subgroup32();
         let ordered = self.vk().qsa_topk_ordered
             && self.be.prefers_qsa_topk_ordered()

@@ -19,6 +19,9 @@ layout(push_constant) uniform PC {
     uint rows;
     uint kv_len;
     uint ratio;
+#ifdef INDEPENDENT_ROWS
+    uint visible_blocks[8];
+#endif
 } pc;
 layout(binding = 0) readonly buffer SB { float scores[]; };
 layout(binding = 1) writeonly buffer DB { uint dst[]; };
@@ -52,7 +55,11 @@ void main() {
 #endif
     uint row = gl_WorkGroupID.x;
     if (row >= pc.rows) { return; }
+#ifdef INDEPENDENT_ROWS
+    uint blocks = pc.visible_blocks[row];
+#else
     uint blocks = (pc.kv_len - pc.rows + row + 1u) / pc.ratio;
+#endif
     uint score_base = row * pc.max_blocks;
     uint dst_base = row * pc.top_k;
 

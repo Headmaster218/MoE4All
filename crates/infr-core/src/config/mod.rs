@@ -564,6 +564,8 @@ cfg_struct! {
         cpu_miss_flush_denormals: bool = false,
         /// Multi-workgroup exact radix selection for deep single-row QSA decode.
         qsa_topk_parallel: bool = true,
+        /// Batch independent decode rows while keeping each sequence visibility explicit.
+        qsa_topk_batch: bool = true,
         /// Exact QSA count prefixes. None selects the measured Windows RDNA3 parallel top-512 path.
         qsa_topk_scan: Option<bool> = None,
         /// `INFR_CANVAS_CHUNK_N` (`tier::EnvRows`, floored at 1).
@@ -661,6 +663,8 @@ cfg_struct! {
         q8_linear_pair: bool = true,
         /// Exact one-row Q8 HC up projection and ordered mix, when scratch views are disjoint.
         hc_up_mix: bool = true,
+        /// Multirow HC fusion has an independent A/B switch; ordinary single-row behavior is unchanged.
+        hc_up_mix_multirow: bool = true,
         /// Measured HC4/2560 PLE gate+norm LDS pair on qualified Windows/RDNA3 shapes.
         /// Unsupported rows, devices, aliases and MTP keep the original two operations.
         ple_gate_norm_lds: bool = true,
