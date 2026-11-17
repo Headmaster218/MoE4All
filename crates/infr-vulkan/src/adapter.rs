@@ -2650,6 +2650,14 @@ fn independent_attention_scratch_bytes_for_spans(
     Ok(maxima)
 }
 
+fn attention_dequant_storage_rows(warp: bool, rows: usize, hd: usize, kv_rows: usize) -> usize {
+    if warp && hd == 256 && rows.is_multiple_of(128) {
+        flash_kv_storage_rows(kv_rows)
+    } else {
+        kv_rows
+    }
+}
+
 /// Reserve the small/static tail of a paged forward before its first expert LUT is frozen.
 /// Qwen3.8 reaches these ops after routed layers: static split attention is used by ordinary
 /// Decode and MTP VERIFY, while sampling/argmax is the graph tail. Growing any of these buffers
@@ -2706,7 +2714,13 @@ fn paged_tail_scratch_requests(
                 let kdt = graph.desc(*k_cache).dtype;
                 let vdt = graph.desc(*v_cache).dtype;
                 let cap_rows = graph.desc(*k_cache).numel() / (nkv * hd).max(1);
-                let ne = kv_len.min(cap_rows) * nkv * hd;
+                let scratch_rows = attention_dequant_storage_rows(
+                    be_.cfg().kernels.vulkan.flash_warp,
+                    rows,
+                    hd,
+                    kv_len.min(cap_rows),
+                );
+                let ne = scratch_rows * nkv * hd;
                 if rows > 1 && (matches!(kdt, infr_core::DType::Q8_0) || is_kv_prepass(kdt)) {
                     record_scratch_max(&mut maxima, "kvdeq_k", ne * 2);
                 }
@@ -8196,13 +8210,12 @@ fn lower_op(
                 // row-modulo mapping as the cache itself). Identity on full-context caches.
                 let kv_rows = kv_len.min(att_cap_rows);
                 let ne = kv_rows * nkv * hd;
-                let register_o_candidate =
-                    be_.cfg().kernels.vulkan.flash_warp && hd == 256 && rows.is_multiple_of(128);
-                let scratch_rows = if register_o_candidate {
-                    flash_kv_storage_rows(kv_rows)
-                } else {
-                    kv_rows
-                };
+                let scratch_rows = attention_dequant_storage_rows(
+                    be_.cfg().kernels.vulkan.flash_warp,
+                    rows,
+                    hd,
+                    kv_rows,
+                );
                 let scratch_ne = scratch_rows * nkv * hd;
                 let scratch_tail_bytes = (scratch_ne - ne) * 2;
                 // Expand a KV side into the f16 scratch: native Q8 (planar), f32 cast (store_f16),
@@ -21515,6 +21528,10 @@ mod tests {
 
     #[test]
     fn flash_kv_storage_rows_cover_the_final_coopmat_tile() {
+        assert_eq!(attention_dequant_storage_rows(true, 256, 256, 810), 832);
+        assert_eq!(attention_dequant_storage_rows(false, 256, 256, 810), 810);
+        assert_eq!(attention_dequant_storage_rows(true, 256, 128, 810), 810);
+        assert_eq!(attention_dequant_storage_rows(true, 261, 256, 810), 810);
         assert_eq!(super::flash_kv_storage_rows(0), 0);
         assert_eq!(super::flash_kv_storage_rows(64), 64);
         assert_eq!(super::flash_kv_storage_rows(65), 128);
