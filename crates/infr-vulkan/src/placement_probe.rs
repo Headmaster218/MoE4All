@@ -245,7 +245,7 @@ impl VulkanBackend {
         self.probe_pipeline_placement_impl(false)
     }
 
-    /// Extra transport qualification for the explicit resident-device placement policy.
+    /// Expert-source qualification for MoE placement, including ordinary automatic cuts.
     pub fn probe_pipeline_placement_experts(&self) -> Result<PlacementProbe> {
         self.probe_pipeline_placement_impl(true)
     }
@@ -255,7 +255,15 @@ impl VulkanBackend {
         if available_bytes < 32 * 1024 * 1024 {
             return Err(be("automatic layer placement needs 32 MiB of probe room"));
         }
-        let (m, k, n) = (256usize, 512usize, 512usize);
+        // A tiny matrix mostly measures launch/clock-ramp behaviour. Use a large
+        // GEMM when room permits, retaining the bounded shape on small budgets.
+        let (m, k, n) = if available_bytes >= 256 * 1024 * 1024 && self.shared.caps.f16_coopmat() {
+            (1024usize, 4096usize, 4096usize)
+        } else if available_bytes >= 128 * 1024 * 1024 {
+            (1024usize, 2048usize, 2048usize)
+        } else {
+            (256usize, 512usize, 512usize)
+        };
         // Own the temporary weight reservation alongside its actual geometry. Roll back after
         // all views/recordings drop, including errors; never discard the caller's workspace.
         let _weight_batch = self.begin_weight_allocation_batch(&[n * k * 2])?;
@@ -287,23 +295,88 @@ impl VulkanBackend {
         bindings.bind(w, wb.as_ref());
         bindings.bind(y, yb.as_ref());
         let plan = self.compile(&graph)?;
-        let warmup = Instant::now();
-        for _ in 0..64 {
-            self.execute(plan.as_ref(), &bindings)?;
-            if warmup.elapsed().as_millis() >= 25 {
-                break;
+        // Keep several GEMMs back-to-back on the GPU. Re-entering execute for
+        // every small sample leaves clock-ramp-sensitive CPU gaps in the probe.
+        // The direct recorder is the same F16 GEMM used by the ordinary lowering.
+        let query = if self.shared.caps.f16_coopmat() && self.shared.submit_timestamp_valid_bits > 0
+        {
+            Some(CopyQuery(&self.shared.device, unsafe {
+                self.shared
+                    .device
+                    .create_query_pool(
+                        &vk::QueryPoolCreateInfo::default()
+                            .query_type(vk::QueryType::TIMESTAMP)
+                            .query_count(2),
+                        None,
+                    )
+                    .map_err(|e| be(format!("F16 placement timestamp pool: {e}")))?
+            }))
+        } else {
+            None
+        };
+        let tape = if self.shared.caps.f16_coopmat() {
+            let rec = self.recorder_persistent()?;
+            if let Some(q) = &query {
+                rec.timestamp_bookend(q.1, true);
             }
+            for _ in 0..8 {
+                rec.matmul_proj(xb.as_ref(), wb.as_ref(), yb.as_ref(), m, k, n);
+            }
+            if let Some(q) = &query {
+                rec.timestamp_bookend(q.1, false);
+            }
+            Some(rec.finish_record()?)
+        } else {
+            None
+        };
+        let repeats = if tape.is_some() { 8 } else { 1 };
+        let run = || -> Result<f64> {
+            if let Some(tape) = &tape {
+                let clock = Instant::now();
+                tape.replay()?;
+                query.as_ref().map_or_else(
+                    || Ok(clock.elapsed().as_secs_f64()),
+                    |q| {
+                        q.seconds(
+                            self.shared.submit_timestamp_valid_bits,
+                            self.shared.submit_timestamp_period_ns,
+                        )
+                    },
+                )
+            } else {
+                self.placement_matrix_seconds(plan.as_ref(), &bindings)
+            }
+        };
+        // First-use lowering/pipeline creation is not GPU warmup. Complete it
+        // separately, then run the same sizeable workload repeatedly.
+        run()?;
+        for _ in 0..4 {
+            run()?;
         }
-        let mut seconds = [0.; 3];
+        let mut seconds = [0.; 12];
         for sample in &mut seconds {
-            *sample = self.placement_matrix_seconds(plan.as_ref(), &bindings)?;
+            *sample = run()?;
         }
-        let f16_flops_per_second = (2 * m * n * k) as f64 / median(seconds);
+        let mut tail = seconds[6..].to_vec();
+        tail.sort_by(f64::total_cmp);
+        let operations = 2.0 * m as f64 * n as f64 * k as f64 * repeats as f64;
+        let f16_flops_per_second = operations / ((tail[2] + tail[3]) * 0.5);
+        tracing::info!(m, k, n, repeats,
+            sample_gflops = ?seconds.map(|s| operations / s / 1e9),
+            tail_gflops = f16_flops_per_second / 1e9,
+            "continuous F16 placement probe; first-use excluded, last six samples used");
+        #[cfg(test)]
+        println!(
+            "F16_CONTINUOUS m={m} k={k} n={n} repeats={repeats} samples_gflops={:?} tail_gflops={}",
+            seconds.map(|s| operations / s / 1e9),
+            f16_flops_per_second / 1e9
+        );
         let mut check = vec![0f32; m * n];
         self.download(yb.as_ref(), bytemuck::cast_slice_mut(&mut check))?;
+        let expected = k as f32 * 0.03125 * 0.015625;
         if check
             .iter()
-            .any(|value| !value.is_finite() || (*value - 0.25).abs() > 0.01)
+            .any(|value| !value.is_finite() || (*value - expected).abs() > 0.01)
         {
             return Err(be("F16 placement probe produced an invalid matrix result"));
         }
@@ -385,6 +458,17 @@ impl VulkanBackend {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "explicit idle GPU; repeated large F16 matrix with numerical checks"]
+    fn placement_large_matrix_continuous() {
+        let mut cfg = infr_core::config::Config::default();
+        cfg.device.dev = Some(std::env::var("MOE4ALL_TEST_DEVICE").expect("select GPU"));
+        let backend = crate::VulkanBackend::new_with(std::sync::Arc::new(cfg)).unwrap();
+        for repeat in 0..2 {
+            let profile = backend.probe_pipeline_placement().unwrap();
+            println!("F16_PROFILE repeat={repeat} profile={profile:?}");
+        }
+    }
     #[test]
     #[ignore = "requires Vulkan0; startup matrix and transfer probe"]
     fn placement_measurements_are_finite_and_verified() {
