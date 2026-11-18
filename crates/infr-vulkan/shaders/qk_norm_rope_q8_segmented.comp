@@ -35,7 +35,7 @@ layout(binding = 0) readonly buffer XB { float x[]; };
 layout(binding = 1) readonly buffer NB { float nw[]; };
 layout(binding = 2) readonly buffer PB { int positions[]; };
 #ifdef USE_PARAMS
-layout(binding = 3) readonly buffer Params { uint p_pos; uint p_kvlen; };
+layout(binding = 3) readonly buffer Params { uint p_pos; uint p_kvlen; uint p_rope_pos; };
 layout(binding = 4) readonly buffer YB { uvec2 segments[]; };
 #else
 layout(binding = 3) readonly buffer YB { uvec2 segments[]; };
@@ -68,8 +68,8 @@ void main() {
     uint unit = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     if (unit >= pc.rows * pc.nheads) { return; }
 #ifdef USE_PARAMS
-    uint position0 = p_pos;
-    uint cache_row = pc.capacity_rows > 0u ? (position0 % pc.capacity_rows) : position0;
+    uint position0 = p_rope_pos;
+    uint cache_row = pc.capacity_rows > 0u ? (p_pos % pc.capacity_rows) : p_pos;
 #else
     uint position0 = pc.pos;
     uint cache_row = pc.pos;

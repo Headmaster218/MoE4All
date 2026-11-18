@@ -2072,6 +2072,10 @@ pub struct Graph {
     /// coordinates may change; backends must revalidate the op set and scratch geometry. This
     /// records CPU graph coordinates, never authorization to replay GPU commands.
     pub retarget_single_decode: Option<u32>,
+    /// Physical KV row minus logical RoPE position during text Decode. Image spans may occupy
+    /// more KV rows than their logical spatial extent. Replay seeds both device counters from
+    /// this request-local offset; cache writes/attention must keep using the physical counter.
+    pub decode_kv_position_offset: i32,
     /// Contiguous sequence ranges inside an independent activation batch. Decode has one row per
     /// span; concurrent prefill has several rows per span. Empty on ordinary single-sequence
     /// graphs. The ranges must partition every stateful op's row domain in ascending order.

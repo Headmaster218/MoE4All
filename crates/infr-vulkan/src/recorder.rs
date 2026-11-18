@@ -14444,6 +14444,8 @@ impl<'a> Recorder<'a> {
 
     /// Advance the decode-replay `params` SSBO on the device: `[pos, kv_len] -> [pos+1, pos+2]`.
     /// Recorded FIRST in the decode replay so the position stream never leaves the GPU.
+    /// Advance the replay's three-u32 [physical KV position, KV length, logical RoPE position].
+    /// Attention/cache consumers use the first two words; dynamic RoPE also reads the third.
     pub fn params_advance(&self, params: &dyn Buffer) {
         let k = self.kernel("params_advance", crate::gemm::params_advance_spv(), 1, 0);
         self.dispatch(k, &[Self::vkb(params)], 1, &[], 1);

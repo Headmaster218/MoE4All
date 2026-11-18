@@ -30,8 +30,8 @@ fn fused_q8_k_write_matches_f16_then_store_q8() {
     let wb = be.alloc(hd * 4, BufferUsage::Weights).unwrap();
     be.upload(xb.as_ref(), bytemuck::cast_slice(&x)).unwrap();
     be.upload(wb.as_ref(), bytemuck::cast_slice(&w)).unwrap();
-    let params = be.alloc(8, BufferUsage::Activations).unwrap();
-    be.upload(params.as_ref(), bytemuck::cast_slice(&[pos, pos + 1]))
+    let params = be.alloc(12, BufferUsage::Activations).unwrap();
+    be.upload(params.as_ref(), bytemuck::cast_slice(&[pos, pos + 1, pos]))
         .unwrap();
     let tmp = be.alloc(n * 2, BufferUsage::Activations).unwrap();
     let reference = be.alloc(cache_bytes, BufferUsage::KvCache).unwrap();

@@ -447,7 +447,8 @@ struct DecodeReplay {
     /// Persistent `Internal` scratch (activations), allocated ONCE. The recorded descriptor sets bind
     /// these, so re-allocating per token would leave the recording pointing at freed buffers.
     scratch: Vec<Option<Box<dyn Buffer>>>,
-    /// `[pos, kv_len]` (u32×2) SSBO the `_dyn` kernels read. When `self_advancing`, a
+    /// `[physical_pos, kv_len, rope_pos]` SSBO. Its first two words retain the cache/attention ABI.
+    /// When `self_advancing`, a
     /// `params_advance` dispatch recorded FIRST increments it on the device every replay
     /// (initialized to `[pos0-1, pos0]` at record time) — the adapter never touches it again.
     params: Box<dyn Buffer>,
@@ -461,6 +462,7 @@ struct DecodeReplay {
     ring: Option<Box<dyn Buffer>>,
     /// The `positions` Input tensor — `execute` downloads element 0 to learn `pos` for `params`.
     positions: TensorId,
+    kv_position_offset: i32,
     recorded: RecordedCmd,
     /// Transient GEMM/attention scratch the recording references. Empty for an eligible decode (all
     /// ops are GEMV/silu/dyn kernels with no transient), held anyway so a stray one can't dangle.
@@ -10430,11 +10432,8 @@ pub(crate) fn execute(be_: &VulkanBackend, plan: &dyn Plan, bindings: &Bindings)
     if !replay.self_advancing {
         // Host fallback (INFR_NO_GPU_POS): pos from positions[0] (decode rows=1); kv_len = pos+1.
         let pos = read_pos0(be_, resolve(&replay.scratch, bindings, replay.positions)?)?;
-        let kv_len = pos + 1;
-        let mut pbytes = [0u8; 8];
-        pbytes[0..4].copy_from_slice(&pos.to_le_bytes());
-        pbytes[4..8].copy_from_slice(&kv_len.to_le_bytes());
-        be_.upload(replay.params.as_ref(), &pbytes)?;
+        let values = decode_replay_positions(pos, replay.kv_position_offset, false)?;
+        be_.upload(replay.params.as_ref(), bytemuck::cast_slice(&values))?;
     }
     replay.recorded.replay().map_err(|e| be(e.to_string()))?;
     Ok(())
@@ -10534,10 +10533,21 @@ pub(crate) fn execute_chain(
     Ok(Some(ids))
 }
 
-/// Build the record-once decode replay: persistent scratch + params SSBO, one recording via the
-/// `_dyn` (params-driven) kernels for the pos-dependent ops. Only called for a [`decode_eligible`]
-/// graph. The returned recording is replayed (not submitted here) — the caller updates `params` and
-/// calls `replay()`.
+/// Seed the physical and logical counters, optionally one step before GPU advancement.
+fn decode_replay_positions(logical: u32, kv_offset: i32, before_advance: bool) -> Result<[u32; 3]> {
+    let physical = u32::try_from(i64::from(logical) + i64::from(kv_offset))
+        .map_err(|_| be("decode replay physical position overflow"))?;
+    let len = physical
+        .checked_add(1)
+        .ok_or_else(|| be("decode replay KV length overflow"))?;
+    Ok(if before_advance {
+        [physical.wrapping_sub(1), physical, logical.wrapping_sub(1)]
+    } else {
+        [physical, len, logical]
+    })
+}
+
+/// Build the record-once decode replay with persistent scratch and both position streams.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 fn record_decode_replay(
     be_: &VulkanBackend,
@@ -10546,8 +10556,8 @@ fn record_decode_replay(
     bindings: &Bindings,
 ) -> Result<DecodeReplay> {
     let scratch = alloc_scratch(be_, graph)?;
-    // `[pos, kv_len]` — Staging (host-visible mapped) so per-token `upload` is a plain memcpy.
-    let params = be_.alloc(8, BufferUsage::Staging)?;
+    // Keep the existing physical-position/length prefix; RoPE has its own trailing counter.
+    let params = be_.alloc(12, BufferUsage::Staging)?;
     let positions = graph
         .ops
         .iter()
@@ -10621,10 +10631,8 @@ fn record_decode_replay(
     let self_advancing = be_.cfg().kernels.vulkan.gpu_pos;
     if self_advancing {
         let pos0 = read_pos0(be_, resolve(&scratch, bindings, positions)?)?;
-        let mut pbytes = [0u8; 8];
-        pbytes[0..4].copy_from_slice(&pos0.wrapping_sub(1).to_le_bytes());
-        pbytes[4..8].copy_from_slice(&pos0.to_le_bytes());
-        be_.upload(params.as_ref(), &pbytes)?;
+        let values = decode_replay_positions(pos0, graph.decode_kv_position_offset, true)?;
+        be_.upload(params.as_ref(), bytemuck::cast_slice(&values))?;
         // Cross-iteration fence for the chained decode (replay_n submits this recording n times
         // back-to-back): orders iteration i's tail writes (sampled id, id_log) before iteration
         // i+1's head reads (params_advance, EmbedGather). One extra barrier per token — noise.
@@ -10709,6 +10717,7 @@ fn record_decode_replay(
         scratch,
         params,
         self_advancing,
+        kv_position_offset: graph.decode_kv_position_offset,
         ring,
         positions,
         recorded,

@@ -658,6 +658,13 @@ fn mrope_rows_are_plain_rope(
     true
 }
 
+/// Use this fragment's physical/logical pair. A prefix before an image must not inherit the
+/// eventual post-image offset; after image Prefill the difference stays fixed through Decode.
+fn mrope_kv_position_offset(positions4: &[i32], token: usize) -> Option<i32> {
+    let logical = *positions4.get(token.checked_mul(4)?)?;
+    i32::try_from(token).ok()?.checked_sub(logical)
+}
+
 fn full_mrope_positions(
     plan: Option<&crate::seam::MropePlan>,
     _prompt_len: usize,
@@ -1976,6 +1983,7 @@ struct StagePrepared {
     accumulator_shape: Option<(usize, usize)>,
     next_position: usize,
     positions: Vec<usize>,
+    kv_position_offset: i32,
     owners: Vec<usize>,
     sample: bool,
     decode: bool,
@@ -5381,6 +5389,9 @@ fn generate_dense_backend_inner(
         // no autoregressive decode loop — its per-prefill decode is exactly one token — so this
         // costs nothing while making both modes bit-identical.
         g.no_decode_replay = c.diffusion_gemma || c.qwen4exp;
+        g.decode_kv_position_offset = mrope_positions.as_deref().map_or(0, |table| {
+            mrope_kv_position_offset(table, start_pos).expect("validated multimodal position row")
+        });
         let f32d = |n: usize| TensorDesc::new(vec![n], DType::F32);
         // KV cache dtype: f16 by default (halves memory vs f32, tightens CPU↔GPU parity); Q8_0
         // per-side when the runner enabled it (see `k_fmt`/`v_fmt` at the cache alloc). ONLY the
@@ -10326,6 +10337,12 @@ fn generate_dense_backend_inner(
             .collect::<Vec<_>>();
             let matches = |prepared: &StagePrepared| {
                 prepared.layers == (stage.first..stage.end)
+                    && prepared.kv_position_offset == mrope_positions.as_deref().map_or(0, |table| {
+                        mrope_kv_position_offset(table, positions[0]).expect("validated stage position")
+                    })
+                    // A one-row multimodal Prefill can cross between plain and 4D RoPE.
+                    // Decode is ordinary text and keeps its fixed offset and replay tape.
+                    && (stage.decode || mm.is_none() || prepared.positions == positions)
                     && prepared.accumulator_shape
                         == block.as_ref().map(|b| (b.rows, step.rows.start))
                     && prepared.sample == sample
@@ -10414,6 +10431,7 @@ fn generate_dense_backend_inner(
                     decode: stage.decode,
                     next_position: positions[0],
                     positions: positions.to_vec(),
+                    kv_position_offset: graph.decode_kv_position_offset,
                     owners: owners.clone(),
                     sample,
                     argmax: stage_argmax,
@@ -14446,6 +14464,9 @@ fn generate_dense_backend_inner(
     // Dense layer streaming forces static per-execute decode for the same replay-can't-express-it
     // reason (per-token ring staging + per-slot weight offsets — see `Backend::dense_paged`).
     let dyn_replay = caps.decode_replay
+        && mrope_positions.as_deref().is_none_or(|table| {
+            mrope_rows_are_plain_rope(table, decode_start, 1, c.rope_sections, c.rope_dim / 2)
+        })
         && !be.moe_paged()
         && !be.dense_paged()
         && !segmented_kv_enabled
@@ -14499,7 +14520,16 @@ fn generate_dense_backend_inner(
         // GPU work, so it takes a turn like any step.
         let _gp = req.and_then(|r| r.gate_pass());
         let (g, h) = build(
-            1, 0, 1, false, None, false, false, gpu_argmax, gpu_sample, gpu_embed,
+            1,
+            decode_start,
+            1,
+            false,
+            None,
+            false,
+            false,
+            gpu_argmax,
+            gpu_sample,
+            gpu_embed,
             false, // mtp_verify: ordinary per-token decode, not MTP verify
             false, // independent_rows: ordinary single-session decode
             None,  // independent spans
@@ -16643,10 +16673,10 @@ mod tests {
 
     use super::{
         allocate_parallel_prefill_rows, command_ahead_cohort_ready, dense_request_exceeds_capacity,
-        full_mrope_positions, mrope_rows_are_plain_rope, mrope_token_position,
-        parallel_decode_should_stop, parallel_prefill_group, parallel_prefill_progress,
-        prefill_chunk_end, qsa_prepare_pair_supported, recurrent_extension_start,
-        resident_after_gen, sampling_suffix_start, validate_token_ids,
+        full_mrope_positions, mrope_kv_position_offset, mrope_rows_are_plain_rope,
+        mrope_token_position, parallel_decode_should_stop, parallel_prefill_group,
+        parallel_prefill_progress, prefill_chunk_end, qsa_prepare_pair_supported,
+        recurrent_extension_start, resident_after_gen, sampling_suffix_start, validate_token_ids,
     };
     use infr_core::DType;
 
@@ -17035,6 +17065,52 @@ mod tests {
             [11, 11, 10, 0],
             32
         ));
+    }
+
+    #[test]
+    fn post_image_plain_rope_replay_preserves_the_bus_position_offset() {
+        // Bus: 800x1088 pixels -> 25x34 merged tokens. An image after one text token
+        // occupies physical rows 1..851, but advances the logical cursor only to 35.
+        let mut positions = vec![0, 0, 0, 0];
+        for row in 0..34 {
+            for column in 0..25 {
+                positions.extend_from_slice(&[1, 1 + row, 1 + column, 0]);
+            }
+        }
+        positions.extend_from_slice(&[35, 35, 35, 0, 36, 36, 36, 0]);
+        assert!(mrope_rows_are_plain_rope(
+            &positions,
+            851,
+            2,
+            [11, 11, 10, 0],
+            32,
+        ));
+        let plan = crate::seam::MropePlan {
+            prompt_pos4: positions,
+            spans: Vec::new(),
+            decode_base: 37,
+        };
+        let positions = full_mrope_positions(Some(&plan), 853, 855).unwrap();
+        assert_eq!(mrope_kv_position_offset(&positions, 0), Some(0));
+        assert_eq!(mrope_kv_position_offset(&positions, 1), Some(0));
+        assert_eq!(mrope_kv_position_offset(&positions, 851), Some(816));
+        assert_eq!(mrope_kv_position_offset(&positions, 853), Some(816));
+        assert_eq!(mrope_kv_position_offset(&positions, 854), Some(816));
+    }
+
+    #[test]
+    fn multimodal_replay_accepts_a_plan_without_a_logical_position_offset() {
+        let plan = crate::seam::MropePlan {
+            prompt_pos4: vec![0, 0, 0, 0, 1, 1, 1, 0],
+            spans: Vec::new(),
+            decode_base: 2,
+        };
+        assert_eq!(mrope_kv_position_offset(&plan.prompt_pos4, 1), Some(0));
+        assert_eq!(mrope_kv_position_offset(&plan.prompt_pos4, 2), None);
+        assert_eq!(
+            mrope_kv_position_offset(&plan.prompt_pos4, usize::MAX),
+            None
+        );
     }
 
     #[test]

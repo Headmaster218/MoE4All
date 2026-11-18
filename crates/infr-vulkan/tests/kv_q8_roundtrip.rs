@@ -480,9 +480,12 @@ fn planar_q8_store_replay_tape_matches_static() {
     // ── replay tape: params seeded [pos0-1, pos0] = [-1, 0]; advance lands row 0 first ──
     let kf = be.alloc(rs * 2, BufferUsage::Activations).unwrap(); // f16 K staging
     let vf = be.alloc(rs * 4, BufferUsage::Activations).unwrap(); // f32 V
-    let params = be.alloc(8, BufferUsage::Activations).unwrap();
-    be.upload(params.as_ref(), bytemuck::cast_slice(&[u32::MAX, 0u32]))
-        .unwrap();
+    let params = be.alloc(12, BufferUsage::Activations).unwrap();
+    be.upload(
+        params.as_ref(),
+        bytemuck::cast_slice(&[u32::MAX, 0u32, u32::MAX]),
+    )
+    .unwrap();
     let kq_dyn = be.alloc(cbytes, BufferUsage::KvCache).unwrap();
     let vq_dyn = be.alloc(cbytes, BufferUsage::KvCache).unwrap();
     let rec = be.recorder_persistent().unwrap();
@@ -548,9 +551,13 @@ fn planar_q8_store_replay_tape_matches_static() {
     assert_eq!(&kd[s0..s1], &ks[s0..s1], "replayed K scales differ");
     assert_eq!(&vd[s0..s1], &vs[s0..s1], "replayed V scales differ");
     // and the device-side position really advanced once per replay
-    let mut p = [0u8; 8];
+    let mut p = [0u8; 12];
     be.download(params.as_ref(), &mut p).unwrap();
     let p: &[u32] = bytemuck::cast_slice(&p);
     assert_eq!(p[0] as usize, rows - 1, "params[0] after {rows} replays");
+    assert_eq!(
+        p[2], p[0],
+        "logical position advances on the same GPU replay"
+    );
     eprintln!("replayed Q8 store tape bit-matches static ({rows} rows)");
 }

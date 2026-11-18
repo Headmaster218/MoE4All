@@ -20,7 +20,7 @@ layout(push_constant) uniform PC {
 layout(binding = 0) readonly buffer XB { float x[]; };
 layout(binding = 1) readonly buffer NB { float nw[]; };
 #ifdef USE_PARAMS
-layout(binding = 2) readonly buffer PB { uint p_pos; uint p_kvlen; };
+layout(binding = 2) readonly buffer PB { uint p_pos; uint p_kvlen; uint p_rope_pos; };
 #ifdef FREQ_FACTORS
 layout(binding = 3) readonly buffer FF { float ff[]; };
 #ifdef KV_SEGMENTED
@@ -86,7 +86,7 @@ void main() {
     float scale = inversesqrt(red[0] / float(pc.hd) + pc.eps);
 
 #ifdef USE_PARAMS
-    uint rope_pos = p_pos;
+    uint rope_pos = p_rope_pos;
     uint out_base = pc.out_base * p_pos;
 #else
     uint rope_pos = pc.rope_pos;

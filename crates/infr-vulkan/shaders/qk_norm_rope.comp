@@ -38,7 +38,7 @@ layout(binding = 1) readonly buffer NB { float nw[]; };
 // out_base multiplier (Q→0, K→pos). Output `y` moves to binding 3 (params takes binding 2) so the
 // recorder's reads|writes split stays output-last. With FREQ_FACTORS (gemma4 full-attention layers
 // replayed), `ff` takes binding 3 and `y` shifts to binding 4 — still output-last.
-layout(binding = 2) readonly buffer PB { uint p_pos; uint p_kvlen; };
+layout(binding = 2) readonly buffer PB { uint p_pos; uint p_kvlen; uint p_rope_pos; };
 #ifdef FREQ_FACTORS
 layout(binding = 3) readonly buffer FF { float ff[]; };
 #ifdef KV_SEGMENTED
@@ -124,7 +124,7 @@ void main() {
     float scale = inversesqrt(red[0] / float(pc.hd) + pc.eps);
 
 #ifdef USE_PARAMS
-    uint rope_pos = p_pos;
+    uint rope_pos = p_rope_pos;
     // Cache write row: pos % kcap (ring; see PC.kcap). RoPE keeps the ABSOLUTE position.
     uint krow = (pc.kcap > 0u) ? (p_pos % pc.kcap) : p_pos;
     uint out_base = pc.out_base * krow; // pc.out_base is the 0/1 multiplier in dyn mode
