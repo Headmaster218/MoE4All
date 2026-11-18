@@ -1,0 +1,25 @@
+#version 460
+// Diagnostic reference/epilogue. Contributions keep original routed order, Shared last.
+layout(local_size_x=64) in;
+layout(binding=0) readonly buffer Values {float value[];};
+layout(binding=1) readonly buffer Scales {float scale[];};
+layout(binding=2) writeonly buffer Out {float result[];};
+layout(push_constant) uniform P {uint ne;uint used;uint rows;uint kind;} p;
+void main(){
+    uint i=gl_GlobalInvocationID.x;
+    uint physical=p.used+1u;
+    if(p.kind==2u){
+        uint n=p.rows*physical*p.ne;if(i>=n)return;
+        uint assignment=i/p.ne,slot=assignment%physical;
+        float s=scale[assignment];if(slot==p.used)s=1.0/(1.0+exp(-s));
+        result[i]=value[i]*s;return;
+    }
+    if(i>=p.rows*p.ne)return;
+    uint row=i/p.ne,o=i%p.ne;float sum=0.0;
+    for(uint slot=0u;slot<physical;++slot){
+        float v=value[(row*physical+slot)*p.ne+o];
+        if(p.kind==0u){float s=scale[row*physical+slot];if(slot==p.used)s=1.0/(1.0+exp(-s));v*=s;}
+        sum+=v;
+    }
+    result[i]=sum;
+}

@@ -4,6 +4,9 @@ use super::*;
 use infr_core::decode_spec::block_spec;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "full_expert_shared_contract.rs"]
+mod full_shared;
+
 const U: usize = 8;
 const G: usize = 256;
 const JOBS: usize = 384;

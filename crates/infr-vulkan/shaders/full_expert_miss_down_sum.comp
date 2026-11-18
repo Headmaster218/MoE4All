@@ -1,0 +1,54 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#ifndef LOCAL
+#define LOCAL 64
+#endif
+#ifndef NR
+#define NR 2
+#endif
+// Each subgroup owns final output channels, so summation needs no atomics or global counter.
+layout(local_size_x=LOCAL) in;
+layout(binding=0) readonly buffer Act {float x_buf[];};
+layout(binding=1) readonly buffer Ids {uint ids[];};
+layout(binding=2) readonly buffer Table {uvec2 lut[];};
+layout(binding=3) readonly buffer Hit {float hit[];};
+layout(binding=4) readonly buffer Scales {float scale[];};
+layout(binding=5) writeonly buffer Out {float result[];};
+layout(push_constant) uniform P {uint ne;uint nff;uint rows;uint used;uint experts;uint down_base;} p;
+#include "native_weight_addr.glsl"
+#define NW(index) arena_word(index)
+#define STREAMED
+#include "native_decode.glsl"
+float dot_block(uint start,uint xoff){
+    float v[32];dqblk(start,v);float sum=0.0;
+    for(uint i=0u;i<32u;++i)sum+=v[i]*x_buf[xoff+i];return sum;
+}
+void main(){
+    if(gl_SubgroupSize!=32u)return;
+    const uint per_wg=uint(LOCAL/32*NR);
+    uint tiles=(p.ne+per_wg-1u)/per_wg;
+    uint row=gl_WorkGroupID.x/tiles,tile=gl_WorkGroupID.x%tiles;
+    if(row>=p.rows)return;
+    uint o0=tile*per_wg+gl_SubgroupID*uint(NR),lane=gl_SubgroupInvocationID;
+    uint physical=p.used+1u,mask=ids[p.rows*p.used+row];
+    float total[NR];[[unroll]] for(uint rr=0u;rr<uint(NR);++rr)total[rr]=0.0;
+    for(uint slot=0u;slot<p.used;++slot){
+        float value[NR];[[unroll]]for(uint rr=0u;rr<uint(NR);++rr)value[rr]=0.0;
+        if((mask&(1u<<slot))!=0u){
+            [[unroll]]for(uint rr=0u;rr<uint(NR);++rr){uint o=o0+rr;if(o<p.ne)value[rr]=hit[(row*physical+slot)*p.ne+o];}
+        }else{
+            uint expert=ids[row*p.used+slot];uvec2 a=lut[p.down_base+expert];w_addr=arena_base(a.x,a.y);
+            float acc[NR];[[unroll]]for(uint rr=0u;rr<uint(NR);++rr)acc[rr]=0.0;
+            for(uint s=lane;s<p.nff/32u;s+=32u){
+                uint xoff=(row*physical+slot)*p.nff+s*32u;
+                [[unroll]]for(uint rr=0u;rr<uint(NR);++rr){uint o=o0+rr;if(o<p.ne)acc[rr]+=dot_block(o*p.nff+s*32u,xoff);}
+            }
+            [[unroll]]for(uint rr=0u;rr<uint(NR);++rr)value[rr]=subgroupAdd(acc[rr])*scale[row*physical+slot];
+        }
+        [[unroll]]for(uint rr=0u;rr<uint(NR);++rr)total[rr]+=value[rr];
+    }
+    if(lane==0u){[[unroll]]for(uint rr=0u;rr<uint(NR);++rr){uint o=o0+rr;if(o<p.ne)result[row*p.ne+o]=total[rr]+hit[(row*physical+p.used)*p.ne+o];}}
+}
