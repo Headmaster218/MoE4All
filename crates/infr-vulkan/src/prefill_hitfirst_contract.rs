@@ -31,12 +31,30 @@ fn upload<T: bytemuck::Pod>(be: &VulkanBackend, values: &[T]) -> Box<dyn Buffer>
 }
 
 fn bank_bytes(dtype: DType, seed: u32) -> Vec<u8> {
+    bank_bytes_count(dtype, seed, EXPERTS)
+}
+
+fn bank_bytes_count(dtype: DType, seed: u32, experts: usize) -> Vec<u8> {
     let spec = block_spec(dtype);
     let stride = NE * NFF / spec.block_elems * spec.block_bytes;
     let pattern_blocks = 64;
-    let mut bytes = vec![0u8; stride * EXPERTS];
-    for e in 0..EXPERTS {
-        let pattern = synth_weight(dtype, spec.block_elems * pattern_blocks, seed + e as u32);
+    let mut bytes = vec![0u8; stride * experts];
+    for e in 0..experts {
+        type Patterns = std::collections::HashMap<(DType, u32), Arc<Vec<u8>>>;
+        static PATTERNS: std::sync::OnceLock<std::sync::Mutex<Patterns>> =
+            std::sync::OnceLock::new();
+        let patterns = PATTERNS.get_or_init(Default::default);
+        let key = (dtype, seed + e as u32);
+        let cached = patterns.lock().unwrap().get(&key).cloned();
+        let pattern = cached.unwrap_or_else(|| {
+            let pattern = Arc::new(synth_weight(
+                dtype,
+                spec.block_elems * pattern_blocks,
+                key.1,
+            ));
+            patterns.lock().unwrap().insert(key, pattern.clone());
+            pattern
+        });
         for chunk in bytes[e * stride..(e + 1) * stride].chunks_mut(pattern.len()) {
             chunk.copy_from_slice(&pattern[..chunk.len()]);
         }
@@ -44,9 +62,11 @@ fn bank_bytes(dtype: DType, seed: u32) -> Vec<u8> {
     bytes
 }
 
-fn bank(be: &VulkanBackend, dtype: DType, seed: u32) -> Box<dyn Buffer> {
-    let bytes = bank_bytes(dtype, seed);
-    let b = if be.shared.test_aux_compute_family.is_some() {
+fn bank(be: &VulkanBackend, dtype: DType, seed: u32, experts: usize) -> Box<dyn Buffer> {
+    let bytes = bank_bytes_count(dtype, seed, experts);
+    let b = if be.shared.test_aux_compute_family.is_some()
+        || be.shared.auxiliary_compute_family.is_some()
+    {
         // Raw test arena buffers use the same explicit concurrent families as the imported sources.
         // Static packed weight blocks are intentionally exclusive in the production allocator.
         let (b, _) = be.alloc_arena_bda(bytes.len()).unwrap();
@@ -94,7 +114,7 @@ fn view(parent: &dyn Buffer, offset: usize, bytes: usize, alignment: usize) -> V
     b
 }
 
-struct Fixture<'a> {
+struct FixtureShape<'a, const ROWS: usize, const EXPERTS: usize, const USED: usize> {
     be: &'a VulkanBackend,
     dtypes: [DType; 3],
     weights: [Box<dyn Buffer>; 3],
@@ -112,14 +132,22 @@ struct Fixture<'a> {
     dst: Box<dyn Buffer>,
 }
 
-impl<'a> Fixture<'a> {
+type Fixture<'a> = FixtureShape<'a, 256, 512, 10>;
+
+impl<'a, const ROWS: usize, const EXPERTS: usize, const USED: usize>
+    FixtureShape<'a, ROWS, EXPERTS, USED>
+{
+    const PAIRS: usize = ROWS * USED;
+    const PER_EXPERT: usize = Self::PAIRS / EXPERTS;
     fn new(be: &'a VulkanBackend, dtypes: [DType; 3]) -> Self {
         let x: Vec<f32> = (0..ROWS * NE)
             .map(|i| ((i * 17 % 113) as f32 - 56.) * 0.0003)
             .collect();
-        let ids: Vec<u32> = (0..PAIRS).map(|i| (i % EXPERTS) as u32).collect();
-        let wts: Vec<f32> = (0..PAIRS).map(|i| (i % USED + 1) as f32 / 55.).collect();
-        let padded = PAIRS + PAD_ROWS;
+        let ids: Vec<u32> = (0..Self::PAIRS).map(|i| (i % EXPERTS) as u32).collect();
+        let wts: Vec<f32> = (0..Self::PAIRS)
+            .map(|i| (i % USED + 1) as f32 / 55.)
+            .collect();
+        let padded = Self::PAIRS.div_ceil(64) * 64 + PAD_ROWS;
         let mut sizes = vec![padded * NE, padded * (NE / 32) * 2, padded * (NE / 32) * 2];
         sizes.extend([padded * NFF * 4, padded * NFF * 4]);
         sizes.extend([
@@ -129,7 +157,7 @@ impl<'a> Fixture<'a> {
         ]);
         sizes.push(padded * NE * 4);
         let weights: [Box<dyn Buffer>; 3] =
-            std::array::from_fn(|i| bank(be, dtypes[i], 70 + i as u32 * 1000));
+            std::array::from_fn(|i| bank(be, dtypes[i], 70 + i as u32 * 1000, EXPERTS));
         let lut = std::array::from_fn(|role| {
             let spec = block_spec(dtypes[role]);
             let stride = NE * NFF / spec.block_elems * spec.block_bytes;
@@ -152,9 +180,9 @@ impl<'a> Fixture<'a> {
             counts: make(be, EXPERTS * 4),
             offsets: make(be, EXPERTS * 4),
             fill: make(be, EXPERTS * 4),
-            bucket_rows: make(be, PAIRS * 4),
-            bucket_wts: make(be, PAIRS * 4),
-            inv: make(be, PAIRS * 4),
+            bucket_rows: make(be, Self::PAIRS * 4),
+            bucket_wts: make(be, Self::PAIRS * 4),
+            inv: make(be, Self::PAIRS * 4),
             scratch: sizes.into_iter().map(|n| make(be, n)).collect(),
             dst: make(be, ROWS * NE * 4),
         }
@@ -163,7 +191,7 @@ impl<'a> Fixture<'a> {
     fn prefix(&self, r: &Recorder<'_>) {
         r.zero(self.counts.as_ref(), EXPERTS);
         r.zero(self.fill.as_ref(), EXPERTS);
-        r.moe_bucket_count(self.ids.as_ref(), self.counts.as_ref(), PAIRS);
+        r.moe_bucket_count(self.ids.as_ref(), self.counts.as_ref(), Self::PAIRS);
         r.moe_bucket_scan(self.counts.as_ref(), self.offsets.as_ref(), EXPERTS);
         r.moe_bucket_scatter(
             self.ids.as_ref(),
@@ -174,7 +202,7 @@ impl<'a> Fixture<'a> {
             self.bucket_wts.as_ref(),
             self.inv.as_ref(),
             None,
-            PAIRS,
+            Self::PAIRS,
             USED,
         );
         r.quant_q8_gather(
@@ -183,7 +211,7 @@ impl<'a> Fixture<'a> {
             self.scratch[0].as_ref(),
             self.scratch[1].as_ref(),
             self.scratch[2].as_ref(),
-            PAIRS,
+            Self::PAIRS,
             NE,
         );
     }
@@ -199,8 +227,8 @@ impl<'a> Fixture<'a> {
         if experts == 0 {
             return;
         }
-        let pairs = experts * PER_EXPERT;
-        let pair_start = first * PER_EXPERT;
+        let pairs = experts * Self::PER_EXPERT;
+        let pair_start = first * Self::PER_EXPERT;
         let per_row = [
             NE,
             (NE / 32) * 2,
@@ -226,10 +254,9 @@ impl<'a> Fixture<'a> {
                 )
             })
             .collect();
-        // Each expert keeps all five assignments. The used value affects only tile policy;
+        // Each expert keeps all its assignments. The used value affects only tile policy;
         // the dispatched expert grid and counts/offsets define the actual matrix work.
         let tile_used = pairs.div_ceil(ROWS).max(1);
-        assert!(ROWS * tile_used / experts <= MOE_EXPERT_SMALL_TILE_AVG_ROWS);
         for role in 0..2 {
             let dtype = self.dtypes[role];
             let spec = block_spec(dtype);

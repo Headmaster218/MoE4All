@@ -255,10 +255,15 @@ impl Query {
         if !self.emit {
             return;
         }
+        let envelope = match self.queue {
+            "main" => "queue_envelope",
+            "prefill-copy-cu" => "CU_copy",
+            _ => "DMA_copy",
+        };
         let has_selected = if self.queue == "main" {
             self.labels.iter().any(|(name, _)| *name != UNSAMPLED)
         } else {
-            timeline::device_label_selected("DMA_copy", self.ctx.layer)
+            timeline::device_label_selected(envelope, self.ctx.layer)
         };
         if timeline::device_labels_selective() && !has_selected {
             // The normal fence already completed. Recycle without a driver readback.
@@ -277,16 +282,7 @@ impl Query {
             )
         } {
             Ok(()) => {
-                self.event(
-                    if self.queue == "main" {
-                        "queue_envelope"
-                    } else {
-                        "DMA_copy"
-                    },
-                    ticks[0],
-                    *ticks.last().unwrap(),
-                    self.ctx,
-                );
+                self.event(envelope, ticks[0], *ticks.last().unwrap(), self.ctx);
                 for (index, &(label, ctx)) in self.labels.iter().enumerate() {
                     if label != UNSAMPLED {
                         self.event(label, ticks[index + 1], ticks[index + 2], ctx);

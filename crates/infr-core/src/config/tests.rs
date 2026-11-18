@@ -16,6 +16,31 @@ use super::{
 };
 
 #[test]
+fn prefill_copy_schedule_has_typed_file_and_cli_overrides() {
+    for (raw, mode) in [
+        ("auto", super::PrefillCopyMode::Auto),
+        ("cu", super::PrefillCopyMode::Cu),
+        ("khr", super::PrefillCopyMode::Khr),
+        ("cu-aux", super::PrefillCopyMode::CuAux),
+    ] {
+        for layer in [
+            cli_layer(&[
+                &format!("paging.prefill_gpu_copy_mode={raw}"),
+                "paging.prefill_hit_first_full=false",
+            ]),
+            file_layer(&format!(
+                "[paging]\nprefill_gpu_copy_mode=\"{raw}\"\nprefill_hit_first_full=false\n"
+            )),
+        ] {
+            let cfg = Config::load_from_layers(&[layer]);
+            assert_eq!(cfg.paging.prefill_gpu_copy_mode, mode);
+            assert!(!cfg.paging.prefill_hit_first_full);
+        }
+    }
+    assert!("dma-magic".parse::<super::PrefillCopyMode>().is_err());
+}
+
+#[test]
 fn decode_prewake_is_opt_in_and_shared_by_cli_and_file_configuration() {
     let default = Config::default();
     assert_eq!(default.device.decode_prewake_dispatches, 0);

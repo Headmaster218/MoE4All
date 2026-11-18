@@ -146,6 +146,9 @@ pub(super) fn record<'a>(
     let pairs = rows * (*n_used as usize);
     let hf = scratch.hit_first.unwrap().map(|key| pool[&key].as_ref());
     let cpu_possible = !gpu.banks_mapped(blocks, experts);
+    // CPU recovery retains its qualified complete-H workspace contract. The
+    // shared GU-first schedule is used only when this layer can copy autonomously.
+    let full_hit = cpu_possible || be_.cfg().paging.prefill_hit_first_full;
     // Private per-layer event objects outlive all pending segments, including errors.
     let event = if cpu_possible && gpu.continuation.is_none() {
         if ps.prefill_gpu_notices.is_none() {
@@ -230,8 +233,111 @@ pub(super) fn record<'a>(
     if let Some(notice) = &notice {
         rc.prefill_route_notice(notice.event);
     }
+    let auxiliary = !cpu_possible
+        && be_.shared.auxiliary_compute_family.is_some()
+        && be_.cfg().paging.prefill_gpu_copy_mode == infr_core::config::PrefillCopyMode::CuAux;
+    if auxiliary {
+        use crate::prefill_copy_queue::{CopySync, Dependency};
+        let sync = match &ps.prefill_copy_sync {
+            Some(sync) => Arc::clone(sync),
+            None => {
+                let sync = CopySync::new(be_)?;
+                ps.prefill_copy_sync = Some(Arc::clone(&sync));
+                sync
+            }
+        };
+        // Recovery may replay an ordinal. Timeline generations cannot be replayed.
+        let value = ps
+            .prefill_copy_serial
+            .checked_add(1)
+            .ok_or_else(|| be("Prefill copy timeline exhausted"))?;
+        ps.prefill_copy_serial = value;
+        rc.end_conditional();
+        rc.copy_dependency(Dependency {
+            sync: Arc::clone(&sync),
+            auxiliary: false,
+            wait_value: None,
+            signal_value: Some(value),
+        })?;
+        submit_prefill_compute(be_, rec, ps, pool)?;
+
+        let copy = Recorder::new_auxiliary_copy(
+            be_,
+            Dependency {
+                sync: Arc::clone(&sync),
+                auxiliary: true,
+                wait_value: Some(value),
+                signal_value: Some(value),
+            },
+        )?;
+        if let Some(c) = &gpu.continuation {
+            copy.begin_immutable_conditional_at(c.flags.as_ref(), ordinal);
+        }
+        copy.prefill_owned_payload(&gpu);
+        copy.end_conditional();
+        ps.prefill_aux_pending.push(copy.finish_nowait()?);
+
+        let hits = be_.recorder()?;
+        if !be_.cfg().paging.prefill_upload_async {
+            hits.copy_dependency(Dependency {
+                sync: Arc::clone(&sync),
+                auxiliary: false,
+                wait_value: Some(value),
+                signal_value: None,
+            })?;
+        }
+        hits.seed_barrier();
+        if let Some(c) = &gpu.continuation {
+            hits.begin_immutable_conditional_at(c.flags.as_ref(), ordinal);
+        }
+        record(
+            &hits,
+            if full_hit {
+                moe_compute::MmqPart::GpuHits
+            } else {
+                moe_compute::MmqPart::GpuHitsGu
+            },
+        )?;
+        hits.end_conditional();
+        *rec = Some(hits);
+        submit_prefill_compute(be_, rec, ps, pool)?;
+
+        let tail = be_.recorder()?;
+        tail.copy_dependency(Dependency {
+            sync,
+            auxiliary: false,
+            wait_value: Some(value),
+            signal_value: None,
+        })?;
+        tail.seed_barrier();
+        ps.prefill_gpu_layers += 1;
+        begin_pending(&tail, ps);
+        tail.prefill_owned_publish(&gpu, ordinal);
+        record(
+            &tail,
+            if full_hit {
+                moe_compute::MmqPart::GpuMisses
+            } else {
+                moe_compute::MmqPart::GpuMissesGu
+            },
+        )?;
+        if !full_hit {
+            record(&tail, moe_compute::MmqPart::GpuDown)?;
+        }
+        *rec = Some(tail);
+        return Ok(true);
+    }
     let copy_hits = rc.independent_dispatch_scope();
-    let khr = (!cpu_possible).then_some(gpu.khr.as_ref()).flatten();
+    // Real routed Prefill qualified CU as the simpler default; explicit KHR and
+    // independent-CU modes remain available for other devices and paired checks.
+    let prefer_khr =
+        be_.cfg().paging.prefill_gpu_copy_mode == infr_core::config::PrefillCopyMode::Khr;
+    // KHR copy commands ignore conditional rendering. A mixed-source forward
+    // can skip later argument-generation dispatches during CPU recovery; CU
+    // copies obey that predicate, whereas KHR could replay stale arguments.
+    let khr = (!cpu_possible && gpu.continuation.is_none() && prefer_khr)
+        .then_some(gpu.khr.as_ref())
+        .flatten();
     if let Some(copy) = khr {
         copy.record(
             rc,
@@ -249,7 +355,14 @@ pub(super) fn record<'a>(
         }
         rc.arena_stream_barrier();
     }
-    record(rc, moe_compute::MmqPart::GpuHits)?;
+    record(
+        rc,
+        if full_hit {
+            moe_compute::MmqPart::GpuHits
+        } else {
+            moe_compute::MmqPart::GpuHitsGu
+        },
+    )?;
     drop(copy_hits);
     if let Some(copy) = khr {
         copy.join(rc);
@@ -307,7 +420,17 @@ pub(super) fn record<'a>(
     let gpu = ps.prefill_gpu.as_ref().unwrap();
     let rc = rec.as_ref().unwrap();
     rc.prefill_owned_publish(gpu, ordinal);
-    record(rc, moe_compute::MmqPart::GpuMisses)?;
+    record(
+        rc,
+        if full_hit {
+            moe_compute::MmqPart::GpuMisses
+        } else {
+            moe_compute::MmqPart::GpuMissesGu
+        },
+    )?;
+    if !full_hit {
+        record(rc, moe_compute::MmqPart::GpuDown)?;
+    }
     Ok(true)
 }
 

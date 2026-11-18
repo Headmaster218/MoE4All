@@ -62,6 +62,40 @@ pub enum AutoProfile {
     Aggressive,
 }
 
+/// GPU-readable expert transport for experimental Prefill hit-first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PrefillCopyMode {
+    /// Main-queue CU copy; avoids extra submissions on the qualified routed Prefill workload.
+    #[default]
+    Auto,
+    Cu,
+    Khr,
+    /// Independent compute family when available, otherwise main-queue CU.
+    CuAux,
+}
+impl std::str::FromStr for PrefillCopyMode {
+    type Err = ();
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "cu" => Ok(Self::Cu),
+            "khr" => Ok(Self::Khr),
+            "cu-aux" => Ok(Self::CuAux),
+            _ => Err(()),
+        }
+    }
+}
+impl std::fmt::Display for PrefillCopyMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::Cu => "cu",
+            Self::Khr => "khr",
+            Self::CuAux => "cu-aux",
+        })
+    }
+}
+
 impl std::str::FromStr for AutoProfile {
     type Err = ();
 
@@ -281,6 +315,11 @@ cfg_struct! {
         prefill_upload_async: bool = true,
         /// Experimental expert-LRU Prefill hit-first; mutually exclusive with whole-layer lane streaming.
         prefill_hit_first: bool = false,
+        /// Compute the complete hit FFN before the copy join. False performs hit/miss
+        /// Gate/Up first and one common activation/Down, for GPU-readable sources.
+        prefill_hit_first_full: bool = true,
+        /// Expert copy route; unavailable device capabilities retain the ordinary CU path.
+        prefill_gpu_copy_mode: PrefillCopyMode = PrefillCopyMode::Auto,
         /// Keep the streamed-MoE lane pipeline warm across consecutive Prefill chunks. The final
         /// layers upload the next chunk's opening layers without executing that chunk early.
         prefill_cross_chunk: bool = true,

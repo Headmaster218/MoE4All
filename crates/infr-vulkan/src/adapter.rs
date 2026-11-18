@@ -17910,6 +17910,10 @@ struct PagedStream {
     tape_cursor: usize,
     /// Prefill compute segments that do not consume a staging-ring region.
     compute_pending: std::collections::VecDeque<crate::recorder::PendingSegment>,
+    // Copies drain before source mappings and GPU-owner buffers, including error unwinds.
+    prefill_aux_pending: Vec<crate::recorder::PendingSegment>,
+    prefill_copy_sync: Option<Arc<crate::prefill_copy_queue::CopySync>>,
+    prefill_copy_serial: u64,
     prefill_gpu: Option<Arc<crate::pager::PrefillGpu>>,
     prefill_gpu_entries: Vec<prefill_gpu::Entry>,
     prefill_gpu_producer: Option<prefill_producer::Producer>,
@@ -18260,6 +18264,9 @@ impl PagedStream {
         while let Some(s) = self.compute_pending.pop_front() {
             s.wait().map_err(|e| be(e.to_string()))?;
         }
+        for s in self.prefill_aux_pending.drain(..) {
+            s.wait().map_err(|e| be(e.to_string()))?;
+        }
         ready
     }
 
@@ -18509,7 +18516,12 @@ fn submit_prefill_compute<'a>(
         Ok(PrefetchComputeProbe::Ring(slot))
     } else {
         ps.compute_pending.push_back(seg);
-        while ps.compute_pending.len() > 2 {
+        let pending_limit = if ps.prefill_copy_sync.is_some() {
+            2 * crate::recorder::RESIDENT_MAX_LAYERS + 4
+        } else {
+            2
+        };
+        while ps.compute_pending.len() > pending_limit {
             let old = ps.compute_pending.pop_front().expect("len > 2");
             old.wait().map_err(|e| be(e.to_string()))?;
         }

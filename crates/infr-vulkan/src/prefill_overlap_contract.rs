@@ -3,6 +3,8 @@
 use super::*;
 use crate::VulkanShared;
 use std::sync::Arc;
+#[path = "expert_overlap_matrix_contract.rs"]
+mod fair;
 struct Payloads {
     _host: Vec<Arc<crate::AlignedHostBuffer>>,
     _plan: crate::transfer::SessionTransferPlan,
@@ -357,6 +359,7 @@ struct Frames<'a> {
     f: &'a Fixture<'a>,
     _p: &'a Payloads,
     one: Vec<RecordedCmd>,
+    isolated: Vec<RecordedCmd>,
     prefix: RecordedCmd,
     hit: RecordedCmd,
     copy_khr_aux: AuxRecord,
@@ -496,6 +499,36 @@ impl<'a> Frames<'a> {
             r.publish_host_reads();
             s.end(r);
         });
+        // Reuse the initialized bucket/partition data. These probes deliberately exclude
+        // routing, zeroing and reduction, so copy/H interference can be measured directly.
+        let isolated = (0..7)
+            .map(|mode| {
+                record(f.be, |r| {
+                    s.begin(r);
+                    let overlap = matches!(mode, 4 | 6).then(|| r.independent_dispatch_scope());
+                    if matches!(mode, 2..=4) {
+                        p.khr(r);
+                    }
+                    if matches!(mode, 5 | 6) {
+                        p.cu(r);
+                    }
+                    if mode == 3 {
+                        p.join_khr(r);
+                    }
+                    if matches!(mode, 1 | 3 | 4 | 6) {
+                        phase(f, r, &hf, hits, false);
+                    }
+                    drop(overlap);
+                    if matches!(mode, 2..=4) {
+                        p.join_khr(r);
+                    }
+                    if matches!(mode, 5 | 6) {
+                        r.arena_stream_barrier();
+                    }
+                    s.end(r);
+                })
+            })
+            .collect();
         // Retain descriptors' parents explicitly in every frame via recorder keepalives.
         // hf/table must survive until these persistent command buffers are discarded.
         // Box buffers cannot be retained by a recording after this scope; keep owners in Frames.
@@ -503,6 +536,7 @@ impl<'a> Frames<'a> {
             f,
             _p: p,
             one,
+            isolated,
             prefix: pre,
             hit,
             copy_khr_aux,
@@ -514,6 +548,23 @@ impl<'a> Frames<'a> {
             s,
             _owners: hf.into_iter().chain([table]).collect(),
         }
+    }
+    fn run_isolated(&self, mode: usize) -> f64 {
+        let _main = self.s.shared.queue_access.lock().unwrap();
+        let d = &self.s.shared.device;
+        unsafe { d.reset_fences(&[self.s.fence]) }.unwrap();
+        let _drain = Draining(&self.s.shared);
+        let cs = [handle(&self.isolated[mode])];
+        unsafe {
+            d.queue_submit(
+                self.s.shared.queue,
+                &[vk::SubmitInfo::default().command_buffers(&cs)],
+                self.s.fence,
+            )
+        }
+        .unwrap();
+        unsafe { d.wait_for_fences(&[self.s.fence], true, u64::MAX) }.unwrap();
+        self.s.micros()
     }
     fn run(&mut self, route: usize) -> (f64, f64) {
         let _main = self.s.shared.queue_access.lock().unwrap();
@@ -609,6 +660,96 @@ impl<'a> Frames<'a> {
         let wall = started.elapsed().as_secs_f64() * 1e6;
         let gpu = self.s.micros();
         (gpu, wall)
+    }
+}
+
+#[test]
+#[ignore = "explicit idle GPU; isolate imported copy, full-hit math and actual overlap"]
+fn prefill_hit_copy_isolation() {
+    let mut cfg = infr_core::config::Config::default();
+    cfg.device.dev = Some(std::env::var("MOE4ALL_TEST_DEVICE").unwrap());
+    let be = VulkanBackend::new_with(Arc::new(cfg)).unwrap();
+    be.init_unified_vram(256 * 1024 * 1024).unwrap();
+    let format = std::env::var("MOE4ALL_PREFILL_OVERLAP_FORMAT").unwrap_or_else(|_| "Q4K".into());
+    let dtypes = match format.as_str() {
+        "Iq2S" => [DType::Iq2S, DType::Iq2S, DType::Iq4Nl],
+        "Iq3S" => [DType::Iq3S, DType::Iq3S, DType::Iq4Nl],
+        "Q4K" => [DType::Q4K; 3],
+        _ => panic!("unsupported overlap fixture format {format}"),
+    };
+    let f = Fixture::new(&be, dtypes);
+    let hits_cases = std::env::var("MOE4ALL_PREFILL_ISOLATION_HITS")
+        .unwrap_or_else(|_| "256,384,448,480".into());
+    let hits_cases: Vec<usize> = hits_cases.split(',').map(|v| v.parse().unwrap()).collect();
+    for hits in hits_cases {
+        assert!((1..EXPERTS).contains(&hits));
+        // Both distributions select every expert; only assignment reuse differs.
+        // The skewed case sends 85% of math to resident experts, without hiding
+        // the complete weight bytes of cold experts that serve few assignments.
+        for skewed in [false, true] {
+            let ids: Vec<u32> = (0..PAIRS)
+                .map(|i| {
+                    if !skewed {
+                        return (i % EXPERTS) as u32;
+                    }
+                    let hot_pairs = PAIRS * 85 / 100;
+                    if i < hot_pairs {
+                        (i % hits) as u32
+                    } else {
+                        (hits + (i - hot_pairs) % (EXPERTS - hits)) as u32
+                    }
+                })
+                .collect();
+            be.upload(f.ids.as_ref(), bytemuck::cast_slice(&ids))
+                .unwrap();
+            let baseline = record(&be, |r| {
+                f.prefix(r);
+                f.chain(r, 0, EXPERTS, f.counts.as_ref(), f.offsets.as_ref());
+                f.reduce(r);
+                r.publish_host_reads();
+            });
+            baseline.replay().unwrap();
+            let expected = f.output();
+            let p = Payloads::new(&f, hits);
+            let mut frames = Frames::new(&f, &p, hits);
+            for route in [0, 1, 2, 3, 4, 6, 7] {
+                frames.run(route);
+                assert_eq!(
+                    f.output(),
+                    expected,
+                    "route={route} hits={hits} skewed={skewed}"
+                );
+            }
+            let mut isolated = vec![Vec::new(); 7];
+            let full_routes = [1, 2, 3, 4, 6, 7];
+            let mut complete = vec![Vec::new(); full_routes.len()];
+            for _ in 0..2 {
+                for mode in 0..7 {
+                    frames.run_isolated(mode);
+                }
+            }
+            for _ in 0..6 {
+                for mode in [0, 1, 2, 3, 4, 5, 6, 6, 5, 4, 3, 2, 1, 0] {
+                    isolated[mode].push(frames.run_isolated(mode));
+                }
+                for (index, &route) in full_routes
+                    .iter()
+                    .enumerate()
+                    .chain(full_routes.iter().enumerate().rev())
+                {
+                    complete[index].push(frames.run(route).0);
+                }
+            }
+            for (mode, times) in isolated.iter_mut().enumerate() {
+                println!("PREFILL_ISOLATION dtype={format} rows={ROWS} hits={hits} skewed={skewed} mode={mode} bytes={} gpu_us={} samples={}", p.bytes, median(times), times.len());
+            }
+            for (index, route) in full_routes.into_iter().enumerate() {
+                println!("PREFILL_ISOLATION_FULL dtype={format} rows={ROWS} hits={hits} skewed={skewed} route={route} bytes={} gpu_us={} exact=true", p.bytes, median(&mut complete[index]));
+            }
+            frames.run(2);
+            assert_eq!(f.output(), expected);
+            f.check_guard();
+        }
     }
 }
 #[test]

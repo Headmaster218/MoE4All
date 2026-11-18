@@ -478,6 +478,9 @@ pub(super) enum MmqPart {
     GpuArgs,
     GpuHits,
     GpuMisses,
+    GpuHitsGu,
+    GpuMissesGu,
+    GpuDown,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -575,7 +578,12 @@ pub(super) fn record_mmq_part(
     let xb = input;
     if !matches!(
         part,
-        MmqPart::GpuArgs | MmqPart::GpuHits | MmqPart::GpuMisses
+        MmqPart::GpuArgs
+            | MmqPart::GpuHits
+            | MmqPart::GpuMisses
+            | MmqPart::GpuHitsGu
+            | MmqPart::GpuMissesGu
+            | MmqPart::GpuDown
     ) {
         rec.zero(pool[&counts].as_ref(), n_expert);
         // Clear the scatter's `fill` counters here (independent of `counts`) so the parallel
@@ -614,9 +622,13 @@ pub(super) fn record_mmq_part(
         .map(|keys| keys.map(|key| pool[&key].as_ref()));
     let (phase_experts, phase_counts, phase_offsets, phase_banks) = match part {
         MmqPart::GpuRoute => unreachable!(),
-        MmqPart::GpuArgs | MmqPart::GpuHits | MmqPart::GpuMisses => {
+        MmqPart::GpuArgs
+        | MmqPart::GpuHits
+        | MmqPart::GpuMisses
+        | MmqPart::GpuHitsGu
+        | MmqPart::GpuMissesGu => {
             let hf = hf.expect("GPU Prefill partition scratch");
-            let miss = matches!(part, MmqPart::GpuMisses);
+            let miss = matches!(part, MmqPart::GpuMisses | MmqPart::GpuMissesGu);
             let offset = if miss { 2 } else { 0 };
             let banks = std::array::from_fn(|role| ExpertBank::Paged {
                 arena: 0,
@@ -626,7 +638,7 @@ pub(super) fn record_mmq_part(
             });
             (n_expert, hf[offset], hf[offset + 1], banks)
         }
-        MmqPart::All => (
+        MmqPart::All | MmqPart::GpuDown => (
             n_expert,
             pool[&counts].as_ref(),
             pool[&offsets].as_ref(),
@@ -635,53 +647,61 @@ pub(super) fn record_mmq_part(
     };
     let gpu = matches!(
         part,
-        MmqPart::GpuArgs | MmqPart::GpuHits | MmqPart::GpuMisses
+        MmqPart::GpuArgs
+            | MmqPart::GpuHits
+            | MmqPart::GpuMisses
+            | MmqPart::GpuHitsGu
+            | MmqPart::GpuMissesGu
     );
     let prepare_only = matches!(part, MmqPart::GpuArgs);
-    let gpu_phase = u32::from(matches!(part, MmqPart::GpuMisses));
-    phase_banks[0].mmq(
-        rec,
-        gdt,
-        "expert_gateup",
-        pool[&qa].as_ref(),
-        pool[&qda].as_ref(),
-        infr_core::tensor::moe_mmq_needs_sact(gdt).then(|| pool[&qsa].as_ref()),
-        phase_counts,
-        phase_offsets,
-        pool[&ge].as_ref(),
-        rows,
-        ne,
-        gu_width,
-        phase_experts,
-        n_used,
-        n_expert,
-        gpu.then(|| (hf.unwrap()[6], gpu_phase, 0, prepare_only)),
-    );
-    if let Some(ue) = &ue {
-        if !prepare_only {
-            rec.suppress_sync(true);
-        }
-        phase_banks[1].mmq(
+    let gpu_phase = u32::from(matches!(part, MmqPart::GpuMisses | MmqPart::GpuMissesGu));
+    if !matches!(part, MmqPart::GpuDown) {
+        phase_banks[0].mmq(
             rec,
-            udt,
+            gdt,
             "expert_gateup",
             pool[&qa].as_ref(),
             pool[&qda].as_ref(),
-            infr_core::tensor::moe_mmq_needs_sact(udt).then(|| pool[&qsa].as_ref()),
+            infr_core::tensor::moe_mmq_needs_sact(gdt).then(|| pool[&qsa].as_ref()),
             phase_counts,
             phase_offsets,
-            pool[ue].as_ref(),
+            pool[&ge].as_ref(),
             rows,
             ne,
-            nff,
+            gu_width,
             phase_experts,
             n_used,
             n_expert,
-            gpu.then(|| (hf.unwrap()[6], gpu_phase, 1, prepare_only)),
+            gpu.then(|| (hf.unwrap()[6], gpu_phase, 0, prepare_only)),
         );
-        rec.suppress_sync(false);
+        if let Some(ue) = &ue {
+            if !prepare_only {
+                rec.suppress_sync(true);
+            }
+            phase_banks[1].mmq(
+                rec,
+                udt,
+                "expert_gateup",
+                pool[&qa].as_ref(),
+                pool[&qda].as_ref(),
+                infr_core::tensor::moe_mmq_needs_sact(udt).then(|| pool[&qsa].as_ref()),
+                phase_counts,
+                phase_offsets,
+                pool[ue].as_ref(),
+                rows,
+                ne,
+                nff,
+                phase_experts,
+                n_used,
+                n_expert,
+                gpu.then(|| (hf.unwrap()[6], gpu_phase, 1, prepare_only)),
+            );
+            rec.suppress_sync(false);
+        }
     }
-
+    if matches!(part, MmqPart::GpuHitsGu | MmqPart::GpuMissesGu) {
+        return Ok(());
+    }
     if !prepare_only {
         if *weight_before {
             rec.moe_weight_scale(
@@ -695,7 +715,7 @@ pub(super) fn record_mmq_part(
             }
         }
         if *act == Activation::Silu && rec.can_silu_quant_q8(n_pairs, nff) {
-            if matches!(part, MmqPart::All) {
+            if matches!(part, MmqPart::All | MmqPart::GpuDown) {
                 rec.silu_mul_quant_q8(
                     pool[&ge].as_ref(),
                     ue.as_ref().map(|id| pool[id].as_ref()),

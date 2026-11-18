@@ -1582,6 +1582,8 @@ impl PreparedCommand {
         let dedicated_transfer_wait = self.dedicated_transfer_wait;
         Ok(PendingSegment {
             shared: std::sync::Arc::clone(&self.shared),
+            auxiliary_pool: None,
+            copy_dependency: None,
             fence: Some(fence),
             cmd: vk::CommandBuffer::null(),
             pools: Vec::new(),
@@ -1771,6 +1773,8 @@ impl Drop for IndependentDispatchScope<'_, '_> {
 pub struct Recorder<'a> {
     be: &'a VulkanBackend,
     cmd: vk::CommandBuffer,
+    auxiliary_pool: RefCell<Option<crate::prefill_copy_queue::CommandPool>>,
+    copy_dependency: RefCell<Option<crate::prefill_copy_queue::Dependency>>,
     /// Owns `cmd`, `pools` and `query_pool` until a submitted or persistent command takes them.
     /// The drop guard closes every recording-time `?`/unwind path without burdening each caller.
     owns_transient: std::cell::Cell<bool>,
@@ -1909,20 +1913,67 @@ impl<'a> Recorder<'a> {
     }
 
     fn new_inner(backend: &'a VulkanBackend, persistent: bool, prepared: bool) -> Result<Self> {
+        Self::new_on_family(backend, persistent, prepared, None)
+    }
+
+    pub(crate) fn new_auxiliary_copy(
+        backend: &'a VulkanBackend,
+        dependency: crate::prefill_copy_queue::Dependency,
+    ) -> Result<Self> {
+        let family = backend
+            .shared
+            .auxiliary_compute_family
+            .ok_or_else(|| be("independent compute copy family unavailable"))?;
+        let recorder = Self::new_on_family(backend, true, false, Some(family))?;
+        *recorder.copy_dependency.borrow_mut() = Some(dependency);
+        Ok(recorder)
+    }
+
+    pub(crate) fn copy_dependency(
+        &self,
+        mut dependency: crate::prefill_copy_queue::Dependency,
+    ) -> Result<()> {
+        let mut current = self.copy_dependency.borrow_mut();
+        if let Some(previous) = current.take() {
+            dependency.precede(previous)?;
+        }
+        *current = Some(dependency);
+        Ok(())
+    }
+
+    fn new_on_family(
+        backend: &'a VulkanBackend,
+        persistent: bool,
+        prepared: bool,
+        auxiliary_family: Option<u32>,
+    ) -> Result<Self> {
         let _timeline_acquire = infr_core::timeline::span("recorder_acquire");
         let profile_acquire_t0 = pager_profile::start();
         let device = &backend.shared.device;
+        let auxiliary_pool = auxiliary_family
+            .map(|family| crate::prefill_copy_queue::CommandPool::new(backend, family))
+            .transpose()?;
         let prepared_pool = if prepared {
             Some(PreparedPoolLease::new(backend)?)
         } else {
             None
         };
         let recycle_cmd = |cmd| {
-            if !prepared {
+            if !prepared && auxiliary_pool.is_none() {
                 backend.shared.recorder_cmds.lock().unwrap().push(cmd);
             }
         };
-        let cmd = if let Some(lease) = &prepared_pool {
+        let cmd = if let Some(pool) = &auxiliary_pool {
+            unsafe {
+                device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool.pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+            }
+            .map_err(|e| be(format!("allocate auxiliary copy command: {e}")))?[0]
+        } else if let Some(lease) = &prepared_pool {
             lease.entry.as_ref().unwrap().cmd
         } else {
             let cmd_pool = backend.shared.cmd_pool.lock().unwrap();
@@ -2058,14 +2109,24 @@ impl<'a> Recorder<'a> {
         if let Some(elapsed) = pager_profile::elapsed(profile_acquire_t0) {
             pager_profile::record_command_recorder_acquire(elapsed);
         }
-        let timeline_query = if persistent {
+        let timeline_query = if persistent
+            && (auxiliary_family.is_none() || backend.shared.auxiliary_timestamp_valid_bits == 0)
+        {
             None
         } else {
             match crate::timeline::Query::new(
                 &backend.shared,
                 cmd,
-                "main",
-                backend.shared.submit_timestamp_valid_bits,
+                if auxiliary_family.is_some() {
+                    "prefill-copy-cu"
+                } else {
+                    "main"
+                },
+                if auxiliary_family.is_some() {
+                    backend.shared.auxiliary_timestamp_valid_bits
+                } else {
+                    backend.shared.submit_timestamp_valid_bits
+                },
             ) {
                 Ok(query) => query,
                 Err(error) => {
@@ -2091,6 +2152,8 @@ impl<'a> Recorder<'a> {
         Ok(Self {
             be: backend,
             cmd,
+            auxiliary_pool: RefCell::new(auxiliary_pool),
+            copy_dependency: RefCell::new(None),
             owns_transient: std::cell::Cell::new(true),
             prepared_pool: RefCell::new(prepared_pool),
             prepared_prefix: RefCell::new(None),
@@ -2254,6 +2317,16 @@ impl<'a> Recorder<'a> {
         fence: vk::Fence,
         context: &str,
     ) -> std::result::Result<(), vk::Result> {
+        let copy_dependency = self.copy_dependency.borrow();
+        if self.auxiliary_pool.borrow().is_some() {
+            return self.be.shared.submit_auxiliary_copy(
+                self.cmd,
+                fence,
+                copy_dependency
+                    .as_ref()
+                    .expect("auxiliary copy has a GPU dependency"),
+            );
+        }
         let dispatches = self.dispatches();
         let mut prefix = self.prepared_prefix.borrow_mut();
         if let Some(query) = prefix
@@ -2279,16 +2352,21 @@ impl<'a> Recorder<'a> {
         }
         let batch = &commands[..count];
         let host_ready = self.host_ready_wait.borrow();
-        let result = self.be.shared.queue_submit_commands_host_ready_recovering(
-            batch,
-            fence,
-            Some(dispatches),
-            context,
-            self.dedicated_transfer_wait.get(),
-            host_ready
-                .as_ref()
-                .map(|wait| (wait.timeline.semaphore, wait.value)),
-        );
+        let result = self
+            .be
+            .shared
+            .queue_submit_commands_dependencies_recovering(
+                batch,
+                fence,
+                Some(dispatches),
+                context,
+                self.dedicated_transfer_wait.get(),
+                host_ready
+                    .as_ref()
+                    .map(|wait| (wait.timeline.semaphore, wait.value)),
+                copy_dependency.as_ref().and_then(|d| d.wait()),
+                copy_dependency.as_ref().and_then(|d| d.signal()),
+            );
         #[cfg(test)]
         if result.is_ok() {
             crate::host_ready_combined_test_support::submitted(
@@ -17861,7 +17939,9 @@ impl<'a> Recorder<'a> {
         self.submit_timing_token.set(None);
         self.submit_pager_profile.set(false);
         self.be.shared.return_submit_timing_query(submit_pool);
-        if let Some(private_pool) = self.prepared_pool.borrow_mut().take() {
+        if let Some(pool) = self.auxiliary_pool.borrow_mut().take() {
+            drop(pool);
+        } else if let Some(private_pool) = self.prepared_pool.borrow_mut().take() {
             drop(private_pool);
         } else {
             self.be.shared.recorder_cmds.lock().unwrap().push(self.cmd);
@@ -18012,6 +18092,8 @@ impl<'a> Recorder<'a> {
             self.finish()?;
             return Ok(PendingSegment {
                 shared,
+                auxiliary_pool: None,
+                copy_dependency: None,
                 fence: None,
                 cmd: vk::CommandBuffer::null(),
                 pools: Vec::new(),
@@ -18079,6 +18161,8 @@ impl<'a> Recorder<'a> {
         self.owns_transient.set(false);
         Ok(PendingSegment {
             shared,
+            auxiliary_pool: self.auxiliary_pool.borrow_mut().take(),
+            copy_dependency: self.copy_dependency.borrow_mut().take(),
             fence: Some(fence),
             cmd: self.cmd,
             pools,
@@ -18195,6 +18279,11 @@ impl<'a> Recorder<'a> {
     /// fast path taken by every discrete GPU; a device that watchdog-splits its decode builds a
     /// multi-segment [`RecordedCmd`] from [`Self::end_segment`] instead.
     pub fn finish_record(self) -> Result<RecordedCmd> {
+        if self.auxiliary_pool.borrow().is_some() || self.copy_dependency.borrow().is_some() {
+            return Err(be(
+                "one-use GPU copy dependencies cannot become a persistent recording",
+            ));
+        }
         if self.host_ready_wait.borrow().is_some() {
             return Err(be(
                 "host-gated recovery cannot become a persistent recording",
@@ -18694,6 +18783,8 @@ impl Drop for NoticeFenceLease {
 /// producers are drained before recycling; leased notice fences may outlive the segment.
 pub struct PendingSegment {
     shared: std::sync::Arc<crate::VulkanShared>,
+    auxiliary_pool: Option<crate::prefill_copy_queue::CommandPool>,
+    copy_dependency: Option<crate::prefill_copy_queue::Dependency>,
     /// `None` = already drained (the profiling degrade path in `finish_nowait`, or after `wait`).
     fence: Option<vk::Fence>,
     cmd: vk::CommandBuffer,
@@ -18839,7 +18930,9 @@ impl PendingSegment {
         if self.notice_fence_lease.is_none() {
             self.shared.recorder_fences.lock().unwrap().push(fence);
         }
-        if self.cmd != vk::CommandBuffer::null() {
+        if let Some(pool) = self.auxiliary_pool.take() {
+            drop(pool);
+        } else if self.cmd != vk::CommandBuffer::null() {
             self.shared.recorder_cmds.lock().unwrap().push(self.cmd);
         }
         self.shared
@@ -18851,6 +18944,7 @@ impl PendingSegment {
         self.host_ready_wait.take();
         self.prepared_prefix.take();
         self.notice_fence_lease.take();
+        self.copy_dependency.take();
         waited.map_err(|e| be(format!("wait segment fence: {e}")))
     }
 }

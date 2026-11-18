@@ -32,6 +32,7 @@ pub mod pager;
 mod pcache;
 pub mod pipeline;
 pub mod placement_probe;
+mod prefill_copy_queue;
 mod quant_dispatch;
 mod recorder;
 mod timeline;
@@ -748,6 +749,10 @@ struct VulkanShared {
     device: ash::Device,
     queue: vk::Queue,
     queue_family_index: u32,
+    /// Independent compute family for GPU-selected expert copies; never a second LRU owner.
+    auxiliary_compute_family: Option<u32>,
+    auxiliary_timestamp_valid_bits: u32,
+    auxiliary_queue_access: Mutex<()>,
     #[cfg(test)]
     test_aux_compute_family: Option<u32>,
     /// Optional KHR indirect-copy ABI; availability alone never selects a recorder policy.
@@ -1118,21 +1123,17 @@ impl VulkanShared {
         }
     }
 
-    #[cfg(not(test))]
-    fn dedicated_transfer_families(&self) -> Option<[u32; 2]> {
-        self.dedicated_transfer.as_ref().map(|queue| {
-            [
-                self.queue_family_index,
-                queue.lock().unwrap().family_index(),
-            ]
-        })
-    }
-    #[cfg(test)]
     fn dedicated_transfer_families(&self) -> Option<Vec<u32>> {
         let mut families = vec![self.queue_family_index];
         if let Some(queue) = &self.dedicated_transfer {
             families.push(queue.lock().unwrap().family_index());
         }
+        if let Some(family) = self.auxiliary_compute_family {
+            if !families.contains(&family) {
+                families.push(family);
+            }
+        }
+        #[cfg(test)]
         if let Some(family) = self.test_aux_compute_family {
             if !families.contains(&family) {
                 families.push(family);
@@ -1375,12 +1376,40 @@ impl VulkanShared {
         transfer_wait: u64,
         host_ready: Option<(vk::Semaphore, u64)>,
     ) -> std::result::Result<(), vk::Result> {
-        if transfer_wait == 0 && host_ready.is_none() {
+        self.queue_submit_commands_dependencies_recovering(
+            commands,
+            fence,
+            profile_dispatches,
+            context,
+            transfer_wait,
+            host_ready,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_submit_commands_dependencies_recovering(
+        &self,
+        commands: &[vk::CommandBuffer],
+        fence: vk::Fence,
+        profile_dispatches: Option<usize>,
+        context: &str,
+        transfer_wait: u64,
+        host_ready: Option<(vk::Semaphore, u64)>,
+        copy_wait: Option<(vk::Semaphore, u64)>,
+        copy_signal: Option<(vk::Semaphore, u64)>,
+    ) -> std::result::Result<(), vk::Result> {
+        if transfer_wait == 0
+            && host_ready.is_none()
+            && copy_wait.is_none()
+            && copy_signal.is_none()
+        {
             let submits = [vk::SubmitInfo::default().command_buffers(commands)];
             return self.queue_submit_recovering(&submits, fence, profile_dispatches, context);
         }
-        let mut waits = [vk::Semaphore::null(); 2];
-        let mut values = [0u64; 2];
+        let mut waits = [vk::Semaphore::null(); 3];
+        let mut values = [0u64; 3];
         let mut count = 0;
         if transfer_wait != 0 {
             let transfer_queue = self
@@ -1400,13 +1429,23 @@ impl VulkanShared {
             values[count] = value;
             count += 1;
         }
-        let stages = [vk::PipelineStageFlags::ALL_COMMANDS; 2];
-        let mut timeline_info =
-            vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values[..count]);
+        if let Some((semaphore, value)) = copy_wait {
+            waits[count] = semaphore;
+            values[count] = value;
+            count += 1;
+        }
+        let signals = [copy_signal.map_or(vk::Semaphore::null(), |x| x.0)];
+        let signal_values = [copy_signal.map_or(0, |x| x.1)];
+        let signal_count = usize::from(copy_signal.is_some());
+        let stages = [vk::PipelineStageFlags::ALL_COMMANDS; 3];
+        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&values[..count])
+            .signal_semaphore_values(&signal_values[..signal_count]);
         let submits = [vk::SubmitInfo::default()
             .command_buffers(commands)
             .wait_semaphores(&waits[..count])
             .wait_dst_stage_mask(&stages[..count])
+            .signal_semaphores(&signals[..signal_count])
             .push_next(&mut timeline_info)];
         self.queue_submit_recovering(&submits, fence, profile_dispatches, context)
     }
@@ -4243,15 +4282,8 @@ impl VulkanBackend {
         #[cfg(test)]
         let test_aux_compute_family = if test_aux_mode == "ace" {
             Some(
-                qf_props
-                    .iter()
-                    .position(|q| {
-                        q.queue_count > 0
-                            && q.queue_flags.contains(vk::QueueFlags::COMPUTE)
-                            && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
-                    })
-                    .ok_or_else(|| be("test requires a dedicated compute family"))?
-                    as u32,
+                crate::prefill_copy_queue::select_family(&qf_props, queue_family_index)
+                    .ok_or_else(|| be("test requires a dedicated compute family"))?,
             )
         } else {
             None
@@ -4492,6 +4524,11 @@ impl VulkanBackend {
         // The external-semaphore all-reduce needs BOTH the fd extension and the timeline feature
         // (read here, after `feat2`'s last use, for the same borrow reason as `has_bda`).
         let has_ext_sem = has_ext_sem_fd && timeline_feat.timeline_semaphore != 0;
+        let auxiliary_compute_family = (cfg.paging.prefill_hit_first
+            && cfg.paging.prefill_gpu_copy_mode == infr_core::config::PrefillCopyMode::CuAux
+            && timeline_feat.timeline_semaphore != 0)
+            .then(|| crate::prefill_copy_queue::select_family(&qf_props, queue_family_index))
+            .flatten();
         // The same transfer-only queue consumes either imported host RAM or a temporary
         // host-visible staging buffer. It therefore remains useful on devices that cannot expose
         // their expert arena through ReBAR or VK_EXT_external_memory_host (notably RDNA2).
@@ -4499,7 +4536,9 @@ impl VulkanBackend {
             && timeline_feat.timeline_semaphore != 0)
             .then_some(dedicated_transfer_family_index)
             .flatten();
-        let timeline_enabled = has_ext_sem || dedicated_transfer_family_index.is_some();
+        let timeline_enabled = has_ext_sem
+            || dedicated_transfer_family_index.is_some()
+            || auxiliary_compute_family.is_some();
         #[cfg(test)]
         if test_aux_compute && timeline_feat.timeline_semaphore == 0 {
             return Err(be(
@@ -4919,8 +4958,17 @@ impl VulkanBackend {
             queue_ci
         };
         let mut queue_cis = vec![queue_ci];
+        if let Some(family) = auxiliary_compute_family {
+            queue_cis.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family)
+                    .queue_priorities(&priorities),
+            );
+        }
         #[cfg(test)]
-        if let Some(family) = test_aux_compute_family {
+        if let Some(family) =
+            test_aux_compute_family.filter(|f| Some(*f) != auxiliary_compute_family)
+        {
             queue_cis.push(
                 vk::DeviceQueueCreateInfo::default()
                     .queue_family_index(family)
@@ -5578,6 +5626,10 @@ impl VulkanBackend {
                 device,
                 queue,
                 queue_family_index,
+                auxiliary_compute_family,
+                auxiliary_timestamp_valid_bits: auxiliary_compute_family
+                    .map_or(0, |f| qf_props[f as usize].timestamp_valid_bits),
+                auxiliary_queue_access: Mutex::new(()),
                 dedicated_transfer,
                 dedicated_transfer_keepalive_pending: AtomicBool::new(false),
                 indirect_copy,
