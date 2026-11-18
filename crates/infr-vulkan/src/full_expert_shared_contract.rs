@@ -2,6 +2,9 @@
 //! Test-only kernels are built by scripts/build-full-expert-probes.py, never model tests.
 use super::*;
 
+#[path = "decoupled_expert_contract.rs"]
+mod decoupled;
+
 const P: usize = U + 1;
 const ABS: f32 = 2e-6;
 const REL: f32 = 1e-4;
@@ -1179,8 +1182,9 @@ fn full_hit_shared_optimized_matrix() {
                     } else {
                         (0..plans.len()).rev().collect()
                     };
+                    // Every paired arm must read the same physical RAM frame.
+                    f.setup(miss, round * plans.len());
                     for i in order {
-                        f.setup(miss, round * plans.len() + i);
                         if round == 0 {
                             f.poison();
                         }
@@ -1246,8 +1250,8 @@ fn full_hit_shared_optimized_matrix() {
                     } else {
                         (0..4).rev().collect()
                     };
+                    f.setup(miss, 2000 + round * 4);
                     for i in order {
-                        f.setup(miss, 2000 + round * 4 + i);
                         if round == 0 {
                             f.poison();
                         }
