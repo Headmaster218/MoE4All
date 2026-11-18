@@ -1,0 +1,28 @@
+#version 450
+// Arithmetic-only control for the placement probe. Not a production GEMM.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=256) in;
+layout(binding=0) readonly buffer Input { float seed[]; };
+layout(binding=1) writeonly buffer Output { float result[]; };
+layout(push_constant) uniform P { uint loops; } p;
+void main() {
+    coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> a[8];
+    coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> b;
+    coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> c[8];
+    b=coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>(float16_t(1.0/64.0));
+    [[unroll]] for(uint j=0u;j<8u;++j) {
+        a[j]=coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>(float16_t(seed[0]*float(j+1u)/64.0));
+        c[j]=coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(float(j));
+    }
+    for(uint i=0u;i<p.loops;++i) {
+        [[unroll]] for(uint j=0u;j<8u;++j) { c[j]=coopMatMulAdd(a[j],b,c[j]); }
+    }
+    uint warp=gl_WorkGroupID.x*8u+gl_SubgroupID;
+    [[unroll]] for(uint j=0u;j<8u;++j) {
+        coopMatStore(c[j],result,(warp*8u+j)*256u,16u,gl_CooperativeMatrixLayoutRowMajor);
+    }
+}

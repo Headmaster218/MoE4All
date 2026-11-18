@@ -94,7 +94,6 @@ impl Recorder<'_> {
         dst_copy_flags: crate::indirect_copy::AddressCopyFlagsKHR,
     ) -> Result<()> {
         if self.conditional_active.get()
-            || self.independent_dispatch.borrow().is_some()
             || self.suppress.get()
             || self.no_barrier
             || self.full_barrier
@@ -160,6 +159,9 @@ impl Recorder<'_> {
             ]),
             1,
         );
+        // Independent-dispatch scope is allowed: this explicit argument dependency is
+        // emitted before the payload. Opening a scope AFTER the payload would instead
+        // join its TRANSFER_WRITE before H and invalidate an overlap comparison.
         // ALL_COMMANDS includes the post-ash COPY_INDIRECT parameter stage. This barrier
         // precedes the payload, so it cannot join that later transfer into the hit chain.
         let barrier = vk::MemoryBarrier::default()
