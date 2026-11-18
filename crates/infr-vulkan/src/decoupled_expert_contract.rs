@@ -5,6 +5,9 @@ use super::*;
 #[path = "dual_queue_cost_contract.rs"]
 mod queue_cost;
 
+#[path = "event_start_contract.rs"]
+mod event_start;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     OldUg,

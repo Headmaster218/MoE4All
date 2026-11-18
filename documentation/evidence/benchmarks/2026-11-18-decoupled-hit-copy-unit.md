@@ -4,6 +4,8 @@
 
 后续补齐了 [双队列成本拆解](2026-11-18-dual-queue-cost-unit.md)：用空任务和单独复制定位 ready/done 衔接，并比较队列 family、同步方式及复制工作组粒度。
 
+进一步的 [单队列启动顺序对照](2026-11-18-event-start-order-unit.md) 表明：移除 SetEvent 后，GU-first 仍出现几乎相同的复制启动延迟；不能把该延迟主要归因于事件指令本身。
+
 ## 执行图
 
 ```text
