@@ -49,7 +49,7 @@ llm_keys=(setup_mode model model_history context ubatch threads config_path kv_p
     kv_overflow kv_overflow_vram_mb kv_overflow_reserve_mb submit_mode submit_cap configure_diagnostics
     pager_stats pager_profile stage_profile vram_profile think_mode configure_thinking reasoning_effort max_new
     configure_sampling temperature top_k top_p seed server_parallel server_session_cache session_cache_dir
-    session_idle_secs session_cache_max session_cache_ttl_hours server_vision vision_projector mtp_enabled
+    session_idle_secs session_cache_max session_cache_ttl_hours server_vision vision_projector vision_idle_timeout mtp_enabled
     mtp_model mtp_verify_tokens cpu_miss_enabled cpu_miss_max cpu_miss_cores custom_sets auto_overrides)
 snapshot_llm() { local key; for key in "${llm_keys[@]}"; do printf '<%s=%s>\n' "$key" "${S[$key]}"; done; }
 saved_llm() {

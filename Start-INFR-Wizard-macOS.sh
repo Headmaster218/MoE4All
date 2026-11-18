@@ -570,6 +570,7 @@ BANNER
 defaults() {
     local key
     S=(
+        [vision_idle_timeout]=300
         [launch_mode]=run [setup_mode]=conservative [model]='' [model_history]='' [download_dir]="$ROOT/models" [device]='' [context]=''
         [ubatch]='' [threads]='' [config_path]='' [kv_preset]=auto [kv_type_k]='' [kv_type_v]=''
         [configure_memory]=false [vram_budget]='' [vram_reserve]='' [expert_cache]='' [ram_budget]=''

@@ -535,8 +535,17 @@ impl IdleWeightReaper {
     }
 
     fn stop_and_join(&mut self) {
-        self.cache.stop.store(true, Ordering::Release);
-        self.cache.changed.notify_all();
+        // Protect the wait predicate and notification with the same mutex as the worker.
+        // Otherwise a freshly idle worker can miss shutdown and leave Drop blocked in join.
+        {
+            let _residency = self
+                .cache
+                .residency
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.cache.stop.store(true, Ordering::Release);
+            self.cache.changed.notify_all();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -1827,6 +1836,45 @@ mod tests {
         assert_eq!(resource.snapshot().resident_bytes, 0);
         assert!(cache.residency.lock().unwrap().buffers.is_none());
         reaper.stop_and_join();
+    }
+
+    #[test]
+    fn idle_reaper_shutdown_is_bounded_before_any_request() {
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            for _ in 0..32 {
+                let cache = Arc::new(WeightCache {
+                    residency: Mutex::new(WeightResidency {
+                        buffers: None,
+                        idle_deadline: None,
+                    }),
+                    changed: Condvar::new(),
+                    stop: AtomicBool::new(false),
+                });
+                let resource = Arc::new(ResourceTracker::new(
+                    "embedding:shutdown",
+                    ResourceKind::EmbeddingWeights,
+                    1,
+                    0,
+                    MemoryTier::Ssd,
+                    1,
+                ));
+                let mut reaper = IdleWeightReaper::spawn(
+                    cache,
+                    Arc::new(Mutex::new(HashMap::new())),
+                    resource,
+                    None,
+                    1,
+                )
+                .unwrap();
+                reaper.stop_and_join();
+            }
+            done.send(()).unwrap();
+        });
+        result
+            .recv_timeout(Duration::from_secs(3))
+            .expect("idle reaper shutdown hung");
+        worker.join().unwrap();
     }
 
     struct CountedBuffer(Arc<std::sync::atomic::AtomicUsize>);

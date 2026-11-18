@@ -216,11 +216,12 @@ try {
         }
         Assert ($state.context -eq '20k') 'Manual context should be asked once at the common step'
     }
-    Test-Flow 'vision embedding before device and concurrency' -Inputs @('2', '', 'y', '', 'n', $model, 'y', $aux, $aux, '17', '', '', '', '', '', '', '2', '20k', 'y', '', '', '') -Check {
-        foreach ($value in @('spec.mtp=false', '--mmproj', '--embedding-model')) {
+    Test-Flow 'vision embedding before device and concurrency' -Inputs @('2', '', 'y', '', 'n', $model, 'y', $aux, '0', $aux, '17', '', '', '', '', '', '', '2', '20k', 'y', '', '', '') -Check {
+        foreach ($value in @('spec.mtp=false', '--mmproj', '--vision-idle-timeout', '--embedding-model')) {
             Assert ($value -in $nativeArgs) "Missing auxiliary setting $value"
         }
         Assert ($state.embedding_idle_timeout -eq '17') 'Auxiliary settings changed'
+        Assert ($state.vision_idle_timeout -eq '0') 'Vision zero residency changed'
         $order = @('Enable the language model API', 'Enable the Embedding API', 'Enable the local transcription API', 'Enable image understanding', 'GGUF file or directory', 'Compute device', 'Configuration', 'Configure default reasoning', 'experimental CPU', 'Concurrent slots', 'Context window', 'Cache idle-session', 'Listen address')
         $previous = -1
         foreach ($pattern in $order) {
@@ -592,7 +593,7 @@ try {
         Assert (-not $reuseSavedSettings -and $state.model -eq $model) 'Missing model should not launch directly'
         Assert (@($script:Events | Where-Object { $_ -match 'Start with the previous settings' }).Count -eq 0) 'Missing model should not offer direct launch'
     }
-    Test-Flow 'single slot with vision keeps SSD cache' -Inputs @('2', '', 'n', '', 'n', $model, 'y', $aux, '', '', '', '', '', '', '1', '100k', 'y', '', '', '') -Check {
+    Test-Flow 'single slot with vision keeps SSD cache' -Inputs @('2', '', 'n', '', 'n', $model, 'y', $aux, '0', '', '', '', '', '', '', '1', '100k', 'y', '', '', '') -Check {
         Assert ($state.server_parallel -eq '1' -and $state.server_session_cache) 'Vision serving should keep SSD KV caching available'
     }
     $script:Saved = $null

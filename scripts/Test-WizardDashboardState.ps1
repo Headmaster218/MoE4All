@@ -292,4 +292,12 @@ Assert-DashboardCheck ($aliases.unknown_future -eq 'kept') 'Non-secret future se
 $noEffort=New-DashboardFixture @{configure_thinking=$true;reasoning_probe_model=$stateScript;reasoning_probe_efforts=@()}
 $effortField=(Get-DashboardSchema -State $noEffort).fields|Where-Object{$_.key -eq 'reasoning_effort'}|Select-Object -First 1
 Assert-DashboardCheck (@($effortField.options).Count -eq 1 -and $effortField.options[0].value -eq 'default') 'A known empty capability probe exposes only template default'
+$vision = New-DashboardFixture @{launch_mode='server';server_vision=$true;vision_projector=$stateScript;vision_idle_timeout='0'}
+Assert-DashboardErrors $vision
+$vision.vision_idle_timeout='-1'
+Assert-DashboardErrors $vision @('vision_idle_timeout')
+$vision.vision_idle_timeout='bad'
+Assert-DashboardErrors $vision @('vision_idle_timeout')
+$savedVision = Get-DashboardInitialState -Saved ([pscustomobject]@{vision_idle_timeout='0'})
+Assert-DashboardCheck ([string]$savedVision.vision_idle_timeout -eq '0') 'Saved vision residency must preserve zero'
 Write-Host ("Dashboard state/schema: {0} checks passed; no engine, user state or generated files." -f $script:DashboardChecks)

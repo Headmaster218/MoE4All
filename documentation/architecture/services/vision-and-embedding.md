@@ -27,9 +27,19 @@ device、allocator、执行锁和 lazy 生命周期，启动日志登记 UUID/PC
 - 解析 mmproj GGUF；
 - 解码 data URI 或 base64 image；
 - resize、patch 与位置预处理；
-- 请求级载入 projector weights；
+- 第一次实际编码图片时载入 projector weights，空闲超时内复用；
 - 生成 embedding 并注入文本 runtime；
-- image batch 完成后释放临时 VRAM。
+- image batch 完成后释放请求级计划与输入输出缓冲，权重按空闲超时回收。
+
+`--vision-idle-timeout` / `serve.vision_idle_timeout_secs` 默认 300 秒，从请求完成后计时；
+`0` 表示首次使用后保留权重直到服务结束。与 Embedding 一致，非零配置允许统一显存紧张时
+提前回收空闲权重，但不能回收正在使用或设为 0 的权重。图片结果缓存命中也会刷新已加载权重的期限。
+执行失败会同步并清理本轮驻留，后续请求可重新加载。后端 scratch 的空闲期限独立于权重，
+因此回收临时工作区不表示模型被卸载。
+
+视觉主矩阵以 GGUF 原格式从 mmap 视图上传，不在主机端完整展开成 FP32，也不保留整塔 RAM 副本。
+位置表及归一化／bias 等小向量仍按需要转成 FP32；文件页可能留在可回收的系统缓存中。
+无法直接映射目标显存时，单次上传 staging 限为 16 MiB，而非一个完整 tensor。
 
 不支持的 projector/deepstack 或远程 HTTP image URL 应明确失败，避免静默降级和 SSRF 面。
 
@@ -41,6 +51,9 @@ device、allocator、执行锁和 lazy 生命周期，启动日志登记 UUID/PC
 - 在 idle timeout 内复用；
 - 超时后释放权重并恢复 Expert filler；
 - 通过 `/v1/embeddings` 返回 normalized vectors 和 token usage。
+
+`--embedding-idle-timeout` 默认 300 秒，`0` 表示首次使用后保留到服务结束。同卡非零超时
+配置允许显存压力提前回收空闲权重，正在使用或设为 0 的权重保持受保护。
 
 独立 GPU/CPU 服务空闲后卸载整个后端（含重排缓存）；同卡 client 保留共享池，只回收自身
 空闲权重和计划。Vision 默认使用主卡，也可通过 `placement.vision=VulkanN` 整体指定设备。

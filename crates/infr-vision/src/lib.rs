@@ -17,13 +17,15 @@
 //! * **Image inputs**: `data:` base64 URIs and bare base64 strings only
 //!   ([`decode_image_input`]). Plain `http(s)://` URLs are NOT fetched — they bail with a clear
 //!   error (a fetcher would add network and SSRF surface to the server).
-//! * **Execution**: Vulkan only. The tower derives a client from the running LLM backend, admits
-//!   native GGUF weights from SSD for one image batch, and returns all temporary VRAM afterwards.
+//! * **Execution**: Vulkan only. The tower derives a client from the running LLM backend and
+//!   admits native GGUF weights on demand. Weights are reused until the idle deadline (zero
+//!   keeps them loaded); request-local plans and backend scratch have separate lifetimes.
 
 mod config;
 mod engine;
 mod heif;
 mod preprocess;
+mod residency;
 mod weights;
 
 #[cfg(test)]

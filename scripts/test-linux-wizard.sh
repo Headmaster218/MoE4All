@@ -504,6 +504,7 @@ n
 
 y
 
+0
 
 
 
@@ -519,7 +520,7 @@ n
 
 n
 INPUT
-build_command; has_arg --mmproj; has_arg --embedding-model; has_arg spec.mtp=false; has_arg kv.session_idle_secs=120; has_arg 150k; pass
+build_command; has_arg --mmproj; has_arg --vision-idle-timeout; [[ ${S[vision_idle_timeout]} == 0 ]]; has_arg --embedding-model; has_arg spec.mtp=false; has_arg kv.session_idle_secs=120; has_arg 150k; pass
 
 version_newer 0.10.0 0.9.9; ! version_newer 0.10.0 0.10.0; ! version_newer 0.9.9 0.10.0; pass
 

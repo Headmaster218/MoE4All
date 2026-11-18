@@ -3799,6 +3799,7 @@ $serverAuth = [bool](Get-SavedValue 'server_auth' $false)
 $serverApiKey = ''
 $serverVision = [bool](Get-SavedValue 'server_vision' $false)
 $visionProjectorPath = [string](Get-SavedValue 'vision_projector' '')
+$visionIdleTimeout = [string](Get-SavedValue 'vision_idle_timeout' '300')
 $serverLlmEnabled = ([string](Get-SavedValue 'server_llm_enabled' $true) -ieq 'true')
 $serverEmbedding = ([string](Get-SavedValue 'server_embedding' $false) -ieq 'true')
 $embeddingModelPath = [string](Get-SavedValue 'embedding_model' '')
@@ -3848,9 +3849,10 @@ if (-not $reuseSavedSettings) {
         }
         $serverVision = Read-YesNo -Label '启用视觉图片理解？/ Enable image understanding?' -Default $serverVision
         if ($serverVision) {
-            Write-Host '视觉权重按图片请求从 SSD 临时载入统一显存，处理完全部图片后立即释放。API 图片请使用 data URI 或 base64。' -ForegroundColor DarkGray
-            Write-Host 'Vision weights use request-scoped unified VRAM and are released after the image batch. API images must be data URIs or base64.' -ForegroundColor DarkGray
+            Write-Host '视觉权重首次使用时加载，空闲后释放。API 图片请使用 data URI 或 base64。' -ForegroundColor DarkGray
+            Write-Host 'Vision weights load on demand and expire when idle. API images must be data URIs or base64.' -ForegroundColor DarkGray
             $visionProjectorPath = Select-VisionProjectorPath -Default $visionProjectorPath
+            $visionIdleTimeout = Read-IntegerValue -Label '视觉空闲释放秒数，0 为服务期间常驻 / Vision idle seconds, 0 keeps resident' -Default $visionIdleTimeout -Minimum 0
         }
     }
     if ($launchMode -eq 'server') {
@@ -4294,6 +4296,7 @@ if ($launchMode -eq 'server') {
         }
         if ($serverVision) {
             [void]$nativeArgs.Add('--mmproj'); [void]$nativeArgs.Add($visionProjectorPath)
+            [void]$nativeArgs.Add('--vision-idle-timeout'); [void]$nativeArgs.Add($visionIdleTimeout)
             if (-not $WindowWizard) { Add-SetArgument $nativeArgs 'placement.vision' $visionDevice }
         }
     }
@@ -4352,7 +4355,7 @@ $state = [ordered]@{
     session_cache_ttl_hours = $sessionCacheTtlHours
     multi_device = $multiDevice; pipeline_devices = $pipelineDevices; pipeline_layers = $pipelineLayers
     vision_device = $visionDevice
-    server_vision = $serverVision; vision_projector = $visionProjectorPath
+    server_vision = $serverVision; vision_projector = $visionProjectorPath; vision_idle_timeout = $visionIdleTimeout
     server_llm_enabled = $serverLlmEnabled
     server_embedding = $serverEmbedding; embedding_model = $embeddingModelPath
     embedding_idle_timeout = $embeddingIdleTimeout

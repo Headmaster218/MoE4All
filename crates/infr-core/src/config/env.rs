@@ -464,6 +464,7 @@ pub fn parse(get: Get) -> Result<PartialConfig, ConfigError> {
     p.serve.stats_interval_secs = num::<u64>(get, "INFR_SERVE_STATS_SECS");
     p.serve.shutdown_file = opt_path(get, "INFR_SHUTDOWN_FILE");
     p.serve.embedding_runner = opt_path(get, "INFR_EMBEDDING_RUNNER");
+    p.serve.vision_idle_timeout_secs = num::<u64>(get, "INFR_VISION_IDLE_TIMEOUT");
 
     // ── hub ──────────────────────────────────────────────────────────────────
     if let Some(endpoint) = get("INFR_HF_ENDPOINT") {

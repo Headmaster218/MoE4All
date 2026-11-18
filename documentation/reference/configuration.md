@@ -308,3 +308,10 @@ let cfg = Arc::new(Config { kv: infr_core::config::KvCfg { slots: 8, ..Default::
 后端在构造时接收它（`VulkanBackend::new_with(cfg)`、`Backend::new_with(device_id, cfg)`、`CpuBackend::new_with(cfg)`），`Config::load_from_env()` 则是为希望遵循环境变量但不使用配置文件的调用方提供的“默认值加环境变量”归并。
 
 已退役的迁移优化专项包含层级机制、每个调节项的极性表和逐片记录。它已在提交 `3010e452` 中移除；需要该实现记录时请查阅 Git 历史。
+
+### 视觉权重空闲释放
+
+`serve --vision-idle-timeout SECONDS` 对应 `serve.vision_idle_timeout_secs`，环境变量为
+`INFR_VISION_IDLE_TIMEOUT`，默认 300。首次图片编码才加载权重，每次使用完成后刷新期限；
+`0` 保留已加载权重直到服务结束。非零配置允许显存压力提前回收空闲权重。
+请求级计划及后端 scratch 的回收不等于权重卸载，其生命周期独立。

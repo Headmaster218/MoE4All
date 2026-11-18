@@ -561,6 +561,7 @@ BANNER
 defaults() {
     local key
     S=(
+        [vision_idle_timeout]=300
         [launch_mode]=run [setup_mode]=conservative [model]='' [model_history]='' [download_dir]="$ROOT/models" [device]='' [context]=''
         [ubatch]='' [threads]='' [config_path]='' [kv_preset]=auto [kv_type_k]='' [kv_type_v]=''
         [configure_memory]=false [vram_budget]='' [vram_reserve]='' [expert_cache]='' [ram_budget]=''
@@ -2074,7 +2075,11 @@ configure() {
         model_path llm model
         if [[ ${S[launch_mode]} == serve ]]; then
             if [[ -z ${S[vision_projector]} ]]; then model_candidates "${S[model]%/*}" vision; ((${#CANDIDATES[@]}!=1)) || S[vision_projector]=${CANDIDATES[0]}; fi
-            ask_yes server_vision '启用视觉图片理解？/ Enable image understanding?'; [[ ${S[server_vision]} != true ]] || model_path vision vision_projector
+            ask_yes server_vision '启用视觉图片理解？/ Enable image understanding?'
+            if [[ ${S[server_vision]} == true ]]; then
+                model_path vision vision_projector
+                integer vision_idle_timeout '视觉空闲释放秒数，0 为服务期间常驻 / Vision idle seconds, 0 keeps resident'
+            fi
         fi
     fi
     if [[ ${S[launch_mode]} == serve ]]; then configure_embedding; configure_transcription; configure_speech; fi
@@ -2296,7 +2301,12 @@ build_command() {
             if [[ ${S[server_session_cache]} == true ]] && ! serial_mtp; then
                 for key in session_cache_dir session_idle_secs session_cache_max session_cache_ttl_hours; do setting "kv.$key" "${S[$key]}"; done
             else setting kv.session_cache_dir ''; fi
-            [[ ${S[server_vision]} != true ]] || { [[ -n ${S[vision_projector]} ]] || return 1; add_arg --mmproj vision_projector; }
+            [[ ${S[server_vision]} != true ]] || {
+                [[ -n ${S[vision_projector]} ]] || return 1
+                valid_uint "${S[vision_idle_timeout]}" 0 || { fail 'Invalid vision idle timeout.'; return 1; }
+                add_arg --mmproj vision_projector
+                add_arg --vision-idle-timeout vision_idle_timeout
+            }
         fi
         if [[ ${S[server_embedding]} == true ]]; then [[ -n ${S[embedding_model]} ]] || return 1; add_arg --embedding-model embedding_model; add_arg --embedding-idle-timeout embedding_idle_timeout; add_arg --embedding-device embedding_device; fi
         add_transcription_arguments || return 1
@@ -2638,6 +2648,7 @@ main() {
                     --ubatch|-u) key=ubatch ;; --threads) key=threads ;; --config) key=config_path ;; --kv-k) key=kv_type_k ;; --kv-v) key=kv_type_v ;;
                     --ram) key=ram_budget ;; --vram) key=vram_budget ;; --mtp) key=mtp_model ;; --mtp-k) key=mtp_verify_tokens ;;
                     --addr) key=server_addr ;; --parallel) key=server_parallel ;; --mmproj) key=vision_projector ;; --embedding) key=embedding_model ;;
+                    --vision-idle-timeout) key=vision_idle_timeout ;;
                     --max-new) key=max_new ;; --cpu-miss-cores) key=cpu_miss_cores ;; --cpu-miss-max) key=cpu_miss_max ;;
                     --bench-p) key=prompt_tokens ;; --bench-n) key=gen_tokens ;; --bench-d) key=depth_tokens ;;
                     *) fail "Unknown option: $flag"; return 1 ;;

@@ -16,6 +16,27 @@ use super::{
 };
 
 #[test]
+fn vision_idle_timeout_defaults_and_explicit_zero_survive_all_config_layers() {
+    assert_eq!(Config::default().serve.vision_idle_timeout_secs, 300);
+    let vars = HashMap::from([("INFR_VISION_IDLE_TIMEOUT".to_owned(), "0".to_owned())]);
+    let layer = env::parse(&|key| vars.get(key).cloned()).unwrap();
+    assert_eq!(layer.serve.vision_idle_timeout_secs, Some(0));
+    let layer = file::parse_str(
+        "[serve]\nvision_idle_timeout_secs = 0\n",
+        Path::new("infr.toml"),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(layer.serve.vision_idle_timeout_secs, Some(0));
+    assert_eq!(
+        cli_layer(&["serve.vision_idle_timeout_secs=0"])
+            .serve
+            .vision_idle_timeout_secs,
+        Some(0)
+    );
+}
+
+#[test]
 fn prefill_copy_schedule_has_typed_file_and_cli_overrides() {
     for (raw, mode) in [
         ("auto", super::PrefillCopyMode::Auto),
@@ -2208,6 +2229,7 @@ fn migrated_keys_are_exactly_the_landed_slices() {
         "INFR_PAGER_TRACE",
         "INFR_SHUTDOWN_FILE",
         "INFR_EMBEDDING_RUNNER",
+        "INFR_VISION_IDLE_TIMEOUT",
         "INFR_NO_HOST_DMA",
         "INFR_NO_DEDICATED_TRANSFER",
         "INFR_KV_SESSION_CACHE_DIR",

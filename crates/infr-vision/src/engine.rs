@@ -1,9 +1,10 @@
-//! Request-scoped Vulkan execution for the Qwen3-VL vision projector.
+//! Lazy, idle-managed Vulkan execution for the Qwen3-VL vision projector.
 
+use crate::residency::{IdleReaper, IdleWeights};
 use crate::{merge_major_pos, prepare_image_bytes, ClipConfig, PreparedImage, VisionWeights};
 use anyhow::{anyhow, bail, Context, Result};
 use infr_core::{
-    backend::{Backend, Bindings, Buffer, BufferUsage, Plan},
+    backend::{Backend, Bindings, Buffer, BufferUsage, IdleResourceReclaimer, Plan},
     graph::{AttnMask, Graph, Op},
     loader::TensorInfo,
     tensor::{DType, TensorDesc, TensorId},
@@ -14,13 +15,17 @@ use infr_vulkan::VulkanBackend;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 const VIT_THETA: f32 = 10_000.0;
 const EMBEDDING_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 const EMBEDDING_CACHE_MAX_IMAGES: usize = 16;
+const VISION_UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+type WeightBuffers = Vec<Box<dyn Buffer>>;
 
 #[derive(Clone)]
 enum WeightPayload {
@@ -171,9 +176,9 @@ fn image_fingerprint(bytes: &[u8]) -> [u8; 32] {
 
 /// A vision tower attached to the LLM's existing Vulkan device and unified VRAM arena.
 ///
-/// Only metadata and the position table remain resident between calls. Each call admits all
-/// projector weights directly from the mmproj file, encodes the complete image batch, then drops
-/// weights. Graph workspace is cached independently by the backend until its idle deadline.
+/// Starts with metadata and the position table only. Projector weights load on first demand,
+/// remain reusable until the idle deadline (zero pins them), and can be reclaimed under memory
+/// pressure while idle unless pinned. Plans remain request-local; scratch has its own deadline.
 pub struct NativeVisionEngine {
     model_path: PathBuf,
     cfg: ClipConfig,
@@ -182,9 +187,11 @@ pub struct NativeVisionEngine {
     specs: Vec<WeightSpec>,
     layout: SpecLayout,
     weight_bytes: u64,
-    execution: Mutex<()>,
+    weights: Arc<IdleWeights<WeightBuffers>>,
     embedding_cache: Mutex<VisionEmbeddingCache>,
     resource: Arc<ResourceTracker>,
+    idle_reaper: Option<IdleReaper<WeightBuffers>>,
+    _pressure_reclaimer: Option<Arc<dyn IdleResourceReclaimer>>,
 }
 
 impl NativeVisionEngine {
@@ -512,6 +519,14 @@ impl NativeVisionEngine {
 
 impl NativeVisionEngine {
     pub fn load_vulkan_with_backend(path: &Path, backend: VulkanBackend) -> Result<Self> {
+        Self::load_vulkan_with_backend_and_idle_timeout(path, backend, Duration::from_secs(300))
+    }
+
+    pub fn load_vulkan_with_backend_and_idle_timeout(
+        path: &Path,
+        backend: VulkanBackend,
+        idle_timeout: Duration,
+    ) -> Result<Self> {
         if !path.is_file() {
             bail!("vision projector does not exist: {}", path.display());
         }
@@ -553,8 +568,30 @@ impl NativeVisionEngine {
             weights_mib = weight_bytes as f64 / (1u64 << 20) as f64,
             blocks = cfg.block_count,
             projection_dim = cfg.projection_dim,
-            "vision projector ready with request-scoped SSD residency"
+            idle_timeout_secs = idle_timeout.as_secs(),
+            "vision projector ready; weights load on first image request"
         );
+        let resource = Arc::new(ResourceTracker::new(
+            format!("vision:{model_id}"),
+            ResourceKind::VisionWeights,
+            weight_bytes,
+            0,
+            MemoryTier::Ssd,
+            weight_bytes,
+        ));
+        let weight_cache = Arc::new(IdleWeights::new(idle_timeout, Arc::clone(&resource)));
+        let idle_reaper = if idle_timeout.is_zero() {
+            None
+        } else {
+            Some(IdleReaper::spawn(Arc::clone(&weight_cache))?)
+        };
+        let pressure_reclaimer: Option<Arc<dyn IdleResourceReclaimer>> = if idle_timeout.is_zero() {
+            None
+        } else {
+            let reclaimer: Arc<dyn IdleResourceReclaimer> = weight_cache.clone();
+            backend.register_idle_reclaimer(Arc::downgrade(&reclaimer));
+            Some(reclaimer)
+        };
         Ok(Self {
             model_path: path.to_owned(),
             cfg,
@@ -563,16 +600,11 @@ impl NativeVisionEngine {
             specs,
             layout,
             weight_bytes,
-            execution: Mutex::new(()),
+            weights: weight_cache,
             embedding_cache: Mutex::new(VisionEmbeddingCache::default()),
-            resource: Arc::new(ResourceTracker::new(
-                format!("vision:{model_id}"),
-                ResourceKind::VisionWeights,
-                weight_bytes,
-                0,
-                MemoryTier::Ssd,
-                weight_bytes,
-            )),
+            resource,
+            idle_reaper,
+            _pressure_reclaimer: pressure_reclaimer,
         })
     }
 
@@ -584,15 +616,13 @@ impl NativeVisionEngine {
         self.resource.snapshot()
     }
 
-    /// Encode every image in one request while sharing one temporary projector residency.
+    /// Encode every image in one request while holding the shared projector residency.
     pub fn encode_images(&self, images: &[Vec<u8>]) -> Result<Vec<VisionEmbedding>> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
-        let _serial = self
-            .execution
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _lease = self.resource.acquire();
+        let mut residency = self.weights.lock();
         let fingerprints = images
             .iter()
             .map(|image| image_fingerprint(image))
@@ -613,6 +643,7 @@ impl NativeVisionEngine {
             .filter_map(|(index, value)| value.is_none().then_some(index))
             .collect::<Vec<_>>();
         if misses.is_empty() {
+            self.weights.finish(&mut residency, Instant::now());
             tracing::info!(images = images.len(), "vision embedding cache hit");
             return Ok(output
                 .into_iter()
@@ -623,71 +654,79 @@ impl NativeVisionEngine {
             .iter()
             .map(|&index| prepare_image_bytes(&images[index], &self.cfg, &self.pos_table))
             .collect::<Result<Vec<_>>>()?;
-        let _lease = self.resource.acquire();
-        let gguf = Gguf::open(&self.model_path).map_err(|error| anyhow!(error.to_string()))?;
-        let mut resident = Some(load_weight_buffers(&gguf, &self.specs, &self.backend)?);
-        self.resource
-            .set_residency(MemoryTier::Vram, self.weight_bytes);
-        tracing::info!(
-            weights_mib = self.weight_bytes as f64 / (1u64 << 20) as f64,
-            images = misses.len(),
-            cached_images = images.len() - misses.len(),
-            "vision weights admitted to unified VRAM"
-        );
+        if residency.weights.is_none() {
+            let gguf = Gguf::open(&self.model_path).map_err(|error| anyhow!(error.to_string()))?;
+            residency.weights = Some(load_weight_buffers(&gguf, &self.specs, &self.backend)?);
+            self.resource
+                .set_residency(MemoryTier::Vram, self.weight_bytes);
+            tracing::info!(
+                weights_mib = self.weight_bytes as f64 / (1u64 << 20) as f64,
+                "vision weights admitted to unified VRAM"
+            );
+        }
 
         let mut plans = HashMap::new();
-        let result = (|| {
-            let weights = resident.as_ref().expect("vision weights loaded above");
-            let mut encoded = Vec::with_capacity(prepared.len());
-            for (&request_index, image) in misses.iter().zip(&prepared) {
-                let key = (image.n_patches(), image.grid_nx * image.grid_ny);
-                let plan = match plans.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(self.build_plan(key.0, key.1)?)
-                    }
-                };
-                encoded.push((
-                    request_index,
-                    VisionEmbedding {
-                        values: Arc::new(self.execute_plan(plan, image, weights)?),
-                        grid_nx: image.grid_nx,
-                        grid_ny: image.grid_ny,
-                        fingerprint: fingerprints[request_index],
-                    },
-                ));
-            }
-            Ok(encoded)
-        })();
+        let result = catch_unwind(AssertUnwindSafe(
+            || -> Result<Vec<(usize, VisionEmbedding)>> {
+                let weights = residency
+                    .weights
+                    .as_ref()
+                    .expect("vision weights loaded above");
+                let mut encoded = Vec::with_capacity(prepared.len());
+                for (&request_index, image) in misses.iter().zip(&prepared) {
+                    let key = (image.n_patches(), image.grid_nx * image.grid_ny);
+                    let plan = match plans.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(self.build_plan(key.0, key.1)?)
+                        }
+                    };
+                    encoded.push((
+                        request_index,
+                        VisionEmbedding {
+                            values: Arc::new(self.execute_plan(plan, image, weights)?),
+                            grid_nx: image.grid_nx,
+                            grid_ny: image.grid_ny,
+                            fingerprint: fingerprints[request_index],
+                        },
+                    ));
+                }
+                Ok(encoded)
+            },
+        ));
 
         let sync_result = self
             .backend
             .sync()
             .map_err(|error| anyhow!(error.to_string()));
         drop(plans);
-        drop(resident.take());
-        let release_result = if result.is_err() || sync_result.is_err() {
+        let failed = !matches!(&result, Ok(Ok(_))) || sync_result.is_err();
+        let release_result = if failed {
+            self.weights.clear(&mut residency);
             self.backend
                 .release_auxiliary_runtime()
                 .map_err(|error| anyhow!(error.to_string()))
         } else {
+            self.weights.finish(&mut residency, Instant::now());
             Ok(())
         };
-        self.resource.set_residency(MemoryTier::Ssd, 0);
-        tracing::info!(
-            weights_mib = self.weight_bytes as f64 / (1u64 << 20) as f64,
-            "vision weights returned to SSD backing; runtime has an independent idle deadline"
-        );
 
         match result {
-            Err(error) => {
+            Err(panic) => {
+                if let Err(cleanup) = sync_result.and(release_result) {
+                    tracing::warn!(%cleanup, "vision cleanup also failed after request panic");
+                }
+                drop(residency);
+                resume_unwind(panic)
+            }
+            Ok(Err(error)) => {
                 if let Err(cleanup) = sync_result.and(release_result) {
                     tracing::warn!(%cleanup, "vision cleanup also failed after request error");
                 }
                 Err(error)
             }
-            Ok(encoded) => {
-                sync_result.context("synchronize vision execution before releasing residency")?;
+            Ok(Ok(encoded)) => {
+                sync_result.context("synchronize vision execution")?;
                 release_result.context("release vision runtime from unified VRAM")?;
                 let mut cache = self
                     .embedding_cache
@@ -956,6 +995,36 @@ fn build_weight_catalog(
     ))
 }
 
+impl Drop for NativeVisionEngine {
+    fn drop(&mut self) {
+        if let Some(reaper) = self.idle_reaper.as_mut() {
+            reaper.stop_and_join();
+        }
+        // Plans are request-local and synchronize before releasing the residency lock.
+        self.weights.clear(&mut self.weights.lock());
+    }
+}
+
+fn for_each_upload_chunk(
+    bytes: &[u8],
+    mut upload: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<()> {
+    for (index, chunk) in bytes.chunks(VISION_UPLOAD_CHUNK_BYTES).enumerate() {
+        upload(index * VISION_UPLOAD_CHUNK_BYTES, chunk)?;
+    }
+    Ok(())
+}
+
+fn upload_weight_bytes(backend: &VulkanBackend, buffer: &dyn Buffer, bytes: &[u8]) -> Result<()> {
+    // Mapped targets write directly. Bound the temporary staging copy on non-mapped targets
+    // without expanding quantized matrices or keeping a full host-side weight backup.
+    for_each_upload_chunk(bytes, |offset, chunk| {
+        backend
+            .upload_range(buffer, offset, chunk)
+            .map_err(|e| anyhow!(e.to_string()))
+    })
+}
+
 fn load_weight_buffers(
     gguf: &Gguf,
     specs: &[WeightSpec],
@@ -984,8 +1053,7 @@ fn load_weight_buffers(
                         source.len()
                     )
                 })?;
-                backend
-                    .upload(buffer.as_ref(), bytes)
+                upload_weight_bytes(backend, buffer.as_ref(), bytes)
                     .map_err(|error| anyhow!("upload vision weight {}: {error}", spec.label))?;
             }
             WeightPayload::F32Slice {
@@ -1011,8 +1079,7 @@ fn load_weight_buffers(
                         values.len()
                     )
                 })?;
-                backend
-                    .upload(buffer.as_ref(), bytemuck::cast_slice(values))
+                upload_weight_bytes(backend, buffer.as_ref(), bytemuck::cast_slice(values))
                     .map_err(|error| anyhow!("upload vision vector {}: {error}", spec.label))?;
             }
         }
@@ -1025,6 +1092,64 @@ mod tests {
     use super::*;
     use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
     use std::io::Cursor;
+
+    #[test]
+    fn matrix_catalog_keeps_native_weight_encodings() {
+        for dtype in [
+            DType::F16,
+            DType::Bf16,
+            DType::F32,
+            DType::Q4K,
+            DType::Q6K,
+            DType::Q8_0,
+        ] {
+            let d = 1024;
+            let info = TensorInfo {
+                name: "v.blk.0.attn_qkv.weight".into(),
+                shape: vec![d, 3 * d],
+                dtype,
+                offset: 0,
+                nbytes: infr_gguf::nbytes(dtype, d * 3 * d),
+            };
+            let specs = (0..3)
+                .map(|i| matrix_slice_spec(&info, i * d, (i + 1) * d).unwrap())
+                .collect::<Vec<_>>();
+            assert!(specs
+                .iter()
+                .all(|s| s.desc.dtype == dtype && matches!(s.payload, WeightPayload::Raw { .. })));
+            assert_eq!(
+                specs.iter().map(WeightSpec::nbytes).sum::<usize>(),
+                info.nbytes
+            );
+        }
+    }
+
+    #[test]
+    fn upload_chunks_bound_staging_and_stop_at_the_first_error() {
+        let bytes = vec![7u8; VISION_UPLOAD_CHUNK_BYTES + 4];
+        let mut ranges = Vec::new();
+        for_each_upload_chunk(&bytes, |offset, chunk| {
+            assert!(chunk.len() <= VISION_UPLOAD_CHUNK_BYTES);
+            assert_eq!(chunk.as_ptr(), bytes[offset..].as_ptr());
+            ranges.push((offset, chunk.len()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            ranges,
+            vec![
+                (0, VISION_UPLOAD_CHUNK_BYTES),
+                (VISION_UPLOAD_CHUNK_BYTES, 4)
+            ]
+        );
+        let mut calls = 0;
+        assert!(for_each_upload_chunk(&bytes, |_, _| {
+            calls += 1;
+            anyhow::bail!("upload failed")
+        })
+        .is_err());
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn q8_qkv_slices_are_disjoint_and_cover_the_tensor() {
@@ -1108,14 +1233,15 @@ mod tests {
 
     #[test]
     #[ignore = "requires MMPROJ_TEST_PATH and a Vulkan device"]
-    fn real_vision_workspace_idle_keeps_request_scoped_weights() {
+    fn real_vision_reuses_weights_until_idle_and_reloads_after_expiry() {
         use infr_vulkan::unified::UnifiedVramClass as Class;
         let path = std::env::var_os("MMPROJ_TEST_PATH").unwrap();
         let primary = VulkanBackend::new().unwrap();
         let pool = primary.init_unified_vram(1536 * 1024 * 1024).unwrap();
-        let engine = NativeVisionEngine::load_vulkan_with_backend(
+        let engine = NativeVisionEngine::load_vulkan_with_backend_and_idle_timeout(
             Path::new(&path),
             primary.fork_vision_client().unwrap(),
+            Duration::from_millis(200),
         )
         .unwrap();
         let image = RgbImage::from_fn(32, 64, |x, y| Rgb([(x * 7) as u8, (y * 3) as u8, 41]));
@@ -1127,12 +1253,22 @@ mod tests {
         let baseline = engine.encode_images(&images).unwrap();
         let retained = pool.stats();
         assert!(retained.class_bytes(Class::VisionRuntime) > 0);
-        assert_eq!(retained.class_bytes(Class::VisionWeights), 0);
+        let weight_bytes = retained.class_bytes(Class::VisionWeights);
+        assert!(weight_bytes > 0);
         // Bypass only the CPU image-result cache so this exercises another real GPU request.
         *engine.embedding_cache.lock().unwrap() = VisionEmbeddingCache::default();
         let actual = engine.encode_images(&images).unwrap();
         assert_eq!(actual[0].values, baseline[0].values);
         assert_eq!(pool.stats().allocated_bytes, retained.allocated_bytes);
+        assert_eq!(pool.stats().class_bytes(Class::VisionWeights), weight_bytes);
+        let expiry_limit = Instant::now() + Duration::from_secs(2);
+        while engine.resource_snapshot().resident_bytes != 0 {
+            assert!(
+                Instant::now() < expiry_limit,
+                "vision weights did not expire"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(pool.stats().class_bytes(Class::VisionWeights), 0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
         while pool.stats().class_bytes(Class::VisionRuntime) != 0 {

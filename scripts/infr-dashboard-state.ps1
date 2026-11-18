@@ -25,7 +25,7 @@ function Get-DashboardInitialState {
         server_addr = '127.0.0.1:8080'; server_parallel = '1'; server_auth = $false
         server_session_cache = $true; session_cache_dir = (Join-Path $installRoot 'kv-sessions')
         session_idle_secs = '120'; session_cache_max = '5GiB'; session_cache_ttl_hours = '24'
-        server_llm_enabled = $true; server_vision = $false; vision_projector = ''
+        server_llm_enabled = $true; server_vision = $false; vision_projector = ''; vision_idle_timeout = '300'
         server_embedding = $false; embedding_model = ''; embedding_idle_timeout = '300'
         server_transcription = $false; transcription_model = ''; transcription_threads = '4'; transcription_idle_timeout = '300'
         transcription_upload_dir = (Join-Path $installRoot 'gui-data\audio-uploads')
@@ -178,6 +178,7 @@ function Get-DashboardSchema {
     & $add models action.download '下载推荐模型 / Download models' action '选择一个或多个官方推荐项目。Choose recommended model bundles.' @{} @() download -group 'model_main'
     & $add models server_vision '图片理解 / Vision' toggle '理解图片，需要配套视觉模型文件。' @{ _api = 'true'; _llm = 'true' } -group 'vision'
     & $add models vision_projector '视觉投影文件 / Vision projector' path '与语言模型匹配的 mmproj GGUF。Matching mmproj GGUF.' @{ _api = 'true'; _llm = 'true'; server_vision = 'true' } -group 'vision'
+    & $add models vision_idle_timeout '视觉空闲释放秒数 / Vision idle seconds' text '0 表示常驻。0 keeps the loaded weights resident.' @{ _api = 'true'; _llm = 'true'; server_vision = 'true' } -group 'vision'
     & $add models server_embedding '向量服务 / Embedding' toggle '为知识库等应用生成文本向量。' $api -group 'embedding'
     & $add models embedding_model 'Embedding 模型 / Model' path 'GGUF 文件或目录。GGUF file or directory.' @{ _api = 'true'; server_embedding = 'true' } -group 'embedding'
     & $add models embedding_idle_timeout 'Embedding 空闲释放秒数 / Idle seconds' text '0 表示常驻。0 keeps the loaded instance resident.' @{ _api = 'true'; server_embedding = 'true' } -group 'embedding'
@@ -401,7 +402,7 @@ function Test-DashboardState {
         if ($isApi) {
             & $integer server_parallel 1
             & $flag server_vision; & $flag server_session_cache
-            if ($s.server_vision -eq $true) { & $path vision_projector }
+            if ($s.server_vision -eq $true) { & $path vision_projector; & $integer vision_idle_timeout 0 }
             if ($s.server_session_cache -eq $true) {
                 & $text session_cache_dir $true; & $integer session_idle_secs 0
                 & $size session_cache_max $false $true; & $integer session_cache_ttl_hours 0

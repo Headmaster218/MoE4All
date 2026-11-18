@@ -643,9 +643,12 @@ enum Cmd {
         #[command(flatten)]
         speech: speech::ServeOptions,
         /// Optional Qwen3.8 vision projector GGUF. Image parts are accepted through the OpenAI
-        /// chat API as data URIs or base64 strings; projector weights are request-scoped.
+        /// chat API as data URIs or base64 strings; weights load on demand and expire when idle.
         #[arg(long, value_name = "PATH", requires = "model")]
         mmproj: Option<PathBuf>,
+        /// Seconds to retain idle vision weights (default 300); 0 keeps them resident.
+        #[arg(long, value_name = "SECONDS", requires = "mmproj")]
+        vision_idle_timeout: Option<u64>,
         /// Optional GGUF embedding model hosted natively at /v1/embeddings.
         #[arg(long, value_name = "MODEL")]
         embedding_model: Option<String>,
@@ -1681,6 +1684,13 @@ fn cli_flag_layer(cmd: &Cmd) -> anyhow::Result<PartialConfig> {
             layer.placement.embedding = *embedding_device;
         }
         _ => {}
+    }
+    if let Cmd::Serve {
+        vision_idle_timeout,
+        ..
+    } = cmd
+    {
+        layer.serve.vision_idle_timeout_secs = *vision_idle_timeout;
     }
     Ok(layer)
 }
@@ -7329,7 +7339,12 @@ fn cmd_serve(
                     .fork_vision_client()
                     .map_err(|e| anyhow::anyhow!("vision client: {e}"))?
             };
-            let vision = infr_vision::NativeVisionEngine::load_vulkan_with_backend(path, backend)?;
+            let vision =
+                infr_vision::NativeVisionEngine::load_vulkan_with_backend_and_idle_timeout(
+                    path,
+                    backend,
+                    std::time::Duration::from_secs(cfg.serve.vision_idle_timeout_secs),
+                )?;
             anyhow::ensure!(
                 vision.config().projection_dim == engine.model().config().n_embd,
                 "vision projection width differs from the LLM"
@@ -7428,7 +7443,11 @@ fn cmd_serve(
                     }
                 };
                 let vision =
-                    infr_vision::NativeVisionEngine::load_vulkan_with_backend(path, backend)?;
+                    infr_vision::NativeVisionEngine::load_vulkan_with_backend_and_idle_timeout(
+                        path,
+                        backend,
+                        std::time::Duration::from_secs(cfg.serve.vision_idle_timeout_secs),
+                    )?;
                 let llm_dim = engine.model().config().n_embd;
                 if vision.config().projection_dim != llm_dim {
                     anyhow::bail!(
@@ -8986,6 +9005,38 @@ mod tests {
             panic!("expected resources command");
         };
         assert_eq!(device.dev.as_deref(), Some("Vulkan1"));
+    }
+
+    #[test]
+    fn vision_idle_timeout_preserves_zero_and_configuration_precedence() {
+        for (argument, expected) in [("0", 0), ("45", 45)] {
+            let cli = Cli::try_parse_from([
+                "infr",
+                "serve",
+                "chat.gguf",
+                "--mmproj",
+                "vision.gguf",
+                "--vision-idle-timeout",
+                argument,
+            ])
+            .unwrap();
+            let flags = cli_flag_layer(cli.cmd.as_ref().unwrap()).unwrap();
+            let cfg = resolve_cfg(&[("INFR_VISION_IDLE_TIMEOUT", "90")], flags, &[]);
+            assert_eq!(cfg.serve.vision_idle_timeout_secs, expected);
+        }
+        let cli =
+            Cli::try_parse_from(["infr", "serve", "chat.gguf", "--mmproj", "vision.gguf"]).unwrap();
+        let flags = cli_flag_layer(cli.cmd.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            resolve_cfg(&[("INFR_VISION_IDLE_TIMEOUT", "0")], flags, &[])
+                .serve
+                .vision_idle_timeout_secs,
+            0
+        );
+        assert!(
+            Cli::try_parse_from(["infr", "serve", "chat.gguf", "--vision-idle-timeout", "0"])
+                .is_err()
+        );
     }
 
     #[test]

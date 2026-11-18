@@ -36,7 +36,7 @@ hardware probe
 | KV / recurrent state | session 持久，动态增长 | 高 |
 | Decode runtime | session 或 phase | 高 |
 | Prefill ring/scratch | Prefill phase | 高 |
-| Vision weights/runtime | image batch | 高 |
+| Vision weights/runtime | 权重为空闲超时或显式常驻；runtime 独立回收 | 高 |
 | Embedding weights/runtime | request 或 idle timeout | 高 |
 | Expert cache | 填充剩余空间，可回收 | 最低 |
 
