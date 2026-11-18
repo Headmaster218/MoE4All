@@ -7075,30 +7075,51 @@ fn lower_op(
             ..
         } => {
             if let Some(&cache) = fused_q8_kv_write.get(&op_idx) {
-                let params = match mode {
-                    RopeMode::Dynamic(params) => *params,
-                    RopeMode::Static(_) => r(*positions)?,
-                };
                 let out = r(cache)?;
                 let addr = out
                     .device_addr()
                     .ok_or_else(|| be("Q8 K-write fusion requires a flat BDA cache"))?;
                 let row = (*n_head as usize) * (*head_dim as usize);
                 let kcap = graph.desc(cache).numel() / row.max(1);
-                rec.qk_norm_rope_q8_dyn_at(
-                    r(*x)?,
-                    r(*weight)?,
-                    params,
-                    out,
-                    addr,
-                    *rows as usize,
-                    *n_head as usize,
-                    *head_dim as usize,
-                    *rope_dim as usize,
-                    *theta,
-                    *eps,
-                    kcap,
-                );
+                match mode {
+                    RopeMode::Dynamic(params) => rec.qk_norm_rope_q8_dyn_at(
+                        r(*x)?,
+                        r(*weight)?,
+                        *params,
+                        out,
+                        addr,
+                        *rows as usize,
+                        *n_head as usize,
+                        *head_dim as usize,
+                        *rope_dim as usize,
+                        *theta,
+                        *eps,
+                        kcap,
+                    ),
+                    RopeMode::Static(rope_pos) => {
+                        let Some(Op::WriteKv { pos, .. }) = graph.ops.get(op_idx + 1) else {
+                            return Err(be("static Q8 fusion has no cache write"));
+                        };
+                        let logical = *rope_pos
+                            .get(&positions.0)
+                            .ok_or_else(|| be("static Q8 fusion has no logical position"))?;
+                        rec.qk_norm_rope_q8_at(
+                            r(*x)?,
+                            r(*weight)?,
+                            out,
+                            addr,
+                            *rows as usize,
+                            *n_head as usize,
+                            *head_dim as usize,
+                            *rope_dim as usize,
+                            *theta,
+                            logical,
+                            *pos as usize % kcap,
+                            *eps,
+                            kcap,
+                        );
+                    }
+                }
                 return Ok(());
             }
             // `fused` carries the WRITE ROW (already `pos % cap_rows` for an SWA ring cache —

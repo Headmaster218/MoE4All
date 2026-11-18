@@ -2149,6 +2149,11 @@ fn main() {
         ),
         (
             "qk_norm_rope",
+            "qk_norm_rope_q8_bda",
+            &["-DKV_BDA", "-DKV_Q8"],
+        ),
+        (
+            "qk_norm_rope",
             "qk_norm_rope_ff_bda",
             &["-DFREQ_FACTORS", "-DKV_BDA"],
         ),

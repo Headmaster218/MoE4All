@@ -172,6 +172,7 @@ mod tests {
             "store_q8_f16_seg",
             "store_q8_f16_seg_dyn",
             "qk_norm_rope_dyn_q8_bda",
+            "qk_norm_rope_q8_bda",
             "qk_norm_rope_q8_segmented_q8",
             "qk_norm_rope_q8_segmented_mrope_q8",
             "qk_norm_rope_q8_segmented_dyn_q8",

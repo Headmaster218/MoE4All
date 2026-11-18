@@ -161,7 +161,11 @@ void main() {
     barrier();
     uint lane = t & 31u;
     uint slot = t >> 5u;
+#ifdef USE_PARAMS
     uint row = (pc.kcap > 0u) ? (p_pos % pc.kcap) : p_pos;
+#else
+    uint row = pc.out_base;
+#endif
     uint row_width = pc.nheads * pc.hd;
     uint cap = pc.kcap * row_width;
     uint nblk = pc.hd / 32u;

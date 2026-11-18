@@ -39,12 +39,12 @@ fn graph(pos: u32, exact: bool, mismatched_write: bool) -> (Graph, [TensorId; 5]
         v_cache: k,
         dst: out,
         rows: 1,
-        kv_len: 1,
+        kv_len: pos + 1,
         n_head: 1,
         n_kv: 1,
         head_dim: 128,
         scale: 1.0,
-        mask: AttnMask::Causal,
+        mask: AttnMask::SlidingWindow(8),
         pos,
         sinks: None,
     });
@@ -158,7 +158,11 @@ fn gpu_flat_q8_fusion_matches_explicit_store() {
                     }
                 }
                 assert_eq!(
-                    be.built_kernel_names().contains(&"qk_norm_rope_dyn_q8_bda"),
+                    be.built_kernel_names().contains(&if replay {
+                        "qk_norm_rope_dyn_q8_bda"
+                    } else {
+                        "qk_norm_rope_q8_bda"
+                    }),
                     fused && !exact && !mismatch
                 );
             }

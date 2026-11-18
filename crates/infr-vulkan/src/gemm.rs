@@ -5129,6 +5129,7 @@ dyn_spv!(rope_f16_dyn_bda_spv, "rope_f16_dyn_bda");
 dyn_spv!(qk_norm_rope_bda_spv, "qk_norm_rope_bda");
 dyn_spv!(qk_norm_rope_dyn_bda_spv, "qk_norm_rope_dyn_bda");
 dyn_spv!(qk_norm_rope_dyn_q8_bda_spv, "qk_norm_rope_dyn_q8_bda");
+dyn_spv!(qk_norm_rope_q8_bda_spv, "qk_norm_rope_q8_bda");
 dyn_spv!(qk_norm_rope_ff_bda_spv, "qk_norm_rope_ff_bda");
 dyn_spv!(qk_norm_rope_dyn_ff_bda_spv, "qk_norm_rope_dyn_ff_bda");
 dyn_spv!(

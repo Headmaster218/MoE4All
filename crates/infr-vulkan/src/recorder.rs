@@ -8870,6 +8870,52 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Static planar-Q8 fusion. Positions are separate push constants; a scalar positions input
+    /// must never be bound as the replay tape's three-word params buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_q8_at(
+        &self,
+        x: &dyn Buffer,
+        nw: &dyn Buffer,
+        y: &dyn Buffer,
+        y_addr: u64,
+        rows: usize,
+        nheads: usize,
+        hd: usize,
+        rope_dim: usize,
+        theta: f32,
+        rope_pos: usize,
+        write_row: usize,
+        eps: f32,
+        kcap: usize,
+    ) {
+        let k = self.kernel(
+            "qk_norm_rope_q8_bda",
+            crate::gemm::qk_norm_rope_q8_bda_spv(),
+            3,
+            44,
+        );
+        let mut push = [0u8; 44];
+        push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(nheads as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(hd as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(rope_dim as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&theta.to_ne_bytes());
+        push[20..24].copy_from_slice(&(rope_pos as u32).to_ne_bytes());
+        push[24..28].copy_from_slice(&(write_row as u32).to_ne_bytes());
+        push[28..32].copy_from_slice(&eps.to_ne_bytes());
+        push[32..36].copy_from_slice(&(kcap as u32).to_ne_bytes());
+        push[36..40].copy_from_slice(&(y_addr as u32).to_ne_bytes());
+        push[40..44].copy_from_slice(&((y_addr >> 32) as u32).to_ne_bytes());
+        self.dispatch(
+            k,
+            &[Self::vkb(x), Self::vkb(nw), Self::vkb(y)],
+            1,
+            &push,
+            (rows * nheads) as u32,
+        );
+    }
+
     /// `-DKV_BDA` twin of [`Self::qk_norm_rope_interleaved_dyn`]: writes the fused K cache at
     /// `y_addr` (pos from `params`). `y` stays bound at slot 3 (inert) for the store→read barrier.
     #[allow(clippy::too_many_arguments)]
