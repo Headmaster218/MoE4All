@@ -45,6 +45,9 @@ struct Layer<'a> {
     name: &'static str,
     ne: usize,
     ff: usize,
+    rows: usize,
+    experts: usize,
+    cohorts: usize,
     dt: [DType; 3],
     weights: Vec<Box<dyn Buffer>>,
     strides: Vec<usize>,
@@ -71,13 +74,28 @@ struct Layer<'a> {
     miss: usize,
 }
 impl<'a> Layer<'a> {
-    fn new(
+    fn with_rows(
         be: &'a VulkanBackend,
         name: &'static str,
         ne: usize,
         ff: usize,
         dt: [DType; 3],
+        rows: usize,
     ) -> Self {
+        Self::with_cohorts(be, name, ne, ff, dt, rows, 1)
+    }
+    fn with_cohorts(
+        be: &'a VulkanBackend,
+        name: &'static str,
+        ne: usize,
+        ff: usize,
+        dt: [DType; 3],
+        rows: usize,
+        cohorts: usize,
+    ) -> Self {
+        assert!((1..=8).contains(&rows));
+        assert!(cohorts == 1 || cohorts == rows);
+        let experts = U * cohorts;
         let strides: Vec<_> = dt
             .iter()
             .map(|&d| {
@@ -89,14 +107,14 @@ impl<'a> Layer<'a> {
         let mut frame = 0;
         for &stride in &strides {
             role_offsets.push(frame);
-            frame += stride * U;
+            frame += stride * experts;
         }
         let frames = (192 * 1024 * 1024usize).div_ceil(frame).max(3);
         let host = crate::AlignedHostBuffer::new(frame * frames).unwrap();
         let bytes = unsafe { std::slice::from_raw_parts_mut(host.as_ptr(), frame * frames) };
         for role in 0..3 {
             let spec = block_spec(dt[role]);
-            for e in 0..U {
+            for e in 0..experts {
                 let pattern = infr_testkit::synth_weight(
                     dt[role],
                     spec.block_elems * 64,
@@ -127,10 +145,10 @@ impl<'a> Layer<'a> {
         let source = imported.device_addr().unwrap();
         let weights: Vec<_> = (0..3)
             .map(|r| {
-                let b = raw(be, strides[r] * U);
+                let b = raw(be, strides[r] * experts);
                 be.upload(
                     b.as_ref(),
-                    &bytes[role_offsets[r]..role_offsets[r] + strides[r] * U],
+                    &bytes[role_offsets[r]..role_offsets[r] + strides[r] * experts],
                 )
                 .unwrap();
                 b
@@ -140,10 +158,10 @@ impl<'a> Layer<'a> {
             .flat_map(|r| {
                 let w = &weights;
                 let s = &strides;
-                (0..U).map(move |e| w[r].device_addr().unwrap() + (e * s[r]) as u64)
+                (0..experts).map(move |e| w[r].device_addr().unwrap() + (e * s[r]) as u64)
             })
             .collect();
-        let x: Vec<f32> = (0..ne)
+        let x: Vec<f32> = (0..rows * ne)
             .map(|i| ((i as f32 * 0.037).sin() + (i as f32 * 0.013).cos()) * 0.005)
             .collect();
         Self {
@@ -151,19 +169,27 @@ impl<'a> Layer<'a> {
             name,
             ne,
             ff,
+            rows,
+            experts,
+            cohorts,
             dt,
             weights,
             strides,
             lut: data(be, &table),
-            ids: data(be, &[0u32; U + 2]),
+            ids: data(be, &vec![0u32; rows * (U + 2)]),
             x: data(be, &x),
-            gate: raw(be, U * ff * 4),
-            up: raw(be, U * ff * 4),
-            act: raw(be, U * ff * 4),
-            down: raw(be, U * ne * 4),
-            out: raw(be, ne * 4),
-            wts: data(be, &(1..=U).map(|i| i as f32 / 36.).collect::<Vec<_>>()),
-            inverse: data(be, &(0..U as u32).collect::<Vec<_>>()),
+            gate: raw(be, rows * U * ff * 4),
+            up: raw(be, rows * U * ff * 4),
+            act: raw(be, rows * U * ff * 4),
+            down: raw(be, rows * U * ne * 4),
+            out: raw(be, rows * ne * 4),
+            wts: data(
+                be,
+                &(0..rows * U)
+                    .map(|i| (i % U + 1) as f32 / 36.)
+                    .collect::<Vec<_>>(),
+            ),
+            inverse: data(be, &(0..(rows * U) as u32).collect::<Vec<_>>()),
             journal: data(be, &vec![0u32; RESIDENT_JOURNAL_WORDS]),
             jobs: data(be, &vec![0u32; JOBS * 8]),
             commands: raw(be, JOBS * 32),
@@ -180,15 +206,31 @@ impl<'a> Layer<'a> {
     fn set(&mut self, miss: usize, frame: usize) {
         self.miss = miss;
         let hit = U - miss;
-        let mut ids: Vec<u32> = (0..U as u32).collect();
-        ids.extend([(1u32 << hit) - 1, 255 ^ ((1u32 << hit) - 1)]);
+        // Shared cohorts hold copy bytes fixed; disjoint cohorts model an increasing expert
+        // union. Both have row permutations and distinct inputs, and copy each expert once.
+        let mut ids: Vec<u32> = (0..self.rows)
+            .flat_map(|row| {
+                let base = row % self.cohorts * U;
+                (0..U).map(move |slot| (base + (slot + 3 * row) % U) as u32)
+            })
+            .collect();
+        let hits: Vec<u32> = ids
+            .chunks_exact(U)
+            .map(|row| {
+                row.iter().enumerate().fold(0, |mask, (slot, &id)| {
+                    mask | (u32::from((id as usize) % U < hit) << slot)
+                })
+            })
+            .collect();
+        ids.extend_from_slice(&hits);
+        ids.extend(hits.iter().map(|h| 255 ^ h));
         self.be
             .upload(self.ids.as_ref(), bytemuck::cast_slice(&ids))
             .unwrap();
         let mut jobs = vec![0u32; JOBS * 8];
         let mut n = 0;
         for r in 0..3 {
-            for e in hit..U {
+            for e in (0..self.experts).filter(|e| e % U >= hit) {
                 let src = self.source
                     + (frame % self.frames * self.frame
                         + self.role_offsets[r]
@@ -200,9 +242,9 @@ impl<'a> Layer<'a> {
                     dst as u32,
                     (dst >> 32) as u32,
                     self.strides[r] as u32,
-                    (r * U + e) as u32,
+                    (r * self.experts + e) as u32,
                     n as u32,
-                    (r * U + e) as u32,
+                    (r * self.experts + e) as u32,
                 ]);
                 n += 1;
             }
@@ -226,7 +268,7 @@ impl<'a> Layer<'a> {
                 self.lut.as_ref(),
                 self.ids.as_ref(),
                 U,
-                role * U,
+                role * self.experts,
                 self.x.as_ref(),
                 false,
                 if role == 0 {
@@ -236,7 +278,7 @@ impl<'a> Layer<'a> {
                 },
                 self.ne,
                 self.ff,
-                1,
+                self.rows,
                 255,
                 bank,
             );
@@ -248,7 +290,7 @@ impl<'a> Layer<'a> {
                 self.gate.as_ref(),
                 self.up.as_ref(),
                 self.act.as_ref(),
-                U * self.ff,
+                self.rows * U * self.ff,
                 None,
             );
         } else {
@@ -257,7 +299,7 @@ impl<'a> Layer<'a> {
                 self.up.as_ref(),
                 self.ids.as_ref(),
                 self.act.as_ref(),
-                [1, U as u32, U as u32, self.ff as u32],
+                [self.rows as u32, U as u32, U as u32, self.ff as u32],
                 bank == 2,
             );
         }
@@ -268,13 +310,13 @@ impl<'a> Layer<'a> {
             self.lut.as_ref(),
             self.ids.as_ref(),
             U,
-            2 * U,
+            2 * self.experts,
             self.act.as_ref(),
             true,
             self.down.as_ref(),
             self.ff,
             self.ne,
-            1,
+            self.rows,
             255,
             bank,
         );
@@ -296,7 +338,7 @@ impl<'a> Layer<'a> {
             self.wts.as_ref(),
             self.inverse.as_ref(),
             self.out.as_ref(),
-            1,
+            self.rows,
             self.ne,
             U,
             false,
@@ -310,7 +352,7 @@ impl<'a> Layer<'a> {
                 self.commands.as_ref(),
                 self.dummy.as_ref(),
                 0,
-                (3 * U) as u32,
+                (3 * self.experts) as u32,
             )
             .unwrap();
         } else {
@@ -336,8 +378,8 @@ impl<'a> Layer<'a> {
         let host = unsafe { std::slice::from_raw_parts(self.host.as_ptr(), self.frame) };
         for role in 0..3 {
             let x = fetch(self.be, self.weights[role].as_ref());
-            let want =
-                &host[self.role_offsets[role]..self.role_offsets[role] + self.strides[role] * U];
+            let want = &host[self.role_offsets[role]
+                ..self.role_offsets[role] + self.strides[role] * self.experts];
             if let Some(i) = x[..want.len()].iter().zip(want).position(|(a, b)| a != b) {
                 panic!(
                     "weight copy mismatch role={role} expert={} byte={i} got={} want={}",
@@ -375,8 +417,9 @@ impl<'a> Layer<'a> {
         for role in 0..3 {
             let x = fetch(self.be, self.weights[role].as_ref());
             assert_eq!(
-                &x[..self.strides[role] * U],
-                &host[self.role_offsets[role]..self.role_offsets[role] + self.strides[role] * U]
+                &x[..self.strides[role] * self.experts],
+                &host[self.role_offsets[role]
+                    ..self.role_offsets[role] + self.strides[role] * self.experts]
             );
         }
     }
@@ -384,8 +427,12 @@ impl<'a> Layer<'a> {
         let host = unsafe { std::slice::from_raw_parts(self.host.as_ptr(), self.frame) };
         for role in 0..3 {
             let start = self.role_offsets[role];
-            let mut bytes = host[start..start + U * self.strides[role]].to_vec();
-            bytes[(U - self.miss) * self.strides[role]..].fill(0xa5);
+            let mut bytes = host[start..start + self.experts * self.strides[role]].to_vec();
+            for cohort in 0..self.cohorts {
+                bytes[(cohort * U + U - self.miss) * self.strides[role]
+                    ..(cohort + 1) * U * self.strides[role]]
+                    .fill(0xa5);
+            }
             self.be.upload(self.weights[role].as_ref(), &bytes).unwrap();
         }
     }
@@ -679,6 +726,31 @@ impl DecodeTapes {
 #[test]
 #[ignore = "explicit idle XTX; native GEMV 8-expert miss0..8 compute/copy isolation"]
 fn decode_native_copy_factorial() {
+    decode_matrix(MatrixCases::Single);
+}
+
+#[test]
+#[ignore = "explicit idle XTX; 1/2/4 rows and 8-row smoke with identical unique miss bytes"]
+fn decode_native_multi_copy_factorial() {
+    decode_matrix(MatrixCases::Shared);
+}
+
+#[test]
+#[ignore = "explicit idle XTX; 2/4 distinct expert cohorts, one payload per unique expert"]
+fn decode_native_disjoint_copy_factorial() {
+    decode_matrix(MatrixCases::Disjoint);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatrixCases {
+    Single,
+    Shared,
+    Disjoint,
+}
+
+fn decode_matrix(cases: MatrixCases) {
+    let multi = cases != MatrixCases::Single;
+    let disjoint = cases == MatrixCases::Disjoint;
     let be = backend();
     assert!(be.shared.test_aux_compute_family.is_some());
     assert!(be.shared.indirect_copy.is_some());
@@ -703,80 +775,109 @@ fn decode_native_copy_factorial() {
             [DType::Iq3S, DType::Iq3S, DType::Iq4Nl],
         ),
     ] {
-        let mut f = Layer::new(&be, name, ne, ff, dt);
-        let s = Sync::new(&be);
-        let detail = Detail::new(&be);
-        f.set(0, 0);
-        let baseline = record(&be, |r| {
-            f.gu(r, 0);
-            f.post(r, 0);
-            f.reduce(r);
-        });
-        baseline.replay().unwrap();
-        let expected = fetch(&be, f.out.as_ref());
-        let vals: &[f32] = bytemuck::cast_slice(&expected[..ne * 4]);
-        assert!(vals.iter().all(|v| v.is_finite()));
-        assert!(vals.iter().any(|v| v.abs() > 1e-8));
-        // Values belong to Sync, not a miss case: resetting here would let an old done
-        // value release a later tail before that case's payload actually completed.
-        let mut seq = 0u64;
-        for miss in 0..=U {
-            f.set(miss, 0);
-            let tapes = DecodeTapes::new(&f, &s, &detail, false);
-            let mut values: Vec<Vec<(f64, f64)>> = (0..21).map(|_| Vec::new()).collect();
-            // Each round rotates imported physical source pages and reverses the variant order.
-            for round in 0..16 {
-                f.set(miss, round);
-                let mut cases: Vec<(usize, bool)> = (0..6)
-                    .flat_map(|m| [false, true].map(|full| (m, full)))
-                    .chain((10..19).map(|m| (m, false)))
-                    .collect();
-                if round % 2 == 1 {
-                    cases.reverse();
+        let row_counts: &[usize] = if disjoint {
+            &[2, 4]
+        } else if multi {
+            &[1, 2, 4, 8]
+        } else {
+            &[1]
+        };
+        for &rows in row_counts {
+            let mut f = if disjoint {
+                Layer::with_cohorts(&be, name, ne, ff, dt, rows, rows)
+            } else {
+                Layer::with_rows(&be, name, ne, ff, dt, rows)
+            };
+            let s = Sync::new(&be);
+            let detail = Detail::new(&be);
+            f.set(0, 0);
+            let baseline = record(&be, |r| {
+                f.gu(r, 0);
+                f.post(r, 0);
+                f.reduce(r);
+            });
+            baseline.replay().unwrap();
+            let expected = fetch(&be, f.out.as_ref());
+            let vals: &[f32] = bytemuck::cast_slice(&expected[..rows * ne * 4]);
+            assert!(vals.iter().all(|v| v.is_finite()));
+            assert!(vals.iter().any(|v| v.abs() > 1e-8));
+            // Values belong to Sync, not a miss case: resetting here would let an old done
+            // value release a later tail before that case's payload actually completed.
+            let mut seq = 0u64;
+            let miss_cases: Vec<usize> = if multi {
+                if disjoint || rows == 1 || rows == 8 {
+                    vec![4]
+                } else {
+                    vec![0, 1, 4, 7, 8]
                 }
-                for (mode, full) in cases {
-                    if round == 0 && mode < 6 {
-                        // A missing/no-op payload must not pass using already-resident weights.
-                        // This correctness round is excluded from every timing statistic.
-                        f.poison_misses();
-                        println!("DECODE_VERIFY name={name} miss={miss} mode={mode} full={full}");
+            } else {
+                (0..=U).collect()
+            };
+            for miss in miss_cases {
+                f.set(miss, 0);
+                let tapes = DecodeTapes::new(&f, &s, &detail, false);
+                let mut values: Vec<Vec<(f64, f64)>> = (0..21).map(|_| Vec::new()).collect();
+                // Each round rotates imported physical source pages and reverses the variant order.
+                for round in 0..16 {
+                    f.set(miss, round);
+                    let mut cases: Vec<(usize, bool)> = (0..6)
+                        .flat_map(|m| [false, true].map(|full| (m, full)))
+                        .chain((10..19).map(|m| (m, false)))
+                        .collect();
+                    if round % 2 == 1 {
+                        cases.reverse();
                     }
-                    seq += 1;
-                    let x = tapes.run(&s, mode, full, seq);
-                    if round >= 4 {
-                        let i = if mode >= 10 {
-                            12 + mode - 10
-                        } else {
-                            mode * 2 + usize::from(full)
-                        };
-                        values[i].push(x);
-                    }
-                    if round == 0 && mode < 6 {
-                        f.check(&expected);
-                    }
-                }
-            }
-            let gpu: Vec<_> = values
-                .iter()
-                .map(|x| median(x.iter().map(|v| v.0).collect()))
-                .collect();
-            let wall: Vec<_> = values
-                .iter()
-                .map(|x| median(x.iter().map(|v| v.1).collect()))
-                .collect();
-            println!("DECODE_CASE name={name} ne={ne} ff={ff} miss={miss} bytes={} gpu_us={gpu:?} wall_us={wall:?}",f.strides.iter().sum::<usize>()*miss);
-            // Diagnostic timestamps are separate from the uninstrumented timings above.
-            if [1, 4, 7, 8].contains(&miss) {
-                let detailed = DecodeTapes::new(&f, &s, &detail, true);
-                for mode in [2, 3] {
-                    for full in [false, true] {
-                        let mut samples = Vec::new();
-                        for _ in 0..6 {
-                            seq += 1;
-                            detailed.run(&s, mode, full, seq);
-                            samples.push(detail.values());
+                    for (mode, full) in cases {
+                        if round == 0 && mode < 6 {
+                            // A missing/no-op payload must not pass using already-resident weights.
+                            // This correctness round is excluded from every timing statistic.
+                            f.poison_misses();
+                            println!(
+                                "DECODE_VERIFY name={name} miss={miss} mode={mode} full={full}"
+                            );
                         }
-                        println!("DECODE_INTERVAL name={name} miss={miss} mode={mode} full={full} samples_us={samples:?}");
+                        seq += 1;
+                        let x = tapes.run(&s, mode, full, seq);
+                        if round >= 4 {
+                            let i = if mode >= 10 {
+                                12 + mode - 10
+                            } else {
+                                mode * 2 + usize::from(full)
+                            };
+                            values[i].push(x);
+                        }
+                        if round == 0 && mode < 6 {
+                            f.check(&expected);
+                        }
+                    }
+                }
+                let gpu: Vec<_> = values
+                    .iter()
+                    .map(|x| median(x.iter().map(|v| v.0).collect()))
+                    .collect();
+                let wall: Vec<_> = values
+                    .iter()
+                    .map(|x| median(x.iter().map(|v| v.1).collect()))
+                    .collect();
+                println!("DECODE_CASE name={name} rows={rows} cohorts={} ne={ne} ff={ff} miss={miss} bytes={} gpu_us={gpu:?} wall_us={wall:?}",f.cohorts,f.strides.iter().sum::<usize>()*miss*f.cohorts);
+                if multi {
+                    println!(
+                        "DECODE_SAMPLES name={name} rows={rows} miss={miss} samples={values:?}"
+                    );
+                }
+                // Diagnostic timestamps are separate from the uninstrumented timings above.
+                if !multi && [1, 4, 7, 8].contains(&miss) {
+                    let detailed = DecodeTapes::new(&f, &s, &detail, true);
+                    for mode in [2, 3] {
+                        for full in [false, true] {
+                            let mut samples = Vec::new();
+                            for _ in 0..6 {
+                                seq += 1;
+                                detailed.run(&s, mode, full, seq);
+                                samples.push(detail.values());
+                            }
+                            println!("DECODE_INTERVAL name={name} miss={miss} mode={mode} full={full} samples_us={samples:?}");
+                        }
                     }
                 }
             }
