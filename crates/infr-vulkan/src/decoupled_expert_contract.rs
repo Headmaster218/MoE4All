@@ -8,6 +8,9 @@ mod queue_cost;
 #[path = "event_start_contract.rs"]
 mod event_start;
 
+#[path = "vertex_copy_contract.rs"]
+mod vertex_copy;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     OldUg,

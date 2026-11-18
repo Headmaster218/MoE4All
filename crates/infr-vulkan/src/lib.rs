@@ -5034,6 +5034,15 @@ impl VulkanBackend {
         let core_features = vk::PhysicalDeviceFeatures::default()
             .shader_int16(has_int16)
             .shader_int64(has_int64);
+        // Unit-only experiment: stage-separate autonomous copies from compute.
+        #[cfg(test)]
+        let core_features = if std::env::var("MOE4ALL_TEST_VERTEX_COPY").as_deref() == Ok("1") {
+            let available = unsafe { instance.get_physical_device_features(physical_device) };
+            assert!(available.vertex_pipeline_stores_and_atomics != vk::FALSE);
+            core_features.vertex_pipeline_stores_and_atomics(true)
+        } else {
+            core_features
+        };
         let mut device_ci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_cis)
             .enabled_extension_names(&ext_ptrs)

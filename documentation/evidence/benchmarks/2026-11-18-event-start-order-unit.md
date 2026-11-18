@@ -41,6 +41,8 @@ XTX GPU0，Q5_K 的 2048×512 单路，IQ2_S/IQ4_NL 的 2560×640 单路/四路�
 
 GU 是一批工作组，不是瞬间提交即可无限并行的一个指令。先发 GU 会改变前端发射与 CU 工作组可驻留资源的先后；复制也是 CU kernel，还要获得执行资源。复制先发能先开始请求 RAM 数据，GU 后发仍可利用其他资源。当前已经用对照确认顺序的影响，尚未进一步分离前端发射、CU slot、寄存器/LDS 等因素的份额，不能宣称一定是某项资源占满。
 
+后续已补充另一种可表达完整 Hit 重叠的方式：把自主复制放进同队列的顶点阶段，保留 GU／Down 的计算 kernel，只让 COMPUTE 屏障衔接 GU→Down。该方式在部分 miss 工况有单元净收益，也有全 hit／低 miss 回退；不能直接全量替换。见[阶段分离的对照和适用边界](2026-11-18-stage-separated-hit-copy-unit.md)。
+
 ## 计数器标定与边界
 
 `clockRealtime2x32EXT` 在设备内全局一致，但规范不定义时间单位，不能直接套用 timestampPeriod。[GL_EXT_shader_realtime_clock](https://raw.githubusercontent.com/KhronosGroup/GLSL/main/extensions/ext/GL_EXT_shader_realtime_clock.txt)
