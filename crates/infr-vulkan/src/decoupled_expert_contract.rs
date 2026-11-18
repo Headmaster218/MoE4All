@@ -2,6 +2,9 @@
 //! Keep parallel GU/activation and Down; never repeat GU or centralize the FFN.
 use super::*;
 
+#[path = "dual_queue_cost_contract.rs"]
+mod queue_cost;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     OldUg,
