@@ -3164,7 +3164,7 @@ impl<'a> Recorder<'a> {
     }
 
     fn portable_subgroup_reductions(&self) -> bool {
-        self.be.portable_subgroups() || self.be.legacy_storage_math()
+        self.be.portable_kernels()
     }
 
     /// Select the portable twin for every automatic pipeline, including QK/RoPE and
@@ -4949,6 +4949,10 @@ impl<'a> Recorder<'a> {
         k: usize,
     ) {
         let kq = if self.portable_subgroup_reductions() {
+            assert!(
+                k.is_multiple_of(4),
+                "packed row quantization requires k % 4 == 0"
+            );
             self.kernel(
                 "quant_q8_row_portable",
                 crate::gemm::quant_q8_row_portable_spv(),

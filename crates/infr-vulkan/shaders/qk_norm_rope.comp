@@ -4,12 +4,10 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #ifdef KV_Q8
-#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
-#ifndef PORTABLE_SUBGROUP
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-#endif
-#extension GL_EXT_shader_8bit_storage : require
 #ifndef PORTABLE_SUBGROUP
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
@@ -69,7 +67,12 @@ layout(binding = 2) buffer YB { float16_t y[]; };
 #endif
 #ifdef KV_BDA
 #ifdef KV_Q8
+#ifdef PORTABLE_SUBGROUP
+#define KV_STORE_U32
+#define KV_STORE_U16
+#else
 #define KV_STORE_BYTE
+#endif
 #endif
 #include "kv_addr.glsl"
 #ifdef KV_SEGMENTED
@@ -96,6 +99,9 @@ void kvw(uint idx, float val) {
 
 shared float xs[512]; // hd up to 512 (gemma4 full layers); 64 threads each handle hd/64 elements
 shared float red[64];
+#if defined(KV_Q8) && defined(PORTABLE_SUBGROUP)
+shared uint portable_codes[64];
+#endif
 
 void main() {
 #if defined(KV_BDA) && !defined(KV_SEGMENTED)
@@ -172,23 +178,41 @@ void main() {
             }
             barrier();
         }
+#ifdef PORTABLE_SUBGROUP
+        float amax = red[slot * 32u];
+        float d = amax / 127.0;
+        float inv = amax > 0.0 ? 1.0 / d : 0.0;
+        int q = clamp(int(round(v * inv)), -127, 127);
+        // All invocations reach the barrier, including the unused final 32-element slot.
+        portable_codes[t] = uint(q) & 0xffu;
+        barrier();
+#endif
         if (valid) {
+#ifndef PORTABLE_SUBGROUP
             float amax = red[slot * 32u];
             float d = amax / 127.0;
             float inv = amax > 0.0 ? 1.0 / d : 0.0;
             int q = clamp(int(round(v * inv)), -127, 127);
+#endif
             uint elem = row * row_width + h * pc.hd + i;
+#ifdef PORTABLE_SUBGROUP
+            if ((lane & 3u) == 0u) {
+                uint bits = portable_codes[t] | (portable_codes[t + 1u] << 8u) |
+                    (portable_codes[t + 2u] << 16u) | (portable_codes[t + 3u] << 24u);
+                kv_store_u32(k_addr, elem, bits);
+            }
+#else
             kv_store_byte(k_addr, elem, uint(q) & 0xffu);
+#endif
             if (lane == 0u) {
                 uint sb = cap + (elem / 32u) * 2u;
 #ifdef PORTABLE_SUBGROUP
-                uint bits = packHalf2x16(vec2(d, 0.0));
-                kv_store_byte(k_addr, sb, bits & 0xffu);
+                kv_store_u16(k_addr, sb >> 1u, packHalf2x16(vec2(d, 0.0)));
 #else
                 uint16_t bits = float16BitsToUint16(float16_t(d));
                 kv_store_byte(k_addr, sb, uint(bits & uint16_t(0xffu)));
-#endif
                 kv_store_byte(k_addr, sb + 1u, uint(bits >> 8));
+#endif
             }
         }
         barrier();

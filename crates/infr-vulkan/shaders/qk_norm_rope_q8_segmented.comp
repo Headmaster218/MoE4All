@@ -4,16 +4,19 @@
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #ifdef DIRECT_Q8
-#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
-#ifndef PORTABLE_SUBGROUP
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-#endif
-#extension GL_EXT_shader_8bit_storage : require
 #ifndef PORTABLE_SUBGROUP
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
+#ifdef PORTABLE_SUBGROUP
+#define KV_STORE_U32
+#define KV_STORE_U16
+#else
 #define KV_STORE_BYTE
+#endif
 #endif
 
 // O04 isolated candidate. DIRECT_Q8 changes only the destination encoding; the default writes
@@ -44,6 +47,9 @@ shared float xs[512];
 shared float red[64];
 #ifdef PORTABLE_SUBGROUP
 shared float rounded16[512];
+#ifdef DIRECT_Q8
+shared uint portable_codes[64];
+#endif
 #define ROUND_HALF(v) unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x
 #else
 shared float16_t rounded16[512];
@@ -134,7 +140,6 @@ void main() {
             barrier();
         }
         float amax = red[slot * 32u];
-        if (valid) {
 #else
         float value = float(rounded16[i]);
         float amax = subgroupMax(abs(value));
@@ -142,20 +147,32 @@ void main() {
         float d = amax / 127.0;
         float inv = amax > 0.0 ? 1.0 / d : 0.0;
         int code = clamp(int(round(value * inv)), -127, 127);
+#ifdef PORTABLE_SUBGROUP
+        portable_codes[t] = uint(code) & 0xffu;
+        barrier();
+        if (valid) {
+#endif
         uint element = out_base + i;
         uint local = kv_segment_local(element, pc.segment_shift);
         uint64_t address = kv_segment_base(segments[kv_segment(element, pc.segment_shift)]);
+#ifdef PORTABLE_SUBGROUP
+        if ((lane & 3u) == 0u) {
+            uint bits = portable_codes[t] | (portable_codes[t + 1u] << 8u) |
+                (portable_codes[t + 2u] << 16u) | (portable_codes[t + 3u] << 24u);
+            kv_store_u32(address, local, bits);
+        }
+#else
         kv_store_byte(address, local, uint(code) & 0xffu);
+#endif
         if (lane == 0u) {
             uint scale_byte = segment_elems + (local / 32u) * 2u;
 #ifdef PORTABLE_SUBGROUP
-            uint bits = packHalf2x16(vec2(d, 0.0));
-            kv_store_byte(address, scale_byte, bits & 0xffu);
+            kv_store_u16(address, scale_byte >> 1u, packHalf2x16(vec2(d, 0.0)));
 #else
             uint16_t bits = float16BitsToUint16(float16_t(d));
             kv_store_byte(address, scale_byte, uint(bits & uint16_t(0xffu)));
-#endif
             kv_store_byte(address, scale_byte + 1u, uint(bits >> 8));
+#endif
         }
 #ifdef PORTABLE_SUBGROUP
         }

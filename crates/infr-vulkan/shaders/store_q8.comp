@@ -7,12 +7,17 @@
 // aligned split lets the decode read load 4 codes as one u32 + one scale word (see attn_partial).
 //   SRC_F16 : source is f16 (the un-fused roped K staging); default source is f32 (V projection).
 //   USE_PARAMS : record-once decode — off = p_pos*n from a host-updated params SSBO (one KV row).
+#ifdef PORTABLE_SUBGROUP
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#else
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#endif
 #ifndef NO_F16_EXT
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #endif
-#extension GL_EXT_shader_8bit_storage : require
 #ifndef NO_F16_EXT
 #extension GL_EXT_shader_16bit_storage : require
 #endif
@@ -54,7 +59,12 @@ layout(binding = 2) readonly buffer CB { uvec2 segments[]; };
 #elif defined(KV_SEGMENTED)
 layout(binding = 1) readonly buffer CB { uvec2 segments[]; };
 #endif
+#ifdef PORTABLE_SUBGROUP
+#define KV_STORE_U32
+#define KV_STORE_U16
+#else
 #define KV_STORE_BYTE
+#endif
 #ifdef NO_F16_EXT
 #define KV_NO_HALF
 #endif
@@ -62,6 +72,7 @@ layout(binding = 1) readonly buffer CB { uvec2 segments[]; };
 #define STB(bo, v) kv_store_byte(k_addr, (bo), (v))
 #ifdef PORTABLE_SUBGROUP
 shared float portable_part[32];
+shared uint portable_codes[32];
 #endif
 
 void main() {
@@ -118,7 +129,17 @@ void main() {
     k_addr = kv_base(pc.d_lo, pc.d_hi);
     uint elem = off + blk * 32u + t;
 #endif
+#ifdef PORTABLE_SUBGROUP
+    portable_codes[t] = uint(q) & 0xffu;
+    barrier();
+    if ((t & 3u) == 0u) {
+        uint bits = portable_codes[t] | (portable_codes[t + 1u] << 8u) |
+            (portable_codes[t + 2u] << 16u) | (portable_codes[t + 3u] << 24u);
+        kv_store_u32(k_addr, elem, bits);
+    }
+#else
     STB(elem, uint(q) & 0xFFu);   // two's-complement byte; reader sign-extends
+#endif
     if (t == 0u) {
 #ifdef KV_SEGMENTED
         uint block = elem / 32u;
@@ -129,7 +150,9 @@ void main() {
 #endif
         // d is finite and non-negative. The compatibility variant uses core GLSL packing, while
         // the established fast path keeps its original native half conversion byte-for-byte.
-#ifdef NO_F16_EXT
+#ifdef PORTABLE_SUBGROUP
+        kv_store_u16(k_addr, sb >> 1u, packHalf2x16(vec2(d, 0.0)));
+#elif defined(NO_F16_EXT)
         uint s = packHalf2x16(vec2(d, 0.0));
         STB(sb, s & 0xFFu);
         STB(sb + 1u, (s >> 8u) & 0xFFu);

@@ -16,10 +16,10 @@
 // -DSG=16|32 (default 32) sets the pinned subgroup width; the shared partial array and the serial
 // max loop are sized 256/SG, so the reduction covers every subgroup at either width. SG=32 SPIR-V
 // is bit-identical to the pre-SG code (same constants after folding).
-#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#extension GL_EXT_shader_8bit_storage : require
 #ifndef PORTABLE_SUBGROUP
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
@@ -35,7 +35,11 @@ layout(local_size_x = WG_THREADS, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PC { uint m; uint k; } pc;
 layout(binding = 0) readonly buffer ABuf { float a[]; };            // [m, k]
+#ifdef PORTABLE_SUBGROUP
+layout(binding = 1) writeonly buffer QBuf { uint qa_words[]; };
+#else
 layout(binding = 1) writeonly buffer QBuf { int8_t qa[]; };         // [m, k]
+#endif
 layout(binding = 2) writeonly buffer DBuf { float16_t dactRow[]; }; // [m] — ONE scale per row
 
 shared float red[NSG]; // one subgroupMax partial per subgroup (256/SG subgroups)
@@ -80,10 +84,22 @@ void main() {
 #endif
     float d = amax / 127.0;
     float inv = (amax > 0.0) ? 1.0 / d : 0.0;
+#ifdef PORTABLE_SUBGROUP
+    // Whole rows are block-aligned (k % 32 == 0); each invocation owns complete words.
+    for (uint i = t * 4u; i < pc.k; i += uint(WG_THREADS) * 4u) {
+        uint packed = 0u;
+        for (uint j = 0u; j < 4u; ++j) {
+            int q = clamp(int(round(a[base + i + j] * inv)), -127, 127);
+            packed |= (uint(q) & 0xffu) << (j * 8u);
+        }
+        qa_words[(base + i) >> 2u] = packed;
+    }
+#else
     for (uint i = t; i < pc.k; i += uint(WG_THREADS)) {
         int q = clamp(int(round(a[base + i] * inv)), -127, 127);
         qa[base + i] = int8_t(q);
     }
+#endif
     if (t == 0u) {
         dactRow[row] = float16_t(d);
     }

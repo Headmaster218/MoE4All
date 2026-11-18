@@ -150,3 +150,12 @@ void kv_store_byte(uint64_t base, uint bo, uint val) {
     KvByteW(base + uint64_t(bo)).v[0] = uint8_t(val);
 }
 #endif
+
+// Portable Q8 writers own complete aligned code words. Scale halves use KV_STORE_U16,
+// so neighboring workgroups never read/modify/write the other half of a scale word.
+#ifdef KV_STORE_U32
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer KvU32W { uint v[]; };
+void kv_store_u32(uint64_t base, uint bo, uint bits) {
+    KvU32W(base + uint64_t(bo)).v[0] = bits;
+}
+#endif

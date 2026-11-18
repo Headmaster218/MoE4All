@@ -156,6 +156,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn portable_q8_writers_need_neither_byte_storage_nor_narrow_arithmetic() {
+        // Inspect production binaries, not extension declarations: storage16 is the baseline,
+        // but an explicit u16 cast used only for storage must not acquire shaderInt16.
+        for base in [
+            "quant_q8",
+            "quant_q8_gather",
+            "quant_q8_row",
+            "store_q8",
+            "store_q8_dyn",
+            "store_q8_f16",
+            "store_q8_f16_dyn",
+            "store_q8_seg",
+            "store_q8_seg_dyn",
+            "store_q8_f16_seg",
+            "store_q8_f16_seg_dyn",
+            "qk_norm_rope_dyn_q8_bda",
+            "qk_norm_rope_q8_segmented_q8",
+            "qk_norm_rope_q8_segmented_mrope_q8",
+            "qk_norm_rope_q8_segmented_dyn_q8",
+        ] {
+            let (name, spv) = crate::gemm::portable_subgroup_spv(base)
+                .unwrap_or_else(|| panic!("missing portable Q8 writer {base}"));
+            let r = inspect(spv).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!r.storage8, "{name}: still requires byte storage");
+            assert!(
+                !r.int8 && !r.int16 && !r.float16,
+                "{name}: narrow arithmetic"
+            );
+            assert!(r.subgroup_ops.is_empty(), "{name}: subgroup-dependent");
+            assert!(r.version <= 0x0001_0500, "{name}: Vulkan 1.2 baseline");
+            assert!(!r.local_size_id, "{name}: requires maintenance4");
+        }
+    }
+
+    #[test]
     fn reflects_storage_without_requiring_half_arithmetic() {
         let mut spv = vec![0x0723_0203, 0x0001_0500, 0, 20, 0];
         spv.extend_from_slice(&[(2 << 16) | 17, 4433]);

@@ -3613,6 +3613,16 @@ impl VulkanBackend {
         self.shared.storage16
     }
 
+    pub(crate) fn storage8(&self) -> bool {
+        self.shared.storage8
+    }
+
+    /// Subgroup, arithmetic and storage support are independent capabilities.
+    /// Portable twins also provide packed Q8 writes without 8-bit SSBO access.
+    pub(crate) fn portable_kernels(&self) -> bool {
+        self.portable_subgroups() || self.legacy_storage_math() || !self.storage8()
+    }
+
     pub(crate) fn legacy_storage_math(&self) -> bool {
         !self.shader_f16_arithmetic() || !self.shader_int16()
     }
@@ -3721,6 +3731,7 @@ impl VulkanBackend {
     pub(crate) fn can_silu_quant_q8(&self, rows: usize, k: usize) -> bool {
         self.can_run_subgroup32()
             && !self.legacy_storage_math()
+            && self.storage8()
             && self.cfg.kernels.vulkan.silu_quant_q8
             && self.prefers_silu_quant_q8()
             && rows > 0
@@ -6114,7 +6125,7 @@ impl VulkanBackend {
     /// to lay its accumulator fragment out the way the kernel reads it (see
     /// [`Self::verify_i8_coopmat_layout`]). The adapter's dispatch gate reads exactly this.
     pub(crate) fn i8_coopmat_ready(&self) -> bool {
-        self.shared.i8cm_layout_ok.get() == Some(&true)
+        self.storage8() && self.shared.i8cm_layout_ok.get() == Some(&true)
     }
 
     /// Known-answer check of this driver's int8 coopmat accumulator fragment layout, run once at
@@ -6132,7 +6143,8 @@ impl VulkanBackend {
     /// Does nothing (and costs nothing) unless the tier is both enumerated and opted into, so the
     /// default run pays no init dispatch.
     fn verify_i8_coopmat_layout(&self) {
-        if !(self.shared.caps.i8_coopmat() && self.cfg.kernels.vulkan.i8_coopmat) {
+        if !(self.storage8() && self.shared.caps.i8_coopmat() && self.cfg.kernels.vulkan.i8_coopmat)
+        {
             return; // tier unreachable this run — nothing to arm, nothing to check
         }
         match self.run_i8_coopmat_layout_probe() {

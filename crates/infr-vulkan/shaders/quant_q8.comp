@@ -8,10 +8,10 @@
 //   d_act      f16    — per-block scale, [m, nblk]
 //   s_act      f16    — per-block Σ(d·q) = Σ(dequant a), [m, nblk]  (folds the weight-min term)
 // Fixed BLK=32 (the u4 weight block) → local_size_x = 32 = one subgroup per block.
-#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#extension GL_EXT_shader_8bit_storage : require
 #ifndef PORTABLE_SUBGROUP
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
@@ -40,11 +40,17 @@ layout(binding = 1) readonly buffer RB { uint bucket_rows[]; };
 #define SBI 3
 #endif
 layout(binding = 0) readonly buffer ABuf { float a[]; };       // [m, k]
+#ifdef PORTABLE_SUBGROUP
+// Same byte layout as qa[], with one owner for each four-byte output word.
+layout(binding = QB) writeonly buffer QBuf { uint qa_words[]; };
+#else
 layout(binding = QB) writeonly buffer QBuf { int8_t qa[]; };    // [m, k]
+#endif
 layout(binding = DBI) writeonly buffer DBuf { float16_t dact[]; }; // [m, nblk]
 layout(binding = SBI) writeonly buffer SBuf { float16_t sact[]; }; // [m, nblk]
 #ifdef PORTABLE_SUBGROUP
 shared float portable_part[32];
+shared uint portable_codes[32];
 #endif
 
 void main() {
@@ -91,7 +97,16 @@ void main() {
     float inv = (amax > 0.0) ? 1.0 / d : 0.0;
     int q = int(round(v * inv));
     q = clamp(q, -127, 127);
+#ifdef PORTABLE_SUBGROUP
+    portable_codes[t] = uint(q) & 0xffu;
+    barrier();
+    if ((t & 3u) == 0u) {
+        qa_words[idx >> 2u] = portable_codes[t] | (portable_codes[t + 1u] << 8u) |
+            (portable_codes[t + 2u] << 16u) | (portable_codes[t + 3u] << 24u);
+    }
+#else
     qa[idx] = int8_t(q);
+#endif
     float s;
 #ifdef PORTABLE_SUBGROUP
     portable_part[t] = d * float(q);

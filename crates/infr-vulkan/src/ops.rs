@@ -473,17 +473,16 @@ impl VulkanBackend {
         // Eager helpers and direct backend callers share the recorder's portability policy.
         // Replacing the shader also replaces its geometry contract; unmapped shaders retain the
         // original contract and are checked below before Vulkan object creation.
-        let (name, spv, subgroup_request) =
-            if self.portable_subgroups() || self.legacy_storage_math() {
-                match crate::gemm::portable_subgroup_spv(name) {
-                    Some((portable_name, portable_spv)) => {
-                        (portable_name, portable_spv, SubgroupRequest::Automatic)
-                    }
-                    None => (name, spv, subgroup_request),
+        let (name, spv, subgroup_request) = if self.portable_kernels() {
+            match crate::gemm::portable_subgroup_spv(name) {
+                Some((portable_name, portable_spv)) => {
+                    (portable_name, portable_spv, SubgroupRequest::Automatic)
                 }
-            } else {
-                (name, spv, subgroup_request)
-            };
+                None => (name, spv, subgroup_request),
+            }
+        } else {
+            (name, spv, subgroup_request)
+        };
         let mut map = self.shared.kernels.lock().unwrap();
         let mut built = false;
         let k = *map.entry(name).or_insert_with(|| {
