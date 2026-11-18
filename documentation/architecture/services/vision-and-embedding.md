@@ -43,6 +43,21 @@ device、allocator、执行锁和 lazy 生命周期，启动日志登记 UUID/PC
 
 不支持的 projector/deepstack 或远程 HTTP image URL 应明确失败，避免静默降级和 SSRF 面。
 
+### 图像位置与 Decode 回放
+
+当前原生文本接入支持 `qwen35`（含 MoE 变体）和 `qwen4exp`，投影器限于
+`qwen3vl_merger` 且没有 deepstack 注入；以下通用防护不代表新增其他模型的视觉支持。
+
+Vulkan 的单 token 回放按算子语义检查位置，不按模型名称放行。图中仍含 `Rope2D` 或
+`QkNormMrope` 时使用保留显式坐标的普通路径；只有上层已确认多轴坐标等价于单轴后，
+才可生成普通 RoPE 算子。回放还要求所有 RoPE 共享一个单元素 I32 输入，所有 KV 写入
+与注意力共享同一物理位置，注意力长度等于该位置加一。多行或独立会话的图不共用这套计数器。
+
+图片之后物理 KV 行号与逻辑 RoPE 位置可以不同。生产者通过
+`Graph::decode_kv_position_offset` 保留差值；首次录制时验证实际输入和差值是否与图中
+物理位置一致，不一致就明确报错，避免先写坏 KV。后续 GPU 自增沿用两个计数器，
+不增加每 token 的位置回读。新增视觉架构仍需正确构造自身坐标及验证投影器和图文拼接。
+
 ## 嵌入
 
 原生 Embedding engine 与 llama.cpp compatibility worker 共享一个上层 contract。原生 Vulkan 模式可以：

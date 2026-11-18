@@ -9,7 +9,14 @@ use infr_core::{
 use infr_vulkan::VulkanBackend;
 use std::sync::Arc;
 
-fn exercise(interleaved: bool, standalone: bool, q8: bool, gpu_pos: bool, offset: i32) {
+fn exercise(
+    interleaved: bool,
+    standalone: bool,
+    q8: bool,
+    gpu_pos: bool,
+    offset: i32,
+    wrong_offset: bool,
+) {
     let mut cfg = Config::default();
     cfg.device.dev = std::env::var("INFR_DEV").ok();
     cfg.kernels.vulkan.gpu_pos = gpu_pos;
@@ -23,7 +30,7 @@ fn exercise(interleaved: bool, standalone: bool, q8: bool, gpu_pos: bool, offset
         cap * row * 2
     };
     let mut g = Graph::new();
-    g.decode_kv_position_offset = offset;
+    g.decode_kv_position_offset = if wrong_offset { 0 } else { offset };
     let qx = g.input(TensorDesc::new(
         vec![row * if interleaved { 2 } else { 1 }],
         DType::F32,
@@ -188,7 +195,21 @@ fn exercise(interleaved: bool, standalone: bool, q8: bool, gpu_pos: bool, offset
             be.upload(pb.as_ref(), bytemuck::cast_slice(&[12345u32]))
                 .unwrap();
         }
-        be.execute(replay.as_ref(), &replay_bind).unwrap();
+        let result = be.execute(replay.as_ref(), &replay_bind);
+        if wrong_offset {
+            let error = result.expect_err("missing image offset must fail before replay");
+            assert!(error.to_string().contains("position contract mismatch"));
+            for cache in [&rk, &rv] {
+                let mut bytes = vec![0u8; cache_bytes];
+                be.download(cache.as_ref(), &mut bytes).unwrap();
+                assert!(
+                    bytes.iter().all(|&byte| byte == 0),
+                    "invalid replay wrote KV"
+                );
+            }
+            return;
+        }
+        result.unwrap();
         let mut actual = vec![0f32; row];
         let mut expected = vec![0f32; row];
         be.download(ro.as_ref(), bytemuck::cast_slice_mut(&mut actual))
@@ -226,30 +247,42 @@ fn exercise(interleaved: bool, standalone: bool, q8: bool, gpu_pos: bool, offset
 #[test]
 #[ignore = "requires Vulkan"]
 fn compressed_image_plain_replay_gpu_positions() {
-    exercise(false, false, false, true, 816)
+    exercise(false, false, false, true, 816, false)
 }
 #[test]
 #[ignore = "requires Vulkan"]
 fn compressed_image_interleaved_replay_gpu_positions() {
-    exercise(true, false, false, true, 816)
+    exercise(true, false, false, true, 816, false)
 }
 #[test]
 #[ignore = "requires Vulkan"]
 fn compressed_image_replay_cpu_position_fallback() {
-    exercise(true, false, false, false, 816)
+    exercise(true, false, false, false, 816, false)
 }
 #[test]
 #[ignore = "requires Vulkan"]
 fn compressed_image_q8_replay_gpu_positions() {
-    exercise(false, false, true, true, 816)
+    exercise(false, false, true, true, 816, false)
 }
 #[test]
 #[ignore = "requires Vulkan"]
 fn compressed_image_standalone_rope_replay() {
-    exercise(false, true, false, true, 816)
+    exercise(false, true, false, true, 816, false)
 }
 #[test]
 #[ignore = "requires Vulkan"]
 fn text_only_replay_keeps_equal_positions() {
-    exercise(true, false, false, true, 0)
+    exercise(true, false, false, true, 0, false)
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn missing_image_offset_fails_before_gpu_replay_writes_kv() {
+    exercise(false, false, false, true, 816, true)
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn missing_image_offset_fails_before_host_position_replay_writes_kv() {
+    exercise(false, false, false, false, 816, true)
 }

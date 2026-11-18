@@ -29,6 +29,8 @@ mod command_prefix;
 #[cfg(test)]
 #[path = "adapter_copy_policy_tests.rs"]
 mod copy_policy_tests;
+#[path = "adapter_decode_positions.rs"]
+mod decode_positions;
 #[cfg(test)]
 #[path = "adapter_deferred_prepare_tests.rs"]
 mod deferred_prepare_tests;
@@ -646,6 +648,9 @@ fn decode_eligible(be_: &VulkanBackend, graph: &Graph) -> bool {
     // entropy-bound denoise, which chaotically amplifies a 1-ULP KV delta on the prefill frontier
     // row into different committed text) need the static path's exact arithmetic every execute.
     if graph.no_decode_replay {
+        return false;
+    }
+    if decode_positions::contract(graph).is_none() {
         return false;
     }
     let mut has_rope = false;
@@ -10579,14 +10584,19 @@ fn record_decode_replay(
     let scratch = alloc_scratch(be_, graph)?;
     // Keep the existing physical-position/length prefix; RoPE has its own trailing counter.
     let params = be_.alloc(12, BufferUsage::Staging)?;
-    let positions = graph
-        .ops
-        .iter()
-        .find_map(|op| match op {
-            Op::QkNormRope { positions, .. } | Op::Rope { positions, .. } => Some(*positions),
-            _ => None,
-        })
-        .ok_or_else(|| be("vulkan adapter: eligible decode has no positions tensor"))?;
+    let position_contract = decode_positions::contract(graph)
+        .ok_or_else(|| be("vulkan adapter: invalid decode replay position contract"))?;
+    let positions = position_contract.positions;
+    let logical = read_pos0(be_, resolve(&scratch, bindings, positions)?)?;
+    let initial = decode_replay_positions(logical, graph.decode_kv_position_offset, false)?;
+    if initial[0] != position_contract.physical {
+        return Err(be(format!(
+            "decode replay position contract mismatch: logical={logical}, declared KV offset={}, \
+             computed physical={}, graph physical={}; the producer must preserve the \
+             physical/logical offset or disable replay",
+            graph.decode_kv_position_offset, initial[0], position_contract.physical,
+        )));
+    }
     let mut plan = analysis.fusions(linear_add_fusion_enabled(be_));
     let mut separate_stores = Vec::new();
     for (&op, &(cache, _)) in &plan.kv_write {
