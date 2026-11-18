@@ -2,6 +2,9 @@
 //! GU/Down retain the optimized compute kernels. Nothing is rasterized.
 use super::*;
 
+#[path = "adaptive_copy_contract.rs"]
+mod adaptive_copy;
+
 struct VertexCopy {
     shared: Arc<VulkanShared>,
     pipeline: vk::Pipeline,
@@ -15,8 +18,6 @@ struct VertexCopy {
 }
 impl VertexCopy {
     fn new(f: &FullLayer<'_>, payload: &Payloads, traced: bool) -> Self {
-        let be = f.f.be;
-        let d = &be.shared.device;
         let root = std::path::PathBuf::from(std::env::var_os("MOE4ALL_VERTEX_PROBE_DIR").unwrap());
         let ilp = std::env::var("MOE4ALL_VERTEX_ILP").as_deref() == Ok("4");
         let name = format!(
@@ -25,13 +26,23 @@ impl VertexCopy {
             if traced { "-clock" } else { "" }
         );
         let bytes = std::fs::read(root.join(name)).unwrap();
+        Self::from_bytes(f, payload, &bytes, None)
+    }
+    fn from_bytes(
+        f: &FullLayer<'_>,
+        payload: &Payloads,
+        bytes: &[u8],
+        extra: Option<[&dyn Buffer; 2]>,
+    ) -> Self {
+        let be = f.f.be;
+        let d = &be.shared.device;
         let words: Vec<_> = bytes
             .chunks_exact(4)
             .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
             .collect();
         let times = raw(be, 8192 / 64 * 16);
         unsafe {
-            let bindings: Vec<_> = (0..3)
+            let bindings: Vec<_> = (0..4)
                 .map(|i| {
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(i)
@@ -52,7 +63,7 @@ impl VertexCopy {
                         .max_sets(1)
                         .pool_sizes(&[vk::DescriptorPoolSize::default()
                             .ty(vk::DescriptorType::STORAGE_BUFFER)
-                            .descriptor_count(3)]),
+                            .descriptor_count(4)]),
                     None,
                 )
                 .unwrap();
@@ -66,7 +77,8 @@ impl VertexCopy {
             let buffers = [
                 f.f.journal.as_ref(),
                 payload.jobs[0].as_ref(),
-                times.as_ref(),
+                extra.map_or(times.as_ref(), |x| x[0]),
+                extra.map_or(times.as_ref(), |x| x[1]),
             ];
             let infos: Vec<_> = buffers
                 .iter()
@@ -170,6 +182,9 @@ impl VertexCopy {
         }
     }
     fn record(&self, r: &Recorder<'_>, vertices: u32) {
+        self.record_inner(r, vertices, None);
+    }
+    fn record_inner(&self, r: &Recorder<'_>, vertices: u32, indirect: Option<&dyn Buffer>) {
         let d = &self.shared.device;
         unsafe {
             d.cmd_begin_render_pass(
@@ -199,7 +214,12 @@ impl VertexCopy {
                 0,
                 bytemuck::cast_slice(&[0u32, vertices]),
             );
-            d.cmd_draw(r.cmd, vertices, 1, 0, 0);
+            if let Some(args) = indirect {
+                let args = Recorder::vkb_exact(args);
+                d.cmd_draw_indirect(r.cmd, args.buffer, args.offset, 1, 16);
+            } else {
+                d.cmd_draw(r.cmd, vertices, 1, 0, 0);
+            }
             d.cmd_end_render_pass(r.cmd);
         }
     }

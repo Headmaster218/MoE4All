@@ -1,0 +1,44 @@
+#version 450
+// Unit only. Read the actual device task list; never receive miss_count from CPU.
+layout(local_size_x=32) in;
+layout(std430,binding=0) readonly buffer Journal { uint journal[]; };
+layout(std430,binding=1) readonly buffer Jobs { uvec4 jobs[]; };
+layout(std430,binding=2) readonly buffer Policy { uvec4 policy[]; };
+layout(std430,binding=3) writeonly buffer Args { uint args[]; };
+layout(push_constant) uniform Params { uint forced; } p;
+const uint COUNT = INFR_MAX_DECODE_ROWS * 17u;
+const uint STATUS = COUNT + 3u;
+const uint MAX_JOBS = INFR_MAX_DECODE_ROWS * 16u * 3u;
+void main() {
+    if (gl_LocalInvocationIndex != 0u) return;
+    for (uint i=0u; i<20u; ++i) args[i]=0u;
+    args[1]=1u; // Draw instanceCount, even for zero vertices.
+    args[5]=1u; args[6]=1u; // Wide-copy Y/Z.
+    args[8]=1u; args[9]=1u; // ILP-copy Y/Z.
+    uint n=journal[COUNT], status=journal[STATUS];
+    if ((status!=4u && status!=5u) || n>MAX_JOBS || n>uint(jobs.length())/2u) { args[14]=1u; return; }
+    uint mask=0u, bytes=0u;
+    bool mapped=true;
+    for (uint j=0u; j<n; ++j) {
+        uvec4 a=jobs[j*2u], b=jobs[j*2u+1u];
+        if (b.y>=24u || b.x>0xffffffffu-bytes) { args[14]=2u; return; }
+        mask |= 1u << (b.y%8u);
+        bytes += b.x;
+        mapped = mapped && any(notEqual(a.xy,uvec2(0u)));
+    }
+    uint misses=bitCount(mask);
+    uvec4 choice=policy[misses]; // {use_vertex, CU_recipe, spare, spare}.
+    bool vertex=choice.x!=0u && p.forced==0u;
+    if (p.forced==2u) vertex=true;
+    if (p.forced==1u) vertex=false;
+    vertex=vertex && n!=0u && mapped;
+    uint recipe=min(choice.y,1u);
+    if (vertex) args[0]=4096u;
+    else if (n!=0u && mapped) {
+        if (recipe==0u) args[4]=4u; // 4*1024 threads.
+        else args[7]=32u; // 32*256 threads, four requests in flight.
+    }
+    args[10]=misses; args[11]=bytes;
+    args[12]=uint(vertex); args[13]=recipe;
+    args[15]=n; args[16]=uint(mapped);
+}
