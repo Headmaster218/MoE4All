@@ -2,6 +2,9 @@
 //! CPU waits only once at the end. Rotating imported sources exceed the XTX last-level cache.
 use super::*;
 
+#[path = "prefill_stage_copy_contract.rs"]
+mod stage_copy;
+
 /// Exercise the production queue/fence/pool owners, including descriptor fallback.
 #[test]
 #[ignore = "requires a GPU with an independent compute family and imported host RAM"]
