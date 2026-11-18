@@ -16,6 +16,36 @@ use super::{
 };
 
 #[test]
+fn vision_image_budget_is_explicit_and_zero_preserves_resolution() {
+    assert_eq!(Config::default().serve.vision_max_tokens, 0);
+    assert_eq!(
+        env_layer(&[("INFR_VISION_MAX_TOKENS", "0")])
+            .serve
+            .vision_max_tokens,
+        Some(0)
+    );
+    assert_eq!(
+        env_layer(&[("INFR_VISION_MAX_TOKENS", "4096")])
+            .serve
+            .vision_max_tokens,
+        Some(4096)
+    );
+    let layer = file::parse_str(
+        "[serve]\nvision_max_tokens = 4096\n",
+        Path::new("infr.toml"),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(layer.serve.vision_max_tokens, Some(4096));
+    assert_eq!(
+        cli_layer(&["serve.vision_max_tokens=2048"])
+            .serve
+            .vision_max_tokens,
+        Some(2048)
+    );
+}
+
+#[test]
 fn vision_idle_timeout_defaults_and_explicit_zero_survive_all_config_layers() {
     assert_eq!(Config::default().serve.vision_idle_timeout_secs, 300);
     let vars = HashMap::from([("INFR_VISION_IDLE_TIMEOUT".to_owned(), "0".to_owned())]);
@@ -2230,6 +2260,7 @@ fn migrated_keys_are_exactly_the_landed_slices() {
         "INFR_SHUTDOWN_FILE",
         "INFR_EMBEDDING_RUNNER",
         "INFR_VISION_IDLE_TIMEOUT",
+        "INFR_VISION_MAX_TOKENS",
         "INFR_NO_HOST_DMA",
         "INFR_NO_DEDICATED_TRANSFER",
         "INFR_KV_SESSION_CACHE_DIR",

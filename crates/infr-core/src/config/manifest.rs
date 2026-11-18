@@ -371,6 +371,7 @@ knobs! {
     "INFR_SHUTDOWN_FILE" => "serve.shutdown_file", Path, Ignored, "worker.stop", migrated;
     "INFR_EMBEDDING_RUNNER" => "serve.embedding_runner", Path, Ignored, "llama-server", migrated;
     "INFR_VISION_IDLE_TIMEOUT" => "serve.vision_idle_timeout_secs", Int, Ignored, "300", migrated;
+    "INFR_VISION_MAX_TOKENS" => "serve.vision_max_tokens", Int, Ignored, "4096", migrated;
 
     // ── hub (§6.9) ───────────────────────────────────────────────────────────
     "INFR_HF_ENDPOINT" => "hub.endpoint", Text, Ignored, "https://hf-mirror.com", migrated;

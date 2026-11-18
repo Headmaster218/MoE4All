@@ -1,7 +1,9 @@
 //! Lazy, idle-managed Vulkan execution for the Qwen3-VL vision projector.
 
+#[cfg(test)]
+use crate::prepare_image_bytes;
 use crate::residency::{IdleReaper, IdleWeights};
-use crate::{merge_major_pos, prepare_image_bytes, ClipConfig, PreparedImage, VisionWeights};
+use crate::{merge_major_pos, ClipConfig, PreparedImage, VisionWeights};
 use anyhow::{anyhow, bail, Context, Result};
 use infr_core::{
     backend::{Backend, Bindings, Buffer, BufferUsage, IdleResourceReclaimer, Plan},
@@ -182,6 +184,7 @@ fn image_fingerprint(bytes: &[u8]) -> [u8; 32] {
 pub struct NativeVisionEngine {
     model_path: PathBuf,
     cfg: ClipConfig,
+    image_options: crate::ImagePreprocessOptions,
     pos_table: Vec<f32>,
     backend: VulkanBackend,
     specs: Vec<WeightSpec>,
@@ -595,6 +598,7 @@ impl NativeVisionEngine {
         Ok(Self {
             model_path: path.to_owned(),
             cfg,
+            image_options: crate::ImagePreprocessOptions::default(),
             pos_table,
             backend,
             specs,
@@ -610,6 +614,26 @@ impl NativeVisionEngine {
 
     pub fn config(&self) -> &ClipConfig {
         &self.cfg
+    }
+
+    /// Set a user-chosen resize budget and the actual LLM context admission limit.
+    pub fn with_image_limits(
+        mut self,
+        max_tokens: Option<usize>,
+        context_tokens: usize,
+    ) -> Result<Self> {
+        if max_tokens == Some(0) || context_tokens == 0 {
+            bail!("vision token limits must be positive");
+        }
+        self.image_options = crate::ImagePreprocessOptions {
+            max_tokens,
+            context_tokens: Some(context_tokens),
+        };
+        *self
+            .embedding_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = VisionEmbeddingCache::default();
+        Ok(self)
     }
 
     pub fn resource_snapshot(&self) -> ResourceSnapshot {
@@ -643,6 +667,20 @@ impl NativeVisionEngine {
             .filter_map(|(index, value)| value.is_none().then_some(index))
             .collect::<Vec<_>>();
         if misses.is_empty() {
+            let count = output
+                .iter()
+                .flatten()
+                .map(|image| image.grid_nx * image.grid_ny)
+                .sum::<usize>();
+            if self
+                .image_options
+                .context_tokens
+                .is_some_and(|limit| count > limit)
+            {
+                return Err(crate::preprocess::invalid_image_input(anyhow!(
+                    "images require {count} tokens, exceeding the context"
+                )));
+            }
             self.weights.finish(&mut residency, Instant::now());
             tracing::info!(images = images.len(), "vision embedding cache hit");
             return Ok(output
@@ -652,8 +690,32 @@ impl NativeVisionEngine {
         }
         let prepared = misses
             .iter()
-            .map(|&index| prepare_image_bytes(&images[index], &self.cfg, &self.pos_table))
+            .map(|&index| {
+                crate::prepare_image_bytes_with_options(
+                    &images[index],
+                    &self.cfg,
+                    &self.pos_table,
+                    self.image_options,
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
+        // Count cached and uncached images together. Context pressure must reject the request,
+        // never change the user's image resolution implicitly.
+        let total_tokens = output
+            .iter()
+            .flatten()
+            .map(|image| image.grid_nx * image.grid_ny)
+            .chain(prepared.iter().map(|image| image.grid_nx * image.grid_ny))
+            .try_fold(0usize, |sum, count| {
+                sum.checked_add(count).context("image token count overflow")
+            })?;
+        if self
+            .image_options
+            .context_tokens
+            .is_some_and(|limit| total_tokens > limit)
+        {
+            return Err(crate::preprocess::invalid_image_input(anyhow!("images require {total_tokens} tokens, exceeding the context; reduce image resolution or set an explicit image token budget")));
+        }
         if residency.weights.is_none() {
             let gguf = Gguf::open(&self.model_path).map_err(|error| anyhow!(error.to_string()))?;
             residency.weights = Some(load_weight_buffers(&gguf, &self.specs, &self.backend)?);

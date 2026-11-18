@@ -13,9 +13,13 @@ use base64::Engine;
 use image::{imageops::FilterType, GenericImageView, ImageReader};
 use std::io::Cursor;
 
-/// Hard cap on the number of 16px patches per image (llama.cpp mtmd caps token budget per
-/// image similarly; 4096 patches = 1024 merged tokens ≈ 1M pixels, qwen3vl's default budget).
-pub const MAX_PATCHES: usize = 4096;
+/// Explicit resize budget and an admission limit. A context limit rejects oversized input;
+/// it never authorizes silent downscaling. Unset budgets preserve the input resolution.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImagePreprocessOptions {
+    pub max_tokens: Option<usize>,
+    pub context_tokens: Option<usize>,
+}
 
 /// One image prepared for the ViT forward.
 pub struct PreparedImage {
@@ -81,23 +85,56 @@ fn decode_image_input_inner(url_or_data: &str) -> Result<Vec<u8>> {
         .context("image input is not valid base64")
 }
 
-/// Smart-resize target dims (llama.cpp mtmd qwen3vl): round each side to the nearest multiple of
-/// `factor` (at least one `factor`), then — if the resulting patch count exceeds
-/// [`MAX_PATCHES`] — scale the ORIGINAL aspect down by `sqrt(pixels / budget)` and floor each
-/// side to a multiple of `factor` (Qwen2/3-VL `smart_resize`'s downscale branch).
-pub fn smart_resize(w: u32, h: u32, factor: u32, patch_size: usize) -> (u32, u32) {
+/// Preserve input resolution, with only the model's required patch/merge alignment.
+pub fn smart_resize(w: u32, h: u32, factor: u32, _patch_size: usize) -> (u32, u32) {
     let f = factor.max(1) as f64;
     let round = |v: u32| ((v as f64 / f).round().max(1.0) as u32) * factor.max(1);
-    let (mut rw, mut rh) = (round(w), round(h));
-    let ps = patch_size.max(1) as u32;
-    if (rw / ps) as usize * (rh / ps) as usize > MAX_PATCHES {
-        let beta =
-            ((w as f64 * h as f64) / (MAX_PATCHES * ps as usize * ps as usize) as f64).sqrt();
-        let floor = |v: u32| ((v as f64 / beta / f).floor().max(1.0) as u32) * factor.max(1);
-        rw = floor(w);
-        rh = floor(h);
+    (round(w), round(h))
+}
+
+fn resize_with_options(
+    w: u32,
+    h: u32,
+    cfg: &ClipConfig,
+    options: ImagePreprocessOptions,
+) -> Result<(u32, u32)> {
+    let factor = u32::try_from(cfg.merge_factor()).context("vision alignment exceeds u32")?;
+    let (mut rw, mut rh) = smart_resize(w, h, factor, cfg.patch_size);
+    let tokens = |w: u32, h: u32| (w as u64 / u64::from(factor)) * (h as u64 / u64::from(factor));
+    if let Some(budget) = options.max_tokens {
+        if budget == 0 {
+            return Err(invalid_image_input(anyhow::anyhow!(
+                "image token budget must be positive"
+            )));
+        }
+        if tokens(rw, rh) > budget as u64 {
+            let beta =
+                ((w as f64 * h as f64) / (budget as f64 * factor as f64 * factor as f64)).sqrt();
+            let floor =
+                |v: u32| ((v as f64 / beta / factor as f64).floor().max(1.0) as u32) * factor;
+            rw = floor(w);
+            rh = floor(h);
+            // Extremely narrow images clamp one axis to one merged cell. Keep an explicit
+            // budget strict even when the area-based scale alone no longer bounds that case.
+            if tokens(rw, rh) > budget as u64 {
+                if rw >= rh {
+                    rw = u32::try_from(budget / (rh / factor) as usize)?
+                        .checked_mul(factor)
+                        .context("image width overflow")?;
+                } else {
+                    rh = u32::try_from(budget / (rw / factor) as usize)?
+                        .checked_mul(factor)
+                        .context("image height overflow")?;
+                }
+            }
+        }
     }
-    (rw, rh)
+    if let Some(limit) = options.context_tokens {
+        if tokens(rw, rh) > limit as u64 {
+            return Err(invalid_image_input(anyhow::anyhow!("image requires {} tokens but the context holds {limit}; reduce image resolution or set an explicit image token budget", tokens(rw, rh))));
+        }
+    }
+    Ok((rw, rh))
 }
 
 /// Merge-major sequence index → patch-grid coordinate, for a `nx`×`ny` patch grid with 2×2
@@ -234,6 +271,15 @@ pub fn prepare_image_bytes(
     cfg: &ClipConfig,
     pos_table_f32: &[f32],
 ) -> Result<PreparedImage> {
+    prepare_image_bytes_with_options(bytes, cfg, pos_table_f32, ImagePreprocessOptions::default())
+}
+
+pub fn prepare_image_bytes_with_options(
+    bytes: &[u8],
+    cfg: &ClipConfig,
+    pos_table_f32: &[f32],
+    options: ImagePreprocessOptions,
+) -> Result<PreparedImage> {
     let img = if crate::heif::recognizes(bytes) {
         crate::heif::decode(bytes)?
     } else {
@@ -246,7 +292,7 @@ pub fn prepare_image_bytes(
             .map_err(|e| image_decode_error(e, describe_undecodable(bytes, guessed)))?
     };
     let (w, h) = img.dimensions();
-    let (rw, rh) = smart_resize(w, h, cfg.merge_factor() as u32, cfg.patch_size);
+    let (rw, rh) = resize_with_options(w, h, cfg, options)?;
     tracing::debug!(from = ?(w, h), to = ?(rw, rh), "vision smart-resize");
     let rgb = img.resize_exact(rw, rh, FilterType::Triangle).to_rgb8();
 
@@ -380,13 +426,56 @@ mod tests {
     }
 
     #[test]
-    fn smart_resize_caps_patch_count() {
+    fn smart_resize_preserves_large_input_without_a_budget() {
         let (w, h) = smart_resize(8192, 8192, 32, 16);
-        assert!((w as usize / 16) * (h as usize / 16) <= MAX_PATCHES);
-        assert_eq!(w % 32, 0);
-        assert_eq!(h % 32, 0);
-        // Aspect preserved within rounding: square stays square.
-        assert_eq!(w, h);
+        assert_eq!((w, h), (8192, 8192));
+    }
+
+    #[test]
+    fn explicit_image_budget_downscales_and_context_only_rejects() {
+        let cfg = test_cfg();
+        let options = ImagePreprocessOptions {
+            max_tokens: Some(1024),
+            context_tokens: Some(2048),
+        };
+        assert_eq!(
+            resize_with_options(8192, 8192, &cfg, options).unwrap(),
+            (1024, 1024)
+        );
+        let narrow = resize_with_options(
+            32,
+            32768,
+            &cfg,
+            ImagePreprocessOptions {
+                max_tokens: Some(8),
+                context_tokens: None,
+            },
+        )
+        .unwrap();
+        assert!((narrow.0 / 32) * (narrow.1 / 32) <= 8);
+        let error = resize_with_options(
+            8192,
+            8192,
+            &cfg,
+            ImagePreprocessOptions {
+                max_tokens: None,
+                context_tokens: Some(2048),
+            },
+        )
+        .unwrap_err();
+        assert!(error
+            .downcast_ref::<infr_core::error::InvalidInput>()
+            .is_some());
+        assert!(resize_with_options(
+            32,
+            32,
+            &cfg,
+            ImagePreprocessOptions {
+                max_tokens: Some(0),
+                context_tokens: None
+            }
+        )
+        .is_err());
     }
 
     // ── decode_image_input ──────────────────────────────────────────────────

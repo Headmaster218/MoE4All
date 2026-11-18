@@ -34,7 +34,7 @@ mod reference;
 pub use config::ClipConfig;
 pub use engine::{NativeVisionEngine, VisionEmbedding};
 pub use preprocess::{
-    decode_image_input, merge_major_pos, prepare_image_bytes, smart_resize, PreparedImage,
-    MAX_PATCHES,
+    decode_image_input, merge_major_pos, prepare_image_bytes, prepare_image_bytes_with_options,
+    smart_resize, ImagePreprocessOptions, PreparedImage,
 };
 pub use weights::{BlockWeights, VisionWeights};

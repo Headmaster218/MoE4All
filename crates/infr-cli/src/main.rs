@@ -7344,6 +7344,10 @@ fn cmd_serve(
                     path,
                     backend,
                     std::time::Duration::from_secs(cfg.serve.vision_idle_timeout_secs),
+                )?
+                .with_image_limits(
+                    (cfg.serve.vision_max_tokens > 0).then_some(cfg.serve.vision_max_tokens),
+                    max_ctx,
                 )?;
             anyhow::ensure!(
                 vision.config().projection_dim == engine.model().config().n_embd,
@@ -7447,6 +7451,10 @@ fn cmd_serve(
                         path,
                         backend,
                         std::time::Duration::from_secs(cfg.serve.vision_idle_timeout_secs),
+                    )?
+                    .with_image_limits(
+                        (cfg.serve.vision_max_tokens > 0).then_some(cfg.serve.vision_max_tokens),
+                        engine.max_ctx(),
                     )?;
                 let llm_dim = engine.model().config().n_embd;
                 if vision.config().projection_dim != llm_dim {

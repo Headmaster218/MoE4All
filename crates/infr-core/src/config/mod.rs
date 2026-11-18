@@ -1256,6 +1256,9 @@ cfg_struct! {
         /// Seconds to retain idle vision weights after use. Zero pins loaded weights until
         /// shutdown; transient plans and backend scratch have independent lifetimes.
         vision_idle_timeout_secs: u64 = 300,
+        /// Explicit maximum merged tokens per image. Zero preserves input resolution (apart
+        /// from model alignment); context capacity is an admission check, not a resize budget.
+        vision_max_tokens: usize = 0,
         /// `INFR_EMBEDDING_RUNNER`: optional llama-server executable used by the managed embedding
         /// worker. Unset lets the embedding adapter discover a compatible runner.
         embedding_runner: Option<PathBuf> = None,

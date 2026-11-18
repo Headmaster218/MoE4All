@@ -311,6 +311,11 @@ let cfg = Arc::new(Config { kv: infr_core::config::KvCfg { slots: 8, ..Default::
 
 ### 视觉权重空闲释放
 
+视觉输入默认保留用户图片分辨率，仅做模型要求的 patch/merge 对齐。需要显式缩小图片时，
+使用 `--set serve.vision_max_tokens=4096` 或 `INFR_VISION_MAX_TOKENS=4096` 设置每图合并后的
+图像 token 预算；`0`（默认）表示不设置缩图预算。超过实际上下文容量会返回输入错误，
+不会按照上下文或显存大小偷偷缩图。文字与图片合计也必须满足请求上下文限制。
+
 `serve --vision-idle-timeout SECONDS` 对应 `serve.vision_idle_timeout_secs`，环境变量为
 `INFR_VISION_IDLE_TIMEOUT`，默认 300。首次图片编码才加载权重，每次使用完成后刷新期限；
 `0` 保留已加载权重直到服务结束。非零配置允许显存压力提前回收空闲权重。
