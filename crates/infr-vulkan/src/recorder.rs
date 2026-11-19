@@ -16240,17 +16240,34 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// Zero the first `n` words, using a predicated compute fill inside conditional regions.
-    pub fn zero(&self, buf: &dyn Buffer, n: usize) {
-        if self.conditional_active.get() {
-            let kernel = self.kernel("zero_words", crate::gemm::zero_words_spv(), 1, 8);
+    /// Compute clears preserve command order and avoid mobile driver transfer-fill limits.
+    fn zero_compute_range(&self, buf: &dyn Buffer, word_offset: usize, words: usize) {
+        let kernel = self.kernel("zero_words", crate::gemm::zero_words_spv(), 1, 8);
+        let mut done = 0;
+        while done < words {
+            let count = (words - done).min(Self::MAX_GROUP_COUNT_X as usize * 256);
+            let offset = word_offset
+                .checked_add(done)
+                .expect("compute zero offset overflow");
+            let params = [
+                u32::try_from(count).expect("compute zero length exceeds u32"),
+                u32::try_from(offset).expect("compute zero offset exceeds u32"),
+            ];
             self.dispatch(
                 kernel,
                 &[Self::vkb(buf)],
                 1,
-                bytemuck::cast_slice(&[n as u32, 0]),
-                (n as u32).div_ceil(256),
+                bytemuck::cast_slice(&params),
+                params[0].div_ceil(256),
             );
+            done += count;
+        }
+    }
+
+    /// Zero the first `n` words, using a predicated compute fill inside conditional regions.
+    pub fn zero(&self, buf: &dyn Buffer, n: usize) {
+        if self.conditional_active.get() || cfg!(target_os = "android") {
+            self.zero_compute_range(buf, 0, n);
             return;
         }
         // Transfer chokepoint (see `copy`): previously an un-stamped blind spot.
@@ -16293,20 +16310,8 @@ impl<'a> Recorder<'a> {
             "zero_bytes range {byte_offset}..{end} exceeds {}-byte buffer",
             vkbuf.size
         );
-        if self.conditional_active.get() {
-            let kernel = self.kernel("zero_words", crate::gemm::zero_words_spv(), 1, 8);
-            self.dispatch(
-                kernel,
-                &[Self::vkb(buf)],
-                1,
-                bytemuck::cast_slice(&[
-                    u32::try_from(bytes / 4).expect("conditional fill length exceeds u32"),
-                    u32::try_from(byte_offset / 4).expect("conditional fill offset exceeds u32"),
-                ]),
-                u32::try_from(bytes / 4)
-                    .expect("conditional fill length exceeds u32")
-                    .div_ceil(256),
-            );
+        if self.conditional_active.get() || cfg!(target_os = "android") {
+            self.zero_compute_range(buf, byte_offset / 4, bytes / 4);
             return;
         }
         self.stamp("zero_fill_range");

@@ -209,7 +209,38 @@ impl DeviceArena {
         }
         let arena = Self { backing, shards };
         let regions = arena.vulkan_regions()?;
-        vk.materialize_unified_arena(&regions)?;
+        #[cfg(target_os = "android")]
+        let host_materialized =
+            if vk.caps().unified_memory && backing == DeviceArenaBacking::MappedDeviceLocal {
+                // These are newly allocated, unleased shards. Their coherent mapping covers the
+                // same physical UMA pages the GPU uses; no second payload or extra reserve is made.
+                // Some mobile drivers reject vkCmdFillBuffer at high offsets even for small spans.
+                for shard in &arena.shards {
+                    let pointer = shard
+                        .mapped_ptr
+                        .ok_or_else(|| be("UMA arena has no coherent mapping"))?;
+                    // SAFETY: allocate_policy validated the live HOST_VISIBLE|HOST_COHERENT mapping,
+                    // and no client can access a shard before this constructor returns.
+                    unsafe { std::ptr::write_bytes(pointer as *mut u8, 0, shard.bytes) };
+                }
+                tracing::info!(
+                    arena_bytes = arena
+                        .shards
+                        .iter()
+                        .map(|shard| shard.bytes as u64)
+                        .sum::<u64>(),
+                    shards = arena.shards.len(),
+                    "Android UMA arena initialized through its coherent host mapping"
+                );
+                true
+            } else {
+                false
+            };
+        #[cfg(not(target_os = "android"))]
+        let host_materialized = false;
+        if !host_materialized {
+            vk.materialize_unified_arena(&regions)?;
+        }
         tracing::debug!(
             "[infr] device arena: {} bytes across {} shard(s), backing={backing:?}",
             shard_sizes.iter().sum::<usize>(),
@@ -217,6 +248,7 @@ impl DeviceArena {
         );
         Ok(arena)
     }
+
 
     pub(crate) fn backing(&self) -> DeviceArenaBacking {
         self.backing

@@ -8308,6 +8308,10 @@ impl VulkanBackend {
         })
     }
 
+    fn can_initialize_coherent_unified(&self) -> bool {
+        cfg!(target_os = "android") && self.caps().unified_memory
+    }
+
     /// Fill a buffer with the repeated byte `byte` (0x00 = zero-init, 0xFF = poison). Host-visible
     /// buffers are memset through the mapped pointer (no submit); device-local buffers use
     /// `vkCmdFillBuffer` via a one-shot submit. Every OTHER `VkBuffer` owns a distinct `vk::Buffer`
@@ -8316,10 +8320,21 @@ impl VulkanBackend {
     /// shares its block's ONE big handle, so the fill must start at `buf.sub_offset` or it would
     /// clobber whatever tensor happens to sit at the block's byte 0.
     fn fill_buf(&self, buf: &VkBuffer, byte: u8) -> Result<()> {
-        if let Some(ptr) = buf
-            .mapped_ptr()
-            .filter(|_| !matches!(&buf.backing, Backing::UnifiedSub(_)))
-        {
+        if let Some(ptr) = buf.mapped_ptr().filter(|_| {
+            !matches!(&buf.backing, Backing::UnifiedSub(_))
+                || self.can_initialize_coherent_unified()
+        }) {
+            if matches!(&buf.backing, Backing::UnifiedSub(_)) {
+                // A coherent CPU store is not queue-ordered. Drain prior GPU readers before
+                // initializing this lease; recorded graph clears always stay on the GPU.
+                return self.with_unified_exclusive_result(|| {
+                    self.shared
+                        .queue_wait_idle_serialized()
+                        .map_err(|error| be(format!("UMA coherent initialization: {error}")))?;
+                    unsafe { std::ptr::write_bytes(ptr, byte, buf.size) };
+                    Ok(())
+                });
+            }
             unsafe { std::ptr::write_bytes(ptr, byte, buf.size) };
         } else {
             let word = u32::from_ne_bytes([byte; 4]);
@@ -8427,12 +8442,20 @@ impl VulkanBackend {
         usage: BufferUsage,
     ) -> Result<Vec<Box<dyn Buffer>>> {
         let bufs = self.alloc_uninit_batch_inner(sizes, usage)?;
+        if self.can_initialize_coherent_unified()
+            && bufs.iter().any(|buf| {
+                matches!(&buf.backing, Backing::UnifiedSub(_)) && buf.mapped_ptr().is_some()
+            })
+        {
+            self.with_unified_gate(|| self.shared.queue_wait_idle_serialized())
+                .map_err(|error| be(format!("UMA coherent batch initialization: {error}")))?;
+        }
         let mut dev: Vec<(vk::Buffer, u64, u64)> = Vec::new();
         for buf in &bufs {
-            if let Some(ptr) = buf
-                .mapped_ptr()
-                .filter(|_| !matches!(&buf.backing, Backing::UnifiedSub(_)))
-            {
+            if let Some(ptr) = buf.mapped_ptr().filter(|_| {
+                !matches!(&buf.backing, Backing::UnifiedSub(_))
+                    || self.can_initialize_coherent_unified()
+            }) {
                 unsafe { std::ptr::write_bytes(ptr, 0u8, buf.size) };
             } else {
                 let size = fill_span(buf.size); // round UP to a 4-byte multiple: cover the whole extent
