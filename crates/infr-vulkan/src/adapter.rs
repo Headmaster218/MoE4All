@@ -92,6 +92,9 @@ pub(crate) use command_prefix::preparing_commands;
 pub(crate) use command_prefix::supported as command_recording_supported;
 use command_prefix::PreparedPrefix;
 
+#[path = "adapter_flash_workspace.rs"]
+mod flash_workspace;
+
 /// Vulkan-specific compiled plan. Carries the cloned graph (like the old `GraphPlan`) plus, for an
 /// eligible single-token decode graph, a lazily-built record-once replay (see [`DecodeReplay`]). An
 /// ineligible graph (prefill batch, gemma/E2B/MoE/qwen35 decode, …) re-records every `execute` — the
@@ -2768,22 +2771,44 @@ fn paged_tail_scratch_requests(
                     && matches!(graph.tensors[q.0 as usize].kind, TensorKind::Internal)
                     && matches!(graph.tensors[dst.0 as usize].kind, TensorKind::Internal);
                 if flash_possible {
-                    let mpad = rows.div_ceil(64) * 64;
-                    record_scratch_max(
-                        &mut maxima,
-                        "flash_po",
-                        VulkanCfg::MAX_ATTENTION_SPLITS * mpad * nh * hd * 4,
+                    let dequant = rows > 1;
+                    let storage = |dt| {
+                        if dequant && (dt == infr_core::DType::Q8_0 || is_kv_prepass(dt)) {
+                            scratch_rows
+                        } else {
+                            cap_rows
+                        }
+                    };
+                    let tail_safe = storage(kdt) >= flash_kv_storage_rows(kv_len)
+                        && storage(vdt) >= flash_kv_storage_rows(kv_len);
+                    // An inline dequant stage also uses partials at one split. Reserving those
+                    // partials is safe for the ordinary staging/direct variants as well.
+                    let stage = if be_.cfg().kernels.vulkan.flash_stage
+                        || (be_.cfg().kernels.vulkan.flash_dequant
+                            && kdt == vdt
+                            && is_kv_prepass(kdt))
+                    {
+                        crate::recorder::FlashStage::Stage
+                    } else {
+                        crate::recorder::FlashStage::Off
+                    };
+                    let bytes = flash_workspace::bytes(
+                        &be_.cfg().kernels.vulkan,
+                        rows,
+                        kv_len,
+                        nh,
+                        hd,
+                        be_.max_shared_memory_bytes(),
+                        kdt == infr_core::DType::Q8_0
+                            && vdt == infr_core::DType::Q8_0
+                            && kv_len >= 65_536,
+                        tail_safe,
+                        stage,
                     );
-                    record_scratch_max(
-                        &mut maxima,
-                        "flash_pm",
-                        VulkanCfg::MAX_ATTENTION_SPLITS * mpad * nh * 4,
-                    );
-                    record_scratch_max(
-                        &mut maxima,
-                        "flash_pl",
-                        VulkanCfg::MAX_ATTENTION_SPLITS * mpad * nh * 4,
-                    );
+                    for (tag, bytes) in ["flash_po", "flash_pm", "flash_pl"].into_iter().zip(bytes)
+                    {
+                        record_scratch_max(&mut maxima, tag, bytes);
+                    }
                 }
 
                 if rows == 0 || rows > MAX_SMALL_STATIC_ROWS || hd % 4 != 0 || hd > 512 {
@@ -8615,27 +8640,27 @@ fn lower_op(
                         && hd <= 512
                         && (rows == 1 || !(k_q8_eff || v_q8_eff));
                 if flash_ok {
-                    let mpad = rows.div_ceil(64) * 64;
+                    let required_kv_rows = flash_kv_storage_rows(kv_len);
+                    let k_storage_rows = if deq_k { scratch_rows } else { att_cap_rows };
+                    let v_storage_rows = if deq_v { scratch_rows } else { att_cap_rows };
+                    let register_o_tail_safe =
+                        k_storage_rows >= required_kv_rows && v_storage_rows >= required_kv_rows;
+                    let bytes = flash_workspace::bytes(
+                        &be_.cfg().kernels.vulkan,
+                        rows,
+                        kv_len,
+                        nh,
+                        hd,
+                        be_.max_shared_memory_bytes(),
+                        k_q8 && v_q8 && kv_len >= 65_536,
+                        register_o_tail_safe,
+                        flash_stage,
+                    );
                     // Pooled split partials (fully written before the combine reads them) — one
                     // set serves every layer instead of n_layer live copies (~1 GiB each at 8B p8k).
-                    let po = pooled(
-                        pool,
-                        be_,
-                        "flash_po",
-                        VulkanCfg::MAX_ATTENTION_SPLITS * mpad * nh * hd * 4,
-                    )?;
-                    let pm = pooled(
-                        pool,
-                        be_,
-                        "flash_pm",
-                        VulkanCfg::MAX_ATTENTION_SPLITS * mpad * nh * 4,
-                    )?;
-                    let pl = pooled(
-                        pool,
-                        be_,
-                        "flash_pl",
-                        VulkanCfg::MAX_ATTENTION_SPLITS * mpad * nh * 4,
-                    )?;
+                    let po = pooled(pool, be_, "flash_po", bytes[0])?;
+                    let pm = pooled(pool, be_, "flash_pm", bytes[1])?;
+                    let pl = pooled(pool, be_, "flash_pl", bytes[2])?;
                     let kcb = match &kc_key {
                         Some(k) => pool[k].as_ref(),
                         None => r(*k_cache)?,
@@ -8652,11 +8677,6 @@ fn lower_op(
                         _ => None,
                     };
                     if hd == 256 {
-                        let required_kv_rows = flash_kv_storage_rows(kv_len);
-                        let k_storage_rows = if deq_k { scratch_rows } else { att_cap_rows };
-                        let v_storage_rows = if deq_v { scratch_rows } else { att_cap_rows };
-                        let register_o_tail_safe = k_storage_rows >= required_kv_rows
-                            && v_storage_rows >= required_kv_rows;
                         rec.attention_prefill_flash_hd256(
                             r(*q)?,
                             kcb,
@@ -21468,6 +21488,10 @@ mod scratch_metadata_contract;
 #[cfg(test)]
 #[path = "adapter_workspace_demand_tests.rs"]
 mod workspace_demand_tests;
+
+#[cfg(test)]
+#[path = "adapter_flash_workspace_tests.rs"]
+mod flash_workspace_tests;
 
 #[cfg(test)]
 #[path = "adapter_shared_verify_tests.rs"]

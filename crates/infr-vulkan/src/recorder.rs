@@ -260,7 +260,7 @@ pub enum FlashStage {
 /// lowering layer only for coupled-Q8 hd256 prefill: at 200K on Navi 31, eight splits improve the
 /// long-running register-O kernel while the established short-context and f16 policy stays exact.
 /// An explicit config value always wins so tuning/debug overrides retain their old semantics.
-fn flash_split_count(
+pub(crate) fn flash_split_count(
     configured: Option<usize>,
     base_wg: u32,
     kv_len: usize,
