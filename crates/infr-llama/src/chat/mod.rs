@@ -22,6 +22,8 @@ use crate::{no_template_err, GenStats};
 use anyhow::Result;
 
 mod cpu;
+mod backend;
+pub use backend::BackendDenseChat;
 mod diffusion;
 mod metal;
 mod vulkan;

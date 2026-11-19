@@ -17,6 +17,8 @@ mod prefix_reuse_tests;
 
 mod pipeline;
 mod pipeline_placement;
+mod backend;
+pub use backend::BackendSession;
 
 /// The placement/dispatch choices a Vulkan bench run actually settled on — reported next to the
 /// throughput figure by [`SeamModel::bench_vulkan`]'s caller.
