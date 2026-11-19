@@ -22,6 +22,7 @@ members = [
     "crates/infr-reports",
     "crates/infr-android",
     "crates/infr-host",
+    "crates/infr-hexagon",
 ]
 
 [workspace.package]
@@ -49,6 +50,7 @@ infr-prof-rt = { path = "crates/infr-prof-rt" }
 infr-vision = { path = "crates/infr-vision" }
 infr-reports = { path = "crates/infr-reports" }
 infr-host = { path = "crates/infr-host" }
+infr-hexagon = { path = "crates/infr-hexagon" }
 # Test-support only — a `[dev-dependencies]` entry in the backends, never a production dep.
 infr-testkit = { path = "crates/infr-testkit" }
 

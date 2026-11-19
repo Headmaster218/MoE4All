@@ -1,0 +1,27 @@
+[package]
+name = "infr-hexagon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+vulkan = ["dep:infr-vulkan"]
+
+[dependencies]
+infr-core.workspace = true
+libloading = "0.8"
+
+[dev-dependencies]
+infr-cpu.workspace = true
+infr-gguf.workspace = true
+half.workspace = true
+bytemuck.workspace = true
+
+[dependencies.infr-vulkan]
+workspace = true
+optional = true
+
+[[example]]
+name = "npu-probe"
+path = "examples/npu_probe.rs"

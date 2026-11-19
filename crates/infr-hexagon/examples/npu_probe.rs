@@ -1,0 +1,364 @@
+//! Real-engine RMSNorm -> complete FFN -> residual-add qualification. The middle
+//! segment is explicitly assigned at initialization; the outer device is reused.
+use infr_core::{
+    fixed_runtime::{Boundary, DeviceIdentity, ExecutionDevice, FixedRuntime, SegmentSpec},
+    Activation, Backend, DType, Graph, Op, TensorDesc, TensorId, WeightSource,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+
+fn desc(rows: usize, width: usize) -> TensorDesc {
+    TensorDesc::new(vec![rows, width], DType::F32)
+}
+fn identity(backend: &str, physical: &str) -> DeviceIdentity {
+    DeviceIdentity {
+        backend: backend.into(),
+        instance: physical.into(),
+        physical: physical.into(),
+        memory_domain: "soc-system-ddr".into(),
+    }
+}
+struct Weights {
+    hidden: usize,
+    ff: usize,
+    types: [DType; 3],
+    bytes: [Vec<u8>; 3],
+}
+fn weights(model: Option<&Path>, layer: usize) -> Result<Weights, Box<dyn std::error::Error>> {
+    if let Some(model) = model {
+        let g = infr_gguf::Gguf::open(model)?;
+        let names = ["ffn_gate", "ffn_up", "ffn_down"].map(|n| format!("blk.{layer}.{n}.weight"));
+        let ts = names
+            .iter()
+            .map(|n| {
+                g.tensors()
+                    .iter()
+                    .find(|t| &t.name == n)
+                    .ok_or_else(|| format!("missing dense FFN tensor {n}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // GGUF dimensions are inner-first; engine TensorDesc is row-major outer-first.
+        if ts.iter().any(|t| t.shape.len() != 2)
+            || ts[0].shape != ts[1].shape
+            || ts[2].shape != [ts[0].shape[1], ts[0].shape[0]]
+        {
+            return Err("FFN weight geometry mismatch".into());
+        }
+        if ts
+            .iter()
+            .try_fold(0usize, |n, t| n.checked_add(t.nbytes))
+            .is_none_or(|n| n > 256 << 20)
+        {
+            return Err(
+                "probe limits source FFN weights to 256 MiB; choose a smaller dense model".into(),
+            );
+        }
+        return Ok(Weights {
+            hidden: ts[0].shape[0],
+            ff: ts[0].shape[1],
+            types: [ts[0].dtype, ts[1].dtype, ts[2].dtype],
+            bytes: [
+                g.tensor_bytes(&names[0])?.to_vec(),
+                g.tensor_bytes(&names[1])?.to_vec(),
+                g.tensor_bytes(&names[2])?.to_vec(),
+            ],
+        });
+    }
+    let hidden = 256;
+    let ff = 512;
+    let bytes = std::array::from_fn(|j| {
+        (0..hidden * ff)
+            .flat_map(|i| {
+                half::f16::from_f32((((i * 17 + j * 31) % 97) as f32 - 48.) / 512.)
+                    .to_bits()
+                    .to_le_bytes()
+            })
+            .collect()
+    });
+    Ok(Weights {
+        hidden,
+        ff,
+        types: [DType::F16; 3],
+        bytes,
+    })
+}
+struct Fixture {
+    runtime: FixedRuntime,
+    input: TensorId,
+    output: TensorId,
+}
+fn fixture(
+    outer: Arc<dyn Backend>,
+    middle: Option<Arc<dyn Backend>>,
+    rows: usize,
+    w: &Weights,
+) -> infr_core::Result<Fixture> {
+    let mut pre = Graph::new();
+    let x = pre.input(desc(rows, w.hidden));
+    let gamma = pre.weight(TensorDesc::new(vec![w.hidden], DType::F32));
+    let normalized = pre.output(desc(rows, w.hidden));
+    let residual = pre.output(desc(rows, w.hidden));
+    pre.push(Op::RmsNorm {
+        x,
+        weight: gamma,
+        dst: normalized,
+        rows: rows as u32,
+        dim: w.hidden as u32,
+        eps: 1e-6,
+    });
+    pre.push(Op::Copy {
+        src: x,
+        dst: residual,
+        n: (rows * w.hidden) as u32,
+        src_off: 0,
+        dst_off: 0,
+    });
+    let mut ffn = Graph::new();
+    let fx = ffn.input(desc(rows, w.hidden));
+    let wg = ffn.weight(TensorDesc::new(vec![w.ff, w.hidden], w.types[0]));
+    let wu = ffn.weight(TensorDesc::new(vec![w.ff, w.hidden], w.types[1]));
+    let wd = ffn.weight(TensorDesc::new(vec![w.hidden, w.ff], w.types[2]));
+    let gate = ffn.internal(desc(rows, w.ff));
+    let up = ffn.internal(desc(rows, w.ff));
+    let act = ffn.internal(desc(rows, w.ff));
+    let fy = ffn.output(desc(rows, w.hidden));
+    for (weight, dst) in [(wg, gate), (wu, up)] {
+        ffn.push(Op::Linear {
+            x: fx,
+            weight,
+            dst,
+            m: rows as u32,
+            in_f: w.hidden as u32,
+            out_f: w.ff as u32,
+            w_off: 0,
+        });
+    }
+    ffn.push(Op::GatedAct {
+        gate,
+        up,
+        dst: act,
+        rows: rows as u32,
+        nff: w.ff as u32,
+        act: Activation::Silu,
+        up_off: 0,
+        up_stride: 0,
+        gate_stride: 0,
+        gate_block_width: 0,
+        swiglu_clamp: None,
+    });
+    ffn.push(Op::Linear {
+        x: act,
+        weight: wd,
+        dst: fy,
+        m: rows as u32,
+        in_f: w.ff as u32,
+        out_f: w.hidden as u32,
+        w_off: 0,
+    });
+    let mut post = Graph::new();
+    let px = post.input(desc(rows, w.hidden));
+    let skip = post.input(desc(rows, w.hidden));
+    let y = post.output(desc(rows, w.hidden));
+    post.push(Op::Add {
+        a: px,
+        b: skip,
+        dst: y,
+        n: (rows * w.hidden) as u32,
+    });
+    let mut devices = vec![ExecutionDevice {
+        identity: identity("outer", "outer:0"),
+        backend: outer,
+    }];
+    let mid = if let Some(b) = middle {
+        devices.push(ExecutionDevice {
+            identity: identity("hexagon", "htp:0"),
+            backend: b,
+        });
+        1
+    } else {
+        0
+    };
+    let mut runtime = FixedRuntime::prepare(
+        devices,
+        vec![
+            SegmentSpec {
+                device: 0,
+                graph: pre,
+            },
+            SegmentSpec {
+                device: mid,
+                graph: ffn,
+            },
+            SegmentSpec {
+                device: 0,
+                graph: post,
+            },
+        ],
+        vec![
+            Boundary {
+                producer: 0,
+                output: normalized,
+                consumer: 1,
+                input: fx,
+            },
+            Boundary {
+                producer: 1,
+                output: fy,
+                consumer: 2,
+                input: px,
+            },
+            Boundary {
+                producer: 0,
+                output: residual,
+                consumer: 2,
+                input: skip,
+            },
+        ],
+    )?;
+    runtime.upload(0, gamma, bytemuck::cast_slice(&vec![1f32; w.hidden]))?;
+    for (id, data) in [wg, wu, wd].into_iter().zip(&w.bytes) {
+        runtime.upload(1, id, data)?;
+    }
+    Ok(Fixture {
+        runtime,
+        input: x,
+        output: y,
+    })
+}
+fn option(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args().collect();
+    if args.iter().any(|s| s == "--help") {
+        println!("npu-probe --mode cpu|hexagon|mixed --runtime-dir DIR [--rows 1] [--repeat 10] [--model GGUF --layer 0] [--vulkan-device 0]\nMixed mode: this engine's Vulkan RMSNorm -> native Hexagon complete FFN -> same Vulkan residual. No runtime CPU compute fallback. --model validates an actual model FFN, not text generation.");
+        return Ok(());
+    }
+    let allowed = [
+        "--mode",
+        "--runtime-dir",
+        "--rows",
+        "--repeat",
+        "--model",
+        "--layer",
+        "--vulkan-device",
+    ];
+    let mut seen = std::collections::HashSet::new();
+    if !(args.len() - 1).is_multiple_of(2)
+        || args[1..]
+            .chunks_exact(2)
+            .any(|pair| !allowed.contains(&pair[0].as_str()) || !seen.insert(pair[0].as_str()))
+    {
+        return Err("unknown, duplicate or missing option; use --help".into());
+    }
+    let mode = option(&args, "--mode").unwrap_or_else(|| "hexagon".into());
+    if !["cpu", "hexagon", "mixed"].contains(&mode.as_str()) {
+        return Err("unknown mode".into());
+    }
+    let rows: usize = option(&args, "--rows")
+        .unwrap_or_else(|| "1".into())
+        .parse()?;
+    let repeat: usize = option(&args, "--repeat")
+        .unwrap_or_else(|| "10".into())
+        .parse()?;
+    if rows == 0 || rows > 512 || repeat == 0 || repeat > 10000 {
+        return Err("rows must be 1..512, repeat 1..10000".into());
+    }
+    let model = option(&args, "--model").map(PathBuf::from);
+    let layer = option(&args, "--layer")
+        .unwrap_or_else(|| "0".into())
+        .parse()?;
+    let w = weights(model.as_deref(), layer)?;
+    if rows
+        .checked_mul(w.hidden.max(w.ff))
+        .is_none_or(|n| n > (16 << 20))
+    {
+        return Err("probe activation exceeds 64 MiB".into());
+    }
+    let cpu: Arc<dyn Backend> = Arc::new(infr_cpu::CpuBackend::new_with(Arc::new(
+        infr_core::config::Config::default(),
+    )));
+    let mut reference = fixture(cpu.clone(), None, rows, &w)?;
+    let (outer, middle): (Arc<dyn Backend>, Option<Arc<dyn Backend>>) = if mode == "cpu" {
+        (cpu.clone(), None)
+    } else {
+        let dir = option(&args, "--runtime-dir")
+            .ok_or("--runtime-dir is required; NPU unavailability is an error")?;
+        let h = infr_hexagon::HexagonBackend::open(Path::new(&dir), 0)?;
+        println!(
+            "native_npu={} runtime_commit={} fixed_placement=true cpu_compute_fallback=false",
+            h.name(),
+            h.runtime_commit
+        );
+        let h: Arc<dyn Backend> = Arc::new(h);
+        if mode == "hexagon" {
+            (cpu.clone(), Some(h))
+        } else {
+            #[cfg(feature = "vulkan")]
+            {
+                let index = option(&args, "--vulkan-device")
+                    .unwrap_or_else(|| "0".into())
+                    .parse()?;
+                (
+                    Arc::new(infr_vulkan::VulkanBackend::new_on_with(
+                        index,
+                        Arc::new(infr_core::config::Config::default()),
+                    )?),
+                    Some(h),
+                )
+            }
+            #[cfg(not(feature = "vulkan"))]
+            {
+                return Err("mixed mode requires building with --features vulkan".into());
+            }
+        }
+    };
+    let start = Instant::now();
+    let mut candidate = fixture(outer, middle, rows, &w)?;
+    println!("prepared_ms={:.3} rows={rows} hidden={} ffn={} devices={} memory_domains={} staging_bytes={}",start.elapsed().as_secs_f64()*1e3,w.hidden,w.ff,candidate.runtime.device_count(),candidate.runtime.memory_domain_count(),candidate.runtime.staging_bytes());
+    let mut expected = vec![0f32; rows * w.hidden];
+    let mut actual = expected.clone();
+    let mut elapsed = 0.;
+    for iteration in 0..repeat {
+        let input: Vec<f32> = (0..rows * w.hidden)
+            .map(|i| ((i * 7 + iteration * 13) % 101) as f32 / 50. - 1.)
+            .collect();
+        reference
+            .runtime
+            .upload(0, reference.input, bytemuck::cast_slice(&input))?;
+        reference.runtime.execute()?;
+        reference
+            .runtime
+            .download(2, reference.output, bytemuck::cast_slice_mut(&mut expected))?;
+        candidate
+            .runtime
+            .upload(0, candidate.input, bytemuck::cast_slice(&input))?;
+        let t = Instant::now();
+        candidate.runtime.execute()?;
+        elapsed += t.elapsed().as_secs_f64();
+        candidate
+            .runtime
+            .download(2, candidate.output, bytemuck::cast_slice_mut(&mut actual))?;
+        let mut error = 0f64;
+        let mut norm = 0f64;
+        let mut max = 0f32;
+        for (&a, &b) in actual.iter().zip(&expected) {
+            if !a.is_finite() || !b.is_finite() {
+                return Err("nonfinite output".into());
+            }
+            error += ((a - b) as f64).powi(2);
+            norm += (b as f64).powi(2);
+            max = max.max((a - b).abs());
+        }
+        let rel = (error / norm.max(1e-20)).sqrt();
+        println!("iteration={iteration} max_abs={max:.6} relative_l2={rel:.6}");
+        if rel > 0.03 {
+            return Err("numeric qualification failed".into());
+        }
+    }
+    println!("PASS mode={mode} repeat={repeat} avg_segment_chain_ms={:.3}; includes CPU-mediated boundaries; not LLM tok/s",elapsed*1e3/repeat as f64);
+    Ok(())
+}

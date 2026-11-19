@@ -1413,6 +1413,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "infr-hexagon"
+version = "1.4.0"
+dependencies = [
+ "bytemuck",
+ "half",
+ "infr-core",
+ "infr-cpu",
+ "infr-gguf",
+ "infr-vulkan",
+ "libloading",
+]
+
+[[package]]
 name = "infr-host"
 version = "1.4.0"
 dependencies = [
