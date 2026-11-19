@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content"><meta name="color-scheme" content="light dark"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"><title>MoE4All Engine · 界面预览</title><link rel="icon" href="icon.svg"><link rel="stylesheet" href="style.css"></head>
+<body>
+<div id="preview-tools" class="preview-tools"><span><i></i><b>交互预览</b><span class="preview-note">仅演示界面，不运行模型或上传报告</span></span><div class="preview-controls"><button data-screen="desktop" aria-pressed="true">桌面</button><button data-screen="phone" aria-pressed="false">手机</button><button data-screen="tablet" aria-pressed="false">平板</button><button id="preview-rotate" title="横竖屏切换" aria-label="横竖屏切换">↻</button><button id="preview-keyboard" aria-pressed="false" title="模拟软键盘">键盘</button></div></div>
+<div id="device-frame" class="device-frame"><div id="app" class="app">
+<header class="topbar"><a class="brand" href="https://moe4all.com/" target="_blank" rel="noopener"><img src="icon.svg" alt=""><span>MoE4All <small>Engine</small></span></a><span id="breadcrumb" class="breadcrumb"></span><div class="top-actions"><button id="theme" class="icon-button" aria-label="外观" title="外观">◐</button><button id="language" class="text-button" aria-label="Switch language">EN</button><button id="menu" class="icon-button" aria-label="更多选项" title="更多选项">···</button></div></header>
+<main id="stage" class="stage" tabindex="-1"></main>
+<footer id="footer" class="footer"></footer>
+<div id="overlay" class="overlay" hidden><section id="dialog" class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title" tabindex="-1"><header class="dialog-header"><div><span id="dialog-eyebrow" class="eyebrow"></span><h2 id="dialog-title"></h2></div><button id="dialog-close" class="icon-button" aria-label="关闭">×</button></header><div id="dialog-body" class="dialog-body"></div><footer id="dialog-footer" class="dialog-footer"></footer></section></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+</div><div id="mock-keyboard" class="mock-keyboard" hidden aria-hidden="true"><div>q w e r t y u i o p</div><div>a s d f g h j k l</div><div>⇧ z x c v b n m ⌫</div><div class="keyboard-space">123　　　　　空格　　　　　↵</div></div></div>
+<input id="file-picker" type="file" accept=".gguf" hidden><input id="config-picker" type="file" accept=".json,application/json" hidden><input id="image-picker" type="file" accept="image/*" hidden>
+<script src="schema.js"></script><script src="host.js"></script><script src="app.js"></script>
+</body></html>
