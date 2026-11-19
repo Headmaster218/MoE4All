@@ -248,7 +248,8 @@ public final class MainActivity extends Activity {
         try{
           JSONObject request=obj(text);String type=request.getString("type");Object answer; switch(type){
             case "bootstrap": {
-              NativeBridge.app(action("initialize").put("data_root",getFilesDir().getAbsolutePath()).put("cache_root",getCacheDir().getAbsolutePath()));
+              NpuRuntime.prepare(MainActivity.this);
+              NativeBridge.app(action("initialize").put("data_root",getFilesDir().getAbsolutePath()).put("cache_root",getCacheDir().getAbsolutePath()).put("native_library_dir",getApplicationInfo().nativeLibraryDir));
               JSONObject caps;
               try{caps=NativeBridge.app(action("capabilities"));}catch(Exception unsupported){caps=new JSONObject().put("llm",true).put("vision",false).put("embedding",false).put("transcription",false).put("speech",false).put("max_new_tokens",32768);}
               caps.put("max_parallel",4);

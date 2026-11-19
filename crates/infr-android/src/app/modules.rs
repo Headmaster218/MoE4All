@@ -5,6 +5,9 @@ use infr_host::EmbeddingGeneratorAdapter;
 
 pub(super) struct Sources(HashMap<String, ModelSource>);
 impl Sources {
+    pub(super) fn has_vision(&self) -> bool {
+        self.0.contains_key("vision")
+    }
     pub fn open(inputs: HashMap<String, SourceOptions>) -> Result<Self> {
         let mut sources = HashMap::new();
         for (kind, source) in inputs {
@@ -89,9 +92,23 @@ impl Modules {
                     timeout,
                 )?)
             } else {
+                // Fixed initialization-time placement: auxiliary embedding remains
+                // on Vulkan0 when the LLM is explicitly assigned to Hexagon.
+                let module_cfg = if cfg
+                    .device
+                    .dev
+                    .as_deref()
+                    .is_some_and(|v| v.starts_with("NPU"))
+                {
+                    let mut separate = (*cfg).clone();
+                    separate.device.dev = Some("Vulkan0".into());
+                    Arc::new(separate)
+                } else {
+                    cfg.clone()
+                };
                 Box::new(NativeEmbeddingEngine::load_vulkan_with_idle(
                     &source.path,
-                    cfg.clone(),
+                    module_cfg,
                     timeout,
                 )?)
             };

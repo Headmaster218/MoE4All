@@ -22,6 +22,7 @@ use std::{
 
 mod benchmark;
 mod modules;
+mod npu;
 const MAX_REPLY_BYTES: usize = 512 * 1024;
 
 pub(crate) struct Host {
@@ -40,6 +41,7 @@ pub(crate) struct Host {
 }
 pub(crate) struct Session {
     pub engine: Option<Arc<infr_llama::parallel::ParallelSeam>>,
+    pub backend_chat: Option<infr_llama::chat::BackendDenseChat>,
     generator: Arc<TrackedGenerator>,
     pub cfg: Arc<Config>,
     pub source: ModelSource,
@@ -351,6 +353,31 @@ fn resolved_config(options: &LoadOptions, paths: &RuntimePaths) -> Result<Arc<Co
         cfg.device.ubatch = Some(options.ubatch);
         cfg.device.ubatch_specified = true;
     }
+    if options.device.starts_with("NPU") {
+        ensure!(
+            options.parallel == 1,
+            "NPU text sessions currently require one slot"
+        );
+        ensure!(
+            options.ubatch <= 256,
+            "NPU prefill chunks currently support at most 256 tokens"
+        );
+        ensure!(
+            options
+                .kv_type
+                .as_deref()
+                .is_none_or(|v| v == "auto" || v == "f16"),
+            "initial NPU KV requires F16"
+        );
+        cfg.device.ubatch = Some(if options.ubatch == 0 {
+            64
+        } else {
+            options.ubatch
+        });
+        cfg.device.ubatch_specified = true;
+        cfg.kv.type_k = Some(infr_core::DType::F16);
+        cfg.kv.type_v = Some(infr_core::DType::F16);
+    }
     cfg.sampling.no_think = options.no_think;
     cfg.sampling.reasoning_effort = options.reasoning_effort;
     if let Some(kind) = options.kv_type.as_deref().filter(|value| *value != "auto") {
@@ -573,9 +600,19 @@ pub fn dispatch(request: Value) -> Result<Value> {
     };
     match action {
         "capabilities" => Ok(
-            json!({"llm":true,"vision":true,"embedding":true,"transcription":true,"speech":cfg!(feature="tts"),"max_new_tokens":65536,"synthetic_benchmark":false,"manual_overrides":true}),
+            json!({"llm":true,"vision":true,"embedding":true,"transcription":true,"speech":cfg!(feature="tts"),"npu":true,"max_new_tokens":65536,"synthetic_benchmark":false,"manual_overrides":true}),
         ),
+        "npu_diagnostics" => {
+            ensure!(
+                !host().operation.load(Ordering::Acquire),
+                "engine is busy; run diagnostics after the current operation"
+            );
+            Ok(npu::diagnostics(
+                request["smoke"].as_bool().unwrap_or(false),
+            ))
+        }
         "initialize" => {
+            npu::initialize(&request)?;
             let data = Path::new(
                 request["data_root"]
                     .as_str()
@@ -673,6 +710,13 @@ pub fn dispatch(request: Value) -> Result<Value> {
 fn load(mut options: LoadOptions) -> Result<Value> {
     // Duplicate Java-owned descriptors before returning to JNI or spawning a worker.
     let module_sources = modules::Sources::open(std::mem::take(&mut options.modules))?;
+    if options.device.starts_with("NPU") {
+        ensure!(options.llm_enabled,"NPU selection currently applies to the LLM; select Vulkan or CPU for standalone auxiliary modules");
+        ensure!(
+            !module_sources.has_vision(),
+            "NPU LLM image input is not enabled in this build; select Vulkan for vision"
+        );
+    }
     if !options.llm_enabled {
         return modules::load_only(options, module_sources);
     }
@@ -734,7 +778,9 @@ fn load(mut options: LoadOptions) -> Result<Value> {
         view["pending_model"] = json!({"name":source.name,"storage_bytes":source.bytes});
         view["pending_configuration"] = infr_host::benchmark_hardware::configured(
             &cfg,
-            if options.device == "cpu" {
+            if options.device.starts_with("NPU") {
+                "Hexagon"
+            } else if options.device == "cpu" {
                 "CPU"
             } else {
                 "Vulkan"
@@ -753,10 +799,41 @@ fn load(mut options: LoadOptions) -> Result<Value> {
             let model = infr_llama::SeamModel::load_with(&source.path, None, cfg.clone())?;
             let metadata =
                 infr_host::benchmark_hardware::model(model.gguf(), &source.name, source.bytes);
+            let mut backend_chat = None;
             let (engine, inner): (
                 Option<Arc<infr_llama::parallel::ParallelSeam>>,
                 Arc<dyn ChatGenerator>,
-            ) = if cfg.device.dev.as_deref() == Some("cpu") {
+            ) = if let Some(index) = options.device.strip_prefix("NPU") {
+                ensure!(
+                    options.parallel == 1,
+                    "initial NPU session supports one slot; choose one slot before loading"
+                );
+                let index = index.parse::<usize>().context("invalid NPU device index")?;
+                let backend = npu::open(index)?;
+                backend
+                    .qualify()
+                    .context("NPU operator known-answer test failed")?;
+                let mut chat = infr_llama::chat::BackendDenseChat::new(
+                    model,
+                    Box::new(backend),
+                    if options.context == 0 {
+                        2048
+                    } else {
+                        options.context
+                    },
+                )?;
+                chat.prepare()
+                    .context("NPU full-model preparation failed; no CPU fallback was attempted")?;
+                backend_chat = Some(chat.clone());
+                (
+                    None,
+                    Arc::new(infr_host::SeamGenerator::new(
+                        &source.path,
+                        Box::new(chat),
+                        cfg.clone(),
+                    )?),
+                )
+            } else if cfg.device.dev.as_deref() == Some("cpu") {
                 let chat = infr_llama::chat::CpuDenseChat::new(model);
                 (
                     None,
@@ -787,9 +864,10 @@ fn load(mut options: LoadOptions) -> Result<Value> {
                 !abort.load(Ordering::Acquire) && !host().closing.load(Ordering::Acquire),
                 "model load cancelled"
             );
-            let info = json!({"name":source.name,"bytes":source.bytes,"device":engine.as_ref().map(|e|e.device_name()).unwrap_or_else(||"CPU".into()),
-                "context":engine.as_ref().map(|e|e.max_ctx()),"parallel":options.parallel,
-                "configuration":infr_host::benchmark_hardware::configured(&cfg,if engine.is_some(){"Vulkan"}else{"CPU"})});
+            let is_npu = options.device.starts_with("NPU");
+            let info = json!({"name":source.name,"bytes":source.bytes,"device":engine.as_ref().map(|e|e.device_name()).unwrap_or_else(||if is_npu{options.device.clone()}else{"CPU".into()}),
+                "context":engine.as_ref().map(|e|e.max_ctx()).or_else(||is_npu.then_some(if options.context==0{2048}else{options.context})),"parallel":options.parallel,
+                "configuration":infr_host::benchmark_hardware::configured(&cfg,if is_npu{"Hexagon"}else if engine.is_some(){"Vulkan"}else{"CPU"})});
             let generator = Arc::new(TrackedGenerator {
                 inner,
                 active: Mutex::new(HashMap::new()),
@@ -797,6 +875,7 @@ fn load(mut options: LoadOptions) -> Result<Value> {
             });
             *host().session.lock().unwrap() = Some(Arc::new(Session {
                 engine,
+                backend_chat,
                 generator,
                 cfg,
                 source,
@@ -1006,7 +1085,9 @@ fn error_report(request: &Value) -> Result<Value> {
         .map(|session| {
             infr_host::benchmark_hardware::configured(
                 &session.cfg,
-                if session.engine.is_some() {
+                if session.backend_chat.is_some() {
+                    "Hexagon"
+                } else if session.engine.is_some() {
                     "Vulkan"
                 } else {
                     "CPU"

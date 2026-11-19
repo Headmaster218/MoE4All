@@ -16,6 +16,7 @@ tts = ["dep:infr-tts", "infr-server/tts"]
 [dependencies]
 infr-core.workspace = true
 infr-vulkan.workspace = true
+infr-hexagon = { path = "../infr-hexagon" }
 infr-reports.workspace = true
 infr-host.workspace = true
 infr-engine.workspace = true
@@ -37,3 +38,4 @@ anyhow.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+infr-cpu.workspace = true

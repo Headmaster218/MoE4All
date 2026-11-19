@@ -78,7 +78,8 @@ def checked(command: list[str], **kwargs) -> str:
 
 
 def build(repo: Path, ndk: Path, target_dir: Path, temp: Path, cargo_home: Path,
-          rust_sysroot: Path | None = None, lint: bool = False) -> None:
+          rust_sysroot: Path | None = None, lint: bool = False,
+          packages: tuple[str, ...] = ("infr-android", "infr-cli")) -> None:
     tools = ndk_tools(ndk)
     suffix = ".exe" if os.name == "nt" else ""
     wrapper = ".cmd" if os.name == "nt" else ""
@@ -105,7 +106,7 @@ def build(repo: Path, ndk: Path, target_dir: Path, temp: Path, cargo_home: Path,
                  "-p", "infr-android", "-p", "infr-cli", "--all-targets", "--", "-D", "warnings"],
                 cwd=repo, env=env)
     checked(["cargo", "build", "--release", "--locked", "--target", TARGET,
-             "-p", "infr-android", "-p", "infr-cli"], cwd=repo, env=env)
+             *(v for package in packages for v in ("-p",package))], cwd=repo, env=env)
 
 
 def package(repo: Path, ndk: Path, target_dir: Path, output: Path, commit: str,

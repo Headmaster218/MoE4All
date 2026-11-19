@@ -10,6 +10,7 @@ def main():
  p=argparse.ArgumentParser(__doc__)
  for key in ('sdk','jdk','ndk','native-lib','work','output','keystore'):p.add_argument('--'+key,type=P,required=True)
  p.add_argument('--create-debug-key',action='store_true');p.add_argument('--debug',action='store_true');p.add_argument('--version');p.add_argument('--version-code',type=int);p.add_argument('--api',type=int,default=36)
+ p.add_argument('--npu-runtime',type=P,help='Optional pinned native Hexagon runtime directory containing lib/ and LICENSE')
  a=p.parse_args();root=P(__file__).resolve().parents[1]
  if a.version is None:a.version=tomllib.loads((root/'Cargo.toml').read_text(encoding='utf-8'))['workspace']['package']['version']
  if a.version_code is None:
@@ -40,6 +41,10 @@ def main():
    (assets/name).write_text(text,encoding='utf-8')
   else:shutil.copy2(item,assets/name)
  shutil.copy2(source/'assets/android-host.js',assets/'android-host.js')
+ if a.npu_runtime:
+  dsp=assets/'npu';dsp.mkdir(exist_ok=True)
+  for name in ('libggml-htp-v73.so','libggml-htp-v75.so'):shutil.copy2(a.npu_runtime/'lib'/name,dsp/name)
+  legal=assets/'legal';legal.mkdir(exist_ok=True);shutil.copy2(a.npu_runtime/'LICENSE-llama.cpp.txt',legal/'LICENSE.ggml')
  resources=work/'resources.zip';unsigned=work/'unsigned.apk';classes=work/'classes';classes.mkdir(exist_ok=True);generated=work/'generated';generated.mkdir(exist_ok=True)
  run([tools/('aapt2.exe' if os.name=='nt' else 'aapt2'),'compile','--dir',source/'res','-o',resources])
  run([tools/('aapt2.exe' if os.name=='nt' else 'aapt2'),'link','-o',unsigned,'-I',android,'--manifest',source/'AndroidManifest.xml','--java',generated,'--min-sdk-version','28','--target-sdk-version',str(a.api),'--version-code',str(a.version_code),'--version-name',a.version,'-A',assets,resources]+(['--debug-mode'] if a.debug else []))
@@ -53,6 +58,10 @@ def main():
  dex=work/'dex';dex.mkdir(exist_ok=True)
  run([java,'-Xmx512m','-cp',tools/'lib/d8.jar','com.android.tools.r8.D8','--min-api','28','--lib',android,'--output',dex,jar])
  libs=work/'lib/arm64-v8a';libs.mkdir(parents=True,exist_ok=True);shutil.copy2(a.native_lib,libs/'libmoe4all_android.so')
+ if a.npu_runtime:
+  for name in ('libggml-base.so','libggml-hexagon.so'):
+   shutil.copy2(a.npu_runtime/'lib'/name,libs/name)
+   run([bin/('llvm-strip.exe' if os.name=='nt' else 'llvm-strip'),'--strip-unneeded',libs/name])
  run([bin/('llvm-strip.exe' if os.name=='nt' else 'llvm-strip'),'--strip-unneeded',libs/'libmoe4all_android.so'])
  cxx=a.ndk/'toolchains/llvm/prebuilt'/ndkhost/'sysroot/usr/lib/aarch64-linux-android/libc++_shared.so';shutil.copy2(cxx,libs/'libc++_shared.so')
  run([bin/('llvm-strip.exe' if os.name=='nt' else 'llvm-strip'),'--strip-unneeded',libs/'libc++_shared.so'])
@@ -71,6 +80,6 @@ def main():
   run([keytool,'-genkeypair','-keystore',a.keystore,'-storepass','android','-keypass','android','-alias','androiddebugkey','-keyalg','RSA','-keysize','2048','-validity','10000','-dname','CN=MoE4All Local Test,O=MoE4All,C=CN'])
  run([java,'-jar',tools/'lib/apksigner.jar','sign','--ks',a.keystore,'--ks-key-alias','androiddebugkey','--ks-pass','pass:android','--key-pass','pass:android','--out',a.output,aligned])
  run([java,'-jar',tools/'lib/apksigner.jar','verify','--verbose',a.output]);run([tools/('zipalign.exe' if os.name=='nt' else 'zipalign'),'-c','-P','16','4',a.output])
- manifest={'apk':a.output.name,'bytes':a.output.stat().st_size,'sha256':hashlib.sha256(a.output.read_bytes()).hexdigest(),'version':a.version,'abi':'arm64-v8a','min_sdk':28,'target_sdk':a.api,'signing':'local-debug','webview':'system','models_bundled':False}
+ manifest={'apk':a.output.name,'bytes':a.output.stat().st_size,'sha256':hashlib.sha256(a.output.read_bytes()).hexdigest(),'version':a.version,'abi':'arm64-v8a','min_sdk':28,'target_sdk':a.api,'signing':'local-debug','webview':'system','models_bundled':False,'hexagon':bool(a.npu_runtime),'dsp_architectures':[73,75] if a.npu_runtime else []}
  a.output.with_suffix('.manifest.json').write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8');print(json.dumps(manifest))
 if __name__=='__main__':main()

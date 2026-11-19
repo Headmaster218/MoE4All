@@ -1,56 +1,54 @@
-# Qualcomm NPU 接入准备
+# Qualcomm NPU 后端
 
-本轮目标：固定分工的跨后端执行。计算段在初始化时指定执行设备；运行时仅在该后端内部选 kernel，不跨后端重试。长期状态不迁移。CPU 的边界通知和复制，与显式分配给 CPU 后端的计算分别处理。
+## 实现范围
 
-## 已实现的必要接口
+`infr-hexagon` 把引擎自己的计算 IR 降到固定版本的原生 Hexagon 算子运行库。模型解析、计算图、分词、采样、对话和 API 仍由 MoE4All 提供，不调用外部引擎的模型加载或生成接口，不需要 QNN 转换。
 
-- `infr-core::fixed_runtime`：固定计算段、设备身份和内存域、预分配的 CPU 中转缓冲、同步完成边界。多个段可引用同一设备，不重复注册物理设备。不推导或累加各共享设备的 RAM 容量。
-- `FixedRuntime` 是阶段内部的固定计算计划，不另建会话队列或自动分配器。现有会话调度仍由 `PipelineScheduler` 负责；`MoERuntime::from_prepared_scheduler` 可接入预先构造的执行端。
-- 每个计算段保有自己的计划、权重及输入输出缓冲。跨边界只接受相同类型、形状的连续张量；转换需要在图中显式声明。第一版使用 CPU 中转，尚无 Vulkan/Hexagon 零复制互通。
-- 同一设备内的只读边界直接复用缓冲；会写入输入的消费者仍使用独立缓冲，避免改变其他消费者看到的数据。
-- 未初始化输入在执行前报错。部分执行后失败或取消使整个计划不可重放；已提交工作完成后才释放资源，不发布部分结果。
+- 设备：初始化时选择 Qualcomm HTP；目前包内含 DSP v73 / v75，分别面向 QCS9075 和 SM8650。实际可用性取决于系统固件和 FastRPC 权限。
+- 执行：权重、KV、卷积历史和 GDN 状态跨 token 保留；只在必要的输入/输出边界与 CPU 交换数据。首次上传后释放绑定缓冲的主机副本。
+- 算子：量化/F16/F32 Linear、RMSNorm、LayerNorm、RoPE / MRoPE、SiLU / GELU / Sigmoid 门控、逐元素与广播运算、拷贝、KV 写入、Flash Attention、SSM 卷积、Gated DeltaNet、Softmax、Argmax。
+- 模型：已接完整的 Qwen3.5-2B-Q4_K_M 文本前向，包括 GDN 层、全注意力层、FFN 和输出头。基础算子可由其他 dense 模型复用，尚不能据此承诺所有模型均可直接运行。
+- Prefill：支持批量因果 Attention、卷积状态更新和 GDN 扫描；App 默认 64 行，支持 1–256 行。Decode 保留持久状态。目前只开放单会话、F16 KV；MoE、NPU 视觉及 NPU Embedding 尚未开放。
 
-## Hexagon 后端
+原生运行库自身按设备能力选择 HVX/HMX kernel。初始化准备时先执行带已知答案的 RMSNorm / F16 Linear / 门控小测试，再逐节点检查实际模型的原生算子支持情况，并执行一次完整模型前向。失败会明确退出当前加载，不在运行中改到 CPU 或 Vulkan。量化投影直接绑定原生完整矩阵，以符合 HTP 的重排要求；尚未准备独立权重的量化子矩阵切片会被拒绝。
 
-`infr-hexagon` 实现现有 `Backend` 接口，通过上游 GGML 的原生 Hexagon kernel 运行库调用 FastRPC/HVX/HMX。只加载 `ggml-base` 和 Hexagon 库，直接调用 Hexagon 注册入口，不加载其他计算后端或上游调度器。保留本引擎的计算图和设备放置。
+## 多后端衔接
 
-首批语义：无偏移的 Linear、RMSNorm、连续无 clamp 的 SiLU Gate×Up、Add。权重支持 F32/F16、Q4_0/Q4_1/Q5_0/Q5_1/Q8_0、Q2_K～Q6_K 的类型转换；具体形状仍必须通过设备逐节点检查。上游可能拒绝其中某些组合，不能将适配器支持视为实机支持。
+`infr-core::fixed_runtime` 接受固定的设备表、计算段和边界。一个设备可重复承担多段，例如 Vulkan → Hexagon → 同一 Vulkan；CPU 在边界负责完成事件和传输，计算归属不会临时变化。设备身份与共享 RAM 域分开记录，避免把同一设备或同一 RAM 当成多份独立资源。
 
-权重与激活使用不同原生缓冲；权重上传标记为 WEIGHTS，由原生运行时处理布局。原生图和分配跨次复用，通过缓冲身份与修订号避免重复上传。第一版保留主机绑定缓冲与原生共享分配两份数据，尚未实现直接共享分配；不可据此宣称模型内存零复制或 RAM 减半。
+边界当前使用同步完成与已分配的主机中转缓冲，尚不是零复制。长期权重/KV/循环状态属于原来的后端；错误或中途取消后不重放已执行计算段。任意 LLM 层的跨后端自动分配及共享内存快速通道不在本次开放范围。
 
-运行库固定为 llama.cpp `b12549`，下载压缩包使用 SHA256 校验并附带原始许可证。用户端无需完整 SDK。系统必须有可用的 CDSP 固件和 FastRPC 运行库。
+## Android App
 
-## 手机验证程序
+App 与原有 Vulkan/CPU 入口共存：
 
-`crates/infr-hexagon/examples/npu_probe.rs` 测试完整块：
+1. 从系统可访问的模型文件选择 Qwen3.5-2B GGUF。
+2. 设备列表中选择 Qualcomm NPU，槽位设为 1；正常进行聊天或启动局域网 API。
+3. “更多选项 → Qualcomm NPU 诊断”查看运行库、HTP 会话、内核版本和失败原因。
+4. 加载时完成完整前向检查，成功后才显示就绪。Benchmark 使用相同会话、同一套固定 token 三段采样和压缩报告，不另载一份模型；当前 NPU 只支持 x1。
 
-```
-外部设备 RMSNorm ──→ Hexagon Gate/Up/SiLU/Down ──→ 同一外部设备残差相加
-        └──────────────── 残差 ──────────────────────────────┘
-```
+主机 `.so` 放在 Android 原生库目录；Hexagon 的 ELF32 DSP skeleton 作为资源提取到 App 私有目录，由 FastRPC 加载，不能当作 ARM64 JNI 库加载。Manifest 可选声明 `libcdsprpc.so`，不影响没有 Qualcomm NPU 的设备安装。加载插件前先检查该厂商库的可见性；捕获初始化/分配等 C++ 异常，原生日志接入 App 日志。基础库保持进程生命周期，以保护 C++ 异常处理入口；设备插件随最后一个所有者释放，回收 FastRPC 会话和性能请求。同一原生设备的调用共用一把锁，启动探测只查设备描述，不打开 DSP 计算会话。无需完整 SDK 或模型转换，只需原始 GGUF。
 
-- `--mode cpu`：本引擎 CPU 参考链。
-- `--mode hexagon`：明确指定 CPU 外段、NPU FFN；CPU 外段不是 fallback。
-- `--mode mixed`：Vulkan 外段、NPU FFN，需 `--features vulkan` 构建。
-- `--rows 1/2/4/8/128`：分别准备固定形状的计划；不在运行中换设备。
-- `--repeat N`：改变输入并重复执行，与本引擎 CPU 参考逐次比较，非有限值或相对 L2 误差超过 3% 时失败。
-- `--model PATH --layer N`：读取真实 GGUF 的 dense FFN Gate/Up/Down 原始权重，不运行完整 LLM 文本生成。拒绝不匹配的模型、超过 256 MiB 的 FFN 权重及超过 64 MiB 的单个激活。
+`build-npu-app.py` 复用现有 Rust、NDK、SDK、JDK 和运行库缓存，输出签名 APK、SHA256、源码身份与运行库清单。构建须在工作区资源租约内运行，输出遵守磁盘规范。运行库固定为 llama.cpp `b12549`，下载压缩包与各库均核验 SHA256，并附 MIT 许可证。
 
-默认合成夹具用于脱离模型排查。计时包含计算段及 CPU 衔接，不是 LLM Decode tok/s。
+## 独立运行与诊断
 
-构建使用 `scripts/build-npu-probe.py`，显式传入仓库、共享工作根、NDK、Rust 目标 sysroot 和输出目录。沿用已有缓存，并在资源协调器的 resource 租约中运行。产物包含 Android ARM64 程序、v73/v75 运行库、校验清单、`run.sh`、`Test-NPU.cmd`。Windows 双击 CMD 可通过已授权的 ADB 安装到 `/data/local/tmp/moe4all-npu-probe` 并运行 Vulkan→NPU→Vulkan 测试。直接在设备执行：
+`npu-run` 是完整模型生成程序，使用同一引擎与后端，适用于准备好相应系统运行库的 Android/Linux ARM64：
 
 ```sh
-sh /data/local/tmp/moe4all-npu-probe/run.sh --mode hexagon --rows 1 --repeat 10
-sh /data/local/tmp/moe4all-npu-probe/run.sh --mode mixed --rows 4 --repeat 10
+export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export ADSP_LIBRARY_PATH="$PWD/lib;/vendor/lib/rfsa/adsp;/vendor/dsp;/usr/lib/rfsa/adsp"
+./npu-run --runtime-dir "$PWD/lib" --model /path/Qwen3.5-2B-Q4_K_M.gguf --context 2048 --prefill-rows 64 --prompt 'The capital of France is' --tokens 32
 ```
 
-## 验证边界与后续
+`npu-probe` 保留小规模 FFN 分段诊断：`--mode hexagon` 明确分配 CPU 外段/NPU FFN，`--mode mixed` 明确分配 Vulkan 外段/NPU FFN；外段 CPU 计算是预先指定的阶段，不是失败后的 fallback。可用 `--model PATH --layer N` 读取真实 FFN 权重。
 
-主机测试覆盖固定分段、设备复用、输入完整性、错误/取消、无跨设备 fallback、量化形状校验。另用**显式 CPU 插件**检查原生 C ABI、完整 FFN 数值及上传修订逻辑；这不属于 NPU 硬件验证。
+## 验证边界
 
-手机不可用，本轮不能确认真实 FastRPC 权限、设备节点能力、NPU 数值、运行速度及持续运行稳定性。ADB shell 成功后还需普通 App 身份验收。
+主机使用显式指定的上游 CPU kernel 插件验证同一 C ABI 和降图代码，与本引擎 CPU 参考比较完整模型 token、KV、Attention、卷积及 GDN 跨图状态，并验证多后端中转与设备复用。该测试不属于 NPU 硬件性能测试。
 
-当前是后端及子图接入准备，现有 CLI 的 Vulkan MoE 自动加载入口仍沿用原路径；尚不支持通过 CLI 指定任意 LLM 层给 NPU。完整 LLM 下放、自动分层、跨后端状态转换、共享内存快速通道、GUI 设备选择和 Linux IQ9 成品包留待设备验收后继续。本轮不改变现有 Vulkan 模型的默认执行路径。
+原生运行库的驱动 abort / DSP 设备丢失不能靠 C++ 异常捕获恢复，仍需重启进程；本次不将其描述为可恢复错误。`libcdsprpc.so` 若未被 OEM 向普通 App 开放，Manifest 本身也不能绕过这个限制。
 
-上游来源：[Hexagon 后端](https://github.com/ggml-org/llama.cpp/tree/b12549/ggml/src/ggml-hexagon)、[公开 C ABI](https://github.com/ggml-org/llama.cpp/tree/b12549/ggml/include)、[固定版本产物](https://github.com/ggml-org/llama.cpp/releases/tag/b12549)。
+当前手机不可用。仍须用普通 App 身份验收：OEM `libcdsprpc.so` 的可见性、CDSP 固件/权限、真实 NPU 数值、速度、内存与持续运行。不能用 ADB shell 成功替代这些验收。Linux IQ9 的同一后端源码和独立入口已经准备，Linux 固件及成品包仍需其系统环境验证。
+
+来源：[Hexagon 算子与调度](https://github.com/ggml-org/llama.cpp/tree/b12549/ggml/src/ggml-hexagon)、[公开 C ABI](https://github.com/ggml-org/llama.cpp/tree/b12549/ggml/include)、[固定版本运行库](https://github.com/ggml-org/llama.cpp/releases/tag/b12549)、[Android 厂商原生库访问](https://developer.android.com/guide/topics/manifest/uses-native-library-element)。

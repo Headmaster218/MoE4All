@@ -171,8 +171,15 @@
   }
   async function bootstrap() {
     const data = await call('bootstrap'); config = migrate(data); capabilities = data.capabilities || {}; engineVersion = data.version.engine_version;
-    const devices = await call('foundation', { request: { operation: 'devices' } });
+    let devices=[];
+    try {devices=await call('foundation', { request: { operation: 'devices' } });}
+    catch(error){capabilities.vulkan_discovery_error=error.message;}
     const devicesUi = [{ value: '', label: '自动选择 / Automatic' }, ...(devices || []).map(device => ({ value: 'Vulkan' + device.index, label: device.name + ' · Vulkan' + device.index })), { value: 'cpu', label: 'CPU' }];
+    if(capabilities.npu){
+      try {const probe=await native('npu_diagnostics');capabilities.npu_diagnostics=probe;devicesUi.push(...(probe.devices||[]));}
+      catch(error){capabilities.npu_diagnostics={available:false,error:error.message};}
+    }
+    capabilities.default_device=devices.length?'Vulkan'+devices[0].index:capabilities.npu_diagnostics?.available?'NPU0':'cpu';
     nativeView = await native('status'); transfer = await call('download_status'); initialized = true;
     await call('ui_ready');
     clearInterval(pollTimer); pollTimer = setInterval(poll, 500);
@@ -190,15 +197,18 @@
       switch (command) {
         case 'bootstrap': return bootstrap();
         case 'network_info': return call('network_info');
+        case 'npu_diagnostics': return native('npu_diagnostics',{smoke:true});
         case 'save': { config = { ...payload.config }; const safe = { ...config }; delete safe.server_api_key; await call('save_preferences', { value: safe }); return true; }
         case 'pick_file': { if(payload.directory||payload.key==='speech_lexicon')return call('pick_directory',{key:payload.key});const chosen = await call('pick_model', { key: payload.key }); register(chosen); return chosen; }
         case 'pick_directory': return call('pick_directory', { key: payload.key || 'download_dir' });
         case 'start': {
           config = { ...payload.config }; conversation = []; lastChat = ''; startFailure='';
+          const selectedDevice=config.device||capabilities.default_device||'Vulkan0';
           const isBench = config.launch_mode === 'benchmark', needsLlm = config.launch_mode !== 'server' || config.server_llm_enabled;
           const manualDepth = Math.max(1, ...(payload.sequence || []).map(step => Number(step.depth || step.prompt || 1) + Number(step.tokens || 0)));
           const context = isBench ? Math.ceil(((config.bench_kind === 'quick' ? 6144 : config.bench_kind === 'standard' ? 30720 : config.bench_kind === 'full' ? 153600 : manualDepth) + 512 + 1024 + 256) / 1024) * 1024 : integer(config.context, 8192);
-          const parallel = isBench ? integer(config.bench_parallel, 1) : integer(config.server_parallel, 1);
+          const parallel = selectedDevice.startsWith('NPU')&&config.launch_mode==='chat'?1:isBench ? integer(config.bench_parallel, 1) : integer(config.server_parallel, 1);
+          if(selectedDevice.startsWith('NPU')&&parallel!==1)throw Error('NPU 当前支持单会话，请将槽位或 Benchmark 并发设为 1 / NPU currently supports one session; select one slot');
           const modules = {};
           for (const [flag, key, name] of [['server_vision', 'vision_projector', 'vision'], ['server_embedding', 'embedding_model', 'embedding'], ['server_transcription', 'transcription_model', 'transcription'], ['server_speech', 'speech_model', 'speech']]) {
             if (config.launch_mode === 'server' && config[flag] && (name !== 'vision' || needsLlm)) {
@@ -207,7 +217,7 @@
             }
           }
           const options = { ...(needsLlm ? { source: source(config.model) } : {}), llm_enabled: needsLlm,
-            device: config.device || 'Vulkan0', context, parallel, aggressive: config.setup_mode === 'aggressive',
+            device: selectedDevice, context, parallel, aggressive: config.setup_mode === 'aggressive',
             ubatch: config.setup_mode === 'manual' ? integer(config.ubatch, 0) : 0, threads: integer(config.threads, 4),
             ram_mib: 0, vram_mib: 0, no_think: config.think_mode === 'no-think',
             reasoning_effort: config.reasoning_effort === 'default' ? null : config.reasoning_effort,
