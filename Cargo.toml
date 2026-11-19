@@ -20,6 +20,7 @@ members = [
     "crates/infr-testkit",
     "crates/infr-vision",
     "crates/infr-reports",
+    "crates/infr-android",
     "crates/infr-host",
 ]
 

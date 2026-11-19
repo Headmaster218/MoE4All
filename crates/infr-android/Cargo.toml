@@ -1,0 +1,39 @@
+[package]
+name = "infr-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "moe4all_android"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["tts"]
+tts = ["dep:infr-tts", "infr-server/tts"]
+
+[dependencies]
+infr-core.workspace = true
+infr-vulkan.workspace = true
+infr-reports.workspace = true
+infr-host.workspace = true
+infr-engine.workspace = true
+infr-server.workspace = true
+infr-llama = { path = "../infr-llama" }
+infr-embedding.workspace = true
+infr-vision.workspace = true
+infr-audio = { path = "../infr-audio" }
+infr-tts = { path = "../infr-tts", optional = true }
+tokio.workspace = true
+axum.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+libc.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

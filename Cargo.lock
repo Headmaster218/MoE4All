@@ -1236,6 +1236,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "infr-android"
+version = "1.4.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "infr-audio",
+ "infr-core",
+ "infr-embedding",
+ "infr-engine",
+ "infr-host",
+ "infr-llama",
+ "infr-reports",
+ "infr-server",
+ "infr-tts",
+ "infr-vision",
+ "infr-vulkan",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "infr-audio"
 version = "1.4.0"
 dependencies = [
