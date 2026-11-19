@@ -12,6 +12,8 @@ use std::collections::HashMap;
 
 pub const ARCH: &str = "deepseek41";
 
+pub mod engram;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerRole {
     pub layer: usize,
