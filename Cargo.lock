@@ -1284,6 +1284,7 @@ dependencies = [
  "infr-hub",
  "infr-llama",
  "infr-prof-rt",
+ "infr-reports",
  "infr-server",
  "infr-tts",
  "infr-vision",
@@ -1453,6 +1454,21 @@ dependencies = [
 [[package]]
 name = "infr-prof-rt"
 version = "1.4.0"
+
+[[package]]
+name = "infr-reports"
+version = "1.4.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "flate2",
+ "getrandom 0.3.4",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+]
 
 [[package]]
 name = "infr-server"

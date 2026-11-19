@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 infr-core.workspace = true
+infr-reports.workspace = true
 infr-prof-rt.workspace = true
 infr-vulkan.workspace = true
 infr-hub.workspace = true

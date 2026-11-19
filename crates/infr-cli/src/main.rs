@@ -10,8 +10,7 @@ mod benchmark_artifact;
 mod benchmark_hardware;
 mod diagnostics;
 mod speech;
-mod submission;
-mod submission_validation;
+use infr_reports::{submission, submission_validation};
 mod transcription;
 
 #[derive(Parser)]
