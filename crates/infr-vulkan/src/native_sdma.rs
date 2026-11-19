@@ -234,7 +234,18 @@ impl Pool {
         let device = backend.shared.native_sdma.device(backend)?;
         let result = (|| -> Result<Arc<Self>> {
             let mut free = Vec::new();
-            for _ in 0..2 {
+            // Prefill encodes a new command while two submitted segments still own their IBs.
+            // Decode retains its original two-bank lookahead budget. Allocate before ownership,
+            // never in a hot recorder or by overwriting an in-flight bank.
+            let banks = if backend.cfg().paging.prefill_hit_first
+                && backend.cfg().paging.prefill_gpu_copy_mode
+                    == infr_core::config::PrefillCopyMode::Auto
+            {
+                crate::recorder::MAX_COMPUTE_INFLIGHT + 1
+            } else {
+                2
+            };
+            for _ in 0..banks {
                 let buffer: Arc<dyn Buffer> =
                     Arc::from(backend.alloc_unified_mapped_metadata(BANK_BYTES)?);
                 if !crate::pager::coherent_metadata_mapping(buffer.as_ref())? {
@@ -709,6 +720,7 @@ mod tests {
         use infr_core::backend::{Backend, BufferUsage};
         let mut cfg = infr_core::config::Config::default();
         cfg.device.dev = Some(std::env::var("MOE4ALL_TEST_DEVICE").expect("select idle GPU"));
+        cfg.paging.prefill_hit_first = true;
         let backend = VulkanBackend::new_with(Arc::new(cfg)).unwrap();
         const MIB: usize = 1024 * 1024;
         let layout = crate::unified::ExpertArenaLayout::build(
@@ -731,6 +743,17 @@ mod tests {
         );
         let pool =
             Pool::new(&backend).expect("native admission must succeed on the selected test device");
+        let leases: Vec<_> = (0..crate::recorder::MAX_COMPUTE_INFLIGHT + 1)
+            .map(|_| {
+                pool.checkout()
+                    .expect("pending segments plus current encoder")
+            })
+            .collect();
+        assert!(
+            pool.checkout().is_none(),
+            "the metadata budget stays bounded"
+        );
+        drop(leases);
         assert!(pool.free.lock().unwrap().iter().all(|bank| {
             crate::pager::coherent_metadata_mapping(bank.buffer.as_ref()).unwrap()
         }));
@@ -747,8 +770,12 @@ mod tests {
         let out = backend
             .alloc_unified(65536, crate::unified::UnifiedVramClass::LlmRuntime)
             .unwrap();
-        let jobs = backend.alloc(32, BufferUsage::Activations).unwrap();
-        let count = backend.alloc(4, BufferUsage::Activations).unwrap();
+        // Exercise production Prefill metadata in the model's mixed arena, rather than using
+        // generic Activations that happen to carry a BDA only in a synthetic all-mapped pool.
+        let jobs = crate::pager::PrefillGpu::metadata(&backend, 32, true).unwrap();
+        let count = crate::pager::PrefillGpu::metadata(&backend, 4, true).unwrap();
+        assert!(crate::pager::coherent_metadata_mapping(jobs.as_ref()).unwrap());
+        assert!(jobs.device_addr().is_some() && count.device_addr().is_some());
         let directory = backend.alloc(16, BufferUsage::Activations).unwrap();
         let spans = backend.alloc(16, BufferUsage::Activations).unwrap();
         backend

@@ -116,6 +116,8 @@ pub(crate) const RESIDENT_SEED_WORD: usize = 5 + 2 * RESIDENT_MAX_LAYERS;
 pub(crate) const RESIDENT_CONTROL_BYTES: usize = (RESIDENT_SEED_WORD + 1) * 4;
 // Resident journal ABI shared with gpu_resident_{check,hit_check}.comp. Keep routed ids and
 // per-row masks disjoint for every supported cohort, including eight rows x top-16.
+/// Generic compute may keep two submitted segments while encoding the next one.
+pub(crate) const MAX_COMPUTE_INFLIGHT: usize = 2;
 pub(crate) const RESIDENT_JOURNAL_ID_WORDS: usize = infr_core::backend::MAX_DECODE_ROWS * 16;
 pub(crate) const RESIDENT_JOURNAL_MASK_WORD: usize = RESIDENT_JOURNAL_ID_WORDS;
 pub(crate) const RESIDENT_JOURNAL_MASK_WORDS: usize = infr_core::backend::MAX_DECODE_ROWS;

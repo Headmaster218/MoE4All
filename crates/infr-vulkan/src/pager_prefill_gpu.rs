@@ -130,6 +130,22 @@ impl MoePagerSession {
     }
 }
 impl PrefillGpu {
+    /// Work and job tables are read by the CPU recovery service and by native SDMA's GPU
+    /// packet producer. Mixed arenas must choose a coherent BDA shard explicitly; an ordinary
+    /// Runtime allocation can otherwise fall back to a Readback buffer without a device address.
+    pub(crate) fn metadata(
+        be_: &VulkanBackend,
+        bytes: usize,
+        native_candidate: bool,
+    ) -> Result<Arc<dyn Buffer>> {
+        if native_candidate {
+            if let Ok(buffer) = be_.alloc_unified_mapped_metadata(bytes) {
+                return Ok(Arc::from(buffer));
+            }
+        }
+        Ok(Arc::from(be_.alloc(bytes, BufferUsage::Readback)?))
+    }
+
     pub(crate) fn new(be_: &VulkanBackend, input: PrefillGpuInput) -> Result<Option<Self>> {
         let owner = match input.owner {
             Some(v) => v,
@@ -156,18 +172,12 @@ impl PrefillGpu {
         let directory = alloc(input.directory.len() * 4)?;
         let spans = alloc(input.spans.len() * 4)?;
         let mixed = input.directory.chunks_exact(4).any(|s| s[2] != 0 && s[1] == 0);
-        let native_candidate = owner.native_sdma.is_some() && !mixed
+        let native_candidate = be_.cfg().paging.prefill_gpu_copy_mode
+            == infr_core::config::PrefillCopyMode::Auto
+            && owner.native_sdma.is_some() && !mixed
             && crate::native_sdma::span_certificate(&input.directory, &input.spans);
-        let metadata = |bytes| -> Result<Arc<dyn Buffer>> {
-            if native_candidate {
-                if let Ok(buffer) = alloc(bytes) {
-                    if gpu_copy::coherent_metadata_mapping(buffer.as_ref())? { return Ok(buffer); }
-                }
-            }
-            Ok(Arc::from(be_.alloc(bytes, BufferUsage::Readback)?))
-        };
-        let work = metadata(32 * 4)?;
-        let jobs = metadata(512 * 3 * 32)?;
+        let work = Self::metadata(be_, 32 * 4, native_candidate)?;
+        let jobs = Self::metadata(be_, 512 * 3 * 32, native_candidate)?;
         let log = Arc::<dyn Buffer>::from(be_.alloc(
             crate::recorder::RESIDENT_MAX_LAYERS * 64,
             BufferUsage::Readback,
@@ -194,7 +204,11 @@ impl PrefillGpu {
                 (log.as_ref(), &vec![0u8; log.len_bytes()]),
             ],
         )?;
-        let native_sdma = native_candidate && work.device_addr().is_some() && jobs.device_addr().is_some();
+        let native_sdma = native_candidate
+            && [&work, &jobs, &directory, &spans]
+                .iter()
+                .all(|buffer| buffer.device_addr().is_some());
+        tracing::debug!(native_sdma, mixed, "Hit-first Prefill transport admitted");
         let continuation = if mixed && be_.shared.conditional_rendering.is_some() {
             let control = Arc::<dyn Buffer>::from(be_.alloc(16, BufferUsage::Readback)?);
             let flags = alloc(crate::recorder::RESIDENT_MAX_LAYERS * 4)?;

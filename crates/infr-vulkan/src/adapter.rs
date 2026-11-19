@@ -13233,7 +13233,7 @@ fn execute_static_walk(
     /// chunk) is what made RADV report `Not enough memory for command submission` on the 2-CU
     /// iGPU under the validation layer. Two keeps the pipeline full — the CPU records segment
     /// N+1 while the GPU chews N — at a bounded, constant cost.
-    const MAX_INFLIGHT: usize = 2;
+    const MAX_INFLIGHT: usize = crate::recorder::MAX_COMPUTE_INFLIGHT;
     // Submitted-but-unwaited segments, oldest first. They hold command buffers/descriptor pools
     // the GPU is still reading, so they must outlive every buffer they reference — `transient`,
     // `pool` and the scratch arena all live to the end of this function, and the drain below
@@ -18598,7 +18598,7 @@ fn submit_prefill_compute<'a>(
         let pending_limit = if ps.prefill_copy_sync.is_some() {
             2 * crate::recorder::RESIDENT_MAX_LAYERS + 4
         } else {
-            2
+            crate::recorder::MAX_COMPUTE_INFLIGHT
         };
         while ps.compute_pending.len() > pending_limit {
             let old = ps.compute_pending.pop_front().expect("len > 2");
