@@ -92,10 +92,10 @@ fn prefill_copy_schedule_has_typed_file_and_cli_overrides() {
 }
 
 #[test]
-fn decode_prewake_is_opt_in_and_shared_by_cli_and_file_configuration() {
+fn decode_prewake_defaults_on_and_can_be_overridden_or_disabled() {
     let default = Config::default();
-    assert_eq!(default.device.decode_prewake_dispatches, 0);
-    assert_eq!(default.device.decode_prewake_lead_us, 0);
+    assert_eq!(default.device.decode_prewake_dispatches, 384);
+    assert_eq!(default.device.decode_prewake_lead_us, 2000);
     for layer in [
         cli_layer(&[
             "device.decode_prewake_dispatches=16",
@@ -106,6 +106,17 @@ fn decode_prewake_is_opt_in_and_shared_by_cli_and_file_configuration() {
         let cfg = Config::load_from_layers(&[layer]);
         assert_eq!(cfg.device.decode_prewake_dispatches, 16);
         assert_eq!(cfg.device.decode_prewake_lead_us, 2000);
+    }
+    for layer in [
+        cli_layer(&["device.decode_prewake_dispatches=0"]),
+        file_layer("[device]\ndecode_prewake_dispatches=0\n"),
+    ] {
+        assert_eq!(
+            Config::load_from_layers(&[layer])
+                .device
+                .decode_prewake_dispatches,
+            0
+        );
     }
 }
 

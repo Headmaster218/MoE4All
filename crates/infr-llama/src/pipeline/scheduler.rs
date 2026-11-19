@@ -398,7 +398,12 @@ struct SessionPreparationTransaction {
     replies: Vec<Option<Result<super::PreparedSession>>>,
 }
 
-fn decode_batch_rows(active: usize, stages: usize, requested: usize, supported: usize) -> usize {
+pub(crate) fn decode_batch_rows(
+    active: usize,
+    stages: usize,
+    requested: usize,
+    supported: usize,
+) -> usize {
     let active = active.max(1);
     let cap = if requested == 0 {
         active.div_ceil(stages.max(1))

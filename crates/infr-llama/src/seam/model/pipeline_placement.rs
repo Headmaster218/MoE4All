@@ -12,7 +12,20 @@ use std::sync::Arc;
 #[derive(Clone, Copy)]
 struct StageCandidate {
     seconds: f64,
+    decode_rows: usize,
     resident_rows: Option<usize>,
+    prefill_seconds_per_token: f64,
+}
+
+impl StageCandidate {
+    fn placement_seconds(self, goal: PlacementGoal) -> f64 {
+        match goal {
+            PlacementGoal::Latency => self.seconds,
+            // Heterogeneous devices may coalesce different row counts. The
+            // bottleneck is their service rate, not incomparable batch durations.
+            PlacementGoal::Throughput => self.seconds / self.decode_rows as f64,
+        }
+    }
 }
 
 fn resident_constraint(raw: &str, devices: &[usize]) -> Result<Option<HashSet<usize>>> {
@@ -203,14 +216,6 @@ impl SeamModel {
         let ring = seam::kv_ring_wanted(&self.cfg, &self.ecfg);
         let k = seam::vulkan_kv_fmt_for_budget(&self.cfg, &self.ecfg, self.ecfg.kv.type_k);
         let v = seam::vulkan_kv_fmt_for_budget(&self.cfg, &self.ecfg, self.ecfg.kv.type_v);
-        let rows = if enhanced {
-            slots.div_ceil(devices.len()).clamp(1, 8)
-        } else {
-            1
-        };
-        let ratio = self.cfg.moe.as_ref().map_or(1., |moe| {
-            1. - (1. - moe.n_used as f64 / moe.n_expert.max(1) as f64).powi(rows as i32)
-        });
         let resident_layers = seam::expert_placement::ResidentLayers::parse(
             &self.ecfg.paging.resident_layers,
             self.cfg.n_layer,
@@ -231,6 +236,23 @@ impl SeamModel {
             let _placement = seam::PlacementScope::enter(pins.clone());
             let caps = backend.capabilities();
             validate_memory_topology(devices.len(), caps.unified_memory)?;
+            let supported =
+                if seam::runner::stage_batch_supported(backend, &self.gguf, &self.cfg, &self.ecfg)?
+                {
+                    8
+                } else {
+                    1
+                };
+            let rows = crate::pipeline::decode_batch_rows(
+                slots,
+                devices.len(),
+                self.ecfg.multi.pipeline_batch_rows,
+                supported,
+            )
+            .min(slots);
+            let ratio = self.cfg.moe.as_ref().map_or(1., |moe| {
+                1. - (1. - moe.n_used as f64 / moe.n_expert.max(1) as f64).powi(rows as i32)
+            });
             let reserve_at = |state: u64, ubatch| {
                 state
                     .saturating_add(seam::runtime_reserve_at(
@@ -283,7 +305,7 @@ impl SeamModel {
                 probes,
                 device,
                 || {
-                    if enhanced {
+                    if self.cfg.moe.is_some() {
                         Ok(backend.probe_pipeline_placement_experts()?)
                     } else {
                         Ok(backend.probe_pipeline_placement()?)
@@ -411,7 +433,9 @@ impl SeamModel {
                             reserved_bytes: reserved,
                             active_expert_bytes: active_bytes,
                             paged_layers: (first..end)
-                                .filter(|&l| !resident_layers.contains(l))
+                                .filter(|&l| {
+                                    routed_layers.contains(&l) && !resident_layers.contains(l)
+                                })
                                 .count(),
                             expert_requests_per_layer: self
                                 .cfg
@@ -436,11 +460,67 @@ impl SeamModel {
                                 .map(|spec| spec.resolve(measured.available_bytes)),
                         };
                         let paged = work.seconds(&measured);
+                        let prefill_scale = ubatch as f64 / rows as f64;
+                        let prefill_work = StageEstimate {
+                            flops: work.flops * prefill_scale,
+                            activation_upload_bytes: if first > 0 {
+                                activation_bytes * ubatch as u64
+                            } else {
+                                0
+                            },
+                            activation_download_bytes: if end < self.cfg.n_layer {
+                                activation_bytes * ubatch as u64
+                            } else {
+                                0
+                            },
+                            ..work
+                        };
+                        let prefill_seconds_per_token = self
+                            .cfg
+                            .moe
+                            .as_ref()
+                            .and_then(|moe| {
+                                prefill_work.prefill_seconds(
+                                    &measured,
+                                    ubatch,
+                                    moe.n_used,
+                                    moe.n_expert,
+                                    self.ecfg.paging.prefill_hit_first,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                prefill_work.seconds(&measured).unwrap_or(f64::INFINITY)
+                            })
+                            / ubatch as f64;
                         if !enhanced {
-                            if let Some(seconds) = paged {
+                            // Prefill capacity still admits the candidate at its real workspace
+                            // size. Decode reclaims that workspace and must not keep paying it.
+                            let decode_reserved = reserve_at(state, rows);
+                            let decode_seconds = paged.and_then(|_| {
+                                StageEstimate {
+                                    reserved_bytes: decode_reserved,
+                                    ..work
+                                }
+                                .seconds(&measured)
+                            });
+                            tracing::debug!(device, first, end, ubatch, decode_rows=rows,
+                                fixed_bytes=work.fixed_bytes, expert_bytes=work.expert_bytes,
+                                minimum_expert_bytes=work.minimum_expert_bytes,
+                                decode_reserved_bytes=decode_reserved, prefill_reserved_bytes=reserved,
+                                available_bytes=measured.available_bytes, cache_cap_bytes=?work.cache_cap_bytes,
+                                active_expert_bytes=work.active_expert_bytes,
+                                expert_requests_per_layer=work.expert_requests_per_layer,
+                                paged_layers=work.paged_layers, flops=work.flops,
+                                activation_upload_bytes=work.activation_upload_bytes,
+                                activation_download_bytes=work.activation_download_bytes,
+                                decode_seconds, prefill_seconds_per_token,
+                                feasible=paged.is_some(), "automatic nonlinear placement candidate");
+                            if let Some(seconds) = decode_seconds {
                                 estimate = Some(StageCandidate {
                                     seconds,
+                                    decode_rows: rows,
                                     resident_rows: None,
+                                    prefill_seconds_per_token,
                                 });
                                 break;
                             }
@@ -460,7 +540,9 @@ impl SeamModel {
                                 if estimate.is_none_or(|best| seconds < best.seconds) {
                                     estimate = Some(StageCandidate {
                                         seconds,
+                                        decode_rows: rows,
                                         resident_rows: None,
+                                        prefill_seconds_per_token,
                                     });
                                 }
                                 priced_paged = true;
@@ -492,7 +574,16 @@ impl SeamModel {
                                 }) {
                                     estimate = Some(StageCandidate {
                                         seconds,
+                                        decode_rows: rows,
                                         resident_rows: Some(resident_rows),
+                                        // Source-free resident layers generate no upload traffic.
+                                        prefill_seconds_per_token: (work.flops * prefill_scale
+                                            / measured.f16_flops_per_second
+                                            + prefill_work.activation_upload_bytes as f64
+                                                / measured.host_to_device_bytes_per_second
+                                            + prefill_work.activation_download_bytes as f64
+                                                / measured.device_to_host_bytes_per_second)
+                                            / ubatch as f64,
                                     });
                                 }
                             }
@@ -526,7 +617,7 @@ impl SeamModel {
             PlacementGoal::Latency
         };
         let mut selected=PipelinePlacement::minimize(devices,self.cfg.n_layer,goal,
-            |device,span|costs.get(&(device,span.start,span.end)).copied().flatten().map(|c|c.seconds))
+            |device,span|costs.get(&(device,span.start,span.end)).copied().flatten().map(|c|c.placement_seconds(goal)))
             .context("automatic layer placement found no capacity-safe partition; adjust context, slots or devices, or specify explicit counts")?;
         for (&device, stage) in selected.devices.iter().zip(&selected.stages) {
             let candidate = costs[&(device, stage.layers.start, stage.layers.end)]
@@ -539,6 +630,8 @@ impl SeamModel {
             }
             tracing::info!(device, first=stage.layers.start, end=stage.layers.end,
                 estimated_decode_ms=candidate.seconds*1000., resident_prefill_rows=?candidate.resident_rows,
+                estimated_prefill_us_per_token=candidate.prefill_seconds_per_token*1e6,
+                cache_cost_model="nonlinear-normalized-v1", decode_microbatch_rows=candidate.decode_rows,
                 "automatic layer-placement execution hint");
         }
         tracing::info!(?goal,devices=?selected.devices,
@@ -551,6 +644,29 @@ impl SeamModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heterogeneous_microbatches_compare_service_rates_not_batch_durations() {
+        let one = StageCandidate {
+            seconds: 0.003,
+            decode_rows: 1,
+            resident_rows: None,
+            prefill_seconds_per_token: 0.,
+        };
+        let two = StageCandidate {
+            seconds: 0.004,
+            decode_rows: 2,
+            ..one
+        };
+        assert!(
+            one.placement_seconds(PlacementGoal::Latency)
+                < two.placement_seconds(PlacementGoal::Latency)
+        );
+        assert!(
+            one.placement_seconds(PlacementGoal::Throughput)
+                > two.placement_seconds(PlacementGoal::Throughput)
+        );
+    }
 
     fn profile(bandwidth: f64) -> PlacementProbe {
         PlacementProbe {
