@@ -3638,6 +3638,7 @@ impl<'a> Recorder<'a> {
             &[],
             state.owner.copy_groups.max(1),
         );
+        false
     }
     pub(crate) fn prefill_owned_publish(&self, state: &crate::pager::PrefillGpu, ordinal: usize) {
         if let Some(entry) = self.native_entries.borrow_mut().remove(&(1,0)) {
