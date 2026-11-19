@@ -3621,8 +3621,10 @@ impl<'a> Recorder<'a> {
             1,
         );
     }
-    pub(crate) fn prefill_owned_payload(&self, state: &crate::pager::PrefillGpu) {
-        if self.native_prefill_payload(state) { return; }
+    /// Record a payload and report the actual transport, including lease/admission fallback.
+    /// The caller may overlap complete Hit only when independent native SDMA was recorded.
+    pub(crate) fn prefill_owned_payload(&self, state: &crate::pager::PrefillGpu) -> bool {
+        if self.native_prefill_payload(state) { return true; }
         let k = self.kernel("moe_prefill_copy", crate::gemm::prefill_copy_spv(), 4, 0);
         self.dispatch(
             k,

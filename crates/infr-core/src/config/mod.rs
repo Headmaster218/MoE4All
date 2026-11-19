@@ -315,8 +315,9 @@ cfg_struct! {
         prefill_upload_async: bool = true,
         /// Experimental expert-LRU Prefill hit-first; mutually exclusive with whole-layer lane streaming.
         prefill_hit_first: bool = false,
-        /// Compute the complete hit FFN before the copy join. False performs hit/miss
-        /// Gate/Up first and one common activation/Down, for GPU-readable sources.
+        /// Prefer the complete hit FFN when independent native SDMA is admitted.
+        /// Other GPU-readable transports retain GU then common Down; false also forces GU
+        /// on native SDMA. CPU recovery keeps its complete-hit workspace contract.
         prefill_hit_first_full: bool = true,
         /// Expert copy route; unavailable device capabilities retain the ordinary CU path.
         prefill_gpu_copy_mode: PrefillCopyMode = PrefillCopyMode::Auto,

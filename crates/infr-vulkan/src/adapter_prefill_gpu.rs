@@ -146,9 +146,9 @@ pub(super) fn record<'a>(
     let pairs = rows * (*n_used as usize);
     let hf = scratch.hit_first.unwrap().map(|key| pool[&key].as_ref());
     let cpu_possible = !gpu.banks_mapped(blocks, experts);
-    // CPU recovery retains its qualified complete-H workspace contract. The
-    // shared GU-first schedule is used only when this layer can copy autonomously.
-    let full_hit = cpu_possible || be_.cfg().paging.prefill_hit_first_full;
+    // CPU recovery retains its qualified complete-H workspace contract. Autonomous copies
+    // default to GU unless this command actually acquired an independent native SDMA entry.
+    let full_hit = cpu_possible;
     // Private per-layer event objects outlive all pending segments, including errors.
     let event = if cpu_possible && gpu.continuation.is_none() {
         if ps.prefill_gpu_notices.is_none() {
@@ -328,8 +328,8 @@ pub(super) fn record<'a>(
         return Ok(true);
     }
     let copy_hits = rc.independent_dispatch_scope();
-    // Real routed Prefill qualified CU as the simpler default; explicit KHR and
-    // independent-CU modes remain available for other devices and paired checks.
+    // Auto prefers qualified native SDMA; explicit transports keep their existing copy route.
+    // CU/GU remains the fallback when capability, source, metadata or IB admission declines.
     let prefer_khr =
         be_.cfg().paging.prefill_gpu_copy_mode == infr_core::config::PrefillCopyMode::Khr;
     // KHR copy commands ignore conditional rendering. A mixed-source forward
@@ -338,7 +338,7 @@ pub(super) fn record<'a>(
     let khr = (!cpu_possible && gpu.continuation.is_none() && prefer_khr)
         .then_some(gpu.khr.as_ref())
         .flatten();
-    if let Some(copy) = khr {
+    let native_copy = if let Some(copy) = khr {
         copy.record(
             rc,
             gpu.work.as_ref(),
@@ -346,9 +346,12 @@ pub(super) fn record<'a>(
             gpu.directory.as_ref(),
             gpu.spans.as_ref(),
         );
+        false
     } else {
-        rc.prefill_owned_payload(&gpu);
-    }
+        rc.prefill_owned_payload(&gpu)
+    };
+    let full_hit = full_hit || (native_copy && be_.cfg().paging.prefill_hit_first_full);
+    tracing::debug!(rows, full_hit, native_copy, cpu_possible, "Hit-first Prefill schedule selected");
     if !be_.cfg().paging.prefill_upload_async {
         if let Some(copy) = khr {
             copy.join(rc);
