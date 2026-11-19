@@ -14,6 +14,11 @@ on:
       - '.github/workflows/release-*.yml'
       - '.github/workflows/release.yml'
       - '.github/workflows/ci.yml'
+      - '.github/workflows/android.yml'
+      - 'scripts/android_release.py'
+      - 'crates/infr-android/**'
+      - 'crates/infr-reports/**'
+      - 'crates/infr-core/src/platform/**'
       - 'scripts/build-image-codecs.py'
       - 'scripts/install-shaderc-linux.sh'
       - 'scripts/package-windows.ps1'
@@ -60,6 +65,9 @@ jobs:
       id-token: write
       attestations: write
     uses: ./.github/workflows/release-windows.yml
+  android:
+    needs: metadata-tests
+    uses: ./.github/workflows/android.yml
   linux:
     needs: metadata-tests
     permissions:

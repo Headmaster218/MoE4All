@@ -1,0 +1,95 @@
+name: Android Native
+
+on:
+  workflow_call: {}
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Android arm64 foundation
+    runs-on: ubuntu-26.04
+    env:
+      CARGO_BUILD_JOBS: '4'
+      INFR_SHADER_BUILD_JOBS: '4'
+      # Generic ARM64: never inherit the desktop x86 SIMD/static-CRT flags.
+      RUSTFLAGS: ''
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: aarch64-linux-android
+          cache: false
+      - run: sudo apt-get update && sudo apt-get install -y glslc
+      - name: Cache pinned Android NDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/moe4all-android/ndk
+          key: android-ndk-30.0.16248370-linux-x86_64-v1
+      - name: Prepare Android NDK r30
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/moe4all-android"
+          mkdir -p "$root/ndk" "$root/tmp" "$root/output"
+          if [[ ! -f "$root/ndk/android-ndk-r30/source.properties" ]]; then
+            curl --fail --location --retry 3 'https://dl.google.com/android/repository/android-ndk-r30-linux.zip' -o "$root/tmp/ndk.zip"
+            echo '5107f898313790e449e87eee2183d9a20602dee9  '"$root/tmp/ndk.zip" | sha1sum -c -
+            unzip -q "$root/tmp/ndk.zip" -d "$root/ndk"
+            rm "$root/tmp/ndk.zip"
+          fi
+          echo "ANDROID_NDK_ROOT=$root/ndk/android-ndk-r30" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-build-cache
+        with:
+          shared-key: android-aarch64-ndk30-api28
+          cache-write: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Packaging unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_android_*.py' -v
+      - name: Build and validate native SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/moe4all-android"
+          python3 scripts/android_release.py --lint --ndk "$ANDROID_NDK_ROOT" \
+            --target-dir "$GITHUB_WORKSPACE/target" --temp "$root/tmp" \
+            --cargo-home "${CARGO_HOME:-$HOME/.cargo}" --output "$root/output" --commit "$GITHUB_SHA"
+          tools="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64"
+          "$tools/bin/llvm-strip" --strip-unneeded \
+            -o "$root/output/infr-android-validation-driver" target/aarch64-linux-android/release/infr
+          cp "$tools/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$root/output/"
+          cp "$ANDROID_NDK_ROOT/NOTICE" "$root/output/NOTICE.ndk"
+          cp "$tools/NOTICE" "$root/output/NOTICE.toolchain"
+          "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" \
+            -Wl,-z,max-page-size=16384 -Wall -Wextra -Werror \
+            -I crates/infr-android/include scripts/android-foundation-smoke.c -ldl \
+            -o "$root/output/android-foundation-smoke"
+          (cd "$root/output" && sha256sum infr-android-validation-driver libc++_shared.so android-foundation-smoke > validation.sha256)
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare Android APP SDK tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Package experimental Android APP
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/moe4all-android"
+          python3 scripts/android_app.py --sdk "$ANDROID_HOME" --jdk "$JAVA_HOME" \
+            --ndk "$ANDROID_NDK_ROOT" --native-lib target/aarch64-linux-android/release/libmoe4all_android.so \
+            --work "$root/app" --output "$root/output/MoE4All-Android-arm64-test.apk" \
+            --keystore "$root/app/debug.jks" --create-debug-key --debug
+      - name: Upload SDK, APP and internal validation driver
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-native-${{ github.sha }}
+          path: ${{ runner.temp }}/moe4all-android/output/*
+          if-no-files-found: error
+          retention-days: 14
+      - if: always()
+        run: sccache --show-stats

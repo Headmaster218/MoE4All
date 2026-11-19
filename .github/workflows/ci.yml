@@ -405,10 +405,15 @@ jobs:
       - if: always()
         run: sccache --show-stats
 
+  android:
+    needs: classify
+    if: needs.classify.outputs.submission_only != 'true'
+    uses: ./.github/workflows/android.yml
+
   gate:
     name: PR gate
     if: always()
-    needs: [classify, submission-data, fmt, clippy, test, launcher-windows, cpu-goldens, build, metal-check, test-macos]
+    needs: [classify, submission-data, fmt, clippy, test, launcher-windows, cpu-goldens, build, metal-check, test-macos, android]
     runs-on: ubuntu-26.04
     steps:
       - name: Require the applicable checks
@@ -424,12 +429,13 @@ jobs:
           METAL_CHECK: ${{ needs.metal-check.result }}
           TEST_MACOS: ${{ needs.test-macos.result }}
           LAUNCHER_WINDOWS: ${{ needs.launcher-windows.result }}
+          ANDROID: ${{ needs.android.result }}
         run: |
           [[ "$CLASSIFY" == success ]]
           if [[ "$SUBMISSION_ONLY" == true ]]; then
             [[ "$SUBMISSION_DATA" == success ]]
           else
-            for result in "$FMT" "$CLIPPY" "$TEST" "$CPU_GOLDENS" "$BUILD" "$METAL_CHECK" "$TEST_MACOS" "$LAUNCHER_WINDOWS"; do
+            for result in "$FMT" "$CLIPPY" "$TEST" "$CPU_GOLDENS" "$BUILD" "$METAL_CHECK" "$TEST_MACOS" "$LAUNCHER_WINDOWS" "$ANDROID"; do
               [[ "$result" == success ]]
             done
           fi
