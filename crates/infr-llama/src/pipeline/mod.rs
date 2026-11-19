@@ -516,7 +516,7 @@ pub trait StageExecutor: Send + 'static {
         if matches!(_request, RuntimeDeviceControl::BenchmarkPhase(_)) {
             return Ok(RuntimeDeviceReply::Acknowledged);
         }
-        anyhow::bail!("device endpoint does not expose Vulkan telemetry or auxiliary clients")
+        anyhow::bail!("device endpoint does not expose the requested telemetry or auxiliary client")
     }
     /// Runs only after every active logical session has drained its device state.
     fn maintain_idle(&mut self) -> Result<()> {

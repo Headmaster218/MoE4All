@@ -124,6 +124,26 @@ pub struct MoERuntime {
 }
 
 impl MoERuntime {
+    /// Start an already prepared fixed-placement executor pipeline. Device discovery,
+    /// capability qualification and allocation belong to its backend-specific factories;
+    /// admission, batching, delivery ACK and cancellation use the existing coordinator.
+    pub fn from_prepared_scheduler(
+        model: Arc<SeamModel>,
+        scheduler: PipelineScheduler,
+        slots: usize,
+        max_ctx: usize,
+    ) -> Result<Self> {
+        ensure!((1..=8).contains(&slots), "runtime supports 1..=8 slots");
+        ensure!(max_ctx > 1, "runtime context must exceed one token");
+        Self::start(
+            model,
+            scheduler,
+            super::PipelineModuleBackends::default(),
+            slots,
+            max_ctx,
+        )
+        .map(|(runtime, _)| runtime)
+    }
     /// Canonical construction: omitted and explicit one-device lists both produce one
     /// worker owning 0..n_layer. N controls partition/edges, never the session scheduler.
     pub fn open(
