@@ -1006,29 +1006,63 @@ type ScratchLayout = Vec<Option<usize>>;
 struct StaticScratchMetadata {
     layout: ScratchLayout,
     reset_indices: Vec<usize>,
+    sparse_attention_only: bool,
 }
 
 impl StaticScratchMetadata {
     fn analyze(graph: &Graph) -> Result<Self> {
+        // Fold operand liveness into the existing zero-reset analysis. Even a cold/rebuilt plan
+        // scans operations only once, without allocating read/write Vecs per operation.
+        const USED: u8 = 1;
+        const INITIALIZED: u8 = 2;
+        const RESET: u8 = 4;
+        let mut flags = vec![0u8; graph.tensors.len()];
+        let mut dense_attention = false;
+        let mut sparse_attention = false;
+        for op in &graph.ops {
+            dense_attention |= matches!(op, Op::Attention { .. });
+            sparse_attention |= matches!(op, Op::QsaBatchAttention { .. });
+            let (reads, writes) = op.io_inline();
+            for id in reads {
+                let i = id.0 as usize;
+                flags[i] |= USED;
+                if matches!(graph.tensors[i].kind, TensorKind::Internal)
+                    && flags[i] & INITIALIZED == 0
+                {
+                    // The clear precedes the entire recording, including partial producers.
+                    flags[i] |= INITIALIZED | RESET;
+                }
+            }
+            for id in writes {
+                let i = id.0 as usize;
+                flags[i] |= USED;
+                if matches!(graph.tensors[i].kind, TensorKind::Internal)
+                    && op_fully_overwrites_internal(op, id, graph)
+                {
+                    flags[i] |= INITIALIZED;
+                }
+            }
+        }
         Ok(Self {
-            layout: scratch_layout(graph)?,
-            reset_indices: scratch_reset_indices(graph),
+            layout: scratch_layout_for_usage(graph, &flags)?,
+            reset_indices: flags
+                .iter()
+                .enumerate()
+                .filter_map(|(i, flags)| (flags & RESET != 0).then_some(i))
+                .collect(),
+            sparse_attention_only: sparse_attention && !dense_attention,
         })
     }
 }
 
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 fn scratch_layout(graph: &Graph) -> Result<ScratchLayout> {
-    // Model builders share declarations across attention/FFN variants. Only operands of the
-    // selected graph need storage; keep TensorIds stable rather than rewriting the graph. This
-    // analysis is memoized with the plan, so replay adds no liveness scan or GPU work.
-    let mut used = vec![false; graph.tensors.len()];
-    for op in &graph.ops {
-        let (reads, writes) = op.io_inline();
-        for id in reads.into_iter().chain(writes) {
-            used[id.0 as usize] = true;
-        }
-    }
+    StaticScratchMetadata::analyze(graph).map(|metadata| metadata.layout)
+}
+
+fn scratch_layout_for_usage(graph: &Graph, usage: &[u8]) -> Result<ScratchLayout> {
+    // Shared model builders declare variants that the selected graph may never reference.
+    // Preserve TensorIds and every read/write operand, including write-only descriptor bindings.
     graph
         .tensors
         .iter()
@@ -1047,47 +1081,17 @@ fn scratch_layout(graph: &Graph) -> Result<ScratchLayout> {
                 .dtype
                 .dense_bytes(padded)
                 .ok_or_else(|| be("vulkan adapter: internal tensor must be a dense dtype"))?;
-            // Preserve declaration validation even for unused scratch. Write-only operands also
-            // stay allocated: lowering/fusions may still bind their destination descriptors.
-            Ok(used[index].then_some(bytes.max(4)))
+            // Unused declarations still receive the established dtype/shape validation.
+            Ok((usage[index] != 0).then_some(bytes.max(4)))
         })
         .collect()
 }
 
-/// Internal tensors whose retained storage must recover the backend's calloc contract before the
-/// next execution. Most graph temporaries are fully overwritten by their producer before any read,
-/// so clearing every retained allocation only serializes a large device fill ahead of useful work.
-/// Keep the clear for genuine read-before-write values and conservatively partial producers.
+/// Test accessor for the retained-storage calloc contract: read-before-write and partial
+/// producers need a reset; full producers do not. Production uses the same memoized analysis.
+#[cfg(test)]
 fn scratch_reset_indices(graph: &Graph) -> Vec<usize> {
-    let mut initialized = vec![false; graph.tensors.len()];
-    let mut reset = vec![false; graph.tensors.len()];
-
-    for op in &graph.ops {
-        let (reads, writes) = op.io();
-        for id in reads {
-            let i = id.0 as usize;
-            if matches!(graph.tensors[i].kind, TensorKind::Internal) && !initialized[i] {
-                reset[i] = true;
-                // The one clear happens before the command stream and therefore initializes this
-                // tensor for every later read/write in the execution.
-                initialized[i] = true;
-            }
-        }
-        for id in writes {
-            let i = id.0 as usize;
-            if matches!(graph.tensors[i].kind, TensorKind::Internal)
-                && op_fully_overwrites_internal(op, id, graph)
-            {
-                initialized[i] = true;
-            }
-        }
-    }
-
-    reset
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, needs_reset)| needs_reset.then_some(i))
-        .collect()
+    StaticScratchMetadata::analyze(graph).unwrap().reset_indices
 }
 
 fn op_fully_overwrites_internal(op: &Op, id: TensorId, graph: &Graph) -> bool {
@@ -1202,6 +1206,18 @@ enum PagedMoeScratch {
 }
 
 impl ScratchPool {
+    /// Called only at a drained Prefill boundary. Sparse QSA reads the original cache directly;
+    /// partial/dequant buffers left by the dense prefix no longer belong to this graph. Preserve
+    /// every other tag and all ordinary high-water reuse.
+    fn retire_dense_attention(&mut self) {
+        debug_assert!(self.in_use.is_empty());
+        self.buffers.retain(|(tag, _), _| {
+            !matches!(
+                *tag,
+                "flash_po" | "flash_pm" | "flash_pl" | "kvdeq_k" | "kvdeq_v"
+            )
+        });
+    }
     /// Start a new recording after the previous execute has fully drained. Compact here as well as
     /// at the success tail so an execute that returned through an error path cannot leave several
     /// capacities resident for the rest of the phase. Unchanged capacities skip the scan.
@@ -12668,6 +12684,14 @@ fn execute_static_inner(
         }
         let mut arena = be_.runtime_phase.lock().unwrap();
         let start = arena.begin_execute(phase, layout);
+        if phase == RuntimePhase::Prefill
+            && metadata.sparse_attention_only
+            && !stages::staged_forward_active()
+        {
+            // Staged execution can alternate dense/sparse layer spans. Its parent owns the
+            // union of their workspaces; do not evict buffers between those spans.
+            arena.pool.retire_dense_attention();
+        }
         reset_retained_scratch = start.reset_retained_scratch;
         let pager_transition = be_
             .moe_paged()
@@ -21492,6 +21516,10 @@ mod workspace_demand_tests;
 #[cfg(test)]
 #[path = "adapter_flash_workspace_tests.rs"]
 mod flash_workspace_tests;
+
+#[cfg(test)]
+#[path = "adapter_workspace_lifecycle_tests.rs"]
+mod workspace_lifecycle_tests;
 
 #[cfg(test)]
 #[path = "adapter_shared_verify_tests.rs"]
