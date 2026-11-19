@@ -19,7 +19,7 @@
 /// which is the conservative failure — a model that would have streamed simply does not, and says
 /// so, instead of the process being killed part-way through a generation.
 ///
-/// **Linux** reads `MemAvailable` from `/proc/meminfo`, which is the kernel's own estimate of what
+/// **Linux and Android** read `MemAvailable` from `/proc/meminfo`, which is the kernel's own estimate of what
 /// a new allocation can have without swapping — it already accounts for reclaimable page cache, so
 /// it is exactly the figure this tier wants and not something derivable from `MemTotal`.
 ///
@@ -46,7 +46,7 @@ pub fn available_bytes() -> Option<u64> {
 }
 
 fn platform_available_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
         let host = parse_mem_available(&text)?;
@@ -60,7 +60,7 @@ fn platform_available_bytes() -> Option<u64> {
         let status = windows_memory_status()?;
         Some(status.ullAvailPhys)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
         None
     }
@@ -98,7 +98,7 @@ pub fn commit_available_bytes() -> Option<u64> {
 }
 
 fn platform_total_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
         parse_mem_total(&text)
@@ -107,7 +107,7 @@ fn platform_total_bytes() -> Option<u64> {
     {
         Some(windows_memory_status()?.ullTotalPhys)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
         None
     }
@@ -133,7 +133,7 @@ fn windows_memory_status() -> Option<windows::Win32::System::SystemInformation::
 /// Failure is reported as `None`; callers retain the historical fixed-cache fallback on platforms
 /// without a probe rather than panicking during model load.
 pub fn process_resident_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let text = std::fs::read_to_string("/proc/self/status").ok()?;
         parse_process_resident(&text)
@@ -142,7 +142,7 @@ pub fn process_resident_bytes() -> Option<u64> {
     {
         windows_process_resident_bytes()
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
         None
     }
@@ -207,7 +207,7 @@ pub unsafe fn release_read_only_file_pages(bytes: &[u8]) -> bool {
             Err(error) => error.code() == windows::core::HRESULT::from_win32(ERROR_NOT_LOCKED.0),
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if page_size <= 0 {
@@ -231,13 +231,13 @@ pub unsafe fn release_read_only_file_pages(bytes: &[u8]) -> bool {
             ) == 0
         }
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
         false
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn parse_process_resident(text: &str) -> Option<u64> {
     let line = text.lines().find(|line| line.starts_with("VmRSS:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
@@ -252,7 +252,7 @@ fn parse_process_resident(text: &str) -> Option<u64> {
 /// the pod slice above it is capped. Both hierarchy versions are read: v2's `memory.max` /
 /// `memory.current`, and v1's `memory.limit_in_bytes` / `memory.usage_in_bytes`, whose "no limit"
 /// is a sentinel near `u64::MAX` rather than a word.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn cgroup_headroom() -> Option<u64> {
     let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let mut tightest: Option<u64> = None;
@@ -296,7 +296,7 @@ fn cgroup_headroom() -> Option<u64> {
 }
 
 /// One cgroup value file: a decimal, or `None` for the `max` sentinel, a missing file, or junk.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_u64(path: &std::path::Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
@@ -305,7 +305,7 @@ fn read_u64(path: &std::path::Path) -> Option<u64> {
 ///
 /// Split from the read so the parse is testable against a literal — the one machine this runs on
 /// cannot produce a file with the field missing, which is the case worth checking.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn parse_mem_available(text: &str) -> Option<u64> {
     let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
     // `MemAvailable:   12345678 kB`
@@ -313,7 +313,7 @@ fn parse_mem_available(text: &str) -> Option<u64> {
     Some(kib * 1024)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn parse_mem_total(text: &str) -> Option<u64> {
     let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
@@ -790,14 +790,15 @@ mod tests {
 
     /// The probe must agree with itself on the machine running the tests: a plausible, non-zero
     /// figure no larger than what the same file reports as total.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn the_live_probe_is_plausible() {
-        let avail = available_bytes().expect("linux always has /proc/meminfo");
-        let total = total_bytes().expect("linux always has MemTotal");
+        let avail = available_bytes().expect("Linux/Android must expose /proc/meminfo");
+        let total = total_bytes().expect("Linux/Android must expose MemTotal");
         assert!(avail > 0, "available must be non-zero");
         assert!(avail <= total, "available {avail} exceeds total {total}");
-        let resident = process_resident_bytes().expect("linux always has /proc/self/status");
+        let resident =
+            process_resident_bytes().expect("Linux/Android must expose /proc/self/status");
         assert!(
             resident > 0,
             "the running test process must have resident pages"

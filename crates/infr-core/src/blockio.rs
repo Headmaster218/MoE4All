@@ -161,7 +161,7 @@ impl FileBlockIo {
     }
 
     fn open_one(path: &Path, expect_len: Option<u64>, base: u64) -> Result<ShardIo> {
-        let file = File::open(path)?;
+        let file = crate::model_file::open(path)?;
         let stamp = FileStamp::of(&file)?;
         if let Some(expect) = expect_len {
             if stamp.len != expect {

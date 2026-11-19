@@ -15,7 +15,9 @@ use infr_core::{DType, SizeSpec};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, FileTimes, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1465,7 +1467,10 @@ fn model_fingerprint(gguf: &infr_gguf::Gguf) -> Result<[u8; 32]> {
         hasher.update((label.len() as u64).to_le_bytes());
         hasher.update(label.as_bytes());
         hasher.update(declared_len.to_le_bytes());
-        let metadata = fs::metadata(path)
+        let file = infr_core::model_file::open(path)
+            .with_context(|| format!("open model shard {}", path.display()))?;
+        let metadata = file
+            .metadata()
             .with_context(|| format!("fingerprint model shard {}", path.display()))?;
         if metadata.len() != declared_len {
             return Err(anyhow!(
@@ -1478,18 +1483,32 @@ fn model_fingerprint(gguf: &infr_gguf::Gguf) -> Result<[u8; 32]> {
             hasher.update(stamp.as_secs().to_le_bytes());
             hasher.update(stamp.subsec_nanos().to_le_bytes());
         }
-        let mut file = File::open(path)?;
         let head = declared_len.min(SAMPLE as u64) as usize;
-        file.read_exact(&mut sample[..head])?;
+        read_model_sample(&file, 0, &mut sample[..head])?;
         hasher.update(&sample[..head]);
         if declared_len > SAMPLE as u64 {
             let tail = declared_len.min(SAMPLE as u64) as usize;
-            file.seek(SeekFrom::End(-(tail as i64)))?;
-            file.read_exact(&mut sample[..tail])?;
+            read_model_sample(&file, declared_len - tail as u64, &mut sample[..tail])?;
             hasher.update(&sample[..tail]);
         }
     }
     Ok(hasher.finalize().into())
+}
+
+fn read_model_sample(file: &File, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+    // SAF duplicates share a file offset. Fingerprinting must not move it or depend on another
+    // model reader's seek position. GGUF mmap and BlockIo also use positional reads.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(bytes, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = file;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(bytes)
+    }
 }
 
 fn gc_root(root: &Path, max_bytes: u64, ttl: Option<Duration>) -> Result<()> {

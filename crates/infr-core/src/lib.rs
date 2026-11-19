@@ -24,8 +24,10 @@ pub mod iquant_grids;
 /// envelope, durability, and the poisoned-blob tripwire, once.
 pub mod kernel_cache;
 pub mod loader;
+pub mod model_file;
 pub mod pager;
 pub mod pager_profile;
+pub mod platform;
 /// The per-op profiling seam every backend reports through — one collector, one label grammar,
 /// one report, one on/off predicate (`prof.per_op()` ANDed with the warmup-suppression flag).
 pub mod prof;

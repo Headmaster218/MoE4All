@@ -78,7 +78,7 @@ impl WeightWatch {
     /// the new inode while the mapping holds the old — a missed detection, never a false one, and
     /// the window is two syscalls wide.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
+        let file = infr_core::model_file::open(path)?;
         let at_load = FileStamp::of(&file)?;
         Ok(WeightWatch {
             file,

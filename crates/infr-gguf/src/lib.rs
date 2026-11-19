@@ -22,7 +22,6 @@ use infr_core::{
 use memmap2::Mmap;
 use std::{
     collections::HashMap,
-    fs::File,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -717,7 +716,7 @@ impl Gguf {
     /// its own data region), and where that data region starts. The unit [`Self::assemble`] places
     /// into a model, whether the model is one file or a shard set.
     fn map_and_parse(path: &Path) -> Result<ShardParts> {
-        let file = File::open(path)?;
+        let file = infr_core::model_file::open(path)?;
         // SAFETY: the file is not modified while this Mmap is live — see the invariant above.
         let mmap = unsafe { Mmap::map(&file) }?;
 

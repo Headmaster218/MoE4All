@@ -124,7 +124,42 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
 /// want to report "no persistence available" (Vulkan's `pipeline_cache_disk` probe) ask here.
 ///
 /// Does NOT create the directory — [`KernelCache::open`] does that, and only when enabled.
+#[cfg(target_os = "android")]
+static APPLICATION_CACHE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Bind Android to its APP-owned cache without changing process environment variables.
+#[cfg(target_os = "android")]
+pub fn set_android_application_cache_root(root: &Path) -> std::io::Result<()> {
+    if !root.is_absolute()
+        || root.parent().is_none()
+        || root
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid APP cache root",
+        ));
+    }
+    let _ = APPLICATION_CACHE_ROOT.set(root.to_owned());
+    if APPLICATION_CACHE_ROOT
+        .get()
+        .is_some_and(|existing| existing == root)
+    {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "APP cache root is already bound",
+        ))
+    }
+}
+
 pub fn cache_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    if let Some(root) = APPLICATION_CACHE_ROOT.get() {
+        return Some(root.join("infr"));
+    }
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
