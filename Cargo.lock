@@ -1417,12 +1417,15 @@ name = "infr-hexagon"
 version = "1.4.0"
 dependencies = [
  "bytemuck",
+ "cc",
  "half",
  "infr-core",
  "infr-cpu",
  "infr-gguf",
+ "infr-llama",
  "infr-vulkan",
  "libloading",
+ "tracing",
 ]
 
 [[package]]

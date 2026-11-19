@@ -11,12 +11,17 @@ vulkan = ["dep:infr-vulkan"]
 [dependencies]
 infr-core.workspace = true
 libloading = "0.8"
+tracing.workspace = true
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 infr-cpu.workspace = true
 infr-gguf.workspace = true
 half.workspace = true
 bytemuck.workspace = true
+infr-llama = { path = "../infr-llama" }
 
 [dependencies.infr-vulkan]
 workspace = true
@@ -25,3 +30,7 @@ optional = true
 [[example]]
 name = "npu-probe"
 path = "examples/npu_probe.rs"
+
+[[example]]
+name = "npu-run"
+path = "examples/npu_run.rs"

@@ -2,6 +2,8 @@
 //! No QNN conversion, CPU compute fallback, or runtime device reassignment.
 //! Initial coverage is dense FFN segments; unsupported semantics fail at compile.
 mod ffi;
+mod persistent;
+pub use persistent::PersistentHexagonBackend;
 
 use ffi::{Api, Handle, InitParams};
 use infr_core::{
@@ -14,18 +16,32 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
 };
 
 static IDS: AtomicU64 = AtomicU64::new(1);
 static OPEN_GATE: Mutex<()> = Mutex::new(());
+fn device_gate(device: Handle) -> Arc<Mutex<()>> {
+    type Gates = std::collections::HashMap<usize, Arc<Mutex<()>>>;
+    static GATES: OnceLock<Mutex<Gates>> = OnceLock::new();
+    GATES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(device as usize)
+        .or_default()
+        .clone()
+}
 fn fail(msg: impl std::fmt::Display) -> Error {
     Error::backend(msg)
 }
 fn nonnull(h: Handle, what: &str) -> Result<Handle> {
     if h.is_null() {
-        Err(fail(format!("Hexagon: {what} failed")))
+        Err(fail(format!(
+            "Hexagon: {what} failed: {}",
+            ffi::native_error()
+        )))
     } else {
         Ok(h)
     }
@@ -35,7 +51,7 @@ struct Shared {
     api: Arc<Api>,
     backend: Handle,
     device: Handle,
-    gate: Mutex<()>,
+    gate: Arc<Mutex<()>>,
     failed: AtomicBool,
     id: u64,
 }
@@ -44,6 +60,7 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 impl Drop for Shared {
     fn drop(&mut self) {
+        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             (self.api.ggml_backend_synchronize)(self.backend);
             (self.api.ggml_backend_free)(self.backend);
@@ -134,9 +151,65 @@ impl Drop for HexagonPlan {
 }
 
 impl HexagonBackend {
+    /// Metadata discovery does not create a DSP session or vote for performance.
+    pub fn discover(directory: &Path) -> Result<(Vec<String>, String)> {
+        Self::check_rpc()?;
+        let _registry = OPEN_GATE
+            .lock()
+            .map_err(|_| fail("Hexagon discovery lock poisoned"))?;
+        let base = directory.join(if cfg!(windows) {
+            "ggml-base.dll"
+        } else {
+            "libggml-base.so"
+        });
+        let plugin = directory.join(if cfg!(windows) {
+            "ggml-hexagon.dll"
+        } else {
+            "libggml-hexagon.so"
+        });
+        let api = unsafe { Api::shared(&base, &plugin)? };
+        unsafe {
+            let reg = nonnull(api.registration(), "Hexagon registry")?;
+            let count = (api.ggml_backend_reg_dev_count)(reg);
+            let mut devices = Vec::new();
+            for index in 0..count {
+                let device = nonnull((api.ggml_backend_reg_dev_get)(reg, index), "Hexagon device")?;
+                let name = CStr::from_ptr((api.ggml_backend_dev_name)(device))
+                    .to_string_lossy()
+                    .into_owned();
+                if !name.starts_with("HTP") {
+                    return Err(fail("registry is not a Hexagon provider"));
+                }
+                devices.push(name);
+            }
+            Ok((
+                devices,
+                CStr::from_ptr((api.ggml_commit)())
+                    .to_string_lossy()
+                    .into_owned(),
+            ))
+        }
+    }
+    fn check_rpc() -> Result<()> {
+        #[cfg(target_os = "android")]
+        {
+            // Fail before loading the HTP plugin's static initializers. Vendor
+            // libraries are hidden by Android's App linker namespace unless the
+            // OEM exposes them and the manifest requests access.
+            static RPC: OnceLock<std::result::Result<libloading::Library, String>> =
+                OnceLock::new();
+            if let Err(error) = RPC.get_or_init(|| unsafe {
+                libloading::Library::new("libcdsprpc.so").map_err(|e| e.to_string())
+            }) {
+                return Err(fail(format!("FastRPC libcdsprpc.so is unavailable to this App: {error}. Check the OEM native-library exposure and firmware; no compute fallback was attempted")));
+            }
+        }
+        Ok(())
+    }
     /// Only the explicit Hexagon plugin is loaded. GGML's scheduler and load-all APIs
     /// are deliberately not used, so an unavailable NPU cannot silently become CPU.
     pub fn open(directory: &Path, device_index: usize) -> Result<Self> {
+        Self::check_rpc()?;
         Self::open_plugin(
             directory,
             device_index,
@@ -163,10 +236,10 @@ impl HexagonBackend {
             "libggml-base.so"
         });
         let plugin = directory.join(library);
-        let api = Arc::new(unsafe { Api::load(&core, &plugin)? });
-        let (device, backend, name, runtime_commit) = unsafe {
+        let api = unsafe { Api::shared(&core, &plugin)? };
+        let (device, backend, name, runtime_commit, gate) = unsafe {
             let reg = nonnull(
-                (api.ggml_backend_init)(),
+                api.registration(),
                 "load native Hexagon plugin (check CDSP/FastRPC firmware and library paths)",
             )?;
             let count = (api.ggml_backend_reg_dev_count)(reg);
@@ -185,14 +258,18 @@ impl HexagonBackend {
             if !name.starts_with(expected_prefix) {
                 return Err(fail("plugin did not expose a Hexagon HTP device"));
             }
+            let gate = device_gate(device);
+            let _execution = gate
+                .lock()
+                .map_err(|_| fail("native device execution lock poisoned"))?;
             let backend = nonnull(
-                (api.ggml_backend_dev_init)(device, std::ptr::null()),
+                api.device_init(device, std::ptr::null()),
                 "open NPU session",
             )?;
             let commit = CStr::from_ptr((api.ggml_commit)())
                 .to_string_lossy()
                 .into_owned();
-            (device, backend, name, commit)
+            (device, backend, name, commit, gate.clone())
         };
         Ok(Self {
             name,
@@ -201,7 +278,7 @@ impl HexagonBackend {
                 api,
                 backend,
                 device,
-                gate: Mutex::new(()),
+                gate,
                 failed: AtomicBool::new(false),
                 id: IDS.fetch_add(1, Ordering::Relaxed),
             }),
@@ -430,12 +507,12 @@ impl Backend for HexagonBackend {
                 }
             }
             p.allocation = nonnull(
-                (a.ggml_backend_alloc_ctx_tensors)(context, self.shared.backend),
+                a.alloc_context(context, self.shared.backend),
                 "persistent RPCMem graph allocation",
             )?;
             if !graph.weights.is_empty() {
                 p.weight_allocation = nonnull(
-                    (a.ggml_backend_alloc_ctx_tensors)(p.weight_context, self.shared.backend),
+                    a.alloc_context(p.weight_context, self.shared.backend),
                     "persistent RPCMem weight allocation",
                 )?;
                 // The native Hexagon buffer upload uses this flag to pack GGUF blocks
@@ -503,8 +580,7 @@ impl Backend for HexagonBackend {
                 native.uploaded[id.0 as usize] = Some(revision);
             }
         }
-        let status =
-            unsafe { (native.api.ggml_backend_graph_compute)(self.shared.backend, native.graph) };
+        let status = unsafe { native.api.compute(self.shared.backend, native.graph) };
         unsafe {
             (native.api.ggml_backend_synchronize)(self.shared.backend);
         }

@@ -4,8 +4,42 @@ use infr_core::{Error, Result};
 use std::{
     ffi::{c_char, c_int, c_void},
     path::Path,
+    sync::{Arc, Mutex, OnceLock},
 };
 pub type Handle = *mut c_void;
+pub type LogCallback = Option<unsafe extern "C" fn(c_int, *const c_char, Handle)>;
+unsafe extern "C" fn native_log(level: c_int, message: *const c_char, _data: Handle) {
+    if message.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        if level == 1 && !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        let text = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
+        let line = text.trim_end();
+        match level {
+            4 => tracing::error!(target:"infr_hexagon",message=%line),
+            3 => tracing::warn!(target:"infr_hexagon",message=%line),
+            1 => tracing::debug!(target:"infr_hexagon",message=%line),
+            _ => tracing::info!(target:"infr_hexagon",message=%line),
+        }
+    });
+}
+unsafe extern "C" {
+    fn m4a_npu_last_error() -> *const c_char;
+    fn m4a_npu_call0(function: Handle) -> Handle;
+    fn m4a_npu_device_init(function: Handle, device: Handle, params: *const c_char) -> Handle;
+    fn m4a_npu_alloc_ctx(function: Handle, context: Handle, backend: Handle) -> Handle;
+    fn m4a_npu_compute(function: Handle, backend: Handle, graph: Handle) -> c_int;
+}
+pub fn native_error() -> String {
+    unsafe {
+        std::ffi::CStr::from_ptr(m4a_npu_last_error())
+            .to_string_lossy()
+            .into_owned()
+    }
+}
 #[repr(C)]
 pub struct InitParams {
     pub mem_size: usize,
@@ -20,6 +54,26 @@ macro_rules! api {
             _libraries: [libloading::Library; 2],
         }
         impl Api {
+            pub unsafe fn registration(&self)->Handle {m4a_npu_call0(self.ggml_backend_init as Handle)}
+            pub unsafe fn device_init(&self,device:Handle,params:*const c_char)->Handle {m4a_npu_device_init(self.ggml_backend_dev_init as Handle,device,params)}
+            pub unsafe fn alloc_context(&self,context:Handle,backend:Handle)->Handle {m4a_npu_alloc_ctx(self.ggml_backend_alloc_ctx_tensors as Handle,context,backend)}
+            pub unsafe fn compute(&self,backend:Handle,graph:Handle)->c_int {m4a_npu_compute(self.ggml_backend_graph_compute as Handle,backend,graph)}
+            pub unsafe fn shared(base_path:&Path,plugin_path:&Path)->Result<Arc<Self>> {
+                // Pin the base's C++ handler, but let the device plugin release
+                // its registry, FastRPC sessions and power votes with its owner.
+                static BASES:OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf,libloading::Library>>>=OnceLock::new();
+                let key=(base_path.canonicalize().map_err(Error::backend)?,plugin_path.canonicalize().map_err(Error::backend)?);
+                let mut cache=BASES.get_or_init(Default::default).lock().map_err(|_|Error::backend("native runtime registry lock poisoned"))?;
+                if let std::collections::hash_map::Entry::Vacant(entry)=cache.entry(key.0.clone()){
+                    #[cfg(windows)]
+                    let base:libloading::Library=libloading::os::windows::Library::load_with_flags(&key.0,0x100|0x1000).map_err(Error::backend)?.into();
+                    #[cfg(not(windows))]
+                    let base=libloading::Library::new(&key.0).map_err(Error::backend)?;
+                    entry.insert(base);
+                }
+                drop(cache);
+                let api=Arc::new(Self::load(&key.0,&key.1)?);(api.ggml_log_set)(Some(native_log),std::ptr::null_mut());Ok(api)
+            }
             pub unsafe fn load(base_path: &Path, plugin_path: &Path) -> Result<Self> {
                 #[cfg(windows)]
                 let base: libloading::Library = libloading::os::windows::Library::load_with_flags(&base_path, 0x100 | 0x1000).map_err(Error::backend)?.into();
@@ -43,6 +97,7 @@ macro_rules! api {
 
 api! {
     ggml_commit: () -> *const c_char;
+    ggml_log_set: (LogCallback, Handle) -> ();
     ggml_backend_init: () -> Handle;
     ggml_backend_reg_dev_count: (Handle) -> usize;
     ggml_backend_reg_dev_get: (Handle, usize) -> Handle;
@@ -73,4 +128,47 @@ api! {
     ggml_silu: (Handle, Handle) -> Handle;
     ggml_rms_norm: (Handle, Handle, f32) -> Handle;
     ggml_nbytes: (Handle) -> usize;
+    ggml_element_size: (Handle) -> usize;
+    ggml_op_desc: (Handle) -> *const c_char;
+    ggml_argmax: (Handle, Handle) -> Handle;
+    ggml_is_contiguous: (Handle) -> bool;
+    ggml_cont: (Handle, Handle) -> Handle;
+    ggml_cast: (Handle, Handle, c_int) -> Handle;
+    ggml_cpy: (Handle, Handle, Handle) -> Handle;
+    ggml_reshape_1d: (Handle, Handle, i64) -> Handle;
+    ggml_reshape_2d: (Handle, Handle, i64, i64) -> Handle;
+    ggml_reshape_3d: (Handle, Handle, i64, i64, i64) -> Handle;
+    ggml_reshape_4d: (Handle, Handle, i64, i64, i64, i64) -> Handle;
+    ggml_view_1d: (Handle, Handle, i64, usize) -> Handle;
+    ggml_view_2d: (Handle, Handle, i64, i64, usize, usize) -> Handle;
+    ggml_view_3d: (Handle, Handle, i64, i64, i64, usize, usize, usize) -> Handle;
+    ggml_permute: (Handle, Handle, c_int, c_int, c_int, c_int) -> Handle;
+    ggml_concat: (Handle, Handle, Handle, c_int) -> Handle;
+    ggml_scale: (Handle, Handle, f32) -> Handle;
+    ggml_sigmoid: (Handle, Handle) -> Handle;
+    ggml_softplus: (Handle, Handle) -> Handle;
+    ggml_gelu: (Handle, Handle) -> Handle;
+    ggml_clamp: (Handle, Handle, f32, f32) -> Handle;
+    ggml_norm: (Handle, Handle, f32) -> Handle;
+    ggml_soft_max: (Handle, Handle) -> Handle;
+    ggml_rope_ext: (Handle, Handle, Handle, Handle, c_int, c_int, c_int, f32, f32, f32, f32, f32, f32) -> Handle;
+    ggml_rope_multi: (Handle, Handle, Handle, Handle, c_int, *const c_int, c_int, c_int, f32, f32, f32, f32, f32, f32) -> Handle;
+    ggml_flash_attn_ext: (Handle, Handle, Handle, Handle, Handle, f32, f32, f32) -> Handle;
+    ggml_flash_attn_ext_add_sinks: (Handle, Handle) -> ();
+    ggml_ssm_conv: (Handle, Handle, Handle) -> Handle;
+    ggml_gated_delta_net: (Handle, Handle, Handle, Handle, Handle, Handle, Handle, i64) -> Handle;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    unsafe extern "C" {
+        fn m4a_npu_exception_fixture_check() -> c_int;
+    }
+    #[test]
+    fn native_initialization_exception_does_not_unwind_into_rust() {
+        let result = unsafe { m4a_npu_exception_fixture_check() };
+        assert_eq!(result, 1);
+        assert!(native_error().contains("native exception fixture"));
+    }
 }

@@ -1,0 +1,1817 @@
+//! Stateful IR lowering. GGML is used as an operator runtime, never as a model
+//! loader, sampler, scheduler or cross-device fallback.
+use super::*;
+use std::ptr::null_mut;
+
+struct Allocation {
+    api: Arc<Api>,
+    context: Handle,
+    buffer: Handle,
+    tensor: Handle,
+    format: DType,
+    shape: Vec<i64>,
+}
+unsafe impl Send for Allocation {}
+unsafe impl Sync for Allocation {}
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.buffer.is_null() {
+                (self.api.ggml_backend_buffer_free)(self.buffer);
+            }
+            if !self.context.is_null() {
+                (self.api.ggml_free)(self.context);
+            }
+        }
+    }
+}
+struct Data {
+    pending: Vec<u8>,
+    native: Option<Arc<Allocation>>,
+}
+struct PersistentBuffer {
+    owner: Arc<Shared>,
+    len: usize,
+    usage: BufferUsage,
+    id: u64,
+    data: Mutex<Data>,
+}
+impl Buffer for PersistentBuffer {
+    fn len_bytes(&self) -> usize {
+        self.len
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+// Destruction is serialized with native compute and allocation. A plan retains
+// every external allocation until its native graph is no longer in use.
+impl Drop for PersistentBuffer {
+    fn drop(&mut self) {
+        let _gate = self.owner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.data
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .native
+            .take();
+    }
+}
+struct Executable {
+    _scratch: Allocation,
+    graph: Handle,
+    _leaves: Vec<Arc<Allocation>>,
+    ids: Vec<u64>,
+}
+unsafe impl Send for Executable {}
+struct PersistentPlan {
+    owner: Arc<Shared>,
+    graph: Graph,
+    native: Mutex<Option<Executable>>,
+}
+impl Plan for PersistentPlan {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+impl Drop for PersistentPlan {
+    fn drop(&mut self) {
+        let _gate = self.owner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.native
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+}
+
+pub struct PersistentHexagonBackend {
+    inner: HexagonBackend,
+}
+impl PersistentHexagonBackend {
+    /// Small known-answer operator execution, distinct from device discovery and
+    /// full-model warmup. CPU arithmetic here checks the answer, never substitutes
+    /// for a failed NPU operation.
+    pub fn qualify(&self) -> Result<f32> {
+        use infr_core::TensorDesc;
+        let mut g = Graph::new();
+        let x = g.input(TensorDesc::new(vec![1, 256], DType::F32));
+        let norm = g.weight(TensorDesc::new(vec![256], DType::F32));
+        let w = g.weight(TensorDesc::new(vec![128, 256], DType::F16));
+        let hn = g.internal(TensorDesc::new(vec![1, 256], DType::F32));
+        let projected = g.internal(TensorDesc::new(vec![1, 128], DType::F32));
+        let out = g.output(TensorDesc::new(vec![1, 128], DType::F32));
+        g.push(Op::RmsNorm {
+            x,
+            weight: norm,
+            dst: hn,
+            rows: 1,
+            dim: 256,
+            eps: 1e-6,
+        });
+        g.push(Op::Linear {
+            x: hn,
+            weight: w,
+            dst: projected,
+            m: 1,
+            in_f: 256,
+            out_f: 128,
+            w_off: 0,
+        });
+        g.push(Op::GatedAct {
+            gate: projected,
+            up: projected,
+            dst: out,
+            rows: 1,
+            nff: 128,
+            act: Activation::Silu,
+            up_off: 0,
+            up_stride: 0,
+            gate_stride: 0,
+            gate_block_width: 0,
+            swiglu_clamp: None,
+        });
+        let input = self.alloc(1024, BufferUsage::Activations)?;
+        let scale = self.alloc(1024, BufferUsage::Weights)?;
+        let weights = self.alloc(128 * 256 * 2, BufferUsage::Weights)?;
+        let output = self.alloc(128 * 4, BufferUsage::Readback)?;
+        self.upload(input.as_ref(), &0.5f32.to_le_bytes().repeat(256))?;
+        self.upload(scale.as_ref(), &1f32.to_le_bytes().repeat(256))?;
+        self.upload(weights.as_ref(), &0x2000u16.to_le_bytes().repeat(128 * 256))?;
+        let p = self.compile(&g)?;
+        let mut bindings = Bindings::new();
+        for (id, buffer) in [
+            (x, input.as_ref()),
+            (norm, scale.as_ref()),
+            (w, weights.as_ref()),
+            (out, output.as_ref()),
+        ] {
+            bindings.bind(id, buffer);
+        }
+        self.execute(p.as_ref(), &bindings)?;
+        let mut bytes = vec![0u8; 512];
+        self.download(output.as_ref(), &mut bytes)?;
+        let value = 2f32 / (1f32 + 4e-6).sqrt();
+        let expected = value * value / (1. + (-value).exp());
+        let mut max = 0f32;
+        for chunk in bytes.chunks_exact(4) {
+            let actual = f32::from_le_bytes(chunk.try_into().unwrap());
+            if !actual.is_finite() {
+                return Err(fail("NPU known-answer test returned a non-finite value"));
+            }
+            max = max.max((actual - expected).abs());
+        }
+        if max > 0.02 {
+            return Err(fail(format!(
+                "NPU known-answer test failed: max_abs_error={max}"
+            )));
+        }
+        Ok(max)
+    }
+    pub fn open(directory: &Path, index: usize) -> Result<Self> {
+        Ok(Self {
+            inner: HexagonBackend::open(directory, index)?,
+        })
+    }
+    pub fn device_name(&self) -> &str {
+        &self.inner.name
+    }
+    pub fn runtime_commit(&self) -> &str {
+        &self.inner.runtime_commit
+    }
+    #[cfg(test)]
+    fn cpu_reference(directory: &Path) -> Result<Self> {
+        Ok(Self {
+            inner: HexagonBackend::open_plugin(
+                directory,
+                0,
+                if cfg!(windows) {
+                    "ggml-cpu-x64.dll"
+                } else {
+                    "libggml-cpu.so"
+                },
+                "CPU",
+            )?,
+        })
+    }
+    fn own<'a>(&self, b: &'a dyn Buffer) -> Result<&'a PersistentBuffer> {
+        b.as_any()
+            .downcast_ref::<PersistentBuffer>()
+            .filter(|b| b.owner.id == self.inner.shared.id)
+            .ok_or_else(|| fail("foreign persistent NPU buffer"))
+    }
+    fn healthy(&self) -> Result<()> {
+        if self.inner.shared.failed.load(Ordering::Acquire) {
+            Err(fail("NPU session failed; reinitialize before reuse"))
+        } else {
+            Ok(())
+        }
+    }
+    unsafe fn materialize(
+        &self,
+        b: &PersistentBuffer,
+        d: DType,
+        shape: &[i64],
+    ) -> Result<Arc<Allocation>> {
+        let mut data = b
+            .data
+            .lock()
+            .map_err(|_| fail("NPU buffer lock poisoned"))?;
+        if let Some(a) = &data.native {
+            if a.format != d {
+                return Err(fail("persistent NPU buffer cannot change dtype"));
+            }
+            return Ok(a.clone());
+        }
+        let a = &self.inner.shared.api;
+        let ctx = nonnull(
+            (a.ggml_init)(InitParams {
+                mem_size: (a.ggml_tensor_overhead)() * 8,
+                mem_buffer: null_mut(),
+                no_alloc: true,
+            }),
+            "persistent context",
+        )?;
+        let mut allocation = Allocation {
+            api: a.clone(),
+            context: ctx,
+            buffer: null_mut(),
+            tensor: null_mut(),
+            format: d,
+            shape: Vec::new(),
+        };
+        let (block, bytes) = infr_core::decode_spec::block_layout(d);
+        if !b.len.is_multiple_of(bytes) {
+            return Err(fail("NPU logical allocation is not dtype aligned"));
+        }
+        let shape = if shape.len() == 1 {
+            vec![(b.len / bytes * block) as i64]
+        } else {
+            shape.to_vec()
+        };
+        allocation.shape = shape.clone();
+        allocation.tensor = nonnull(
+            (a.ggml_new_tensor)(ctx, native_dtype(d)?, shape.len() as i32, shape.as_ptr()),
+            "persistent tensor",
+        )?;
+        if (a.ggml_nbytes)(allocation.tensor) > b.len {
+            return Err(fail("native tensor exceeds logical allocation"));
+        }
+        allocation.buffer = nonnull(
+            a.alloc_context(ctx, self.inner.shared.backend),
+            "persistent NPU storage",
+        )?;
+        if matches!(b.usage, BufferUsage::Weights | BufferUsage::HostWeights) {
+            (a.ggml_backend_buffer_set_usage)(allocation.buffer, 1);
+        }
+        let bytes = (a.ggml_nbytes)(allocation.tensor);
+        // A zero-filled buffer is a real initialized state, including KV and GDN.
+        // Do not retain a second host copy after the first native upload.
+        if !data.pending.is_empty() {
+            (a.ggml_backend_tensor_set)(allocation.tensor, data.pending.as_ptr().cast(), 0, bytes);
+        } else {
+            let zero = vec![0u8; bytes.min(1024 * 1024)];
+            for off in (0..bytes).step_by(zero.len().max(1)) {
+                (a.ggml_backend_tensor_set)(
+                    allocation.tensor,
+                    zero.as_ptr().cast(),
+                    off,
+                    zero.len().min(bytes - off),
+                );
+            }
+        }
+        data.pending = Vec::new();
+        let allocation = Arc::new(allocation);
+        data.native = Some(allocation.clone());
+        Ok(allocation)
+    }
+}
+fn native_dtype(d: DType) -> Result<i32> {
+    match d {
+        DType::I32 | DType::U32 => Ok(26),
+        DType::Bf16 => Ok(30),
+        _ => dtype(d),
+    }
+}
+fn elements(g: &Graph, id: TensorId) -> Result<usize> {
+    g.tensors
+        .get(id.0 as usize)
+        .ok_or_else(|| fail("NPU tensor id out of range"))?
+        .desc
+        .shape
+        .iter()
+        .try_fold(1usize, |n, &s| {
+            n.checked_mul(s).ok_or_else(|| fail("NPU shape overflow"))
+        })
+}
+fn storage(d: DType, n: usize) -> Result<usize> {
+    let (block, bytes) = infr_core::decode_spec::block_layout(d);
+    if n == 0 || !n.is_multiple_of(block) {
+        return Err(fail("invalid NPU block shape"));
+    }
+    n.checked_div(block)
+        .and_then(|n| n.checked_mul(bytes))
+        .ok_or_else(|| fail("NPU storage overflow"))
+}
+fn supported(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Linear { .. }
+            | Op::Argmax { .. }
+            | Op::RmsNorm { .. }
+            | Op::LayerNorm { .. }
+            | Op::QkNorm { .. }
+            | Op::Rope {
+                backward: false,
+                ..
+            }
+            | Op::QkNormRope { .. }
+            | Op::QkNormMrope { .. }
+            | Op::GatedAct { .. }
+            | Op::Add { .. }
+            | Op::AddBias { .. }
+            | Op::Scale { .. }
+            | Op::Silu { .. }
+            | Op::Gelu { .. }
+            | Op::MulVec { .. }
+            | Op::HeadwiseSigmoidMul { .. }
+            | Op::Copy { .. }
+            | Op::CopyStrided { .. }
+            | Op::WriteKv { .. }
+            | Op::Attention { .. }
+            | Op::Conv1dSilu {
+                state_trace: None,
+                ..
+            }
+            | Op::DeltaNet {
+                state_trace: None,
+                src_stride: 0,
+                ..
+            }
+            | Op::Softmax {
+                scale_buf: None,
+                ..
+            }
+    )
+}
+impl Backend for PersistentHexagonBackend {
+    fn name(&self) -> &str {
+        "hexagon"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            name: self.inner.name.clone(),
+            integrated: true,
+            unified_memory: true,
+            graph_input_inplace: true,
+            ..Default::default()
+        }
+    }
+    fn alloc(&self, bytes: usize, usage: BufferUsage) -> Result<Box<dyn Buffer>> {
+        self.healthy()?;
+        if bytes == 0 {
+            return Err(fail("empty NPU allocation"));
+        }
+        Ok(Box::new(PersistentBuffer {
+            owner: self.inner.shared.clone(),
+            len: bytes,
+            usage,
+            id: IDS.fetch_add(1, Ordering::Relaxed),
+            data: Mutex::new(Data {
+                pending: Vec::new(),
+                native: None,
+            }),
+        }))
+    }
+    fn upload(&self, b: &dyn Buffer, src: &[u8]) -> Result<()> {
+        self.upload_range(b, 0, src)
+    }
+    fn download(&self, b: &dyn Buffer, dst: &mut [u8]) -> Result<()> {
+        self.download_range(b, 0, dst)
+    }
+    fn upload_range(&self, b: &dyn Buffer, off: usize, src: &[u8]) -> Result<()> {
+        let b = self.own(b)?;
+        if off.checked_add(src.len()).is_none_or(|e| e > b.len) {
+            return Err(fail("NPU upload range exceeds buffer"));
+        }
+        let _gate = self
+            .inner
+            .shared
+            .gate
+            .lock()
+            .map_err(|_| fail("NPU execution lock poisoned"))?;
+        self.healthy()?;
+        let mut data = b
+            .data
+            .lock()
+            .map_err(|_| fail("NPU buffer lock poisoned"))?;
+        if let Some(n) = &data.native {
+            unsafe {
+                (n.api.ggml_backend_tensor_set)(n.tensor, src.as_ptr().cast(), off, src.len());
+            }
+        } else {
+            if data.pending.is_empty() {
+                data.pending.try_reserve_exact(b.len).map_err(fail)?;
+                data.pending.resize(b.len, 0);
+            }
+            data.pending[off..off + src.len()].copy_from_slice(src);
+        }
+        Ok(())
+    }
+    fn download_range(&self, b: &dyn Buffer, off: usize, dst: &mut [u8]) -> Result<()> {
+        let b = self.own(b)?;
+        if off.checked_add(dst.len()).is_none_or(|e| e > b.len) {
+            return Err(fail("NPU download range exceeds buffer"));
+        }
+        let _gate = self
+            .inner
+            .shared
+            .gate
+            .lock()
+            .map_err(|_| fail("NPU execution lock poisoned"))?;
+        self.healthy()?;
+        let data = b
+            .data
+            .lock()
+            .map_err(|_| fail("NPU buffer lock poisoned"))?;
+        if let Some(n) = &data.native {
+            unsafe {
+                (n.api.ggml_backend_tensor_get)(n.tensor, dst.as_mut_ptr().cast(), off, dst.len());
+            }
+        } else if data.pending.is_empty() {
+            dst.fill(0);
+        } else {
+            dst.copy_from_slice(&data.pending[off..off + dst.len()]);
+        }
+        Ok(())
+    }
+    fn sync(&self) -> Result<()> {
+        self.inner.sync()
+    }
+    fn compile(&self, g: &Graph) -> Result<Box<dyn Plan>> {
+        self.healthy()?;
+        if g.ops.is_empty() || g.ops.len() > 32768 || g.tensors.len() > 65536 {
+            return Err(fail("NPU graph size outside supported bounds"));
+        }
+        for t in &g.tensors {
+            native_dtype(t.desc.dtype)?;
+        }
+        for (i, t) in g.tensors.iter().enumerate() {
+            if t.desc.shape.is_empty() || t.desc.shape.len() > 4 {
+                return Err(fail("invalid NPU tensor rank"));
+            }
+            storage(t.desc.dtype, elements(g, TensorId(i as u32))?)?;
+        }
+        for op in &g.ops {
+            if !supported(op) {
+                return Err(fail(format!("NPU operator not implemented: {op:?}")));
+            }
+            let (read, write) = op.io();
+            for id in read.iter().chain(&write) {
+                elements(g, *id)?;
+            }
+        }
+        Ok(Box::new(PersistentPlan {
+            owner: self.inner.shared.clone(),
+            graph: g.clone(),
+            native: Mutex::new(None),
+        }))
+    }
+    fn execute(&self, p: &dyn Plan, b: &Bindings) -> Result<()> {
+        let p = p
+            .as_any()
+            .downcast_ref::<PersistentPlan>()
+            .filter(|p| p.owner.id == self.inner.shared.id)
+            .ok_or_else(|| fail("foreign NPU plan"))?;
+        let _gate = self
+            .inner
+            .shared
+            .gate
+            .lock()
+            .map_err(|_| fail("NPU execution lock poisoned"))?;
+        self.healthy()?;
+        let mut native = p
+            .native
+            .lock()
+            .map_err(|_| fail("NPU plan lock poisoned"))?;
+        let ids = p
+            .graph
+            .tensors
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if t.kind == TensorKind::Internal {
+                    Ok(0)
+                } else {
+                    b.get(TensorId(i as u32))
+                        .ok_or_else(|| fail(format!("unbound NPU tensor {i}: {:?}", t.label)))
+                        .and_then(|b| self.own(b).map(|b| b.id))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if native.as_ref().is_none_or(|n| n.ids != ids) {
+            *native = None;
+            *native = Some(unsafe { self.lower(&p.graph, b, ids)? });
+        }
+        let n = native.as_ref().unwrap();
+        let status = unsafe {
+            self.inner
+                .shared
+                .api
+                .compute(self.inner.shared.backend, n.graph)
+        };
+        if status != 0 {
+            self.inner.shared.failed.store(true, Ordering::Release);
+            return Err(fail(format!(
+                "NPU graph failed ({status}): {}; no CPU fallback was attempted",
+                ffi::native_error()
+            )));
+        }
+        Ok(())
+    }
+}
+
+struct Lower<'a> {
+    a: &'a Api,
+    c: Handle,
+    g: Handle,
+    ir: &'a Graph,
+    values: Vec<Handle>,
+    leaves: Vec<Handle>,
+    roots: Vec<Handle>,
+    constants: Vec<(Handle, Vec<u8>)>,
+}
+impl Lower<'_> {
+    fn get(&self, id: TensorId) -> Result<Handle> {
+        self.values
+            .get(id.0 as usize)
+            .copied()
+            .filter(|p| !p.is_null())
+            .ok_or_else(|| fail(format!("NPU read before write: {id:?}")))
+    }
+    unsafe fn flat(&self, id: TensorId, n: usize, off: usize) -> Result<Handle> {
+        if off
+            .checked_add(n)
+            .is_none_or(|e| e > elements(self.ir, id).unwrap_or(0))
+        {
+            return Err(fail("NPU view exceeds tensor"));
+        }
+        let t = self.get(id)?;
+        let d = self.ir.tensors[id.0 as usize].desc.dtype;
+        let offset = if off == 0 { 0 } else { storage(d, off)? };
+        Ok((self.a.ggml_view_1d)(self.c, t, n as i64, offset))
+    }
+    unsafe fn matrix(&self, id: TensorId, cols: u32, rows: u32) -> Result<Handle> {
+        if cols == 0 || rows == 0 {
+            return Err(fail("empty NPU matrix"));
+        }
+        let t = self.flat(id, cols as usize * rows as usize, 0)?;
+        Ok((self.a.ggml_reshape_2d)(
+            self.c,
+            t,
+            cols as i64,
+            rows as i64,
+        ))
+    }
+    unsafe fn contiguous(&self, t: Handle) -> Handle {
+        if (self.a.ggml_is_contiguous)(t) {
+            t
+        } else {
+            (self.a.ggml_cont)(self.c, t)
+        }
+    }
+    unsafe fn value(&mut self, dst: TensorId, t: Handle) -> Result<()> {
+        let n = elements(self.ir, dst)?;
+        let target = self.ir.tensors[dst.0 as usize].desc.dtype;
+        let t = if (self.a.ggml_element_size)(t) != storage(target, 1)? {
+            (self.a.ggml_cast)(self.c, t, native_dtype(target)?)
+        } else {
+            t
+        };
+        if (self.a.ggml_nbytes)(t) != storage(self.ir.tensors[dst.0 as usize].desc.dtype, n)? {
+            return Err(fail(format!("NPU output shape mismatch for {dst:?}")));
+        }
+        self.values[dst.0 as usize] =
+            (self.a.ggml_reshape_1d)(self.c, self.contiguous(t), n as i64);
+        Ok(())
+    }
+    unsafe fn copy_to(&self, src: Handle, dst: Handle) {
+        let c = (self.a.ggml_cpy)(self.c, src, dst);
+        (self.a.ggml_build_forward_expand)(self.g, c);
+    }
+    unsafe fn activation(&self, x: Handle, act: Activation) -> Handle {
+        match act {
+            Activation::Silu => (self.a.ggml_silu)(self.c, x),
+            Activation::Gelu => (self.a.ggml_gelu)(self.c, x),
+            Activation::Sigmoid => (self.a.ggml_sigmoid)(self.c, x),
+        }
+    }
+    #[allow(clippy::too_many_arguments)] // Mirrors the semantic IR operation.
+    unsafe fn norm(
+        &self,
+        x: TensorId,
+        w: Option<TensorId>,
+        rows: u32,
+        heads: u32,
+        dim: u32,
+        eps: f32,
+        stride: u32,
+    ) -> Result<Handle> {
+        let x = if stride == 0 {
+            self.matrix(
+                x,
+                dim,
+                rows.checked_mul(heads)
+                    .ok_or_else(|| fail("norm size overflow"))?,
+            )?
+        } else {
+            if stride != heads * 2 * dim
+                || (rows as usize - 1) * stride as usize
+                    + (heads as usize - 1) * 2 * dim as usize
+                    + dim as usize
+                    > elements(self.ir, x)?
+            {
+                return Err(fail("invalid interleaved norm view"));
+            }
+            let t = (self.a.ggml_view_3d)(
+                self.c,
+                self.get(x)?,
+                dim as i64,
+                heads as i64,
+                rows as i64,
+                dim as usize * 8,
+                stride as usize * 4,
+                0,
+            );
+            (self.a.ggml_reshape_2d)(
+                self.c,
+                self.contiguous(t),
+                dim as i64,
+                (rows * heads) as i64,
+            )
+        };
+        let mut x = (self.a.ggml_rms_norm)(self.c, x, eps);
+        if let Some(w) = w {
+            x = (self.a.ggml_mul)(self.c, x, self.flat(w, dim as usize, 0)?);
+        }
+        Ok(x)
+    }
+    #[allow(clippy::too_many_arguments)] // Mirrors the semantic IR operation.
+    unsafe fn rope(
+        &self,
+        t: Handle,
+        positions: TensorId,
+        factors: Option<TensorId>,
+        rows: u32,
+        heads: u32,
+        dim: u32,
+        rd: u32,
+        theta: f32,
+        neox: bool,
+    ) -> Result<Handle> {
+        if rd == 0 || rd > dim || !rd.is_multiple_of(2) {
+            return Err(fail("invalid NPU RoPE dimensions"));
+        }
+        let t = (self.a.ggml_reshape_3d)(
+            self.c,
+            self.contiguous(t),
+            dim as i64,
+            heads as i64,
+            rows as i64,
+        );
+        Ok((self.a.ggml_rope_ext)(
+            self.c,
+            t,
+            self.get(positions)?,
+            factors
+                .map(|id| self.get(id))
+                .transpose()?
+                .unwrap_or(null_mut()),
+            rd as i32,
+            if neox { 2 } else { 0 },
+            0,
+            theta,
+            1.,
+            0.,
+            1.,
+            32.,
+            1.,
+        ))
+    }
+}
+impl PersistentHexagonBackend {
+    unsafe fn lower(&self, g: &Graph, b: &Bindings, ids: Vec<u64>) -> Result<Executable> {
+        let a = &self.inner.shared.api;
+        let capacity = g.ops.len() * 48 + g.tensors.len() * 3 + 256;
+        let c = nonnull(
+            (a.ggml_init)(InitParams {
+                mem_size: (a.ggml_tensor_overhead)() * capacity
+                    + (a.ggml_graph_overhead_custom)(capacity, false),
+                mem_buffer: null_mut(),
+                no_alloc: true,
+            }),
+            "stateful graph context",
+        )?;
+        let mut scratch = Allocation {
+            api: a.clone(),
+            context: c,
+            buffer: null_mut(),
+            tensor: null_mut(),
+            format: DType::F32,
+            shape: Vec::new(),
+        };
+        let graph = nonnull(
+            (a.ggml_new_graph_custom)(c, capacity, false),
+            "stateful graph",
+        )?;
+        let mut l = Lower {
+            a,
+            c,
+            g: graph,
+            ir: g,
+            values: vec![null_mut(); g.tensors.len()],
+            leaves: vec![null_mut(); g.tensors.len()],
+            roots: vec![null_mut(); g.tensors.len()],
+            constants: Vec::new(),
+        };
+        let mut held = Vec::new();
+        let mut weight_widths = vec![None; g.tensors.len()];
+        let mut integer_outputs = vec![false; g.tensors.len()];
+        for op in &g.ops {
+            match *op {
+                Op::Linear { weight, in_f, .. } => {
+                    let width = &mut weight_widths[weight.0 as usize];
+                    if width.is_some_and(|old| old != in_f) {
+                        return Err(fail("NPU weight has conflicting projection layouts"));
+                    }
+                    *width = Some(in_f);
+                }
+                Op::Argmax { dst, .. } => integer_outputs[dst.0 as usize] = true,
+                _ => {}
+            }
+        }
+        for (i, t) in g.tensors.iter().enumerate() {
+            if t.kind == TensorKind::Internal {
+                continue;
+            }
+            let id = TensorId(i as u32);
+            let buf = self.own(b.get(id).ok_or_else(|| fail("unbound NPU storage"))?)?;
+            let count = elements(g, id)?;
+            if storage(t.desc.dtype, count)? > buf.len {
+                return Err(fail("NPU binding shorter than declaration"));
+            }
+            let mut shape = vec![count as i64];
+            if let Some(in_f) = weight_widths[i] {
+                if in_f == 0 || count % in_f as usize != 0 {
+                    return Err(fail("invalid native weight row"));
+                }
+                storage(t.desc.dtype, in_f as usize)?;
+                shape = vec![in_f as i64, (count / in_f as usize) as i64];
+            }
+            let native_format = if integer_outputs[i] {
+                DType::I32
+            } else {
+                t.desc.dtype
+            };
+            let allocation = self.materialize(buf, native_format, &shape)?;
+            l.roots[i] = if allocation.shape == shape {
+                allocation.tensor
+            } else {
+                null_mut()
+            };
+            // A persistent buffer can appear with a different logical view in a later graph.
+            l.values[i] = (a.ggml_reshape_1d)(c, allocation.tensor, count as i64);
+            l.leaves[i] = l.values[i];
+            held.push(allocation);
+        }
+        for op in &g.ops {
+            l.op(op)?;
+        }
+        for (i, t) in g.tensors.iter().enumerate() {
+            if (t.kind == TensorKind::Output || t.kind == TensorKind::Input)
+                && l.values[i] != l.leaves[i]
+            {
+                l.copy_to(l.values[i], l.leaves[i]);
+            }
+        }
+        for i in 0..(a.ggml_graph_n_nodes)(graph) {
+            let node = (a.ggml_graph_node)(graph, i);
+            if !(a.ggml_backend_dev_supports_op)(self.inner.shared.device, node) {
+                let op = CStr::from_ptr((a.ggml_op_desc)(node)).to_string_lossy();
+                return Err(fail(format!(
+                    "{} rejects native node {i} ({op}); graph was not executed",
+                    self.device_name()
+                )));
+            }
+        }
+        scratch.buffer = nonnull(
+            a.alloc_context(c, self.inner.shared.backend),
+            "NPU graph workspace",
+        )?;
+        for (tensor, bytes) in &l.constants {
+            (a.ggml_backend_tensor_set)(*tensor, bytes.as_ptr().cast(), 0, bytes.len());
+        }
+        Ok(Executable {
+            _scratch: scratch,
+            graph,
+            _leaves: held,
+            ids,
+        })
+    }
+}
+impl Lower<'_> {
+    unsafe fn op(&mut self, op: &Op) -> Result<()> {
+        let a = self.a;
+        let c = self.c;
+        match *op {
+            Op::Linear {
+                x,
+                weight,
+                dst,
+                m,
+                in_f,
+                out_f,
+                w_off,
+            } => {
+                // HTP quantized matmul requires an original contiguous weight,
+                // not a reshape/view, so it can safely tile/repack the allocation.
+                let w = if w_off == 0
+                    && elements(self.ir, weight)? == in_f as usize * out_f as usize
+                    && !self.roots[weight.0 as usize].is_null()
+                {
+                    self.roots[weight.0 as usize]
+                } else {
+                    if self.ir.tensors[weight.0 as usize].desc.dtype.is_quant() {
+                        return Err(fail("NPU quantized submatrix requires an independently prepared weight; no runtime fallback"));
+                    }
+                    let w = self.flat(weight, in_f as usize * out_f as usize, w_off as usize)?;
+                    (a.ggml_reshape_2d)(c, w, in_f as i64, out_f as i64)
+                };
+                self.value(dst, (a.ggml_mul_mat)(c, w, self.matrix(x, in_f, m)?))?;
+            }
+            Op::RmsNorm {
+                x,
+                weight,
+                dst,
+                rows,
+                dim,
+                eps,
+            } => {
+                let x = self.norm(x, Some(weight), rows, 1, dim, eps, 0)?;
+                self.value(dst, x)?;
+            }
+            Op::LayerNorm {
+                x,
+                weight,
+                bias,
+                dst,
+                rows,
+                dim,
+                eps,
+            } => {
+                let x = (a.ggml_norm)(c, self.matrix(x, dim, rows)?, eps);
+                let x = (a.ggml_mul)(c, x, self.flat(weight, dim as usize, 0)?);
+                self.value(dst, (a.ggml_add)(c, x, self.flat(bias, dim as usize, 0)?))?;
+            }
+            Op::QkNorm {
+                x,
+                weight,
+                dst,
+                rows,
+                n_head,
+                head_dim,
+                eps,
+                x_stride,
+            } => {
+                let x = self.norm(x, weight, rows, n_head, head_dim, eps, x_stride)?;
+                self.value(dst, x)?;
+            }
+            Op::Rope {
+                x,
+                positions,
+                dst,
+                rows,
+                n_head,
+                head_dim,
+                rope_dim,
+                theta,
+                freq_factors,
+                x_stride: 0,
+                neox,
+                backward: false,
+            } => {
+                let x = self.rope(
+                    self.get(x)?,
+                    positions,
+                    freq_factors,
+                    rows,
+                    n_head,
+                    head_dim,
+                    rope_dim,
+                    theta,
+                    neox,
+                )?;
+                self.value(dst, x)?;
+            }
+            Op::QkNormRope {
+                x,
+                weight,
+                positions,
+                dst,
+                rows,
+                n_head,
+                head_dim,
+                rope_dim,
+                theta,
+                eps,
+                freq_factors,
+                x_stride,
+            } => {
+                let x = self.norm(x, Some(weight), rows, n_head, head_dim, eps, x_stride)?;
+                let x = self.rope(
+                    x,
+                    positions,
+                    freq_factors,
+                    rows,
+                    n_head,
+                    head_dim,
+                    rope_dim,
+                    theta,
+                    true,
+                )?;
+                self.value(dst, x)?;
+            }
+            Op::QkNormMrope {
+                x,
+                weight,
+                positions4,
+                dst,
+                rows,
+                n_head,
+                head_dim,
+                rope_dim,
+                theta,
+                eps,
+                sections,
+                x_stride,
+            } => {
+                let x = self.norm(x, Some(weight), rows, n_head, head_dim, eps, x_stride)?;
+                let x = (a.ggml_reshape_3d)(
+                    c,
+                    self.contiguous(x),
+                    head_dim as i64,
+                    n_head as i64,
+                    rows as i64,
+                );
+                // Engine positions are token-major [rows,4]; GGML expects four planes.
+                let p = self.matrix(positions4, 4, rows)?;
+                let p = self.contiguous((a.ggml_permute)(c, p, 1, 0, 2, 3));
+                let p = (a.ggml_reshape_1d)(c, p, rows as i64 * 4);
+                let sections = sections.map(|v| v as i32);
+                let x = (a.ggml_rope_multi)(
+                    c,
+                    x,
+                    p,
+                    null_mut(),
+                    rope_dim as i32,
+                    sections.as_ptr(),
+                    24,
+                    0,
+                    theta,
+                    1.,
+                    0.,
+                    1.,
+                    32.,
+                    1.,
+                );
+                self.value(dst, x)?;
+            }
+            Op::Add { a: x, b: y, dst, n } => {
+                self.value(
+                    dst,
+                    (a.ggml_add)(
+                        c,
+                        self.flat(x, n as usize, 0)?,
+                        self.flat(y, n as usize, 0)?,
+                    ),
+                )?;
+            }
+            Op::AddBias {
+                x,
+                bias,
+                dst,
+                rows,
+                n,
+            } => {
+                self.value(
+                    dst,
+                    (a.ggml_add)(c, self.matrix(x, n, rows)?, self.flat(bias, n as usize, 0)?),
+                )?;
+            }
+            Op::MulVec {
+                x,
+                vec,
+                dst,
+                rows,
+                n,
+            } => {
+                self.value(
+                    dst,
+                    (a.ggml_mul)(c, self.matrix(x, n, rows)?, self.flat(vec, n as usize, 0)?),
+                )?;
+            }
+            Op::Scale { x, dst, s, n } => {
+                self.value(dst, (a.ggml_scale)(c, self.flat(x, n as usize, 0)?, s))?;
+            }
+            Op::Silu { x, dst, n, scale } => {
+                self.value(
+                    dst,
+                    (a.ggml_silu)(c, (a.ggml_scale)(c, self.flat(x, n as usize, 0)?, scale)),
+                )?;
+            }
+            Op::Gelu { x, dst, rows, cols } => {
+                self.value(dst, (a.ggml_gelu)(c, self.matrix(x, cols, rows)?))?;
+            }
+            Op::Softmax {
+                x,
+                dst,
+                rows,
+                dim,
+                scale,
+                scale_buf: None,
+            } => {
+                self.value(
+                    dst,
+                    (a.ggml_soft_max)(c, (a.ggml_scale)(c, self.matrix(x, dim, rows)?, scale)),
+                )?;
+            }
+            Op::Argmax { x, dst, n, rows } => {
+                let t = (a.ggml_argmax)(c, self.matrix(x, n, rows)?);
+                // Engine F32 token slots carry raw u32 bits, not float-converted IDs.
+                // Preserve that representation through an I32 alias of the output.
+                let root = self.leaves[dst.0 as usize];
+                if root.is_null() {
+                    return Err(fail("NPU Argmax needs a bound token output"));
+                }
+                let target = (a.ggml_view_1d)(c, root, rows as i64, 0);
+                // ggml_cpy converts numeric types. Bind the token output as I32
+                // at allocation instead, and retain the integer result unchanged.
+                self.copy_to(t, target);
+                self.values[dst.0 as usize] = root;
+            }
+            Op::GatedAct {
+                gate,
+                up,
+                dst,
+                rows,
+                nff,
+                act,
+                up_off,
+                up_stride,
+                gate_stride,
+                gate_block_width,
+                swiglu_clamp,
+            } => {
+                let mut ga = if gate_block_width == 0 {
+                    self.matrix(gate, nff, rows)?
+                } else {
+                    let width = gate_block_width / 2;
+                    if width == 0 || nff % width != 0 || gate_stride != 2 * nff {
+                        return Err(fail("invalid interleaved gate"));
+                    }
+                    let ga = (a.ggml_view_3d)(
+                        c,
+                        self.get(gate)?,
+                        width as i64,
+                        (nff / width) as i64,
+                        rows as i64,
+                        gate_block_width as usize * 4,
+                        gate_stride as usize * 4,
+                        width as usize * 4,
+                    );
+                    (a.ggml_reshape_2d)(c, self.contiguous(ga), nff as i64, rows as i64)
+                };
+                if (gate_block_width == 0 && gate_stride != 0 && gate_stride != nff)
+                    || (up_stride != 0 && up_stride != nff)
+                {
+                    return Err(fail("invalid NPU gated stride"));
+                }
+                let mut u = (a.ggml_reshape_2d)(
+                    c,
+                    self.flat(up, rows as usize * nff as usize, up_off as usize)?,
+                    nff as i64,
+                    rows as i64,
+                );
+                if let Some(limit) = swiglu_clamp {
+                    if matches!(act, Activation::Sigmoid) {
+                        return Err(fail("invalid sigmoid clamp"));
+                    }
+                    ga = (a.ggml_clamp)(c, ga, f32::NEG_INFINITY, limit);
+                    u = (a.ggml_clamp)(c, u, -limit, limit);
+                }
+                self.value(dst, (a.ggml_mul)(c, self.activation(ga, act), u))?;
+            }
+            Op::HeadwiseSigmoidMul {
+                x,
+                gate,
+                dst,
+                rows,
+                n_head,
+                head_dim,
+            } => {
+                let x = self.matrix(x, head_dim, rows * n_head)?;
+                let ga = self.matrix(gate, 1, rows * n_head)?;
+                self.value(dst, (a.ggml_mul)(c, x, (a.ggml_sigmoid)(c, ga)))?;
+            }
+            Op::Copy {
+                src,
+                src_off,
+                dst,
+                dst_off,
+                n,
+            } => {
+                let source = self.flat(src, n as usize, src_off as usize)?;
+                let target = self.partial_target(dst)?;
+                let target = (a.ggml_view_1d)(
+                    c,
+                    target,
+                    n as i64,
+                    storage(self.ir.tensors[dst.0 as usize].desc.dtype, dst_off as usize)
+                        .unwrap_or(0),
+                );
+                self.copy_to(source, target);
+            }
+            Op::CopyStrided {
+                src,
+                src_off,
+                src_stride,
+                dst,
+                dst_off,
+                dst_stride,
+                rows,
+                n,
+            } => {
+                let mut target = self.partial_target(dst)?;
+                let source = self.get(src)?;
+                if rows == 0 || n == 0 {
+                    return Err(fail("empty strided copy"));
+                }
+                if (src_off as usize + (rows as usize - 1) * src_stride as usize + n as usize)
+                    > elements(self.ir, src)?
+                    || (dst_off as usize + (rows as usize - 1) * dst_stride as usize + n as usize)
+                        > elements(self.ir, dst)?
+                {
+                    return Err(fail("strided copy outside tensor"));
+                }
+                let ss = storage(
+                    self.ir.tensors[src.0 as usize].desc.dtype,
+                    src_stride as usize,
+                )?;
+                let ds = storage(
+                    self.ir.tensors[dst.0 as usize].desc.dtype,
+                    dst_stride as usize,
+                )?;
+                let source =
+                    (a.ggml_view_2d)(c, source, n as i64, rows as i64, ss, src_off as usize * 4);
+                target =
+                    (a.ggml_view_2d)(c, target, n as i64, rows as i64, ds, dst_off as usize * 4);
+                self.copy_to(source, target);
+            }
+            Op::WriteKv {
+                src,
+                cache,
+                rows,
+                row_stride,
+                pos,
+            } => {
+                let count = rows as usize * row_stride as usize;
+                let off = pos as usize * row_stride as usize;
+                let source = self.flat(src, count, 0)?;
+                let target = self.flat(cache, count, off)?;
+                self.copy_to(source, target);
+            }
+            Op::Attention {
+                q,
+                k_cache,
+                v_cache,
+                dst,
+                rows,
+                kv_len,
+                n_head,
+                n_kv,
+                head_dim,
+                scale,
+                mask,
+                pos,
+                sinks,
+            } => {
+                if rows == 0 || n_kv == 0 || n_head % n_kv != 0 || kv_len == 0 {
+                    return Err(fail("invalid NPU attention shape"));
+                }
+                let q = (a.ggml_cast)(c, self.get(q)?, 0);
+                let q = (a.ggml_reshape_3d)(c, q, head_dim as i64, n_head as i64, rows as i64);
+                let q = (a.ggml_permute)(c, q, 0, 2, 1, 3);
+                let cache = |id: TensorId| -> Result<Handle> {
+                    let t =
+                        self.flat(id, kv_len as usize * n_kv as usize * head_dim as usize, 0)?;
+                    let t = (a.ggml_reshape_3d)(c, t, head_dim as i64, n_kv as i64, kv_len as i64);
+                    Ok((a.ggml_permute)(c, t, 0, 2, 1, 3))
+                };
+                let key = cache(k_cache)?;
+                let value = cache(v_cache)?;
+                let mask_tensor = if rows == 1
+                    && matches!(mask, infr_core::AttnMask::Causal)
+                    && kv_len == pos + 1
+                {
+                    null_mut()
+                } else {
+                    let dims = [kv_len as i64, rows as i64];
+                    let t = (a.ggml_new_tensor)(c, 1, 2, dims.as_ptr());
+                    let mut data = Vec::with_capacity(kv_len as usize * rows as usize * 2);
+                    for row in 0..rows {
+                        let query = (pos + row) as usize;
+                        let (lo, hi) = match mask {
+                            infr_core::AttnMask::Causal => (0, query + 1),
+                            infr_core::AttnMask::SlidingWindow(window) => {
+                                ((query + 1).saturating_sub(window), query + 1)
+                            }
+                            infr_core::AttnMask::Canvas { lo } => (lo, kv_len as usize),
+                        };
+                        for key in 0..kv_len as usize {
+                            data.extend_from_slice(
+                                &if (lo..hi).contains(&key) {
+                                    0u16
+                                } else {
+                                    0xfc00u16
+                                }
+                                .to_le_bytes(),
+                            );
+                        }
+                    }
+                    self.constants.push((t, data));
+                    t
+                };
+                let out = (a.ggml_flash_attn_ext)(c, q, key, value, mask_tensor, scale, 0., 0.);
+                if let Some(s) = sinks {
+                    (a.ggml_flash_attn_ext_add_sinks)(out, self.get(s)?);
+                }
+                self.value(dst, out)?;
+            }
+            Op::Conv1dSilu {
+                x,
+                weight,
+                state,
+                dst,
+                rows,
+                channels,
+                kernel,
+                state_trace: None,
+            } => {
+                if rows == 0 || kernel < 2 {
+                    return Err(fail(
+                        "NPU convolution requires positive rows and at least two taps",
+                    ));
+                }
+                let st = self.matrix(state, channels, kernel - 1)?;
+                let st = self.contiguous((a.ggml_permute)(c, st, 1, 0, 2, 3));
+                let xt = self.matrix(x, channels, rows)?;
+                let xt = self.contiguous((a.ggml_permute)(c, xt, 1, 0, 2, 3));
+                let window = (a.ggml_concat)(c, st, xt, 0);
+                let time = kernel - 1 + rows;
+                let window = (a.ggml_reshape_3d)(c, window, time as i64, channels as i64, 1);
+                let w = self.matrix(weight, kernel, channels)?;
+                let out = (a.ggml_silu)(c, (a.ggml_ssm_conv)(c, window, w));
+                self.value(dst, out)?;
+                let next = (a.ggml_view_2d)(
+                    c,
+                    window,
+                    (kernel - 1) as i64,
+                    channels as i64,
+                    time as usize * 4,
+                    rows as usize * 4,
+                );
+                let next = self.contiguous((a.ggml_permute)(c, next, 1, 0, 2, 3));
+                self.value(state, next)?;
+            }
+            Op::DeltaNet {
+                q,
+                k,
+                v,
+                b,
+                a: alpha,
+                a_coef,
+                dt_bias,
+                state,
+                dst,
+                rows,
+                n_vhead,
+                n_khead,
+                head_k,
+                head_v,
+                eps,
+                src_stride: 0,
+                state_trace: None,
+                ..
+            } => {
+                if rows == 0 || head_k != head_v || n_khead == 0 || n_vhead % n_khead != 0 {
+                    return Err(fail("unsupported NPU GDN shape"));
+                }
+                let normal = |id: TensorId| -> Result<Handle> {
+                    let t = self.matrix(id, head_k, n_khead * rows)?;
+                    let t = (a.ggml_rms_norm)(c, t, eps / head_k as f32);
+                    Ok((a.ggml_scale)(c, t, 1. / (head_k as f32).sqrt()))
+                };
+                // The upstream GDN primitive applies 1/sqrt(head_k) itself.
+                let q = normal(q)?;
+                let k = normal(k)?;
+                let q = (a.ggml_reshape_4d)(c, q, head_k as i64, n_khead as i64, rows as i64, 1);
+                let k = (a.ggml_reshape_4d)(c, k, head_k as i64, n_khead as i64, rows as i64, 1);
+                let v = (a.ggml_reshape_4d)(
+                    c,
+                    self.get(v)?,
+                    head_v as i64,
+                    n_vhead as i64,
+                    rows as i64,
+                    1,
+                );
+                let beta = (a.ggml_sigmoid)(c, self.get(b)?);
+                let beta = (a.ggml_reshape_4d)(c, beta, 1, n_vhead as i64, rows as i64, 1);
+                let decay = (a.ggml_add)(c, self.matrix(alpha, n_vhead, rows)?, self.get(dt_bias)?);
+                let decay = (a.ggml_softplus)(c, decay);
+                let decay = (a.ggml_mul)(c, decay, self.get(a_coef)?);
+                let decay = (a.ggml_reshape_4d)(c, decay, 1, n_vhead as i64, rows as i64, 1);
+                // Engine: [head,key,value]. Native GDN stores S transposed,
+                // so one value column is contiguous. Keep conversion on device.
+                let st = (a.ggml_reshape_4d)(
+                    c,
+                    self.get(state)?,
+                    head_v as i64,
+                    head_k as i64,
+                    n_vhead as i64,
+                    1,
+                );
+                let st = self.contiguous((a.ggml_permute)(c, st, 1, 0, 2, 3));
+                let out = (a.ggml_gated_delta_net)(c, q, k, v, decay, beta, st, 1);
+                let head_count = head_v as usize * n_vhead as usize;
+                let count = head_count * rows as usize;
+                let value = (a.ggml_view_1d)(c, out, count as i64, 0);
+                self.value(dst, value)?;
+                let state_count = head_count * head_k as usize;
+                let st = (a.ggml_view_1d)(c, out, state_count as i64, count * 4);
+                let st = (a.ggml_reshape_3d)(c, st, head_k as i64, head_v as i64, n_vhead as i64);
+                let st = self.contiguous((a.ggml_permute)(c, st, 1, 0, 2, 3));
+                self.value(state, st)?;
+            }
+            _ => return Err(fail(format!("unsupported NPU operator semantics: {op:?}"))),
+        }
+        Ok(())
+    }
+    unsafe fn partial_target(&mut self, id: TensorId) -> Result<Handle> {
+        if self.values[id.0 as usize].is_null() {
+            let n = elements(self.ir, id)?;
+            let dims = [n as i64];
+            let t = (self.a.ggml_new_tensor)(
+                self.c,
+                native_dtype(self.ir.tensors[id.0 as usize].desc.dtype)?,
+                1,
+                dims.as_ptr(),
+            );
+            self.values[id.0 as usize] = t;
+        }
+        Ok(self.values[id.0 as usize])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use infr_core::TensorDesc;
+    fn runtime() -> PersistentHexagonBackend {
+        PersistentHexagonBackend::cpu_reference(Path::new(
+            &std::env::var_os("INFR_GGML_ABI_TEST_DIR").expect("explicit CPU ABI oracle directory"),
+        ))
+        .unwrap()
+    }
+    fn compare(g: &Graph, initial: &[(TensorId, Vec<f32>)], steps: usize) {
+        let npu = runtime();
+        let cpu = infr_cpu::CpuBackend::new_with(Arc::new(infr_core::config::Config::default()));
+        let mut answers = Vec::new();
+        for be in [&npu as &dyn Backend, &cpu as &dyn Backend] {
+            let mut buffers = Vec::new();
+            for (i, t) in g
+                .tensors
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.kind != TensorKind::Internal)
+            {
+                let buf = be
+                    .alloc(
+                        storage(t.desc.dtype, t.desc.numel()).unwrap(),
+                        if t.kind == TensorKind::Weight {
+                            BufferUsage::Weights
+                        } else {
+                            BufferUsage::Activations
+                        },
+                    )
+                    .unwrap();
+                if let Some((_, data)) = initial.iter().find(|(id, _)| id.0 == i as u32) {
+                    be.upload(buf.as_ref(), bytemuck::cast_slice(data)).unwrap();
+                }
+                buffers.push((TensorId(i as u32), buf));
+            }
+            let mut bindings = Bindings::new();
+            for (id, buf) in &buffers {
+                bindings.bind(*id, buf.as_ref());
+            }
+            let mut out = Vec::new();
+            for _ in 0..steps {
+                // Recompile: recurrent state must survive across independent plans.
+                let p = be.compile(g).unwrap();
+                be.execute(p.as_ref(), &bindings).unwrap();
+                for id in g.outputs.iter().chain(
+                    g.inputs
+                        .iter()
+                        .filter(|id| g.in_place_inputs().contains(id)),
+                ) {
+                    let mut values = vec![0f32; g.desc(*id).numel()];
+                    be.download(
+                        bindings.get(*id).unwrap(),
+                        bytemuck::cast_slice_mut(&mut values),
+                    )
+                    .unwrap();
+                    out.extend(values);
+                }
+            }
+            answers.push(out);
+        }
+        let max = answers[0]
+            .iter()
+            .zip(&answers[1])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            answers[0].iter().all(|v| v.is_finite()) && max < 0.002,
+            "native ABI max error={max}"
+        );
+    }
+    #[test]
+    #[ignore = "requires pinned CPU ABI oracle; this is not an NPU hardware test"]
+    fn persistent_convolution_and_gdn() {
+        let mut g = Graph::new();
+        let f = |n| TensorDesc::new(vec![n], DType::F32);
+        let x = g.input(f(24));
+        let w = g.weight(f(96));
+        let hist = g.input(f(72));
+        let conv = g.internal(f(24));
+        let q = g.internal(f(8));
+        let k = g.internal(f(8));
+        let v = g.internal(f(8));
+        let beta = g.input(f(2));
+        let alpha = g.input(f(2));
+        let coef = g.weight(f(2));
+        let bias = g.weight(f(2));
+        let state = g.input(f(32));
+        let out = g.output(f(8));
+        g.push(Op::Conv1dSilu {
+            x,
+            weight: w,
+            state: hist,
+            state_trace: None,
+            dst: conv,
+            rows: 1,
+            channels: 24,
+            kernel: 4,
+        });
+        for (off, dst) in [(0, q), (8, k), (16, v)] {
+            g.push(Op::Copy {
+                src: conv,
+                src_off: off,
+                dst,
+                dst_off: 0,
+                n: 8,
+            });
+        }
+        g.push(Op::DeltaNet {
+            q,
+            k,
+            v,
+            b: beta,
+            a: alpha,
+            a_coef: coef,
+            dt_bias: bias,
+            state,
+            state_trace: None,
+            dst: out,
+            rows: 1,
+            n_vhead: 2,
+            n_khead: 2,
+            head_k: 4,
+            head_v: 4,
+            eps: 1e-6,
+            src_stride: 0,
+        });
+        compare(
+            &g,
+            &[
+                (x, (0..24).map(|i| i as f32 / 32. - 0.3).collect()),
+                (w, (0..96).map(|i| (i % 7) as f32 / 20. - 0.2).collect()),
+                (beta, vec![0.2, -0.3]),
+                (alpha, vec![-0.5, 0.3]),
+                (coef, vec![-0.7, -1.2]),
+                (bias, vec![0.1, -0.2]),
+            ],
+            3,
+        );
+    }
+    #[test]
+    #[ignore = "requires pinned CPU ABI oracle; this is not an NPU hardware test"]
+    fn kv_write_attention_and_inplace() {
+        let mut g = Graph::new();
+        let f = |n| TensorDesc::new(vec![n], DType::F32);
+        let q = g.input(f(64));
+        let k = g.input(f(32));
+        let v = g.input(f(32));
+        let kc = g.input(f(128));
+        let vc = g.input(f(128));
+        let out = g.output(f(64));
+        g.push(Op::WriteKv {
+            src: k,
+            cache: kc,
+            rows: 1,
+            row_stride: 32,
+            pos: 0,
+        });
+        g.push(Op::WriteKv {
+            src: v,
+            cache: vc,
+            rows: 1,
+            row_stride: 32,
+            pos: 0,
+        });
+        g.push(Op::Attention {
+            q,
+            k_cache: kc,
+            v_cache: vc,
+            dst: out,
+            rows: 1,
+            kv_len: 1,
+            n_head: 2,
+            n_kv: 1,
+            head_dim: 32,
+            scale: 0.1767767,
+            mask: infr_core::AttnMask::Causal,
+            pos: 0,
+            sinks: None,
+        });
+        g.push(Op::Add {
+            a: out,
+            b: q,
+            dst: out,
+            n: 64,
+        });
+        compare(
+            &g,
+            &[
+                (q, vec![0.2; 64]),
+                (k, vec![0.3; 32]),
+                (v, (0..32).map(|i| i as f32 / 32.).collect()),
+            ],
+            2,
+        );
+    }
+    #[test]
+    #[ignore = "requires actual Qwen3.5 2B file and pinned CPU ABI oracle"]
+    fn full_qwen35_model_matches_shared_cpu_runner() {
+        let path = std::env::var_os("INFR_NPU_MODEL_TEST").expect("explicit model path");
+        let mut cfg = infr_core::config::Config::default();
+        cfg.device.ubatch = Some(4);
+        cfg.device.dev = Some("NPU0".into());
+        cfg.device.ubatch_specified = true;
+        cfg.sampling.temp = 0.;
+        let cfg = Arc::new(cfg);
+        let mut outputs = Vec::new();
+        let native = runtime();
+        native.qualify().unwrap();
+        for be in [
+            Box::new(native) as Box<dyn Backend>,
+            Box::new(infr_cpu::CpuBackend::new_with(cfg.clone())),
+        ] {
+            let model =
+                infr_llama::SeamModel::load_with(Path::new(&path), None, cfg.clone()).unwrap();
+            let mut session = model.backend_session(be, 128).unwrap();
+            let mut runs = Vec::new();
+            for prompt in [
+                "Hello",
+                "Explain why the sky is blue in one short sentence:",
+                "Hello",
+            ] {
+                let ids = model.encode(prompt).unwrap();
+                let (out, _) = model
+                    .generate_backend_ids(&mut session, &ids, 3, None, |_| {})
+                    .unwrap();
+                runs.push(out);
+            }
+            outputs.push(runs);
+        }
+        assert_eq!(outputs[0], outputs[1], "full model greedy token mismatch");
+    }
+    #[test]
+    #[ignore = "requires pinned CPU ABI oracle; batched causal attention and GDN qualification"]
+    fn batched_attention_conv_and_gqa_state() {
+        let f = |n| TensorDesc::new(vec![n], DType::F32);
+        let mut g = Graph::new();
+        let q = g.input(f(3 * 64));
+        let k = g.input(f(3 * 32));
+        let v = g.input(f(3 * 32));
+        let kc = g.input(f(8 * 32));
+        let vc = g.input(f(8 * 32));
+        let out = g.output(f(3 * 64));
+        g.push(Op::WriteKv {
+            src: k,
+            cache: kc,
+            rows: 3,
+            row_stride: 32,
+            pos: 0,
+        });
+        g.push(Op::WriteKv {
+            src: v,
+            cache: vc,
+            rows: 3,
+            row_stride: 32,
+            pos: 0,
+        });
+        g.push(Op::Attention {
+            q,
+            k_cache: kc,
+            v_cache: vc,
+            dst: out,
+            rows: 3,
+            kv_len: 3,
+            n_head: 2,
+            n_kv: 1,
+            head_dim: 32,
+            scale: 0.1767767,
+            mask: infr_core::AttnMask::Causal,
+            pos: 0,
+            sinks: None,
+        });
+        compare(
+            &g,
+            &[
+                (q, (0..192).map(|i| (i % 19) as f32 / 20. - 0.3).collect()),
+                (k, (0..96).map(|i| (i % 23) as f32 / 24. - 0.5).collect()),
+                (v, (0..96).map(|i| i as f32 / 96.).collect()),
+            ],
+            1,
+        );
+        let mut g = Graph::new();
+        let x = g.input(f(3 * 32));
+        let w = g.weight(f(32 * 4));
+        let history = g.input(f(3 * 32));
+        let convolved = g.internal(f(3 * 32));
+        let q = g.internal(f(3 * 8));
+        let k = g.internal(f(3 * 8));
+        let v = g.internal(f(3 * 16));
+        let beta = g.input(f(3 * 4));
+        let alpha = g.input(f(3 * 4));
+        let coef = g.weight(f(4));
+        let bias = g.weight(f(4));
+        let state = g.input(f(4 * 4 * 4));
+        let out = g.output(f(3 * 16));
+        g.push(Op::Conv1dSilu {
+            x,
+            weight: w,
+            state: history,
+            state_trace: None,
+            dst: convolved,
+            rows: 3,
+            channels: 32,
+            kernel: 4,
+        });
+        for (offset, width, dst) in [(0, 8, q), (8, 8, k), (16, 16, v)] {
+            g.push(Op::CopyStrided {
+                src: convolved,
+                src_off: offset,
+                src_stride: 32,
+                dst,
+                dst_off: 0,
+                dst_stride: width,
+                rows: 3,
+                n: width,
+            });
+        }
+        g.push(Op::DeltaNet {
+            q,
+            k,
+            v,
+            b: beta,
+            a: alpha,
+            a_coef: coef,
+            dt_bias: bias,
+            state,
+            state_trace: None,
+            dst: out,
+            rows: 3,
+            n_vhead: 4,
+            n_khead: 2,
+            head_k: 4,
+            head_v: 4,
+            eps: 1e-6,
+            src_stride: 0,
+        });
+        compare(
+            &g,
+            &[
+                (x, (0..96).map(|i| (i % 31) as f32 / 32. - 0.3).collect()),
+                (w, (0..128).map(|i| (i % 7) as f32 / 20. - 0.2).collect()),
+                (beta, vec![0.2; 12]),
+                (alpha, vec![-0.5; 12]),
+                (coef, vec![-0.7; 4]),
+                (bias, vec![0.1; 4]),
+            ],
+            3,
+        );
+    }
+    #[test]
+    #[ignore = "requires pinned CPU ABI oracle; this qualifies cross-backend mediation, not NPU hardware"]
+    fn fixed_pipeline_reuses_device_and_stateful_executor() {
+        use infr_core::fixed_runtime::{
+            Boundary, DeviceIdentity, ExecutionDevice, FixedRuntime, SegmentSpec,
+        };
+        let id = |backend: &str, instance: &str| DeviceIdentity {
+            backend: backend.into(),
+            instance: instance.into(),
+            physical: instance.into(),
+            memory_domain: "one-physical-ram".into(),
+        };
+        let cpu = Arc::new(infr_cpu::CpuBackend::new_with(Arc::new(
+            infr_core::config::Config::default(),
+        )));
+        let native = Arc::new(runtime());
+        let mut graphs = Vec::new();
+        let mut handles = Vec::new();
+        for scale in [1.5f32, 1.25, 0.5] {
+            let mut g = Graph::new();
+            let x = g.input(TensorDesc::new(vec![128], DType::F32));
+            let y = g.output(TensorDesc::new(vec![128], DType::F32));
+            g.push(Op::Scale {
+                x,
+                dst: y,
+                s: scale,
+                n: 128,
+            });
+            handles.push((x, y));
+            graphs.push(g);
+        }
+        let segments = graphs
+            .into_iter()
+            .enumerate()
+            .map(|(i, graph)| SegmentSpec {
+                device: usize::from(i == 1),
+                graph,
+            })
+            .collect();
+        let mut runtime = FixedRuntime::prepare(
+            vec![
+                ExecutionDevice {
+                    identity: id("cpu", "host-cpu"),
+                    backend: cpu,
+                },
+                ExecutionDevice {
+                    identity: id("native-cpu-oracle", "npu-abi-oracle"),
+                    backend: native,
+                },
+            ],
+            segments,
+            vec![
+                Boundary {
+                    producer: 0,
+                    output: handles[0].1,
+                    consumer: 1,
+                    input: handles[1].0,
+                },
+                Boundary {
+                    producer: 1,
+                    output: handles[1].1,
+                    consumer: 2,
+                    input: handles[2].0,
+                },
+            ],
+        )
+        .unwrap();
+        for step in 0..4 {
+            let input = (0..128)
+                .map(|i| (i + step) as f32 / 128.)
+                .collect::<Vec<_>>();
+            runtime
+                .upload(0, handles[0].0, bytemuck::cast_slice(&input))
+                .unwrap();
+            runtime.execute().unwrap();
+            let mut out = vec![0f32; 128];
+            runtime
+                .download(2, handles[2].1, bytemuck::cast_slice_mut(&mut out))
+                .unwrap();
+            for (x, y) in input.iter().zip(out) {
+                assert!((x * 0.9375 - y).abs() < 1e-5);
+            }
+        }
+    }
+}

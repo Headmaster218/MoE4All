@@ -287,11 +287,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let dir = option(&args, "--runtime-dir")
             .ok_or("--runtime-dir is required; NPU unavailability is an error")?;
-        let h = infr_hexagon::HexagonBackend::open(Path::new(&dir), 0)?;
+        let h = infr_hexagon::PersistentHexagonBackend::open(Path::new(&dir), 0)?;
         println!(
             "native_npu={} runtime_commit={} fixed_placement=true cpu_compute_fallback=false",
             h.name(),
-            h.runtime_commit
+            h.runtime_commit()
         );
         let h: Arc<dyn Backend> = Arc::new(h);
         if mode == "hexagon" {
