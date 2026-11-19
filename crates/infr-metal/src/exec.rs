@@ -5865,6 +5865,7 @@ impl MetalBackend {
             | Op::QsaGather { .. }
             | Op::QsaBatchAttention { .. }
             | Op::Gelu { .. }
+            | Op::NormalizedLookupInject { .. }
             | Op::HeadwiseSigmoidMul { .. }
             | Op::Kda { .. } => {
                 return Err(Error::Unsupported(format!(

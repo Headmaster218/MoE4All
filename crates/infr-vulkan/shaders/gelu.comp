@@ -10,7 +10,17 @@ void main() {
     uint i = group * 64u + gl_LocalInvocationID.x;
     if (i >= pc.n) { return; }
     float v = x[i];
+#ifdef GELU_ERF
+    // erfc approximation, absolute error < 1.5e-7 in erf. The erfc form avoids
+    // cancellation of 1+erf(x/sqrt(2)) for negative inputs.
+    float z = abs(v) * 0.7071067811865476;
+    float t = 1.0 / (1.0 + 0.3275911 * z);
+    float polynomial = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    float erfc = polynomial * exp(-z * z);
+    y[i] = v >= 0.0 ? v * (1.0 - 0.5 * erfc) : 0.5 * v * erfc;
+#else
     float c = 0.7978845608028654; // sqrt(2/pi)
     float inner = c * (v + 0.044715 * v * v * v);
     y[i] = 0.5 * v * (1.0 + tanh(inner));
+#endif
 }

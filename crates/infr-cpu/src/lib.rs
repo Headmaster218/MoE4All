@@ -954,7 +954,7 @@ impl Backend for CpuBackend {
     fn compile(&self, graph: &Graph) -> Result<Box<dyn Plan>> {
         let mut ops = Vec::new();
         for (i, op) in graph.ops.iter().enumerate() {
-            if matches!(op, Op::Relu { .. } | Op::DepthwiseConv1d { .. }) {
+            if matches!(op, Op::Relu { .. } | Op::DepthwiseConv1d { .. } | Op::NormalizedLookupInject { .. }) {
                 op.validate(graph)?;
                 ops.push(i);
             }
@@ -3118,7 +3118,13 @@ impl Backend for CpuBackend {
                         "CPU QwenHcDownInject is a Vulkan-only launch fusion".into(),
                     ));
                 }
-                Op::Gelu { x, dst, rows, cols } => {
+                Op::Gelu {
+                    x,
+                    dst,
+                    rows,
+                    cols,
+                    approximate,
+                } => {
                     let n = (rows * cols) as usize;
                     let xs = &vals[x.0 as usize];
                     let c = (2.0 / std::f32::consts::PI).sqrt();
@@ -3129,7 +3135,25 @@ impl Backend for CpuBackend {
                             for (i, value) in dst.iter_mut().enumerate() {
                                 let x = xs[base + i];
                                 let inner = c * (x + 0.044715 * x * x * x);
-                                *value = 0.5 * x * (1.0 + inner.tanh());
+                                *value = if approximate {
+                                    0.5 * x * (1.0 + inner.tanh())
+                                } else {
+                                    let z = x.abs() * std::f32::consts::FRAC_1_SQRT_2;
+                                    let t = 1.0 / (1.0 + 0.327_591_1 * z);
+                                    let polynomial = (((((1.061_405_4 * t - 1.453_152_1) * t)
+                                        + 1.421_413_8)
+                                        * t
+                                        - 0.284_496_72)
+                                        * t
+                                        + 0.254_829_6)
+                                        * t;
+                                    let erfc = polynomial * (-z * z).exp();
+                                    if x >= 0.0 {
+                                        x * (1.0 - 0.5 * erfc)
+                                    } else {
+                                        0.5 * x * erfc
+                                    }
+                                };
                             }
                         });
                     vals[dst.0 as usize] = out;
@@ -3248,6 +3272,49 @@ impl Backend for CpuBackend {
                     }
                     vals[residual_dst.0 as usize] = injected;
                     vals[normed_dst.0 as usize] = normed;
+                }
+                Op::NormalizedLookupInject {
+                    x,
+                    kv,
+                    weight,
+                    token_mask,
+                    dst,
+                    rows,
+                    hc,
+                    dim,
+                    eps,
+                } => {
+                    let (rows, hc, dim) = (rows as usize, hc as usize, dim as usize);
+                    let xs = dense_cpu_operand(g, bindings, &vals, x)?;
+                    let keys = dense_cpu_operand(g, bindings, &vals, kv)?;
+                    let w = dense_cpu_operand(g, bindings, &vals, weight)?;
+                    let mut output = xs.to_vec();
+                    for row in 0..rows {
+                        for stream in 0..hc {
+                            if token_mask.is_some_and(|id| vals[id.0 as usize][row] == 0.) {
+                                continue;
+                            }
+                            let base = (row * hc + stream) * dim;
+                            let keybase = (row * (hc + 1) + stream) * dim;
+                            let (mut xx, mut kk, mut dot) = (0f32, 0f32, 0f32);
+                            for i in 0..dim {
+                                let x = xs[base + i];
+                                let k = keys[keybase + i];
+                                xx += x * x;
+                                kk += k * k;
+                                dot += x * k * w[stream * dim + i];
+                            }
+                            dot *= (xx / dim as f32 + eps).sqrt().recip()
+                                * (kk / dim as f32 + eps).sqrt().recip()
+                                * (dim as f32).sqrt().recip();
+                            let root = dot.abs().max(1e-6).sqrt().copysign(dot);
+                            let gate = 1. / (1. + (-root).exp());
+                            for i in 0..dim {
+                                output[base + i] += gate * keys[(row * (hc + 1) + hc) * dim + i];
+                            }
+                        }
+                    }
+                    vals[dst.0 as usize] = output;
                 }
                 Op::QwenPleGate {
                     key,

@@ -862,6 +862,7 @@ pub(super) fn supported_op_rows(op: &Op, rows: usize) -> bool {
             | Op::GatedActFused { .. }
             | Op::Silu { .. }
             | Op::Gelu { .. }
+            | Op::NormalizedLookupInject { .. }
             | Op::Add { .. }
             | Op::AddBias { .. }
             | Op::MulVec { .. }

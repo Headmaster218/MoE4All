@@ -1511,6 +1511,8 @@ fn main() {
         ("hyper_post", "hyper_post", &[]),
         ("silu_scale", "silu_scale", &[]),
         ("gelu", "gelu", &[]),
+        ("gelu", "gelu_erf", &["-DGELU_ERF"]),
+        ("normalized_lookup_inject", "normalized_lookup_inject", &[]),
         ("qk_norm_rope_mrope", "qk_norm_rope_mrope", &[]),
         ("qwen_hc_mix", "qwen_hc_mix", &[]),
         ("qwen_hc_norm", "qwen_hc_norm", &[]),
@@ -4159,6 +4161,46 @@ fn main() {
             "native_gemm_mmq_iq3_s_xpg32",
             &["-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
         ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq2_xxs_xp",
+            &["-DFMT_IQ2XXS", "-DEXPERT_GRID"],
+        ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq2_xxs_xp32",
+            &["-DFMT_IQ2XXS", "-DEXPERT_GRID", "-DBM_TILE=32u"],
+        ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq2_xxs_xpg",
+            &["-DFMT_IQ2XXS", "-DEXPERT_GRID", "-DPAGED"],
+        ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq2_xxs_xpg32",
+            &["-DFMT_IQ2XXS", "-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
+        ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq1_m_xp",
+            &["-DFMT_IQ1M", "-DEXPERT_GRID"],
+        ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq1_m_xp32",
+            &["-DFMT_IQ1M", "-DEXPERT_GRID", "-DBM_TILE=32u"],
+        ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq1_m_xpg",
+            &["-DFMT_IQ1M", "-DEXPERT_GRID", "-DPAGED"],
+        ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq1_m_xpg32",
+            &["-DFMT_IQ1M", "-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
+        ),
         // Qwen3.8 Q2_K_XL: IQ2_XS gate/up plus the one IQ3_XXS gate/up pair. These are the
         // All variants share the exact same bucket layout and paged arena/LUT ABI as the existing
         // IQ2_S/IQ3_S family; no ordinary dense projection is opted into this expert-only tier.
@@ -4494,6 +4536,7 @@ fn main() {
         ("embed_gather", "embed_gather_q8_0", &["-DFMT_Q8_0"]),
         ("embed_gather", "embed_gather_bf16", &["-DFMT_BF16"]),
         ("embed_gather", "embed_gather_f16", &["-DFMT_F16"]),
+        ("embed_gather", "embed_gather_f32", &["-DFMT_F32"]),
         ("embed_gather", "embed_gather_q4_0", &["-DFMT_Q4_0"]),
         ("embed_gather", "embed_gather_q4_1", &["-DFMT_Q4_1"]),
         ("embed_gather", "embed_gather_q5_0", &["-DFMT_Q5_0"]),

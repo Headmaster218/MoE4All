@@ -36,6 +36,8 @@ fn block_geom(dt: DType) -> (usize, usize) {
     match dt {
         DType::Iq2S => (256, 82),
         DType::Iq2Xs => (256, 74),
+        DType::Iq2Xxs => (256, 66),
+        DType::Iq1M => (256, 56),
         DType::Iq3S => (256, 110),
         DType::Iq3Xxs => (256, 98),
         other => panic!("no geometry for {other:?}"),
@@ -47,11 +49,11 @@ fn synth_bank(dt: DType, n_elems: usize, seed: u64) -> Vec<u8> {
     let (epb, bpb) = block_geom(dt);
     assert_eq!(n_elems % epb, 0, "bank must be block-aligned");
     let mut rng = Rng(seed);
-    let d16 = half::f16::from_f32(0.02).to_le_bytes();
     let mut out = Vec::with_capacity(n_elems / epb * bpb);
     for _ in 0..n_elems / epb {
         let mut b: Vec<u8> = (0..bpb).map(|_| rng.byte()).collect();
-        b[0..2].copy_from_slice(&d16);
+        // IQ1_M packs d across the four scale words; retain random codes/scales.
+        infr_core::decode_spec::block_spec(dt).write_scales(&mut b, 0.02, 0.0);
         out.extend_from_slice(&b);
     }
     out
@@ -496,14 +498,42 @@ fn grid_mmq_paged_expert_gemm_matches_host_under_eviction() {
 #[test]
 #[ignore = "requires a Vulkan GPU"]
 fn qwen38_xs_grid_mmq_all_variants_match_host() {
-    let Ok(be) = VulkanBackend::new() else {
+    let mut cfg = infr_core::config::Config::default();
+    cfg.device.dev = std::env::var("MOE4ALL_TEST_DEVICE").ok();
+    cfg.kernels.vulkan.pipeline_cache_disk = false;
+    let Ok(be) = VulkanBackend::new_with(std::sync::Arc::new(cfg)) else {
         eprintln!("skip: no Vulkan device");
         return;
     };
-    let (k, n, n_expert) = (256usize, 64usize, 5usize);
+    compact_grid_variants(&be, &[DType::Iq2Xs, DType::Iq3Xxs], 256, 64);
+}
+
+#[test]
+#[ignore = "requires an explicitly selected Vulkan GPU"]
+fn deepseek41_grid_mmq_all_variants_match_host() {
+    let mut cfg = infr_core::config::Config::default();
+    cfg.device.dev = Some(std::env::var("MOE4ALL_TEST_DEVICE").expect("select a test GPU"));
+    cfg.kernels.vulkan.pipeline_cache_disk = false;
+    for device in VulkanBackend::enumerate_devices(&cfg).unwrap() {
+        if device.is_default_pick {
+            println!(
+                "GPU Vulkan{} {} PCI={:?}",
+                device.index, device.name, device.pci_address
+            );
+        }
+    }
+    let be = VulkanBackend::new_with(std::sync::Arc::new(cfg)).unwrap();
+    let dtypes = [DType::Iq1M, DType::Iq2Xxs, DType::Iq2Xs];
+    for (k, n) in [(256, 64), (5120, 2304), (2304, 5120)] {
+        compact_grid_variants(&be, &dtypes, k, n);
+    }
+}
+
+fn compact_grid_variants(be: &VulkanBackend, dtypes: &[DType], k: usize, n: usize) {
+    let n_expert = 5;
     let stride = k * n;
 
-    for dt in [DType::Iq2Xs, DType::Iq3Xxs] {
+    for &dt in dtypes {
         let banks: Vec<Vec<u8>> = (0..n_expert)
             .map(|e| synth_bank(dt, stride, 0x38f1a5 ^ (dt as u64) ^ ((e as u64) << 32)))
             .collect();
@@ -517,20 +547,25 @@ fn qwen38_xs_grid_mmq_all_variants_match_host() {
         be.upload(resident.as_ref(), &flat).unwrap();
 
         let slot_bytes = banks[0].len();
-        let mut pager = GpuPager::new(&be, n_expert, 3, slot_bytes).unwrap();
+        let mut pager = GpuPager::new(be, n_expert, 3, slot_bytes).unwrap();
         let staging = be.alloc_uninit(slot_bytes, BufferUsage::Staging).unwrap();
         for eid in [0u32, 1, 2, 3, 4] {
             pager
-                .ensure_resident(&be, staging.as_ref(), eid, &banks[eid as usize])
+                .ensure_resident(be, staging.as_ref(), eid, &banks[eid as usize])
                 .unwrap();
         }
-        pager.flush_lut(&be).unwrap();
+        pager.flush_lut(be).unwrap();
         assert!(pager.stats().evictions > 0, "test must reuse pager slots");
 
-        for (counts_host, label) in [
-            (vec![0u32, 0, 4, 3, 2], "BM32"),
-            (vec![0u32, 0, 70, 65, 65], "BM64"),
-        ] {
+        let cases = if k == 256 {
+            vec![
+                (vec![0u32, 0, 4, 3, 2], "BM32"),
+                (vec![0u32, 0, 70, 65, 65], "BM64"),
+            ]
+        } else {
+            vec![(vec![0u32, 0, 2, 1, 1], "real-shape BM32")]
+        };
+        for (counts_host, label) in cases {
             let offsets_host: Vec<u32> = {
                 let mut acc = 0;
                 counts_host
@@ -634,7 +669,7 @@ fn qwen38_xs_grid_mmq_all_variants_match_host() {
                 &got_paged[..rows * n],
                 &want,
             );
-            println!("{dt:?} {label}: resident+paged parity OK ({rows} rows)");
+            println!("{dt:?} {label}: resident+paged parity OK ({rows} rows, K={k}, N={n})");
         }
     }
 }

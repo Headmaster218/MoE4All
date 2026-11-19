@@ -194,12 +194,10 @@ impl SmallFfn {
             misses,
         } = selection
         {
-            if !matches!(self.act, Activation::Silu) || self.clamp.is_some() || b.up.is_none() {
-                return Err(be(
-                    "row-selected expert activation requires split unclamped SwiGLU",
-                ));
+            if !matches!(self.act, Activation::Silu) || b.up.is_none() {
+                return Err(be("row-selected expert activation requires split SwiGLU"));
             }
-            rec.gpu_resident_silu_bank(
+            rec.gpu_resident_silu_bank_clamped(
                 b.gate,
                 b.up.unwrap(),
                 ids,
@@ -211,6 +209,7 @@ impl SmallFfn {
                     self.nff as u32,
                 ],
                 misses,
+                self.clamp,
             );
             Ok(())
         } else {

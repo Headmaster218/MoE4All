@@ -414,6 +414,7 @@ impl NativeVisionEngine {
                 dst: activated,
                 rows: n as u32,
                 cols: ff as u32,
+                approximate: true,
             });
             graph.push(Op::Linear {
                 x: activated,
@@ -470,6 +471,7 @@ impl NativeVisionEngine {
             dst: merged_act,
             rows: n_tokens as u32,
             cols: (d * merge2) as u32,
+            approximate: true,
         });
         graph.push(Op::Linear {
             x: merged_act,

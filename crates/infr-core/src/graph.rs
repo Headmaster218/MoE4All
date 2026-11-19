@@ -1032,6 +1032,8 @@ pub enum Op {
         dst: TensorId,
         rows: u32,
         cols: u32,
+        /// true: established tanh approximation; false: erf GELU (e.g. an exact-GELU aligner).
+        approximate: bool,
     },
     /// Qwen3.8 stream collapse after its low-rank gate projection. `x` and `gate` are
     /// `[rows, hc, n_embd]`; gate contains raw logits. The output is
@@ -1094,6 +1096,22 @@ pub enum Op {
         rows: u32,
         hc: u32,
         n_embd: u32,
+    },
+    /// Inject a lookup value into each residual stream with a weighted normalized-dot gate.
+    /// x/dst=[rows,hc,dim], kv=[rows,hc+1,dim] (keys then one shared value),
+    /// weight=[hc,dim] is the product of the query/key norm weights. Normalize over dim
+    /// independently per stream, then sigmoid(copysign(sqrt(max(abs(dot),1e-6)),dot)).
+    /// token_mask is optional I32 [rows]; zero preserves the residual exactly.
+    NormalizedLookupInject {
+        x: TensorId,
+        kv: TensorId,
+        weight: TensorId,
+        token_mask: Option<TensorId>,
+        dst: TensorId,
+        rows: u32,
+        hc: u32,
+        dim: u32,
+        eps: f32,
     },
     /// Broadcast elementwise multiply: `dst[r*n+c] = x[r*n+c] * vec[c]` for `r` in `0..rows`, `c`
     /// in `0..n` — the multiplicative twin of [`Op::AddBias`]. `vec` is a length-`n` weight
@@ -1530,6 +1548,7 @@ impl Op {
             Op::QwenHcInject { .. } => "QwenHcInject",
             Op::QwenHcInjectNorm { .. } => "QwenHcInjectNorm",
             Op::QwenPleGate { .. } => "QwenPleGate",
+            Op::NormalizedLookupInject { .. } => "NormalizedLookupInject",
             Op::MulVec { .. } => "MulVec",
             Op::HeadwiseSigmoidMul { .. } => "HeadwiseSigmoidMul",
             Op::Softcap { .. } => "Softcap",
@@ -1624,6 +1643,50 @@ impl Op {
             Ok(&decl.desc)
         };
         match *self {
+            Op::NormalizedLookupInject {
+                x,
+                kv,
+                weight,
+                token_mask,
+                dst,
+                rows,
+                hc,
+                dim,
+                eps,
+            } => {
+                let shape = |copies: u32| {
+                    (rows as usize)
+                        .checked_mul(copies as usize)
+                        .and_then(|n| n.checked_mul(dim as usize))
+                };
+                let wide = shape(hc).ok_or_else(|| invalid("geometry overflow"))?;
+                let keys = hc
+                    .checked_add(1)
+                    .and_then(shape)
+                    .ok_or_else(|| invalid("key geometry overflow"))?;
+                if rows == 0 || hc == 0 || dim == 0 || !eps.is_finite() || eps <= 0.0 {
+                    return Err(invalid(
+                        "positive rows/hc/dim and finite positive epsilon required",
+                    ));
+                }
+                for (id, expected) in [(x, wide), (kv, keys), (weight, hc as usize * dim as usize)]
+                {
+                    let desc = read(id)?;
+                    if desc.dtype != DType::F32 || numel(desc)? != expected {
+                        return Err(invalid("invalid f32 input geometry"));
+                    }
+                }
+                let desc = write(dst)?;
+                if desc.dtype != DType::F32 || numel(desc)? != wide {
+                    return Err(invalid("invalid f32 output geometry"));
+                }
+                if let Some(mask) = token_mask {
+                    let desc = &tensor(mask)?.desc;
+                    if desc.dtype != DType::I32 || numel(desc)? != rows as usize {
+                        return Err(invalid("mask must be I32 [rows]"));
+                    }
+                }
+            }
             Op::Relu { x, dst, n } => {
                 if numel(read(x)?)? != n as usize || numel(write(dst)?)? != n as usize {
                     return Err(invalid("x and dst must each contain exactly n elements"));
@@ -1927,6 +1990,18 @@ impl Op {
                 dst,
                 ..
             } => (vec![key, query, value], vec![dst]),
+            Op::NormalizedLookupInject {
+                x,
+                kv,
+                weight,
+                token_mask,
+                dst,
+                ..
+            } => {
+                let mut reads: R = vec![x, kv, weight];
+                reads.extend(token_mask);
+                (reads, vec![dst])
+            }
             Op::MulVec { x, vec: v, dst, .. } => (vec![x, v], vec![dst]),
             Op::HeadwiseSigmoidMul { x, gate, dst, .. } => (vec![x, gate], vec![dst]),
             Op::Softcap { x, dst, .. } => (vec![x], vec![dst]),

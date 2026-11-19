@@ -158,15 +158,9 @@ impl DType {
 ///     staging loop would degenerate into the same scalar decode the idm fallback already does;
 ///     TQ2_0 would map, but no shipped MoE GGUF quantizes expert banks ternary, so neither earns
 ///     a kernel until one does.
-///   * `Iq1S`/`Iq1M`/`Iq2Xxs` (remaining grid i-quants): NOT ALU-impossible —
-///     the original "grid gather + sign staging is ALU-bound" rationale was DISPROVEN by the
-///     shared-memory grid-LUT staging fix (grid_init(); see build.rs::gen_grids) and the shipped
-///     `Iq2S`/`Iq3S` mmq kernels (one shared gather serves four staged int8 bytes, reused BM
-///     times by the dp4a loop — same ~20% staging overhead Q3_K carries, near-Q3_K throughput
-///     measured). IQ2_XS and IQ3_XXS are now covered because Qwen3.8-Flash-Next UD-Q2_K_XL ships
-///     them in its gate/up banks. IQ2_XXS maps to the same IQ2 recipe but has no shipped MoE caller;
-///     IQ1_S/IQ1_M additionally need the ±0.125 delta as a per-sub-block `sact`-style correction
-///     since Σ±delta·x needs the activation sum, so those three remain on id-GEMV for now.
+///   * `Iq1S`: no native MMQ build yet. IQ1_M uses exact int8 codes
+///     `8 * grid +/- 1` with a compensating scale, so its delta needs no
+///     separate activation sum. IQ2_XXS shares the compact-grid MMQ family.
 ///   * `Bf16`/`F16`/`F32` (float weights): not dp4a material at all — no integer codes to feed
 ///     the packed int8 dot; they ride the float GEMM/GEMV routes.
 pub const MOE_MMQ_DTYPES: &[DType] = &[
@@ -184,6 +178,8 @@ pub const MOE_MMQ_DTYPES: &[DType] = &[
     DType::Iq4Xs,
     DType::Iq2S,
     DType::Iq2Xs,
+    DType::Iq2Xxs,
+    DType::Iq1M,
     DType::Iq3S,
     DType::Iq3Xxs,
     DType::Mxfp4,
@@ -199,6 +195,22 @@ pub const MOE_MMQ_DTYPES: &[DType] = &[
 /// independently — see [`MOE_MMQ_DTYPES`]'s doc for why this is the single source of truth).
 pub fn moe_mmq_ok(dt: DType) -> bool {
     MOE_MMQ_DTYPES.contains(&dt)
+}
+
+#[cfg(test)]
+#[test]
+fn iq1_m_grid_delta_is_exact_small_int_without_activation_sum() {
+    for grid in crate::iquant_grids::IQ1S_GRID {
+        for byte in grid.to_le_bytes() {
+            let value = byte as i8 as i32;
+            for sign in [-1, 1] {
+                let code = value * 8 + sign;
+                assert!(i8::try_from(code).is_ok());
+                assert_eq!(code as f32 * 0.125, value as f32 + sign as f32 * 0.125);
+            }
+        }
+    }
+    assert!(!moe_mmq_needs_sact(DType::Iq1M));
 }
 
 /// Subset of [`MOE_MMQ_DTYPES`] that is min-carrying AND needs the activation's `sact` (Σx)
@@ -238,6 +250,8 @@ pub const MOE_MMQ_PAGED_DTYPES: &[DType] = &[
     DType::Iq4Xs,
     DType::Iq2S,
     DType::Iq2Xs,
+    DType::Iq2Xxs,
+    DType::Iq1M,
     DType::Iq3S,
     DType::Iq3Xxs,
     DType::Mxfp4,
@@ -359,8 +373,8 @@ mod moe_mmq_drift_tests {
             assert!(moe_paged_mmq_ok(d));
         }
         // A format NOT in MOE_MMQ_DTYPES must read as uncovered everywhere.
-        assert!(!moe_mmq_ok(DType::Iq2Xxs));
-        assert!(!moe_mmq_needs_sact(DType::Iq2Xxs));
-        assert!(!moe_paged_mmq_ok(DType::Iq2Xxs));
+        assert!(!moe_mmq_ok(DType::Iq1S));
+        assert!(!moe_mmq_needs_sact(DType::Iq1S));
+        assert!(!moe_paged_mmq_ok(DType::Iq1S));
     }
 }

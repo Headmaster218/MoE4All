@@ -1119,6 +1119,46 @@ fn moe_mmq_desc(dtype: infr_core::DType) -> Option<MoeMmqDesc> {
                 g::native_gemm_mmq_iq2_s_xpg32_spv(),
             ),
         },
+        D::Iq1M => MoeMmqDesc {
+            resident_nb: 6,
+            xp: (
+                "native_gemm_mmq_iq1_m_xp",
+                g::native_gemm_mmq_iq1_m_xp_spv(),
+            ),
+            xp32: (
+                "native_gemm_mmq_iq1_m_xp32",
+                g::native_gemm_mmq_iq1_m_xp32_spv(),
+            ),
+            wide: None,
+            xpg: (
+                "native_gemm_mmq_iq1_m_xpg",
+                g::native_gemm_mmq_iq1_m_xpg_spv(),
+            ),
+            xpg32: (
+                "native_gemm_mmq_iq1_m_xpg32",
+                g::native_gemm_mmq_iq1_m_xpg32_spv(),
+            ),
+        },
+        D::Iq2Xxs => MoeMmqDesc {
+            resident_nb: 6,
+            xp: (
+                "native_gemm_mmq_iq2_xxs_xp",
+                g::native_gemm_mmq_iq2_xxs_xp_spv(),
+            ),
+            xp32: (
+                "native_gemm_mmq_iq2_xxs_xp32",
+                g::native_gemm_mmq_iq2_xxs_xp32_spv(),
+            ),
+            wide: None,
+            xpg: (
+                "native_gemm_mmq_iq2_xxs_xpg",
+                g::native_gemm_mmq_iq2_xxs_xpg_spv(),
+            ),
+            xpg32: (
+                "native_gemm_mmq_iq2_xxs_xpg32",
+                g::native_gemm_mmq_iq2_xxs_xpg32_spv(),
+            ),
+        },
         D::Iq2Xs => MoeMmqDesc {
             resident_nb: 6,
             xp: (
@@ -6507,8 +6547,62 @@ impl<'a> Recorder<'a> {
         self.dispatch(k, &[Self::vkb(x), Self::vkb(dst)], 1, &push, n.div_ceil(64));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn normalized_lookup_inject(
+        &self,
+        x: &dyn Buffer,
+        kv: &dyn Buffer,
+        weight: &dyn Buffer,
+        mask: Option<&dyn Buffer>,
+        dst: &dyn Buffer,
+        geometry: [u32; 3],
+        eps: f32,
+    ) {
+        let push = [
+            geometry[0],
+            geometry[1],
+            geometry[2],
+            eps.to_bits(),
+            u32::from(mask.is_some()),
+        ];
+        let kernel = self.kernel(
+            "normalized_lookup_inject",
+            crate::gemm::normalized_lookup_inject_spv(),
+            5,
+            20,
+        );
+        self.dispatch_wide(
+            kernel,
+            &[
+                Self::vkb(x),
+                Self::vkb(kv),
+                Self::vkb(weight),
+                Self::vkb(mask.unwrap_or(weight)),
+                Self::vkb(dst),
+            ],
+            1,
+            bytemuck::cast_slice(&push),
+            geometry[0] * geometry[1],
+        );
+    }
+
     pub fn gelu(&self, x: &dyn Buffer, dst: &dyn Buffer, n: u32) {
-        let kernel = self.kernel("gelu", crate::gemm::gelu_spv(), 2, 4);
+        self.gelu_with_approximation(x, dst, n, true);
+    }
+
+    pub fn gelu_with_approximation(
+        &self,
+        x: &dyn Buffer,
+        dst: &dyn Buffer,
+        n: u32,
+        approximate: bool,
+    ) {
+        let (name, spv) = if approximate {
+            ("gelu", crate::gemm::gelu_spv())
+        } else {
+            ("gelu_erf", crate::gemm::gelu_erf_spv())
+        };
+        let kernel = self.kernel(name, spv, 2, 4);
         self.dispatch_wide(
             kernel,
             &[Self::vkb(x), Self::vkb(dst)],
@@ -16212,6 +16306,28 @@ impl<'a> Recorder<'a> {
         params: [u32; 4],
         misses: bool,
     ) {
+        self.gpu_resident_silu_bank_clamped(gate, up, ids, out, params, misses, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gpu_resident_silu_bank_clamped(
+        &self,
+        gate: &dyn Buffer,
+        up: &dyn Buffer,
+        ids: &dyn Buffer,
+        out: &dyn Buffer,
+        params: [u32; 4],
+        misses: bool,
+        clamp: Option<f32>,
+    ) {
+        assert!(clamp.is_none_or(|v| v.is_finite() && v > 0.0));
+        let push = [
+            params[0],
+            params[1],
+            params[2],
+            params[3],
+            clamp.unwrap_or(0.0).to_bits(),
+        ];
         let kernel = self.kernel(
             if misses {
                 "gpu_resident_silu_misses"
@@ -16224,7 +16340,7 @@ impl<'a> Recorder<'a> {
                 crate::gemm::gpu_resident_silu_spv()
             },
             4,
-            16,
+            20,
         );
         let words = params[0] * params[2] * params[3];
         self.dispatch(
@@ -16236,7 +16352,7 @@ impl<'a> Recorder<'a> {
                 Self::vkb(out),
             ],
             1,
-            bytemuck::cast_slice(&params),
+            bytemuck::cast_slice(&push),
             words.div_ceil(128),
         );
     }
@@ -21993,6 +22109,8 @@ mod tests {
             (D::Iq4Nl, "iq4_nl", 6),
             (D::Iq4Xs, "iq4_xs", 6),
             (D::Iq2S, "iq2_s", 6),
+            (D::Iq1M, "iq1_m", 6),
+            (D::Iq2Xxs, "iq2_xxs", 6),
             (D::Iq2Xs, "iq2_xs", 6),
             (D::Iq3S, "iq3_s", 6),
             (D::Iq3Xxs, "iq3_xxs", 6),

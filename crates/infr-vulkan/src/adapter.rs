@@ -329,6 +329,7 @@ fn retarget_independent_delta(graph: &Graph, positions: &[usize]) -> Result<Opti
             | Op::Silu { .. }
             | Op::Relu { .. }
             | Op::Gelu { .. }
+            | Op::NormalizedLookupInject { .. }
             | Op::MulVec { .. }
             | Op::Softcap { .. }
             | Op::HeadwiseSigmoidMul { .. }
@@ -5706,13 +5707,19 @@ fn lower_op(
                 op.kind()
             )));
         }
-        Op::Gelu { x, dst, rows, cols } => {
+        Op::Gelu {
+            x,
+            dst,
+            rows,
+            cols,
+            approximate,
+        } => {
             if graph.desc(*x).dtype != infr_core::DType::F32
                 || graph.desc(*dst).dtype != infr_core::DType::F32
             {
                 return Err(be("vulkan adapter: Gelu requires f32 input and output"));
             }
-            rec.gelu(r(*x)?, r(*dst)?, *rows * *cols);
+            rec.gelu_with_approximation(r(*x)?, r(*dst)?, *rows * *cols, *approximate);
         }
         Op::QwenHcMix {
             x,
@@ -5771,6 +5778,28 @@ fn lower_op(
             *n_embd,
             *eps,
         ),
+        Op::NormalizedLookupInject {
+            x,
+            kv,
+            weight,
+            token_mask,
+            dst,
+            rows,
+            hc,
+            dim,
+            eps,
+        } => {
+            op.validate(graph)?;
+            rec.normalized_lookup_inject(
+                r(*x)?,
+                r(*kv)?,
+                r(*weight)?,
+                token_mask.map(&r).transpose()?,
+                r(*dst)?,
+                [*rows, *hc, *dim],
+                *eps,
+            );
+        }
         Op::QwenPleGate {
             key,
             query,
@@ -14928,7 +14957,7 @@ impl ResidentMoeLayout {
             && !*fused_gate_up
             && !*weight_before
             && matches!(act, Activation::Silu)
-            && swiglu_clamp.is_none()
+            && swiglu_clamp.is_none_or(|limit| limit.is_finite() && limit > 0.0)
             && down_scale.is_none()
             && ep_band.is_none()
             && expert_ids.is_none()
@@ -22425,6 +22454,29 @@ mod tests {
         ] {
             assert!(ResidentMoeLayout::from_op(&graph, graph.ops.last().unwrap()).is_none());
         }
+    }
+
+    #[test]
+    fn resident_layout_accepts_clamped_mixed_iq_roles_without_relaxing_other_gates() {
+        let mut graph = resident_layout_graph(1, 5120, 2304, 384, 6, DType::Iq1M, false, false);
+        let Op::MoeFfn {
+            up_exps,
+            down_exps,
+            swiglu_clamp,
+            ..
+        } = &mut graph.ops[0]
+        else {
+            unreachable!()
+        };
+        graph.tensors[up_exps.0 as usize].desc.dtype = DType::Iq2Xxs;
+        graph.tensors[down_exps.0 as usize].desc.dtype = DType::Iq2Xs;
+        *swiglu_clamp = Some(10.0);
+        assert!(ResidentMoeLayout::from_op(&graph, &graph.ops[0]).is_some());
+        let Op::MoeFfn { swiglu_clamp, .. } = &mut graph.ops[0] else {
+            unreachable!()
+        };
+        *swiglu_clamp = Some(f32::NAN);
+        assert!(ResidentMoeLayout::from_op(&graph, &graph.ops[0]).is_none());
     }
 
     #[test]
@@ -30079,3 +30131,7 @@ mod tests {
 
 #[path = "adapter_qsa_verify_split.rs"]
 mod qsa_verify_split;
+
+#[cfg(test)]
+#[path = "adapter_clamped_swiglu_tests.rs"]
+mod clamped_swiglu_tests;
