@@ -665,6 +665,15 @@ impl MoERuntime {
         prompts: &[String],
         progress: Option<&[infr_core::GenerationProgressCallback]>,
     ) -> Result<Vec<GenStats>> {
+        self.prepare_benchmark_slots_with_abort(prompts, progress, None)
+    }
+
+    pub fn prepare_benchmark_slots_with_abort(
+        &self,
+        prompts: &[String],
+        progress: Option<&[infr_core::GenerationProgressCallback]>,
+        abort: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Vec<GenStats>> {
         ensure!(
             !prompts.is_empty() && prompts.len() <= self.slots,
             "invalid benchmark prompt count"
@@ -679,8 +688,11 @@ impl MoERuntime {
             .map(|(lane, prompt)| {
                 let tokens = self.model.encode(prompt)?;
                 let end = tokens.len().checked_sub(1).filter(|&position| position > 0);
-                let request = RequestCtx::new(RequestSampling::default())
+                let mut request = RequestCtx::new(RequestSampling::default())
                     .with_progress(progress.and_then(|callbacks| callbacks.get(lane).cloned()));
+                if let Some(abort) = &abort {
+                    request = request.with_external_abort(abort.clone());
+                }
                 self.prefill_ids_with_lane(tokens, [None, end], Some(lane), &request)
             })
             .collect()
@@ -691,6 +703,16 @@ impl MoERuntime {
         background: &str,
         prompts: &[String],
         progress: Option<&[infr_core::GenerationProgressCallback]>,
+    ) -> Result<Vec<GenStats>> {
+        self.prepare_benchmark_shared_slots_with_abort(background, prompts, progress, None)
+    }
+
+    pub fn prepare_benchmark_shared_slots_with_abort(
+        &self,
+        background: &str,
+        prompts: &[String],
+        progress: Option<&[infr_core::GenerationProgressCallback]>,
+        abort: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Vec<GenStats>> {
         ensure!(
             !prompts.is_empty() && prompts.len() <= self.slots,
@@ -713,18 +735,21 @@ impl MoERuntime {
                 .all(|prompt| prompt.starts_with(&base[..boundary])),
             "benchmark question changed the shared prefix"
         );
-        let request = RequestCtx::new(RequestSampling::default())
+        let mut request = RequestCtx::new(RequestSampling::default())
             .with_progress(progress.and_then(|callbacks| callbacks.first().cloned()));
+        if let Some(abort) = &abort {
+            request = request.with_external_abort(abort.clone());
+        }
         let base_stats = self.prefill_ids(base, &request)?;
         let mut results = Vec::with_capacity(prompts.len());
         for (lane, tokens) in tokens.into_iter().enumerate() {
             let end = tokens.len().checked_sub(1).filter(|&position| position > 0);
-            let stats = self.prefill_ids_with_lane(
-                tokens,
-                [Some(boundary), end],
-                Some(lane),
-                &RequestCtx::new(RequestSampling::default()),
-            )?;
+            let mut question = RequestCtx::new(RequestSampling::default());
+            if let Some(abort) = &abort {
+                question = question.with_external_abort(abort.clone());
+            }
+            let stats =
+                self.prefill_ids_with_lane(tokens, [Some(boundary), end], Some(lane), &question)?;
             results.push(if lane == 0 { base_stats } else { stats });
         }
         Ok(results)

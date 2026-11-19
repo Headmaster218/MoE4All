@@ -20,6 +20,7 @@ members = [
     "crates/infr-testkit",
     "crates/infr-vision",
     "crates/infr-reports",
+    "crates/infr-host",
 ]
 
 [workspace.package]
@@ -46,6 +47,7 @@ infr-prof = { path = "crates/infr-prof" }
 infr-prof-rt = { path = "crates/infr-prof-rt" }
 infr-vision = { path = "crates/infr-vision" }
 infr-reports = { path = "crates/infr-reports" }
+infr-host = { path = "crates/infr-host" }
 # Test-support only — a `[dev-dependencies]` entry in the backends, never a production dep.
 infr-testkit = { path = "crates/infr-testkit" }
 

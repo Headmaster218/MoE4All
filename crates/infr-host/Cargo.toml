@@ -1,0 +1,19 @@
+[package]
+name = "infr-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+infr-core.workspace = true
+infr-llama = { path = "../infr-llama" }
+infr-server.workspace = true
+infr-engine.workspace = true
+infr-vision.workspace = true
+infr-embedding.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+libc.workspace = true

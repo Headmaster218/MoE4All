@@ -195,6 +195,36 @@ impl ParallelSeam {
         }
     }
 
+    pub fn prepare_benchmark_slots_with_abort(
+        &self,
+        prompts: &[String],
+        progress: Option<&[infr_core::GenerationProgressCallback]>,
+        abort: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Vec<GenStats>> {
+        match &self.engine {
+            Engine::Common(runtime) => {
+                runtime.prepare_benchmark_slots_with_abort(prompts, progress, abort)
+            }
+            Engine::Compatibility(engine) => {
+                engine.prepare_benchmark_slots_with_abort(prompts, progress, abort)
+            }
+        }
+    }
+    pub fn prepare_benchmark_shared_slots_with_abort(
+        &self,
+        background: &str,
+        prompts: &[String],
+        progress: Option<&[infr_core::GenerationProgressCallback]>,
+        abort: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Vec<GenStats>> {
+        match &self.engine {
+            Engine::Common(runtime) => runtime
+                .prepare_benchmark_shared_slots_with_abort(background, prompts, progress, abort),
+            Engine::Compatibility(engine) => engine
+                .prepare_benchmark_shared_slots_with_abort(background, prompts, progress, abort),
+        }
+    }
+
     pub fn generate_benchmark_turn(
         &self,
         prompt: &str,

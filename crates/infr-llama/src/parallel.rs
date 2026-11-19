@@ -1834,6 +1834,16 @@ impl CompatibilityEngine {
         prompts: &[String],
         progress: Option<&[infr_core::GenerationProgressCallback]>,
     ) -> Result<Vec<GenStats>> {
+        self.prepare_benchmark_slots_with_abort(prompts, progress, None)
+    }
+
+    /// Cancellable setup for embedded hosts; the original desktop entry retains its behavior.
+    pub fn prepare_benchmark_slots_with_abort(
+        &self,
+        prompts: &[String],
+        progress: Option<&[infr_core::GenerationProgressCallback]>,
+        abort: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Vec<GenStats>> {
         anyhow::ensure!(
             !prompts.is_empty() && prompts.len() <= self.n_slots(),
             "benchmark needs 1..={} prompts, got {}",
@@ -1852,14 +1862,23 @@ impl CompatibilityEngine {
         let mut results = Vec::with_capacity(prompts.len());
         let _scope = crate::seam::PlacementScope::enter(self.pins.clone());
         for (index, prompt) in prompts.iter().enumerate() {
+            anyhow::ensure!(
+                !abort
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)),
+                "benchmark preparation cancelled"
+            );
             let prompt_tokens = self.model.encode(prompt)?;
             let checkpoint = self.model.turn_checkpoints(
                 &prompt_tokens,
                 crate::seam::TurnCheckpointPrefixes::benchmark_frontier(),
             )?;
-            let req = self
+            let mut req = self
                 .request_ctx(crate::sampling::RequestSampling::default())
                 .with_progress(progress.and_then(|callbacks| callbacks.get(index).cloned()));
+            if let Some(abort) = &abort {
+                req = req.with_external_abort(abort.clone());
+            }
             let mut kv = {
                 let mut pool = self.pool.lock().expect("pool poisoned");
                 let slot = &mut pool.slots[index];
@@ -1909,6 +1928,17 @@ impl CompatibilityEngine {
         prompts: &[String],
         progress: Option<&[infr_core::GenerationProgressCallback]>,
     ) -> Result<Vec<GenStats>> {
+        self.prepare_benchmark_shared_slots_with_abort(background, prompts, progress, None)
+    }
+
+    /// Same shared-prefix preparation with per-operation cancellation, without process globals.
+    pub fn prepare_benchmark_shared_slots_with_abort(
+        &self,
+        background: &str,
+        prompts: &[String],
+        progress: Option<&[infr_core::GenerationProgressCallback]>,
+        abort: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Vec<GenStats>> {
         anyhow::ensure!(
             !prompts.is_empty() && prompts.len() <= self.n_slots(),
             "invalid shared benchmark slot count"
@@ -1926,9 +1956,10 @@ impl CompatibilityEngine {
                 "benchmark question changed the shared token prefix"
             );
         }
-        let mut scored = self.prepare_benchmark_slots(
+        let mut scored = self.prepare_benchmark_slots_with_abort(
             &[background.to_owned()],
             progress.map(|callbacks| &callbacks[..1]),
+            abort.clone(),
         )?;
         if prompts.len() > 1 {
             let _scope = crate::seam::PlacementScope::enter(self.pins.clone());
@@ -1979,7 +2010,7 @@ impl CompatibilityEngine {
             copied?;
         }
         // Materialize the short questions before any measured Decode lane starts.
-        let questions = self.prepare_benchmark_slots(prompts, None)?;
+        let questions = self.prepare_benchmark_slots_with_abort(prompts, None, abort)?;
         for (index, stats) in questions.into_iter().enumerate() {
             if index == 0 {
                 continue;

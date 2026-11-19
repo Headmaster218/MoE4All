@@ -1281,6 +1281,7 @@ dependencies = [
  "infr-core",
  "infr-embedding",
  "infr-engine",
+ "infr-host",
  "infr-hub",
  "infr-llama",
  "infr-prof-rt",
@@ -1381,6 +1382,23 @@ dependencies = [
  "memmap2",
  "tempfile",
  "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
+name = "infr-host"
+version = "1.4.0"
+dependencies = [
+ "anyhow",
+ "infr-core",
+ "infr-embedding",
+ "infr-engine",
+ "infr-llama",
+ "infr-server",
+ "infr-vision",
+ "libc",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 
