@@ -97,6 +97,13 @@ impl State {
             .insert(cmd, Arc::downgrade(recording));
         self.registered.store(true, Ordering::Release);
     }
+    /// A Vulkan handle can be recycled while another owner still retains the old IB lease.
+    /// Its next recording must not inherit that registration, even if it has no native copies.
+    pub(crate) fn unregister(&self, cmd: vk::CommandBuffer) {
+        if self.registered.load(Ordering::Acquire) {
+            self.commands.lock().unwrap().remove(&cmd);
+        }
+    }
     /// Called under the same main-queue lease as vkQueueSubmit, once per submission.
     pub(crate) fn start(&self, submits: &[vk::SubmitInfo<'_>]) -> std::result::Result<(), String> {
         if !self.registered.load(Ordering::Acquire) {
@@ -320,8 +327,26 @@ impl Recording {
         !self.entries.lock().unwrap().is_empty()
     }
     pub(crate) fn check_error(&self) -> std::result::Result<(), String> {
-        if self.bank().read(4) != 0 {
-            Err("native SDMA GPU validation/wait failed".into())
+        let flags = self.bank().read(4);
+        if flags != 0 {
+            let controls: Vec<_> = self
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|entry| {
+                    let offset = entry.control_offset;
+                    (
+                        self.bank().read(offset),
+                        self.bank().read(offset + DONE_OFFSET),
+                        self.bank().read(offset + 8),
+                        self.bank().read(offset + 12),
+                        self.bank().read(offset + 16),
+                    )
+                })
+                .collect();
+            Err(format!("native SDMA GPU validation/wait failed: flags={flags:#x}, progress={}, ticket={}, controls={controls:?}",
+                self.pool.device.progress(), self.ticket.load(Ordering::Acquire)))
         } else {
             Ok(())
         }
@@ -480,10 +505,7 @@ impl Recording {
             }
         }
         self.active.store(false, Ordering::Release);
-        if self.bank().read(4) != 0 {
-            return Err("native SDMA GPU validation/wait failed".into());
-        }
-        Ok(())
+        self.check_error()
     }
 }
 impl Entry {
@@ -864,5 +886,51 @@ mod tests {
         );
         recording.complete().unwrap();
         command.replay().unwrap();
+
+        // A retained IB must not attach itself to a new, ordinary recording of the same
+        // recycled Vulkan handle. Previously the weak map could still upgrade this lease.
+        let retained = pool.checkout().unwrap();
+        let entry = retained.add(1).unwrap();
+        let r = backend.recorder().unwrap();
+        r.attach_native_recording(retained.clone());
+        let original_handle = backend
+            .shared
+            .native_sdma
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, lease)| lease.ptr_eq(&Arc::downgrade(&retained)))
+            .map(|(cmd, _)| *cmd)
+            .unwrap();
+        r.seed_barrier();
+        entry.prepare(
+            &r,
+            jobs.as_ref(),
+            0,
+            count.device_addr().unwrap(),
+            None,
+            None,
+            0,
+            0,
+        );
+        r.global_barrier();
+        entry.wait(&r, &retained);
+        r.finish_nowait().unwrap().wait().unwrap();
+        let before = pool.device.last_submit.load(Ordering::Acquire);
+        assert_eq!(
+            backend.shared.recorder_cmds.lock().unwrap().last().copied(),
+            Some(original_handle),
+            "the completed handle is the next recycler entry"
+        );
+        let ordinary = backend.recorder().unwrap();
+        ordinary.zero(out.as_ref(), 65536 / 4);
+        ordinary.finish().unwrap();
+        assert_eq!(
+            pool.device.last_submit.load(Ordering::Acquire),
+            before,
+            "ordinary commands must not prearm an older native IB"
+        );
+        retained.complete().unwrap();
     }
 }

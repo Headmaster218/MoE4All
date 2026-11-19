@@ -1607,6 +1607,7 @@ impl PreparedCommand {
 
 impl Drop for PreparedCommand {
     fn drop(&mut self) {
+        self.shared.native_sdma.unregister(self.cmd);
         // Invalidate command-buffer references before returning descriptor pools and buffers.
         self.private_pool.take();
         self.shared
@@ -2000,6 +2001,7 @@ impl<'a> Recorder<'a> {
                 .map_err(|e| be(format!("alloc cmd buffer: {e}")))?[0],
             }
         };
+        backend.shared.native_sdma.unregister(cmd);
         let begin_flags = if persistent {
             // SIMULTANEOUS_USE: the chained decode submits the SAME recorded command buffer n
             // times in one vkQueueSubmit (see RecordedCmd::replay_n) — the buffer must be legal
@@ -17999,6 +18001,7 @@ impl<'a> Recorder<'a> {
         if !self.owns_transient.replace(false) {
             return;
         }
+        self.be.shared.native_sdma.unregister(self.cmd);
         let device = &self.be.shared.device;
         unsafe {
             // query_pool is null unless prof_ops created one; the null check is equivalent to `prof_ops`.
@@ -18861,6 +18864,7 @@ impl Drop for RecordedCmd {
             unsafe { self.shared.device.destroy_fence(fence, None) };
         }
         for seg in &self.segments {
+            self.shared.native_sdma.unregister(seg.cmd);
             self.shared.recorder_cmds.lock().unwrap().push(seg.cmd);
             self.shared
                 .recorder_desc_pools
@@ -19101,6 +19105,7 @@ impl PendingSegment {
         if self.notice_fence_lease.is_none() {
             self.shared.recorder_fences.lock().unwrap().push(fence);
         }
+        self.shared.native_sdma.unregister(self.cmd);
         if let Some(pool) = self.auxiliary_pool.take() {
             drop(pool);
         } else if self.cmd != vk::CommandBuffer::null() {
