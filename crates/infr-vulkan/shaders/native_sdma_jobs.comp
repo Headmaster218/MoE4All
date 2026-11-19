@@ -50,6 +50,8 @@ void main(){
         uint used=error==0u?count*7u:0u,at=p.offset+used,remaining=p.capacity*7u-used;
         while(remaining!=0u){uint step=min(remaining,16384u);root.v[at]=(step-1u)<<16;at+=step;remaining-=step;}
         if(error!=0u){c.v[3]=error;atomicOr(flags.v[1],error);}
+        // Optional diagnostic uses the same device clock as the join; it adds no query or wait.
+        if(p.kind==1u && flags.v[2]!=0u){uvec2 stamp=clockRealtime2x32EXT();c.v[40]=stamp.x;c.v[41]=stamp.y;c.v[38]=generation;}
         memoryBarrierBuffer();atomicExchange(c.v[0],1u);
     }
 }

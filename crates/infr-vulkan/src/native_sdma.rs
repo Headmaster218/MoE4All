@@ -228,6 +228,7 @@ impl Bank {
 pub(crate) struct Pool {
     device: Arc<driver::Device>,
     free: Mutex<Vec<Arc<Bank>>>,
+    profile_join: bool,
 }
 impl Pool {
     pub(crate) fn new(backend: &VulkanBackend) -> Option<Arc<Self>> {
@@ -269,6 +270,7 @@ impl Pool {
             Ok(Arc::new(Self {
                 device,
                 free: Mutex::new(free),
+                profile_join: std::env::var("MOE4ALL_SDMA_JOIN_PROFILE").as_deref() == Ok("1"),
             }))
         })();
         match result {
@@ -303,6 +305,7 @@ impl Pool {
         let bank = self.free.lock().unwrap().pop()?;
         bank.write(0, 1);
         bank.write(4, 0);
+        bank.write(8, u32::from(self.profile_join));
         Some(Arc::new(Recording {
             pool: Arc::clone(self),
             bank: Some(bank),
@@ -516,7 +519,35 @@ impl Recording {
             }
         }
         self.active.store(false, Ordering::Release);
-        self.check_error()
+        self.check_error()?;
+        if self.pool.profile_join {
+            // Called only after the Vulkan work and native root drain. Read coherent control
+            // words already owned by this lease; never add a hot-path readback or extra submit.
+            for (index, entry) in self.entries.lock().unwrap().iter().enumerate() {
+                let c = entry.control_offset;
+                if entry.capacity != MAX_JOBS
+                    || self.bank().read(c + 38 * 4) != self.bank().read(c + 8)
+                {
+                    continue;
+                }
+                let ticks = |word: usize| {
+                    u64::from(self.bank().read(c + word * 4))
+                        | (u64::from(self.bank().read(c + (word + 1) * 4)) << 32)
+                };
+                let (release, join, done) = (ticks(40), ticks(34), ticks(36));
+                if release != 0 && join >= release && done >= join {
+                    let us = 1e6 / self.pool.device.clock as f64;
+                    tracing::info!(
+                        entry = index,
+                        jobs = self.bank().read(c + 16),
+                        hit_window_us = (join - release) as f64 * us,
+                        exposed_wait_us = (done - join) as f64 * us,
+                        "Native SDMA Prefill join diagnostic"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
 impl Entry {
@@ -873,6 +904,21 @@ mod tests {
             zero.finish().unwrap();
             for _ in 0..3 {
                 command.replay().unwrap();
+            }
+            if pool.profile_join {
+                let c = copy.control_offset;
+                let tick = |word: usize| {
+                    u64::from(recording.bank().read(c + word * 4))
+                        | (u64::from(recording.bank().read(c + (word + 1) * 4)) << 32)
+                };
+                // Retiring an already completed copy can advance the native cancellation
+                // generation before its final SDK progress fence becomes visible. The GPU
+                // timestamps still belong to the last real producer, not that host-side NOP.
+                let measured_generation = recording.bank().read(c + 38 * 4);
+                assert!(
+                    measured_generation > 0 && measured_generation <= recording.bank().read(c + 8)
+                );
+                assert!(tick(40) > 0 && tick(34) >= tick(40) && tick(36) >= tick(34));
             }
             let mut actual = vec![0u8; 65536];
             backend.download(out.as_ref(), &mut actual).unwrap();

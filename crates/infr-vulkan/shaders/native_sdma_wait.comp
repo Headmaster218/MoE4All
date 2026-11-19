@@ -9,6 +9,9 @@ uint64_t tick(){uvec2 t=clockRealtime2x32EXT();return uint64_t(t.x)|(uint64_t(t.
 void main(){
     if(gl_LocalInvocationID.x!=0u||W(p.flag).v[0]!=1u)return;
     W c=W(p.control);uint64_t start=tick();
+    bool profile=W(p.flag).v[2]!=0u && c.v[38]==c.v[2] && c.v[38]!=0u;
+    if(profile){c.v[34]=uint(start);c.v[35]=uint(start>>32);}
     while(atomicAdd(c.v[32],0u)!=1u){if(tick()-start>=p.timeout){atomicOr(W(p.flag).v[1],16u);return;}}
+    if(profile){uint64_t end=tick();c.v[36]=uint(end);c.v[37]=uint(end>>32);}
     memoryBarrierBuffer();
 }
