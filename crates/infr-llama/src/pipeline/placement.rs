@@ -58,6 +58,27 @@ impl StageEstimate {
     }
 
     pub fn seconds(&self, profile: &infr_vulkan::placement_probe::PlacementProbe) -> Option<f64> {
+        self.phase_seconds(profile, None)
+    }
+
+    /// Price one logical Prefill window. Compute FLOPs and boundary bytes are
+    /// supplied for that window, independently of its layer-local compute tiles.
+    pub fn prefill_seconds(
+        &self,
+        profile: &infr_vulkan::placement_probe::PlacementProbe,
+        rows: usize,
+        used: usize,
+        experts: usize,
+        hit_first: bool,
+    ) -> Option<f64> {
+        self.phase_seconds(profile, Some((rows, used, experts, hit_first)))
+    }
+
+    fn phase_seconds(
+        &self,
+        profile: &infr_vulkan::placement_probe::PlacementProbe,
+        prefill: Option<(usize, usize, usize, bool)>,
+    ) -> Option<f64> {
         if [
             profile.f16_flops_per_second,
             profile.host_to_device_bytes_per_second,
@@ -92,22 +113,43 @@ impl StageEstimate {
         } else {
             (cache as f64 / self.expert_bytes as f64).min(1.)
         };
-        let miss = 1. - hit;
+        let (miss, active_bytes, requests) = if let Some((rows, used, experts, hit_first)) = prefill
+        {
+            if hit == 1. {
+                (0., 0., 0.)
+            } else if hit_first {
+                let coverage = infr_core::expert_cache::prefill_coverage(hit, rows, used, experts);
+                (
+                    1. - coverage.byte_hit,
+                    self.expert_bytes as f64 * coverage.requested_fraction,
+                    experts as f64 * coverage.requested_fraction,
+                )
+            } else {
+                // Whole-layer lanes overwrite a reusable bank. A cache-hit model
+                // cannot remove traffic from that schedule; only actual residency can.
+                (1., self.expert_bytes as f64, experts as f64)
+            }
+        } else {
+            (
+                infr_core::expert_cache::decode_miss(hit),
+                self.active_expert_bytes,
+                self.expert_requests_per_layer,
+            )
+        };
         let mapped = if self.expert_bytes == 0 || profile.gpu_copy_bytes_per_second.is_none() {
             0.
         } else {
             (profile.gpu_source_capacity_bytes as f64 / self.expert_bytes as f64).min(1.)
         };
-        let traffic = self.active_expert_bytes * miss;
+        let traffic = active_bytes * miss;
         let self_copy = profile
             .gpu_copy_bytes_per_second
             .map_or(0., |bw| traffic * mapped / bw);
         let cpu_copy = traffic * (1. - mapped) / profile.host_to_device_bytes_per_second;
         // One notification/upload episode per layer, not per role or per expert. This is the
-        // uniform-request fallback of sum r_i * M_i(V_i/(r_i E)) / B_i; no model's historical
-        // miss curve is silently applied to another model or concurrency level.
-        let cpu_miss_probability =
-            1. - (1. - miss * (1. - mapped)).powf(self.expert_requests_per_layer);
+        // nonlinear prior of sum r_i * M_i(V_i/(r_i E)) / B_i. Model names do not
+        // select cost paths; exact physical admission is checked before this estimate.
+        let cpu_miss_probability = 1. - (1. - miss * (1. - mapped)).powf(requests);
         let assistance =
             self.paged_layers as f64 * cpu_miss_probability * profile.cpu_assist_fixed_seconds;
         Some(
@@ -310,7 +352,8 @@ mod tests {
         p.gpu_source_capacity_bytes = 1000;
         let mapped = work.seconds(&p).unwrap();
         assert!(cpu > partial && partial > mapped);
-        assert_eq!(mapped, 1.25);
+        let miss = infr_core::expert_cache::decode_miss(0.5);
+        assert!((mapped - (1. + 0.5 * miss)).abs() < 1e-12);
         p.available_bytes = 1200;
         assert_eq!(work.seconds(&p), Some(1.));
         p.cpu_assist_fixed_seconds = f64::NAN;
@@ -347,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn slow_bus_can_be_assigned_only_a_fully_resident_prefix() {
+    fn nonlinear_locality_can_outweigh_a_slow_bus_without_full_residency() {
         let plan = PipelinePlacement::minimize(
             vec![0, 1],
             12,
@@ -379,8 +422,51 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(plan.stages[0].layers, 0..4);
-        assert_eq!(plan.stages[1].layers, 4..12);
+        // Four layers would fit completely, but requiring full residency throws
+        // away useful compute capacity: at 2/3 cache, locality makes misses rare.
+        assert_eq!(plan.stages[0].layers, 0..6);
+        assert_eq!(plan.stages[1].layers, 6..12);
+        assert!(infr_core::expert_cache::decode_miss(2. / 3.) < 0.01);
+    }
+
+    #[test]
+    fn prefill_prices_window_reuse_without_inventing_lane_cache_hits() {
+        let mut profile = infr_vulkan::placement_probe::PlacementProbe {
+            available_bytes: 500,
+            f16_flops_per_second: 100.,
+            host_to_device_bytes_per_second: 100.,
+            device_to_host_bytes_per_second: 100.,
+            gpu_copy_bytes_per_second: Some(100.),
+            gpu_source_capacity_bytes: 1000,
+            cpu_assist_fixed_seconds: 0.,
+        };
+        let work = StageEstimate {
+            fixed_bytes: 0,
+            expert_bytes: 1000,
+            minimum_expert_bytes: 1,
+            reserved_bytes: 0,
+            active_expert_bytes: 0.,
+            paged_layers: 1,
+            expert_requests_per_layer: 0.,
+            flops: 0.,
+            activation_upload_bytes: 0,
+            activation_download_bytes: 0,
+            cache_cap_bytes: None,
+        };
+        let hf = work.prefill_seconds(&profile, 256, 10, 512, true).unwrap();
+        let lane = work.prefill_seconds(&profile, 256, 10, 512, false).unwrap();
+        assert!(hf > 0. && hf < lane);
+        assert_eq!(lane, 10.);
+        let bigger = work.prefill_seconds(&profile, 2048, 10, 512, true).unwrap();
+        assert!(bigger / 2048. < hf / 256.);
+        // A true full cache needs neither notification nor expert transport.
+        profile.available_bytes = 1000;
+        for hit_first in [false, true] {
+            assert_eq!(
+                work.prefill_seconds(&profile, 256, 10, 512, hit_first),
+                Some(0.)
+            );
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub mod config;
 pub mod decode_spec;
 pub mod error;
 pub mod exec;
+pub mod expert_cache;
 pub mod fusion;
 /// llama.cpp's `gguf-split` filename convention — shared by the hub (is the set complete?) and the
 /// GGUF loader (which files make up this model?).

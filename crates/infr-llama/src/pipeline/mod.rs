@@ -29,6 +29,7 @@ mod transport;
 mod wake_timer;
 pub(crate) use placement::StageEstimate;
 pub use placement::{PipelinePlacement, PlacementGoal};
+pub(crate) use scheduler::decode_batch_rows;
 pub use scheduler::{PipelineEvent, PipelineScheduler, SessionStatus};
 pub use service::MoERuntime;
 /// Source-compatible name for integrations; it is the same runtime for any device count.
