@@ -34,7 +34,9 @@ pub struct PreparedImage {
     /// in the SAME merge-major order as `patches`.
     pub pos_embed: Vec<f32>,
     /// Flattened float count in one patch (`3 * patch_size * patch_size`).
-    patch_len: usize,
+    pub(crate) patch_len: usize,
+    /// Row-major patch coordinates and unfold row IDs for towers without merge-major input.
+    pub(crate) spatial: Option<(Vec<i32>, Vec<i32>)>,
 }
 
 impl PreparedImage {
@@ -292,6 +294,9 @@ pub fn prepare_image_bytes_with_options(
             .map_err(|e| image_decode_error(e, describe_undecodable(bytes, guessed)))?
     };
     let (w, h) = img.dimensions();
+    if cfg.projector == crate::ProjectorKind::DeepSeek41 {
+        return crate::deepseek41::prepare(&img, cfg, options).map_err(invalid_image_input);
+    }
     let (rw, rh) = resize_with_options(w, h, cfg, options)?;
     tracing::debug!(from = ?(w, h), to = ?(rw, rh), "vision smart-resize");
     let rgb = img.resize_exact(rw, rh, FilterType::Triangle).to_rgb8();
@@ -347,6 +352,7 @@ pub fn prepare_image_bytes_with_options(
         grid_ny: ny / merge,
         pos_embed,
         patch_len,
+        spatial: None,
     })
 }
 
@@ -357,6 +363,8 @@ mod tests {
 
     fn test_cfg() -> ClipConfig {
         ClipConfig {
+            projector: crate::ProjectorKind::Qwen3Vl,
+            image_min_pixels: 0,
             block_count: 2,
             embedding_length: 8,
             feed_forward_length: 16,
