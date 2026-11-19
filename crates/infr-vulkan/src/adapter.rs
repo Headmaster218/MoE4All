@@ -1016,10 +1016,21 @@ impl StaticScratchMetadata {
 
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 fn scratch_layout(graph: &Graph) -> Result<ScratchLayout> {
+    // Model builders share declarations across attention/FFN variants. Only operands of the
+    // selected graph need storage; keep TensorIds stable rather than rewriting the graph. This
+    // analysis is memoized with the plan, so replay adds no liveness scan or GPU work.
+    let mut used = vec![false; graph.tensors.len()];
+    for op in &graph.ops {
+        let (reads, writes) = op.io_inline();
+        for id in reads.into_iter().chain(writes) {
+            used[id.0 as usize] = true;
+        }
+    }
     graph
         .tensors
         .iter()
-        .map(|decl| {
+        .enumerate()
+        .map(|(index, decl)| {
             if !matches!(decl.kind, TensorKind::Internal) {
                 return Ok(None);
             }
@@ -1033,7 +1044,9 @@ fn scratch_layout(graph: &Graph) -> Result<ScratchLayout> {
                 .dtype
                 .dense_bytes(padded)
                 .ok_or_else(|| be("vulkan adapter: internal tensor must be a dense dtype"))?;
-            Ok(Some(bytes.max(4)))
+            // Preserve declaration validation even for unused scratch. Write-only operands also
+            // stay allocated: lowering/fusions may still bind their destination descriptors.
+            Ok(used[index].then_some(bytes.max(4)))
         })
         .collect()
 }
@@ -21453,6 +21466,10 @@ fn execute_paged_moe<'a>(
 mod scratch_metadata_contract;
 
 #[cfg(test)]
+#[path = "adapter_workspace_demand_tests.rs"]
+mod workspace_demand_tests;
+
+#[cfg(test)]
 #[path = "adapter_shared_verify_tests.rs"]
 mod shared_verify_contract;
 
@@ -21570,6 +21587,12 @@ mod tests {
 
         let mut graph = Graph::new();
         let id = graph.internal(TensorDesc::new(vec![32], DType::Q8_0));
+        graph.push(Op::Scale {
+            x: id,
+            dst: id,
+            s: 1.0,
+            n: 32,
+        });
         let mut plan = VkDecodePlan {
             setup_analysis: GraphSetupAnalysis::analyze(&graph),
             graph,

@@ -177,6 +177,13 @@ fn r02_row_dtype_two_plans_and_caller_graph_clone_are_isolated() {
     ] {
         let mut g = Graph::new();
         let id = g.internal(TensorDesc::new(vec![rows, 8], dtype));
+        // Exercise capacity/isolation for an operand, rather than an unused declaration.
+        g.push(Op::Scale {
+            x: id,
+            dst: id,
+            s: 1.0,
+            n: (rows * 8) as u32,
+        });
         let a = plan(&g);
         g.tensors[id.0 as usize].desc = TensorDesc::new(vec![129, 8], DType::F32);
         let b = plan(&g);
@@ -344,7 +351,10 @@ fn r02_metadata_cpu_alloc_and_timing() {
         let metadata = p.static_scratch_metadata().unwrap();
         let retained = metadata.layout.capacity() * std::mem::size_of::<Option<usize>>()
             + metadata.reset_indices.capacity() * std::mem::size_of::<usize>();
-        println!("R02_CPU setup ops={nodes} cold_alloc_calls={cold_calls} cold_requested_bytes={cold_bytes} retained_metadata_capacity_bytes={retained} inline_cache_bytes={} graph_clone_excluded=true buffers_allocated=false", std::mem::size_of::<OnceLock<StaticScratchMetadata>>());
+        println!(
+            "R02_CPU setup ops={nodes} cold_alloc_calls={cold_calls} cold_requested_bytes={cold_bytes} retained_metadata_capacity_bytes={retained} inline_cache_bytes={} graph_clone_excluded=true buffers_allocated=false",
+            std::mem::size_of::<OnceLock<StaticScratchMetadata>>()
+        );
         let reps = 1000;
         for round in 0..5 {
             for (slot, cached) in [false, true, true, false].into_iter().enumerate() {
@@ -368,7 +378,11 @@ fn r02_metadata_cpu_alloc_and_timing() {
                 let started = Instant::now();
                 analyze();
                 let elapsed = started.elapsed();
-                println!("R02_CPU ops={nodes} round={round} slot={slot} side={} reps={reps} elapsed_ns_per_call={:.3} alloc_calls={calls} requested_bytes={bytes} timing_counter_disabled=true actual_analysis=true gpu=false", if cached { "B" } else { "A" }, elapsed.as_nanos() as f64 / reps as f64);
+                println!(
+                    "R02_CPU ops={nodes} round={round} slot={slot} side={} reps={reps} elapsed_ns_per_call={:.3} alloc_calls={calls} requested_bytes={bytes} timing_counter_disabled=true actual_analysis=true gpu=false",
+                    if cached { "B" } else { "A" },
+                    elapsed.as_nanos() as f64 / reps as f64
+                );
             }
         }
     }
