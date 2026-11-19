@@ -2847,6 +2847,38 @@ fn paged_phase_scratch_requests(
             ) {
                 record_scratch_max(&mut maxima, "lin_w32", bytes);
             }
+            let (m, in_f, out_f) = (*m as usize, *in_f as usize, *out_f as usize);
+            let dt = graph.desc(*weight).dtype;
+            // Fixed projections execute inside the same GPU-owned Prefill as the experts.
+            // Reserve their shape-dependent GEMM temporaries before acquiring ownership too;
+            // a smaller warmup cannot supply the next block's larger split-K partials.
+            if m > 8
+                && out_f.is_multiple_of(64)
+                && in_f.is_multiple_of(32)
+                && be_.caps().f16_coopmat()
+                && (native_dense_supported(dt) || matches!(dt, infr_core::DType::F16))
+            {
+                let mpad = m.div_ceil(64) * 64;
+                if native_dense_supported(dt) && be_.cfg().kernels.vulkan.gemm_warp {
+                    let direct = be_.cfg().kernels.vulkan.gemm_direct_a
+                        && out_f.is_multiple_of(128)
+                        && crate::gemm::native_gemm_warp_n128_direct_kernel_name(dt).is_some();
+                    let ag = (out_f.is_multiple_of(128)
+                        && crate::gemm::native_gemm_warp_ag_kernel_name(dt).is_some())
+                        || (!out_f.is_multiple_of(128)
+                            && crate::gemm::native_gemm_warp_n64_ag_kernel_name(dt).is_some());
+                    if !direct && ag {
+                        record_scratch_max(&mut maxima, "lin_a16", mpad * in_f * 2);
+                    }
+                }
+                if crate::gemm::native_gemm_warp_sk_kernel_name(dt).is_some()
+                    && (native_dense_supported(dt) || be_.cfg().kernels.vulkan.gemm_warp)
+                {
+                    if let Some(bytes) = linear_splitk_scratch_bytes(m, in_f, out_f) {
+                        record_scratch_max(&mut maxima, "splitk_part", bytes);
+                    }
+                }
+            }
         }
     }
     for (tag, bytes) in paged_qsa_scratch_requests(graph)?
@@ -3057,6 +3089,11 @@ fn split_k_plan(m: usize, in_f: usize, out_f: usize) -> usize {
     }
 }
 
+fn linear_splitk_scratch_bytes(m: usize, in_f: usize, out_f: usize) -> Option<usize> {
+    let splits = split_k_plan(m, in_f, out_f);
+    (splits > 1).then(|| splits * m.div_ceil(64) * 64 * out_f * 4)
+}
+
 /// The coopmat-warp prefill GEMM tile selection shared by the resident native-dense `Op::Linear`
 /// arm and its arena-addressed streamed twin (`streamed_prefill_gemm`): the A_GLOBAL f16-A cast,
 /// the narrow-n split-K (`split_k_plan`), or the direct tile — reading the weight from `w_addr`
@@ -3109,8 +3146,8 @@ fn native_warp_gemm(
     };
     let splits = split_k_plan(m, in_f, out_f);
     if splits > 1 && crate::gemm::native_gemm_warp_sk_kernel_name(dt).is_some() {
-        let mpad = m.div_ceil(64) * 64;
-        let pk = pooled(pool, be_, "splitk_part", splits * mpad * out_f * 4)?;
+        let bytes = linear_splitk_scratch_bytes(m, in_f, out_f).expect("split-K plan has partials");
+        let pk = pooled(pool, be_, "splitk_part", bytes)?;
         let a: &dyn Buffer = match &a16 {
             Some(k16) => pool[k16].as_ref(),
             None => xb,
@@ -5369,8 +5406,9 @@ fn lower_op(
                             && crate::gemm::native_gemm_warp_sk_kernel_name(dt).is_some()
                             && be_.cfg().kernels.vulkan.gemm_warp
                         {
-                            let mpad = m.div_ceil(64) * 64;
-                            let pk = pooled(pool, be_, "splitk_part", splits * mpad * out_f * 4)?;
+                            let bytes = linear_splitk_scratch_bytes(m, in_f, out_f)
+                                .expect("split-K plan has partials");
+                            let pk = pooled(pool, be_, "splitk_part", bytes)?;
                             let w_addr = w.device_addr().expect(
                             "resident-BDA weight: F16 split-K Linear requires a u64 BDA address",
                         );
@@ -23863,6 +23901,21 @@ mod tests {
         assert_eq!(sample_candidate_scratch_bytes(1, 20), 40_960);
         assert_eq!(sample_candidate_scratch_bytes(2, 20), 81_920);
         assert_eq!(sample_candidate_scratch_bytes(4, 64), 524_288);
+    }
+
+    #[test]
+    fn prefill_linear_splitk_workspace_covers_larger_blocks_after_small_warmup() {
+        // The 640-column fixed projection grows beyond the 256-row warmup's partials.
+        assert_eq!(linear_splitk_scratch_bytes(256, 2560, 640), Some(5_242_880));
+        assert_eq!(
+            linear_splitk_scratch_bytes(512, 2560, 640),
+            Some(10_485_760)
+        );
+        assert_eq!(
+            linear_splitk_scratch_bytes(1024, 2560, 640),
+            Some(10_485_760)
+        );
+        assert_eq!(linear_splitk_scratch_bytes(512, 2560, 5120), None);
     }
 
     #[test]
