@@ -172,6 +172,7 @@ fn source_banks_mapped(prefix: &[usize], bases: [u32; 3], experts: u32) -> bool 
 }
 
 pub(crate) struct GpuCopyBuffers {
+    pub(crate) native_sdma: Option<Arc<crate::native_sdma::Pool>>,
     pub(super) owned: Option<super::gpu_owner::OwnedState>,
     pub(crate) sources: Arc<dyn Buffer>,
     pub(crate) candidates: Arc<dyn Buffer>,
@@ -243,7 +244,7 @@ fn direct_metadata_mapping(mapped: bool, properties: vk::MemoryPropertyFlags) ->
         )
 }
 
-pub(super) fn coherent_metadata_mapping(buffer: &dyn Buffer) -> Result<bool> {
+pub(crate) fn coherent_metadata_mapping(buffer: &dyn Buffer) -> Result<bool> {
     let buffer = as_vk_buf(buffer)?;
     let properties = match &buffer.backing {
         crate::Backing::Pooled(allocation) => allocation.memory_properties(),
@@ -470,6 +471,7 @@ impl GpuCopyBuffers {
     #[cfg(test)]
     pub(crate) fn test_stub(buffer: Arc<dyn Buffer>) -> Arc<Self> {
         Arc::new(Self {
+            native_sdma: None,
             owned: None,
             sources: buffer.clone(),
             candidates: buffer.clone(),
@@ -526,7 +528,21 @@ impl GpuCopyBuffers {
         if let Some(seed) = &seed {
             seed.state.validate_source_words(&inputs.words)?;
         }
+        let native_sdma = if seed.is_some()
+            && be_.cfg().kernels.vulkan.decode_gpu_resident_copy_overlap
+            && !be_.cfg().spec.mtp
+            && crate::native_sdma::source_certificate(&inputs.words)
+        {
+            crate::native_sdma::Pool::new(be_)
+        } else {
+            None
+        };
         let alloc = |bytes: usize, host_access_required: bool| -> Result<Arc<dyn Buffer>> {
+            if host_access_required && native_sdma.is_some() {
+                if let Ok(buffer) = be_.alloc_unified_mapped_metadata(bytes) {
+                    return Ok(Arc::from(buffer));
+                }
+            }
             let buffer = be_.alloc_unified(bytes, UnifiedVramClass::LlmRuntime)?;
             if !host_access_required || coherent_metadata_mapping(buffer.as_ref())? {
                 return Ok(Arc::from(buffer));
@@ -584,6 +600,7 @@ impl GpuCopyBuffers {
             wide_copy,
         );
         Ok(Some(Arc::new(Self {
+            native_sdma,
             sources,
             candidates,
             overlay,
@@ -1288,6 +1305,7 @@ mod prepared_tests {
     fn discarding_retained_copy_handles_does_not_retire_live_epoch() {
         let source: Arc<dyn Buffer> = Arc::new(CpuBuffer);
         let copy = Arc::new(GpuCopyBuffers {
+            native_sdma: None,
             owned: None,
             sources: Arc::new(CpuBuffer),
             candidates: Arc::new(CpuBuffer),

@@ -9,8 +9,15 @@ layout(binding=2) readonly buffer Sources { uvec4 sources[]; };
 layout(binding=3) readonly buffer Spans { uvec4 spans[]; };
 layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Src {uvec4 v[];};
 layout(buffer_reference,std430,buffer_reference_align=16) writeonly buffer Dst {uvec4 v[];};
+#ifdef NATIVE_SDMA_FALLBACK
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer NativeFlag {uint value;};
+layout(push_constant,std430) uniform NativeParams {uint64_t flag;} native;
+#endif
 uint64_t addr(uvec2 a){return uint64_t(a.x)|(uint64_t(a.y)<<32u);}
 void main(){
+#ifdef NATIVE_SDMA_FALLBACK
+ if(NativeFlag(native.flag).value==1u)return;
+#endif
  if(work.length()<2||work[0]!=1u||work[1]>uint(jobs.length())/2u)return;
  uint lane=gl_GlobalInvocationID.x,stride=gl_NumWorkGroups.x*gl_WorkGroupSize.x;
  for(uint j=0u;j<work[1];++j){uvec4 a=jobs[j*2u],b=jobs[j*2u+1u];if(b.y>=uint(sources.length()))return;uvec4 src=sources[b.y];if(src.y==0u)continue;

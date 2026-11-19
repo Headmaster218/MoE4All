@@ -26,6 +26,7 @@ pub(crate) mod indirect_copy;
 pub mod linear;
 mod matmul;
 mod narrow_projection;
+mod native_sdma;
 mod ops;
 pub mod p2p;
 pub mod pager;
@@ -757,6 +758,7 @@ struct VulkanShared {
     test_aux_compute_family: Option<u32>,
     /// Optional KHR indirect-copy ABI; availability alone never selects a recorder policy.
     indirect_copy: Option<crate::indirect_copy::Device>,
+    native_sdma: crate::native_sdma::State,
     /// Optional transfer-only queue for imported host-RAM to unified-arena copies. Its absence
     /// preserves the established main-queue path on devices without the required family or
     /// timeline support.
@@ -1586,11 +1588,28 @@ impl VulkanShared {
         fence: vk::Fence,
         profile_dispatches: Option<usize>,
     ) -> std::result::Result<(), vk::Result> {
+        if let Err(error) = self.native_sdma.start(submits) {
+            // No command in this submission has executed. Drain older work before cancelling
+            // a partially prearmed native IB, then let its already recorded CU branch run.
+            unsafe { self.device.queue_wait_idle(self.queue) }?;
+            if let Err(retire) = self.native_sdma.complete() {
+                tracing::error!(%retire,"Native SDMA could not retire after prearm failure");
+                return Err(vk::Result::ERROR_DEVICE_LOST);
+            }
+            self.native_sdma.disable();
+            self.native_sdma.select_fallback(submits);
+            tracing::warn!(%error,"Native SDMA prearm failed; retaining the pre-recorded CU copy path");
+        }
         let started = profile_dispatches
             .filter(|_| infr_core::pager_profile::active())
             .map(|_| std::time::Instant::now());
         let submit_span = infr_core::timeline::span("mainqueue_vk_submit");
         let result = unsafe { self.device.queue_submit(self.queue, submits, fence) };
+        if result.is_err() {
+            if unsafe { self.device.queue_wait_idle(self.queue) }.is_ok() {
+                let _ = self.native_sdma.complete();
+            }
+        }
         drop(submit_span);
         if let (Some(dispatches), Some(t0)) = (profile_dispatches, started) {
             infr_core::pager_profile::record_queue_submit(dispatches, t0.elapsed());
@@ -1601,6 +1620,9 @@ impl VulkanShared {
     fn drain_queue_for_submit_retry(&self) -> std::result::Result<(), vk::Result> {
         let started = infr_core::pager_profile::active().then(std::time::Instant::now);
         let result = unsafe { self.device.queue_wait_idle(self.queue) };
+        if result.is_ok() && self.native_sdma.complete().is_err() {
+            return Err(vk::Result::ERROR_DEVICE_LOST);
+        }
         if let Some(t0) = started {
             infr_core::pager_profile::record_sync_wait(
                 infr_core::pager_profile::SyncKind::QueueIdle,
@@ -1767,7 +1789,9 @@ impl VulkanShared {
     pub(crate) fn queue_wait_idle_serialized(&self) -> std::result::Result<(), vk::Result> {
         let result = {
             let _queue = self.queue_access.lock().unwrap();
-            unsafe { self.device.queue_wait_idle(self.queue) }
+            let result = unsafe { self.device.queue_wait_idle(self.queue) };
+            if result.is_ok() { self.native_sdma.complete().map_err(|error| { tracing::error!(%error,"Native SDMA completion failed"); vk::Result::ERROR_DEVICE_LOST })?; }
+            result
         };
         if result.is_ok() {
             self.retire_completed_dedicated_transfers();
@@ -1778,7 +1802,9 @@ impl VulkanShared {
     fn device_wait_idle_serialized(&self) -> std::result::Result<(), vk::Result> {
         let result = {
             let _queue = self.queue_access.lock().unwrap();
-            unsafe { self.device.device_wait_idle() }
+            let result = unsafe { self.device.device_wait_idle() };
+            if result.is_ok() { self.native_sdma.complete().map_err(|_|vk::Result::ERROR_DEVICE_LOST)?; }
+            result
         };
         if result.is_ok() {
             self.retire_completed_dedicated_transfers();
@@ -4347,10 +4373,12 @@ impl VulkanBackend {
             shader_clock_test_opt_in(std::env::var_os("MOE4ALL_TEST_SHADER_CLOCK").as_deref());
         #[cfg(not(test))]
         let test_shader_clock = false;
-        #[cfg(test)]
         let mut shader_clock_ci = vk::PhysicalDeviceShaderClockFeaturesKHR::default();
-        #[cfg(test)]
-        if test_shader_clock {
+        let native_clock_requested = cfg!(windows)
+            && cfg.kernels.vulkan.gpu_sdma
+            && physical_properties.vendor_id == 0x1002
+            && has_ext(c"VK_KHR_shader_clock");
+        if test_shader_clock || native_clock_requested {
             if !has_ext(c"VK_KHR_shader_clock") {
                 return Err(be(
                     "MOE4ALL_TEST_SHADER_CLOCK=1 requires VK_KHR_shader_clock",
@@ -4359,16 +4387,18 @@ impl VulkanBackend {
             let mut clock_features =
                 vk::PhysicalDeviceFeatures2::default().push_next(&mut shader_clock_ci);
             unsafe { instance.get_physical_device_features2(physical_device, &mut clock_features) };
-            if shader_clock_ci.shader_subgroup_clock == vk::FALSE {
+            if test_shader_clock && shader_clock_ci.shader_subgroup_clock == vk::FALSE {
                 return Err(be(
                     "MOE4ALL_TEST_SHADER_CLOCK=1 requires shaderSubgroupClock",
                 ));
             }
             // Enable only reported bits; device-clock timestamps remain optional.
-            shader_clock_ci.shader_subgroup_clock = vk::TRUE;
+            shader_clock_ci.shader_subgroup_clock = u32::from(test_shader_clock);
             shader_clock_ci.shader_device_clock =
                 u32::from(shader_clock_ci.shader_device_clock != vk::FALSE);
         }
+        let native_clock_enabled = native_clock_requested && shader_clock_ci.shader_device_clock != vk::FALSE;
+        let enable_shader_clock = test_shader_clock || native_clock_enabled;
 
         let has_coop_matrix = has_ext(c"VK_KHR_cooperative_matrix");
         let has_sgsize_ext = has_ext(c"VK_EXT_subgroup_size_control");
@@ -4901,7 +4931,7 @@ impl VulkanBackend {
         if has_conditional {
             ext_ptrs.push(c"VK_EXT_conditional_rendering".as_ptr());
         }
-        if test_shader_clock {
+        if enable_shader_clock {
             ext_ptrs.push(c"VK_KHR_shader_clock".as_ptr());
         }
         let has_timeline_clock =
@@ -5085,8 +5115,7 @@ impl VulkanBackend {
         if enable_indirect_copy && indirect_copy_support.synchronization2 {
             device_ci = device_ci.push_next(&mut indirect_copy_sync2_ci);
         }
-        #[cfg(test)]
-        if test_shader_clock {
+        if enable_shader_clock {
             device_ci = device_ci.push_next(&mut shader_clock_ci);
         }
         // The two post-ash feature structs (see `vkext`): chained by hand, asking for exactly the
@@ -5653,6 +5682,7 @@ impl VulkanBackend {
                 dedicated_transfer,
                 dedicated_transfer_keepalive_pending: AtomicBool::new(false),
                 indirect_copy,
+                native_sdma: crate::native_sdma::State::new(native_clock_enabled),
                 #[cfg(test)]
                 test_aux_compute_family,
                 queue_access,
@@ -7254,13 +7284,30 @@ impl VulkanBackend {
         size: usize,
         class: crate::unified::UnifiedVramClass,
     ) -> Result<VkBuffer> {
-        self.with_unified_exclusive_result(|| self.alloc_unified_buffer_locked(size, class))
+        self.with_unified_exclusive_result(|| self.alloc_unified_buffer_locked(size, class, false))
+    }
+
+    /// Small coherent command/control allocations share the same accounting and reclamation as
+    /// runtime workspaces, but must use a host-mapped physical shard of a mixed arena.
+    pub(crate) fn alloc_unified_mapped_metadata(&self, size: usize) -> Result<Box<dyn Buffer>> {
+        self.with_unified_exclusive_result(|| {
+            let buffer = self.alloc_unified_buffer_locked(
+                size,
+                crate::unified::UnifiedVramClass::LlmRuntime,
+                true,
+            )?;
+            if !crate::pager::coherent_metadata_mapping(&buffer)? {
+                return Err(be("unified arena has no coherent mapped metadata space"));
+            }
+            Ok(Box::new(buffer) as Box<dyn Buffer>)
+        })
     }
 
     fn alloc_unified_buffer_locked(
         &self,
         size: usize,
         class: crate::unified::UnifiedVramClass,
+        host_mapping: bool,
     ) -> Result<VkBuffer> {
         self.handoff_gpu_decode()?;
         let pool = self
@@ -7273,10 +7320,17 @@ impl VulkanBackend {
                 ));
             }
             let protected = self.protected_unified_experts();
+            let plan_claim = |protected: &[crate::unified::ExpertSlotId]| {
+                if host_mapping {
+                    pool.plan_mapped_owner_claim(&[size], class, protected)
+                } else {
+                    pool.plan_owner_claim(&[size], class, protected)
+                }
+            };
             let mut plan = self
                 .unified_phases
                 .claim_with_reclaim(self.unified_phase_id, || {
-                    pool.plan_owner_claim(&[size], class, &protected)
+                    plan_claim(&protected)
                 })?;
             if !plan.victims().is_empty() && self.quiesce_decode_prefetch_for_vram_claim()? {
                 // The worker may have changed LRU residency before it was stopped. Physical arena
@@ -7286,7 +7340,7 @@ impl VulkanBackend {
                 plan = self
                     .unified_phases
                     .claim_with_reclaim(self.unified_phase_id, || {
-                        pool.plan_owner_claim(&[size], class, &protected)
+                        plan_claim(&protected)
                     })?;
             }
             let mut handles = self.commit_unified_claim_locked(&pool, plan)?;

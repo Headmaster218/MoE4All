@@ -1,4 +1,10 @@
 #version 450
+#ifdef NATIVE_SDMA
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_realtime_clock : require
+layout(buffer_reference,std430,buffer_reference_align=4) coherent volatile buffer NativeWords {uint v[];};
+#endif
 layout(local_size_x = 64) in;
 
 layout(std430, binding = 0) readonly buffer Journal { uint journal[]; };
@@ -6,7 +12,11 @@ layout(std430, binding = 1) readonly buffer Jobs { uvec4 jobs[]; };
 layout(std430, binding = 2) buffer Candidates { uvec4 nodes[]; };
 layout(std430, binding = 3) buffer Overlay { uvec4 overlay[]; };
 // mode 0: mapped payloads completed; mode 1: CPU transfers also completed.
-layout(push_constant) uniform Params { uint ordinal; uint mode; } p;
+layout(push_constant) uniform Params { uint ordinal; uint mode;
+#ifdef NATIVE_SDMA
+    uint64_t native_control; uint64_t native_flag; uint64_t native_timeout;
+#endif
+} p;
 
 const uint NONE = 0xffffffffu;
 const uint JOB_CAPACITY = INFR_MAX_DECODE_ROWS * 16u * 3u;
@@ -83,6 +93,21 @@ bool valid_job(uint j) {
 void main() {
     if (any(notEqual(gl_WorkGroupID, uvec3(0u)))) return;
     uint lane = gl_LocalInvocationIndex;
+#ifdef NATIVE_SDMA
+    if(lane==0u){
+        valid=1u;
+        if(NativeWords(p.native_flag).v[0]==1u){
+            NativeWords c=NativeWords(p.native_control);
+            uvec2 t=clockRealtime2x32EXT();uint64_t start=uint64_t(t.x)|(uint64_t(t.y)<<32);
+            while(atomicAdd(c.v[32],0u)!=1u){
+                t=clockRealtime2x32EXT();uint64_t now=uint64_t(t.x)|(uint64_t(t.y)<<32);
+                if(now-start>=p.native_timeout){atomicOr(NativeWords(p.native_flag).v[1],16u);valid=0u;break;}
+            }
+            if(c.v[3]!=0u)valid=0u;
+        }
+    }
+    memoryBarrierBuffer();barrier();if(valid==0u)return;
+#endif
     if (lane == 0u) valid = uint(initialize());
     barrier();
     if (valid == 0u) return;

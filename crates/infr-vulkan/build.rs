@@ -1756,6 +1756,13 @@ fn main() {
             &["-DCOPY_OVERLAP"],
         ),
         ("gpu_owned_publish", "gpu_owned_publish", &[]),
+        ("gpu_owned_publish", "native_sdma_publish", &["-DNATIVE_SDMA"]),
+        ("native_sdma_jobs", "native_sdma_jobs", &[]),
+        ("native_sdma_jobs", "native_sdma_jobs64", &["-DLOCAL=64"]),
+        ("native_sdma_wait", "native_sdma_wait", &[]),
+        ("moe_prefill_copy", "native_sdma_prefill_fallback", &["-DNATIVE_SDMA_FALLBACK"]),
+        ("gpu_resident_copy_payload", "native_sdma_cu_fallback", &["-DNATIVE_SDMA_FALLBACK"]),
+        ("gpu_resident_copy_payload", "native_sdma_cu_fallback1024", &["-DNATIVE_SDMA_FALLBACK", "-DCOPY_LOCAL=1024"]),
         ("gpu_owned_copy_publish", "gpu_owned_copy_publish", &[]),
         ("gpu_owned_indirect_jobs", "gpu_owned_indirect_jobs", &[]),
         (

@@ -1,0 +1,14 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_realtime_clock : require
+layout(local_size_x=64) in;
+layout(buffer_reference,std430,buffer_reference_align=4) coherent volatile buffer W {uint v[];};
+layout(push_constant,std430) uniform Params {uint64_t control,flag,timeout;} p;
+uint64_t tick(){uvec2 t=clockRealtime2x32EXT();return uint64_t(t.x)|(uint64_t(t.y)<<32);}
+void main(){
+    if(gl_LocalInvocationID.x!=0u||W(p.flag).v[0]!=1u)return;
+    W c=W(p.control);uint64_t start=tick();
+    while(atomicAdd(c.v[32],0u)!=1u){if(tick()-start>=p.timeout){atomicOr(W(p.flag).v[1],16u);return;}}
+    memoryBarrierBuffer();
+}

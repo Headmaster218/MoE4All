@@ -2239,6 +2239,7 @@ pub(crate) use crate::recorder::PrefillKhrCopy;
 #[cfg(test)]
 pub(crate) use gpu_copy::completed_copies;
 pub(crate) use gpu_copy::GpuCopyBuffers;
+pub(crate) use gpu_copy::coherent_metadata_mapping;
 pub(crate) use gpu_owner::seed as owned_seed;
 pub(crate) use gpu_owner::OwnedHostLease;
 pub(crate) use prefill_gpu::{PrefillContinuation, PrefillGpu};

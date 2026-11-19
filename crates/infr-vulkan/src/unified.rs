@@ -1744,6 +1744,28 @@ impl UnifiedVramPool {
         class: UnifiedVramClass,
         protected_experts: &[ExpertSlotId],
     ) -> Result<UnifiedClaimPlan> {
+        self.plan_owner_claim_with_mapping(requested, class, protected_experts, false)
+    }
+
+    /// Coherent CPU/GPU control storage must not land in the private compute suffix. Keep the
+    /// normal owner corridor, live allocations and protected Expert slots; exclude only physical
+    /// shards that cannot publish metadata directly. This never expands the arena or KV corridor.
+    pub(crate) fn plan_mapped_owner_claim(
+        &self,
+        requested: &[usize],
+        class: UnifiedVramClass,
+        protected_experts: &[ExpertSlotId],
+    ) -> Result<UnifiedClaimPlan> {
+        self.plan_owner_claim_with_mapping(requested, class, protected_experts, true)
+    }
+
+    fn plan_owner_claim_with_mapping(
+        &self,
+        requested: &[usize],
+        class: UnifiedVramClass,
+        protected_experts: &[ExpertSlotId],
+        host_mapping: bool,
+    ) -> Result<UnifiedClaimPlan> {
         let layout = self
             .expert_layout
             .as_ref()
@@ -1752,13 +1774,28 @@ impl UnifiedVramPool {
         if class == UnifiedVramClass::Prefill {
             corridor = 0..self.prefill_loan_bytes();
         }
-        layout.plan_claim(
+        let mut unavailable = Vec::new();
+        if host_mapping {
+            for (index, bytes) in self.arena.shard_sizes().into_iter().enumerate() {
+                let shard = self.arena.shard(index).expect("physical shard exists");
+                if !crate::pager::coherent_metadata_mapping(shard.buffer())? {
+                    unavailable.push(PlannedRange {
+                        shard: index,
+                        offset: 0,
+                        len: bytes,
+                        requested_len: bytes,
+                    });
+                }
+            }
+        }
+        layout.plan_claim_with_reservations(
             &self.ranges.allocations(),
             requested,
             class,
             corridor,
             direction,
             protected_experts,
+            &unavailable,
         )
     }
 

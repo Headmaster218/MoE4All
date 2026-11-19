@@ -17,6 +17,10 @@ layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer D
 };
 layout(push_constant) uniform Params {
     uint ordinal;
+#ifdef NATIVE_SDMA_FALLBACK
+    uint pad;
+    uint64_t native_flag;
+#endif
 #ifdef COPY_ROLE_FILTER
     uint phase;
     uint gate_base;
@@ -24,6 +28,9 @@ layout(push_constant) uniform Params {
     uint experts;
 #endif
 } p;
+#ifdef NATIVE_SDMA_FALLBACK
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer NativeWords {uint v[];};
+#endif
 
 const uint JOB_CAPACITY = INFR_MAX_DECODE_ROWS * 16u * 3u;
 const uint JOURNAL_MASK_WORD = INFR_MAX_DECODE_ROWS * 16u;
@@ -36,6 +43,9 @@ uint64_t address64(uvec2 address) {
 }
 
 void main() {
+#ifdef NATIVE_SDMA_FALLBACK
+    if(NativeWords(p.native_flag).v[0]==1u)return;
+#endif
     if (gl_GlobalInvocationID.y != 0u || gl_GlobalInvocationID.z != 0u) return;
     if (p.ordinal >= uint(journal.length()) / JOURNAL_WORDS) return;
 #ifdef COPY_ROLE_FILTER

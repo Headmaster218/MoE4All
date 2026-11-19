@@ -11,6 +11,7 @@ pub(crate) struct PrefillGpuInput {
     keepalive: Vec<Arc<dyn Buffer>>,
 }
 pub(crate) struct PrefillGpu {
+    pub(crate) native_sdma: bool,
     pub(crate) continuation: Option<PrefillContinuation>,
     pub(crate) khr: Option<super::PrefillKhrCopy>,
     pub(crate) owner: Arc<GpuCopyBuffers>,
@@ -154,8 +155,19 @@ impl PrefillGpu {
         };
         let directory = alloc(input.directory.len() * 4)?;
         let spans = alloc(input.spans.len() * 4)?;
-        let work = Arc::<dyn Buffer>::from(be_.alloc(32 * 4, BufferUsage::Readback)?);
-        let jobs = Arc::<dyn Buffer>::from(be_.alloc(512 * 3 * 32, BufferUsage::Readback)?);
+        let mixed = input.directory.chunks_exact(4).any(|s| s[2] != 0 && s[1] == 0);
+        let native_candidate = owner.native_sdma.is_some() && !mixed
+            && crate::native_sdma::span_certificate(&input.directory, &input.spans);
+        let metadata = |bytes| -> Result<Arc<dyn Buffer>> {
+            if native_candidate {
+                if let Ok(buffer) = alloc(bytes) {
+                    if gpu_copy::coherent_metadata_mapping(buffer.as_ref())? { return Ok(buffer); }
+                }
+            }
+            Ok(Arc::from(be_.alloc(bytes, BufferUsage::Readback)?))
+        };
+        let work = metadata(32 * 4)?;
+        let jobs = metadata(512 * 3 * 32)?;
         let log = Arc::<dyn Buffer>::from(be_.alloc(
             crate::recorder::RESIDENT_MAX_LAYERS * 64,
             BufferUsage::Readback,
@@ -182,10 +194,7 @@ impl PrefillGpu {
                 (log.as_ref(), &vec![0u8; log.len_bytes()]),
             ],
         )?;
-        let mixed = input
-            .directory
-            .chunks_exact(4)
-            .any(|s| s[2] != 0 && s[1] == 0);
+        let native_sdma = native_candidate && work.device_addr().is_some() && jobs.device_addr().is_some();
         let continuation = if mixed && be_.shared.conditional_rendering.is_some() {
             let control = Arc::<dyn Buffer>::from(be_.alloc(16, BufferUsage::Readback)?);
             let flags = alloc(crate::recorder::RESIDENT_MAX_LAYERS * 4)?;
@@ -215,6 +224,7 @@ impl PrefillGpu {
             super::PrefillKhrCopy::new(be_, &input.directory, 512)?
         };
         Ok(Some(Self {
+            native_sdma,
             khr,
             continuation,
             owner,

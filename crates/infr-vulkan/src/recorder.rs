@@ -7,7 +7,7 @@
 //! binds them. Reuses the cached kernels in `VulkanShared.kernels`.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ash::vk;
@@ -1508,6 +1508,7 @@ impl Drop for PreparedPoolLease {
 /// An unsubmitted, single-use primary prefix. Bound buffers remain caller-owned unless retained
 /// explicitly; the decode plan must validate their epoch and bindings before attaching this packet.
 pub struct PreparedCommand {
+    native_recording: Option<Arc<crate::native_sdma::Recording>>,
     shared: std::sync::Arc<crate::VulkanShared>,
     cmd: vk::CommandBuffer,
     dispatches: usize,
@@ -1581,6 +1582,7 @@ impl PreparedCommand {
         }
         let dedicated_transfer_wait = self.dedicated_transfer_wait;
         Ok(PendingSegment {
+            native_recording: None,
             shared: std::sync::Arc::clone(&self.shared),
             auxiliary_pool: None,
             copy_dependency: None,
@@ -1771,6 +1773,8 @@ impl Drop for IndependentDispatchScope<'_, '_> {
 }
 
 pub struct Recorder<'a> {
+    native_recording: RefCell<Option<Arc<crate::native_sdma::Recording>>>,
+    native_entries: RefCell<HashMap<(u32,u32),crate::native_sdma::Entry>>,
     be: &'a VulkanBackend,
     cmd: vk::CommandBuffer,
     auxiliary_pool: RefCell<Option<crate::prefill_copy_queue::CommandPool>>,
@@ -2151,6 +2155,8 @@ impl<'a> Recorder<'a> {
         };
         Ok(Self {
             be: backend,
+            native_recording: RefCell::new(None),
+            native_entries: RefCell::new(HashMap::new()),
             cmd,
             auxiliary_pool: RefCell::new(auxiliary_pool),
             copy_dependency: RefCell::new(None),
@@ -2255,10 +2261,12 @@ impl<'a> Recorder<'a> {
                 0,
             );
         }
+        self.native_host_publication();
         unsafe { self.be.shared.device.end_command_buffer(self.cmd) }
             .map_err(|e| be(format!("end prepared cmd: {e}")))?;
         self.owns_transient.set(false);
         Ok(PreparedCommand {
+            native_recording: self.native_recording.borrow_mut().take(),
             shared: std::sync::Arc::clone(&self.be.shared),
             cmd: self.cmd,
             dispatches: self.dispatches.get(),
@@ -2654,7 +2662,7 @@ impl<'a> Recorder<'a> {
             .extend(writes.iter().copied());
     }
 
-    fn dispatch(
+    pub(crate) fn dispatch(
         &self,
         k: ComputeKernel,
         buffers: &[vk::DescriptorBufferInfo],
@@ -3170,7 +3178,7 @@ impl<'a> Recorder<'a> {
     /// Select the portable twin for every automatic pipeline, including QK/RoPE and
     /// model-specific fusions. The build-generated table keeps resident, streamed and
     /// segmented ABI variants in sync. Unmapped kernels retain their declared contract.
-    fn kernel(
+    pub(crate) fn kernel(
         &self,
         name: &'static str,
         spv: &[u32],
@@ -3610,6 +3618,7 @@ impl<'a> Recorder<'a> {
         );
     }
     pub(crate) fn prefill_owned_payload(&self, state: &crate::pager::PrefillGpu) {
+        if self.native_prefill_payload(state) { return; }
         let k = self.kernel("moe_prefill_copy", crate::gemm::prefill_copy_spv(), 4, 0);
         self.dispatch(
             k,
@@ -3625,6 +3634,10 @@ impl<'a> Recorder<'a> {
         );
     }
     pub(crate) fn prefill_owned_publish(&self, state: &crate::pager::PrefillGpu, ordinal: usize) {
+        if let Some(entry) = self.native_entries.borrow_mut().remove(&(1,0)) {
+            let recording = self.native_recording.borrow().as_ref().unwrap().clone();
+            entry.wait(self, &recording);
+        }
         let k = self.kernel(
             "moe_prefill_publish",
             crate::gemm::prefill_publish_spv(),
@@ -16110,7 +16123,9 @@ impl<'a> Recorder<'a> {
         assert!(!self.conditional_active.get());
         assert!(self.independent_dispatch.borrow().is_none());
         if copy.is_owned() {
-            self.dispatch_owned_publish(copy, journal, ordinal, 0);
+            if !self.native_decode_publish(copy, journal, ordinal) {
+                self.dispatch_owned_publish(copy, journal, ordinal, 0);
+            }
             self.owned_copy_barrier(false, false);
         }
     }
@@ -16124,6 +16139,9 @@ impl<'a> Recorder<'a> {
         ordinal: u32,
     ) {
         assert!(self.independent_dispatch.borrow().is_some());
+        if copy.is_owned() && self.native_decode_payload(copy, journal, ordinal) {
+            return;
+        }
         let _phase = infr_core::timeline::device_enabled()
             .then(|| infr_core::timeline::device_phase_scope("resident_gpu_copy_payload_overlap"));
         let kernel = self.kernel(
@@ -17939,6 +17957,7 @@ impl<'a> Recorder<'a> {
     }
 
     fn close_submit_timing(&self) {
+        self.native_host_publication();
         self.timeline_lifetime.borrow_mut().take();
         if let Some(query) = self.timeline_query.borrow_mut().as_mut() {
             query.close(
@@ -18143,6 +18162,7 @@ impl<'a> Recorder<'a> {
             let shared = std::sync::Arc::clone(&self.be.shared);
             self.finish()?;
             return Ok(PendingSegment {
+                native_recording: None,
                 shared,
                 auxiliary_pool: None,
                 copy_dependency: None,
@@ -18212,6 +18232,7 @@ impl<'a> Recorder<'a> {
         let submit_pager_profile = self.submit_pager_profile.replace(false);
         self.owns_transient.set(false);
         Ok(PendingSegment {
+            native_recording: self.native_recording.borrow_mut().take(),
             shared,
             auxiliary_pool: self.auxiliary_pool.borrow_mut().take(),
             copy_dependency: self.copy_dependency.borrow_mut().take(),
@@ -18308,6 +18329,7 @@ impl<'a> Recorder<'a> {
             return Err(be("prepared prefix cannot become a replayable segment"));
         }
         self.end_conditional();
+        self.native_host_publication();
         if self.stages {
             eprintln!("[prof] barriers emitted = {}", self.barriers.borrow());
         }
@@ -18320,6 +18342,7 @@ impl<'a> Recorder<'a> {
         let pools = self.pools.borrow().clone();
         self.owns_transient.set(false);
         Ok(RecordedSegment {
+            native_recording: self.native_recording.borrow_mut().take(),
             cmd: self.cmd,
             pools,
             dispatches: self.dispatches.get(),
@@ -18418,10 +18441,105 @@ impl VulkanBackend {
     }
 }
 
+impl Recorder<'_> {
+    pub(crate) fn attach_native_recording(&self, recording: Arc<crate::native_sdma::Recording>) {
+        self.be.shared.native_sdma.register(self.cmd,&recording);
+        *self.native_recording.borrow_mut()=Some(recording);
+    }
+    /// An SDMA root must receive a release even when Vulkan skips its hit region.
+    /// The predicate is immutable for this submission. A false predicate generates
+    /// a fresh NOP root instead of reusing a previous layer's copy operands.
+    pub(crate) fn native_prepare_unconditional(&self, prepare: impl FnOnce(u64)) -> bool {
+        if self.conditional_active.get() && self.immutable_condition.get().is_none() {
+            return false;
+        }
+        let condition = self.immutable_condition.get();
+        let predicate = condition.map_or(0, |(buffer, offset, word)| unsafe {
+            self.be.shared.device.get_buffer_device_address(
+                &vk::BufferDeviceAddressInfo::default().buffer(buffer),
+            ) + (offset + word * 4) as u64
+        });
+        if condition.is_some() {
+            unsafe { (self.be.shared.conditional_rendering.as_ref().unwrap().fp().cmd_end_conditional_rendering_ext)(self.cmd); }
+            self.conditional_active.set(false);
+        }
+        prepare(predicate);
+        if let Some((buffer, offset, word)) = condition {
+            unsafe { (self.be.shared.conditional_rendering.as_ref().unwrap().fp().cmd_begin_conditional_rendering_ext)(
+                self.cmd, &vk::ConditionalRenderingBeginInfoEXT::default().buffer(buffer).offset((offset + word * 4) as u64),
+            ); }
+            self.conditional_active.set(true);
+        }
+        true
+    }
+    pub(crate) fn native_copy_supported(&self, copy: &crate::pager::GpuCopyBuffers) -> bool {
+        let Some(pool)=&copy.native_sdma else {return false;};
+        if copy.jobs.device_addr().is_none() {return false;}
+        if self.native_recording.borrow().is_none() {
+            // A lookahead worker leases private storage, never allocates GPU memory.
+            let Some(recording)=pool.checkout() else {return false;};
+            *self.native_recording.borrow_mut()=Some(recording);
+        }
+        true
+    }
+    fn native_host_publication(&self) {
+        if self.native_recording.borrow().as_ref().is_some_and(|recording|recording.has_entries()) {
+            self.publish_host_reads();
+        }
+    }
+    fn native_decode_payload(&self, copy: &crate::pager::GpuCopyBuffers, journal: &dyn Buffer, ordinal:u32) -> bool {
+        let Some(journal_address)=journal.device_addr() else {return false;};
+        if self.conditional_active.get() && self.immutable_condition.get().is_none() {return false;}
+        if !self.native_copy_supported(copy) {return false;}
+        let recording=self.native_recording.borrow().as_ref().unwrap().clone();
+        let capacity=RESIDENT_JOURNAL_ID_WORDS*3;
+        let Some(entry)=recording.add(capacity) else {return false;};
+        self.attach_native_recording(recording);
+        self.native_entries.borrow_mut().insert((0,ordinal),entry);
+        self.native_prepare_unconditional(|predicate| entry.prepare(self,copy.jobs.as_ref(),ordinal as usize*capacity*32,
+            journal_address+ordinal as u64*RESIDENT_JOURNAL_BYTES as u64+(RESIDENT_JOURNAL_JOB_COUNT_WORD*4) as u64,None,None,0,predicate));
+        // This branch reads only the host-frozen mode flag, not producer results, so it
+        // introduces no extra prepare->Hit dependency when native DMA is available.
+        let kernel=self.kernel(if copy.wide_copy {"native_sdma_cu_fallback1024"} else {"native_sdma_cu_fallback"},crate::gemm::native_sdma_fallback_spv(copy.wide_copy),2,16);
+        let args=Self::vk_of(copy.miss_predicates.as_ref().unwrap().as_ref());
+        self.dispatch_indirect(kernel,&[Self::vkb(journal),Self::vkb(copy.jobs.as_ref())],0,
+            bytemuck::cast_slice(&[ordinal,0,entry.flag() as u32,(entry.flag()>>32) as u32]),args.buffer,
+            (args.sub_offset+(ordinal as usize*GPU_COPY_PREDICATE_WORDS+1)*4) as u64);
+        true
+    }
+    fn native_decode_publish(&self,copy:&crate::pager::GpuCopyBuffers,journal:&dyn Buffer,ordinal:u32)->bool {
+        let Some(entry)=self.native_entries.borrow().get(&(0,ordinal)).copied() else {return false;};
+        let recording=self.native_recording.borrow().as_ref().unwrap().clone();
+        let kernel=self.kernel("native_sdma_publish",crate::gemm::native_sdma_publish_spv(),4,32);
+        let c=entry.control();let f=entry.flag();let t=entry.timeout(&recording);
+        self.dispatch(kernel,&[Self::vkb(journal),Self::vkb(copy.jobs.as_ref()),Self::vkb_exact(copy.candidates.as_ref()),Self::vkb(copy.overlay.as_ref())],2,
+            bytemuck::cast_slice(&[ordinal,0,c as u32,(c>>32) as u32,f as u32,(f>>32) as u32,t as u32,(t>>32) as u32]),1);
+        true
+    }
+    fn native_prefill_payload(&self, state: &crate::pager::PrefillGpu) -> bool {
+        if !state.native_sdma
+            || self.be.cfg().paging.prefill_gpu_copy_mode != infr_core::config::PrefillCopyMode::Auto
+            || (self.conditional_active.get() && self.immutable_condition.get().is_none())
+            || [&state.work,&state.jobs,&state.directory,&state.spans].iter().any(|b|b.device_addr().is_none())
+            || !self.native_copy_supported(&state.owner)
+        { return false; }
+        let recording=self.native_recording.borrow().as_ref().unwrap().clone();
+        let Some(entry)=recording.add(512*3) else {return false;};
+        self.attach_native_recording(recording);
+        self.native_entries.borrow_mut().insert((1,0),entry);
+        self.native_prepare_unconditional(|predicate|entry.prepare(self,state.jobs.as_ref(),0,state.work.device_addr().unwrap()+4,
+            Some(state.directory.as_ref()),Some(state.spans.as_ref()),1,predicate));
+        let kernel=self.kernel("native_sdma_prefill_fallback",crate::gemm::native_sdma_prefill_fallback_spv(),4,8);
+        self.dispatch(kernel,&[Self::vkb(state.work.as_ref()),Self::vkb(state.jobs.as_ref()),Self::vkb(state.directory.as_ref()),Self::vkb(state.spans.as_ref())],0,bytemuck::bytes_of(&entry.flag()),state.owner.copy_groups.max(1));
+        true
+    }
+}
+
 /// One resubmittable command buffer of a [`RecordedCmd`] (from [`Recorder::end_segment`]). Owns
 /// its command buffer + descriptor pools (whose sets bind the persistent decode buffers); a
 /// `RecordedCmd` frees them all on drop after the GPU drains.
 pub(crate) struct RecordedSegment {
+    native_recording: Option<Arc<crate::native_sdma::Recording>>,
     cmd: vk::CommandBuffer,
     pools: Vec<vk::DescriptorPool>,
     /// Dispatches recorded into this one segment.
@@ -18834,6 +18952,7 @@ impl Drop for NoticeFenceLease {
 /// A submitted segment owns its fence and transient objects until GPU completion. Legacy notice
 /// producers are drained before recycling; leased notice fences may outlive the segment.
 pub struct PendingSegment {
+    native_recording: Option<Arc<crate::native_sdma::Recording>>,
     shared: std::sync::Arc<crate::VulkanShared>,
     auxiliary_pool: Option<crate::prefill_copy_queue::CommandPool>,
     copy_dependency: Option<crate::prefill_copy_queue::Dependency>,
@@ -18994,10 +19113,14 @@ impl PendingSegment {
             .extend(self.pools.drain(..));
         self.buffer_keepalive.clear();
         self.host_ready_wait.take();
+        let native_error = self.native_recording.as_ref().and_then(|r|r.check_error().err())
+            .or_else(||self.prepared_prefix.as_ref().and_then(|p|p.native_recording.as_ref()).and_then(|r|r.check_error().err()));
+        self.native_recording.take();
         self.prepared_prefix.take();
         self.notice_fence_lease.take();
         self.copy_dependency.take();
-        waited.map_err(|e| be(format!("wait segment fence: {e}")))
+        waited.map_err(|e| be(format!("wait segment fence: {e}")))?;
+        native_error.map_or(Ok(()), |e|Err(be(e)))
     }
 }
 

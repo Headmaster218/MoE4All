@@ -541,6 +541,8 @@ cfg_struct! {
         /// Bounded compute copy concurrent with resident hit projections.
         /// Requires serial-copy eligibility; false preserves its copy-then-full-FFN path.
         decode_gpu_resident_copy_overlap: bool = true,
+        /// Automatically use a validated native SDMA component when present. False retains CU.
+        gpu_sdma: bool = true,
         /// Split owned GPU role copies around miss Gate/Up. False retains the unsplit schedule.
         decode_gpu_resident_role_pipeline: bool = false,
         /// Trial H-only chunk32 FFN for independent rows4 IQ2S/IQ4NL, NE2560/NFF640/top-k10.

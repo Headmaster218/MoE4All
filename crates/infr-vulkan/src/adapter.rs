@@ -17026,8 +17026,9 @@ impl ResidentChunk {
                 chunk_layers = limit,
                 submit_layers,
                 cache_owner = if owned { "gpu" } else { "cpu" },
-                copy_schedule = if owned { "serial" } else { "legacy" },
+                copy_schedule = "selected_per_layer",
                 requested_hit_first = cfg.decode_gpu_resident_hit_first,
+                requested_copy_overlap = cfg.decode_gpu_resident_copy_overlap,
                 early_recovery,
                 self_service,
                 "[infr] GPU-resident paged Decode graph active"
@@ -19832,7 +19833,15 @@ fn execute_paged_moe<'a>(
                     copy,
                 )
             });
-        let splitk_plan = if overlap
+        tracing::debug!(
+            layer = current_layer,
+            rows,
+            gpu_copy = route.copy.is_some(),
+            actual_copy_overlap = overlap,
+            "Decode expert schedule selected"
+        );
+        let native_sdma = overlap && route.copy.as_ref().is_some_and(|copy| rc.native_copy_supported(copy));
+        let splitk_plan = if overlap && !native_sdma
             && shared.is_none()
             && resume_ids.is_none()
             && precomputed_hit_masks.is_none()
@@ -19856,6 +19865,7 @@ fn execute_paged_moe<'a>(
         };
         let role_pipeline = if splitk_plan.is_none()
             && overlap
+            && !native_sdma
             && crate::recorder::owned_role_pipeline::enabled(be_)
         {
             route

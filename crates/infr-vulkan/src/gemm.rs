@@ -4479,6 +4479,21 @@ pub(crate) fn gpu_owned_publish_spv() -> &'static [u32] {
     static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
     WORDS.get_or_init(|| spv_words(BYTES))
 }
+pub(crate) fn native_sdma_jobs_spv(prefill: bool) -> &'static [u32] {
+    let bytes: &[u8] = if prefill { include_bytes!(concat!(env!("OUT_DIR"), "/native_sdma_jobs64.spv")) } else { include_bytes!(concat!(env!("OUT_DIR"), "/native_sdma_jobs.spv")) };
+    static SMALL: OnceLock<Vec<u32>> = OnceLock::new();
+    static LARGE: OnceLock<Vec<u32>> = OnceLock::new();
+    if prefill { SMALL.get_or_init(|| spv_words(bytes)) } else { LARGE.get_or_init(|| spv_words(bytes)) }
+}
+pub(crate) fn native_sdma_wait_spv() -> &'static [u32] { static WORDS: OnceLock<Vec<u32>> = OnceLock::new(); WORDS.get_or_init(|| spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/native_sdma_wait.spv")))) }
+pub(crate) fn native_sdma_prefill_fallback_spv() -> &'static [u32] { static WORDS: OnceLock<Vec<u32>> = OnceLock::new(); WORDS.get_or_init(|| spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/native_sdma_prefill_fallback.spv")))) }
+pub(crate) fn native_sdma_publish_spv() -> &'static [u32] { static WORDS: OnceLock<Vec<u32>> = OnceLock::new(); WORDS.get_or_init(|| spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/native_sdma_publish.spv")))) }
+pub(crate) fn native_sdma_fallback_spv(wide: bool) -> &'static [u32] {
+    let bytes: &[u8] = if wide {include_bytes!(concat!(env!("OUT_DIR"), "/native_sdma_cu_fallback1024.spv"))} else {include_bytes!(concat!(env!("OUT_DIR"), "/native_sdma_cu_fallback.spv"))};
+    static SMALL: OnceLock<Vec<u32>> = OnceLock::new();
+    static LARGE: OnceLock<Vec<u32>> = OnceLock::new();
+    if wide { LARGE.get_or_init(|| spv_words(bytes)) } else { SMALL.get_or_init(|| spv_words(bytes)) }
+}
 
 pub(crate) fn gpu_owned_copy_publish_spv(wide: bool) -> &'static [u32] {
     const SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_copy_publish.spv"));
