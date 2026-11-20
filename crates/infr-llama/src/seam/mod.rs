@@ -20,6 +20,7 @@ use infr_gguf::{Gguf, TensorBytes};
 const MIB_F64: f64 = (1u64 << 20) as f64;
 const GIB_F64: f64 = (1u64 << 30) as f64;
 
+mod deepseek41_graph;
 mod expert_placement;
 pub(crate) mod layer_scope;
 pub mod model;
@@ -179,6 +180,137 @@ impl<'a> TokenEmbd<'a> {
             .cell
             .get()
             .expect("cell was just set or already initialized"))
+    }
+
+    /// Mixed image prompts need a few text rows, not a second full-vocabulary host table.
+    /// Decode only requested rows with the same shared decoder used by `get`.
+    pub(crate) fn gather_rows(&self, tokens: &[u32], width: usize) -> AResult<Vec<f32>> {
+        let info = self
+            .gguf
+            .tensors()
+            .iter()
+            .find(|t| t.name == "token_embd.weight")
+            .ok_or_else(|| anyhow!("token_embd.weight missing"))?;
+        anyhow::ensure!(
+            info.shape.len() == 2 && info.shape[0] == width,
+            "token embedding row shape mismatch"
+        );
+        let vocab = info.shape[1];
+        anyhow::ensure!(
+            tokens.iter().all(|&t| (t as usize) < vocab),
+            "embedding token out of range"
+        );
+        // I2S has one scale for the entire tensor, so it is not independently row-decodable.
+        if self.cell.get().is_some() || info.dtype == DType::I2S {
+            let table = self.get()?;
+            return Ok(tokens
+                .iter()
+                .flat_map(|&t| {
+                    table[t as usize * width..(t as usize + 1) * width]
+                        .iter()
+                        .copied()
+                })
+                .collect());
+        }
+        gather_quantized_embedding_rows(
+            info.dtype,
+            self.gguf
+                .tensor_bytes(&info.name)
+                .map_err(|e| anyhow!("{e}"))?,
+            width,
+            vocab,
+            tokens,
+        )
+    }
+}
+
+fn gather_quantized_embedding_rows(
+    dtype: DType,
+    bytes: &[u8],
+    width: usize,
+    vocab: usize,
+    tokens: &[u32],
+) -> AResult<Vec<f32>> {
+    let (elements, block_bytes) = infr_gguf::block_layout(dtype);
+    anyhow::ensure!(
+        width > 0 && width.is_multiple_of(elements) && dtype != DType::I2S,
+        "embedding rows must contain whole independent quant blocks"
+    );
+    let stride = (width / elements)
+        .checked_mul(block_bytes)
+        .ok_or_else(|| anyhow!("embedding stride overflow"))?;
+    let required = stride
+        .checked_mul(vocab)
+        .ok_or_else(|| anyhow!("embedding tensor size overflow"))?;
+    anyhow::ensure!(bytes.len() >= required, "truncated token embedding table");
+    let mut rows = std::collections::HashMap::new();
+    let mut hidden = Vec::with_capacity(
+        tokens
+            .len()
+            .checked_mul(width)
+            .ok_or_else(|| anyhow!("embedding output size overflow"))?,
+    );
+    for &token in tokens {
+        anyhow::ensure!((token as usize) < vocab, "embedding token out of range");
+        let row = match rows.entry(token) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let start = token as usize * stride;
+                let decoded = dequant_block(dtype, &bytes[start..start + stride])?;
+                anyhow::ensure!(
+                    decoded.len() == width,
+                    "embedding decoded row width mismatch"
+                );
+                e.insert(decoded)
+            }
+        };
+        hidden.extend_from_slice(row);
+    }
+    Ok(hidden)
+}
+
+#[cfg(test)]
+mod embedding_row_tests {
+    use super::*;
+    #[test]
+    fn bounded_rows_match_full_table_for_float_affine_and_codebook_weights() {
+        for dtype in [
+            DType::F32,
+            DType::F16,
+            DType::Bf16,
+            DType::Q4K,
+            DType::Q6K,
+            DType::Iq2Xxs,
+        ] {
+            let (elements, block_bytes) = infr_gguf::block_layout(dtype);
+            let width = 256;
+            let data = vec![0x11u8; width / elements * block_bytes * 5];
+            let full = dequant_block(dtype, &data).unwrap();
+            let tokens = [3, 1, 3, 0];
+            let rows = gather_quantized_embedding_rows(dtype, &data, width, 5, &tokens).unwrap();
+            let expected: Vec<f32> = tokens
+                .iter()
+                .flat_map(|&t| {
+                    full[t as usize * width..(t as usize + 1) * width]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(
+                rows.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "{dtype:?}"
+            );
+            assert!(gather_quantized_embedding_rows(dtype, &data, width, 5, &[5]).is_err());
+            assert!(gather_quantized_embedding_rows(
+                dtype,
+                &data[..data.len() - 1],
+                width,
+                5,
+                &tokens
+            )
+            .is_err());
+        }
     }
 }
 
@@ -832,7 +964,7 @@ impl TurnCheckpoint {
 
 /// One expanded image span consumed by the text-model prefill. Its rows replace the ordinary
 /// token-embedding rows for the corresponding `<|image_pad|>` run.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ImageSpanEmbeds {
     pub start: usize,
     pub n_tokens: usize,
@@ -840,15 +972,109 @@ pub struct ImageSpanEmbeds {
     pub embeds: std::sync::Arc<Vec<f32>>,
 }
 
-/// Qwen multimodal RoPE data for one request. Text-only callers pass `None` and retain the
-/// original graph and cache behavior.
-#[derive(Debug)]
+/// Shared image-embedding input plan. A nonempty position table selects Qwen multi-axis RoPE;
+/// an empty table selects ordinary linear language positions. Text-only callers pass `None`.
+#[derive(Clone, Debug)]
 pub struct MropePlan {
     /// Row-major `(T, H, W, E)` positions for every expanded prompt token.
     pub prompt_pos4: Vec<i32>,
     pub spans: Vec<ImageSpanEmbeds>,
     /// Position used by the first generated token; later generated tokens advance linearly.
     pub decode_base: i32,
+}
+
+/// General name for the same ABI; existing Qwen callers keep `MropePlan` unchanged.
+pub type InputEmbeddingPlan = MropePlan;
+
+impl MropePlan {
+    /// A linear-position image request needs no per-token position table or device readback.
+    pub fn linear(prompt_tokens: usize, spans: Vec<ImageSpanEmbeds>) -> AResult<Self> {
+        let decode_base = i32::try_from(prompt_tokens)
+            .map_err(|_| anyhow!("linear image prompt exceeds i32 position range"))?;
+        let plan = Self {
+            prompt_pos4: Vec::new(),
+            spans,
+            decode_base,
+        };
+        plan.validate_embeddings(prompt_tokens, None)?;
+        Ok(plan)
+    }
+
+    pub fn has_linear_positions(&self) -> bool {
+        self.prompt_pos4.is_empty()
+    }
+
+    /// All boundary/newline rows of a DeepSeek image span are image rows too.
+    pub fn image_rows(&self, start: usize, rows: usize) -> AResult<Vec<bool>> {
+        let end = start
+            .checked_add(rows)
+            .ok_or_else(|| anyhow!("image row range overflow"))?;
+        let mut result = vec![false; rows];
+        for span in &self.spans {
+            let span_end = span
+                .start
+                .checked_add(span.n_tokens)
+                .ok_or_else(|| anyhow!("image span overflow"))?;
+            let lo = start.max(span.start);
+            let hi = end.min(span_end);
+            if lo < hi {
+                result[lo - start..hi - start].fill(true);
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn validate_embeddings(&self, prompt_tokens: usize, dim: Option<usize>) -> AResult<()> {
+        let mut previous_end = 0;
+        for span in &self.spans {
+            let end = span
+                .start
+                .checked_add(span.n_tokens)
+                .ok_or_else(|| anyhow!("image span overflows token positions"))?;
+            if span.n_tokens == 0 || span.start < previous_end || end > prompt_tokens {
+                return Err(anyhow!(
+                    "invalid image span {}..{} for prompt length {prompt_tokens}",
+                    span.start,
+                    end
+                ));
+            }
+            if let Some(dim) = dim {
+                if span.n_tokens.checked_mul(dim) != Some(span.embeds.len()) {
+                    return Err(anyhow!("image span embedding geometry mismatch"));
+                }
+            }
+            previous_end = end;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod linear_image_plan_tests {
+    use super::*;
+    #[test]
+    fn spans_keep_boundaries_and_newlines_without_allocating_rope_table() {
+        let plan = InputEmbeddingPlan::linear(
+            8,
+            vec![ImageSpanEmbeds {
+                start: 2,
+                n_tokens: 4,
+                embeds: std::sync::Arc::new(vec![1.; 12]),
+            }],
+        )
+        .unwrap();
+        assert!(plan.has_linear_positions());
+        assert_eq!(plan.decode_base, 8);
+        assert_eq!(
+            plan.image_rows(0, 8).unwrap(),
+            [false, false, true, true, true, true, false, false]
+        );
+        assert_eq!(plan.image_rows(4, 4).unwrap(), [true, true, false, false]);
+        plan.validate_embeddings(8, Some(3)).unwrap();
+        assert!(plan.validate_embeddings(8, Some(4)).is_err());
+        assert!(plan.validate_embeddings(5, Some(3)).is_err());
+        assert!(plan.image_rows(usize::MAX, 2).is_err());
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1285,6 +1511,25 @@ pub(crate) fn dense_act_reserve_at(
         0
     };
     let attn_s = 2 * cfg.n_head * kv_span.next_multiple_of(256);
+    // Packed index scores are shared across layers but scale with the cache capacity.
+    // These are allocation facts, independent of calibrated placement coefficients.
+    let indexed_scores = cfg.deepseek41.as_ref().map_or(0, |layout| {
+        let keys = layout
+            .layers
+            .iter()
+            .filter(|r| r.ratio > 0)
+            .map(|r| want_ctx.div_ceil(r.ratio))
+            .max()
+            .unwrap_or(0);
+        if keys <= cfg.indexer_top_k {
+            return 0;
+        }
+        let candidates = layout.candidate.as_ref().map_or(0, |c| {
+            let blocks = keys.div_ceil(c.block_size);
+            4 * (blocks + blocks.min(c.top_blocks))
+        });
+        4 * keys + candidates
+    });
     // MoE expert scratch (`moe_*` / `moe_pgb_*` in the Vulkan adapter). Its pools are sized by
     // (row, expert) PAIRS, not rows — the batched path buckets every row's `n_used` picks and runs
     // them through the expert FFN together — so the per-row cost carries an `n_used` multiplier.
@@ -1344,8 +1589,14 @@ pub(crate) fn dense_act_reserve_at(
     } else {
         96 * cfg.n_embd
     };
-    let per_row =
-        (12 * cfg.n_ff + generic_n_embd + attn_pv + attn_s + moe + deltanet + qwen4_hc) as u64;
+    let per_row = (12 * cfg.n_ff
+        + generic_n_embd
+        + attn_pv
+        + attn_s
+        + moe
+        + deltanet
+        + qwen4_hc
+        + indexed_scores) as u64;
     let pad = if cfg.qwen4exp {
         QWEN4_ACT_RESERVE_PAD
     } else {
@@ -2240,6 +2491,44 @@ pub(crate) struct Dsv4LayerLayout {
 
 pub(crate) fn dsv4_layer_layout(cfg: &Config, l: usize, want_ctx: usize) -> Dsv4LayerLayout {
     debug_assert!(cfg.deepseek4);
+    if let Some(layout) = &cfg.deepseek41 {
+        let raw_rows = want_ctx.min(cfg.swa_window.max(1)).max(1);
+        let raw_bytes = raw_rows * (cfg.head_dim + cfg.head_dim / 32);
+        let role = &layout.layers[l];
+        if !role.writes_compressed_kv() {
+            // Consumers bind their source's V buffer, never a second copy of its cache/state.
+            return Dsv4LayerLayout {
+                raw_rows,
+                raw_bytes,
+                state_bytes: KV_MIN_SIDE_BYTES,
+                ..Default::default()
+            };
+        }
+        let comp_rows = want_ctx.div_ceil(role.ratio).max(1);
+        let comp_bytes = comp_rows * (cfg.head_dim / 2 + cfg.head_dim / 16);
+        let lid_off = comp_bytes;
+        let lid_bytes = comp_rows * (cfg.indexer_head_size / 2 + cfg.indexer_head_size / 32);
+        let state_values_off = lid_off + lid_bytes;
+        let state_one = if role.ratio > 1 {
+            role.ratio * cfg.head_dim * 4
+        } else {
+            0
+        };
+        let state_scores_off = state_values_off + state_one;
+        return Dsv4LayerLayout {
+            raw_rows,
+            raw_bytes,
+            comp_rows,
+            comp_off: 0,
+            comp_bytes,
+            state_values_off,
+            state_scores_off,
+            lid_off,
+            lid_bytes,
+            state_bytes: (state_scores_off + state_one).max(KV_MIN_SIDE_BYTES),
+            ..Default::default()
+        };
+    }
     let raw_rows = want_ctx.min(cfg.swa_window.max(1)).max(1);
     let raw_bytes = dsv4_fp8_cache_bytes(raw_rows);
     let ratio = cfg.layer_compress_ratio(l);

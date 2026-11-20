@@ -23,8 +23,18 @@ struct JobSpan {
     absolute_start: usize,
 }
 
+enum JobInput {
+    Tokens(Vec<JobSpan>),
+    /// Flattened absolute row IDs, in output order, across all lookup injection sites.
+    Rows {
+        ids: Vec<u64>,
+        live: Option<Vec<bool>>,
+        token_rows: usize,
+    },
+}
+
 struct Job {
-    spans: Vec<JobSpan>,
+    input: JobInput,
     reply: SyncSender<Result<PleRows>>,
     queued_ns: Option<u64>,
 }
@@ -170,19 +180,58 @@ struct WorkerState {
 
 impl PleWorker {
     pub(super) fn new(g: &Gguf, cfg: &Config, single_row_parallel: bool) -> Result<Option<Self>> {
+        if let Some(engram) = cfg.deepseek41.as_ref().and_then(|l| l.engram.as_ref()) {
+            return Ok(Some(Self::for_rows(
+                g,
+                engram.head_dim,
+                engram.required_rows(),
+            )?));
+        }
         if !cfg.qwen4exp || !cfg.ple_layers.iter().any(|&v| v) {
             return Ok(None);
         }
+        let max_row = cfg
+            .ple_head_offsets
+            .iter()
+            .zip(&cfg.ple_head_vocab_sizes)
+            .map(|(&o, &n)| o.checked_add(n))
+            .collect::<Option<Vec<_>>>()
+            .context("PLE row range overflow")?
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+        Ok(Some(Self::for_table(
+            g,
+            cfg.ple_head_dim,
+            max_row,
+            Some(cfg),
+            single_row_parallel,
+        )?))
+    }
+
+    /// Same bounded worker, source sorting, dequantization and output pool as FlashNext.
+    /// Model-specific hashing stays outside the I/O service.
+    pub(super) fn for_rows(g: &Gguf, row_dim: usize, required_rows: u64) -> Result<Self> {
+        Self::for_table(g, row_dim, required_rows, None, false)
+    }
+
+    fn for_table(
+        g: &Gguf,
+        row_dim: usize,
+        max_row: u64,
+        cfg: Option<&Config>,
+        single_row_parallel: bool,
+    ) -> Result<Self> {
         let info = g
             .tensors()
             .iter()
             .find(|t| t.name == TABLE_NAME)
             .with_context(|| format!("qwen4exp PLE tensor `{TABLE_NAME}` missing"))?;
-        if info.shape.len() != 2 || info.shape[0] != cfg.ple_head_dim {
+        if info.shape.len() != 2 || info.shape[0] != row_dim {
             bail!(
                 "qwen4exp `{TABLE_NAME}` shape {:?} does not match row dim {}",
                 info.shape,
-                cfg.ple_head_dim
+                row_dim
             );
         }
         let rows = info.shape[1];
@@ -193,16 +242,6 @@ impl PleWorker {
             );
         }
         let row_bytes = info.nbytes / rows;
-        let max_row = cfg
-            .ple_head_offsets
-            .iter()
-            .zip(&cfg.ple_head_vocab_sizes)
-            .map(|(&o, &n)| o.checked_add(n))
-            .collect::<Option<Vec<_>>>()
-            .context("qwen4exp PLE row range overflow")?
-            .into_iter()
-            .max()
-            .unwrap_or(0);
         if max_row > rows as u64 {
             bail!(
                 "qwen4exp PLE metadata addresses row {max_row}, but `{TABLE_NAME}` has only \
@@ -222,20 +261,22 @@ impl PleWorker {
             table: g.tensor_bytes_arc(TABLE_NAME).map_err(|e| anyhow!("{e}"))?,
             dtype: info.dtype,
             row_bytes,
-            row_dim: cfg.ple_head_dim,
+            row_dim,
             rows,
-            ngram: cfg.ple_ngram_size,
-            heads_per_ngram: cfg.ple_heads_per_ngram,
-            eos: cfg.ple_eos,
-            multipliers: cfg.ple_layer_multipliers.clone(),
-            offsets: cfg.ple_head_offsets.clone(),
-            vocab_sizes: cfg.ple_head_vocab_sizes.clone(),
+            ngram: cfg.map_or(0, |c| c.ple_ngram_size),
+            heads_per_ngram: cfg.map_or(0, |c| c.ple_heads_per_ngram),
+            eos: cfg.map_or(0, |c| c.ple_eos),
+            multipliers: cfg.map_or_else(Vec::new, |c| c.ple_layer_multipliers.clone()),
+            offsets: cfg.map_or_else(Vec::new, |c| c.ple_head_offsets.clone()),
+            vocab_sizes: cfg.map_or_else(Vec::new, |c| c.ple_head_vocab_sizes.clone()),
             gather_threads,
             single_row_parallel,
             gather_pool,
             output_pool: Arc::new(PleOutputPool::new()),
-            context_scratch: Vec::with_capacity(cfg.ple_ngram_size),
-            indices_scratch: Vec::with_capacity((cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram),
+            context_scratch: Vec::with_capacity(cfg.map_or(0, |c| c.ple_ngram_size)),
+            indices_scratch: Vec::with_capacity(
+                cfg.map_or(0, |c| (c.ple_ngram_size - 1) * c.ple_heads_per_ngram),
+            ),
             requests: Vec::new(),
             groups: Vec::new(),
         };
@@ -245,13 +286,19 @@ impl PleWorker {
             .spawn(move || {
                 let mut state = state;
                 while let Ok(job) = rx.recv() {
-                    let _ = job
-                        .reply
-                        .send(state.gather_spans(&job.spans, job.queued_ns));
+                    let result = match job.input {
+                        JobInput::Tokens(spans) => state.gather_spans(&spans, job.queued_ns),
+                        JobInput::Rows {
+                            ids,
+                            live,
+                            token_rows,
+                        } => state.gather_ids(&ids, live.as_deref(), token_rows, job.queued_ns),
+                    };
+                    let _ = job.reply.send(result);
                 }
             })
             .context("spawn qwen4exp PLE worker")?;
-        Ok(Some(Self { tx }))
+        Ok(Self { tx })
     }
 
     /// Start the SSD/mmap gather before layer 0 is submitted. Only the current token and at most
@@ -290,13 +337,95 @@ impl PleWorker {
         self.submit_spans(spans)
     }
 
+    pub(super) fn submit_rows(&self, ids: Vec<u64>, token_rows: usize) -> Result<PleTicket> {
+        if token_rows == 0 || ids.is_empty() || !ids.len().is_multiple_of(token_rows) {
+            bail!("lookup row batch has inconsistent token geometry");
+        }
+        self.submit_input(JobInput::Rows {
+            ids,
+            live: None,
+            token_rows,
+        })
+    }
+
+    /// One early request covers every Engram injection site. Image rows are omitted from
+    /// source I/O and returned as zeros, while the GPU injection also keeps an exact mask.
+    pub(super) fn submit_engram(
+        &self,
+        layout: &crate::deepseek41::EngramLayout,
+        tokens: &[u32],
+        start: usize,
+        rows: usize,
+        mm: Option<&super::MropePlan>,
+    ) -> Result<PleTicket> {
+        let end = start
+            .checked_add(rows)
+            .context("Engram token range overflow")?;
+        let input = tokens
+            .get(start..end)
+            .context("Engram request outside token stream")?;
+        let lo = start.saturating_sub(layout.max_ngram - 1);
+        let past_image = mm
+            .map(|p| p.image_rows(lo, start - lo))
+            .transpose()?
+            .unwrap_or_else(|| vec![false; start - lo]);
+        let recent = tokens[lo..start]
+            .iter()
+            .zip(past_image)
+            .map(|(&token, image)| {
+                if image {
+                    Ok(-1)
+                } else {
+                    layout
+                        .token_map
+                        .get(token as usize)
+                        .copied()
+                        .context("token outside Engram map")
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let history = crate::deepseek41::engram::History::from_tail(start, recent, layout)?;
+        let live = mm
+            .map(|p| {
+                p.image_rows(start, rows)
+                    .map(|v| v.into_iter().map(|b| !b).collect::<Vec<_>>())
+            })
+            .transpose()?;
+        let hashes = history.prepare(layout, input, live.as_deref())?;
+        let sites = layout.layers.len();
+        let heads = layout.heads_per_layer();
+        let mut ids = Vec::with_capacity(hashes.rows.len());
+        let mut keep = Vec::with_capacity(hashes.rows.len());
+        for site in 0..sites {
+            for token in 0..rows {
+                for head in 0..heads {
+                    ids.push(hashes.rows[(token * sites + site) * heads + head] as u64);
+                    keep.push(hashes.contributes[token]);
+                }
+            }
+        }
+        if keep.iter().all(|&live| live) {
+            self.submit_rows(ids, rows)
+        } else {
+            self.submit_input(JobInput::Rows {
+                ids,
+                live: Some(keep),
+                token_rows: rows,
+            })
+        }
+    }
+
     fn submit_spans(&self, spans: Vec<JobSpan>) -> Result<PleTicket> {
+        self.submit_input(JobInput::Tokens(spans))
+    }
+
+    fn submit_input(&self, input: JobInput) -> Result<PleTicket> {
         let (reply, rx) = mpsc::sync_channel(1);
         let queued_ns = tracing::enabled!(target: "infr_ple_probe", tracing::Level::DEBUG)
             .then(infr_core::timeline::clock_ns);
         self.tx
             .send(Job {
-                spans,
+                input,
                 reply,
                 queued_ns,
             })
@@ -340,6 +469,9 @@ fn ple_job_tokens(
 
 impl WorkerState {
     fn gather_spans(&mut self, spans: &[JobSpan], queued_ns: Option<u64>) -> Result<PleRows> {
+        if self.ngram < 2 {
+            bail!("row-request lookup worker has no token hash configuration");
+        }
         let probe_start_ns = queued_ns.map(|_| infr_core::timeline::clock_ns());
         let profile = pager_profile::active();
         let plan_t0 = (profile || queued_ns.is_some()).then(std::time::Instant::now);
@@ -352,12 +484,6 @@ impl WorkerState {
         let request_count = rows
             .checked_mul(heads)
             .context("PLE row request count overflow")?;
-        let output_len = request_count
-            .checked_mul(self.row_dim)
-            .context("PLE output size overflow")?;
-        let output_bytes = output_len
-            .checked_mul(std::mem::size_of::<f32>())
-            .context("PLE output byte size overflow")?;
         self.requests.clear();
         self.requests.reserve(request_count);
         for span in spans {
@@ -409,18 +535,93 @@ impl WorkerState {
             }
         }
         debug_assert_eq!(self.requests.len(), request_count);
+        self.gather_planned(
+            spans,
+            rows,
+            queued_ns,
+            probe_start_ns,
+            plan_t0,
+            request_count,
+            false,
+        )
+    }
+
+    fn gather_ids(
+        &mut self,
+        ids: &[u64],
+        live: Option<&[bool]>,
+        token_rows: usize,
+        queued_ns: Option<u64>,
+    ) -> Result<PleRows> {
+        let probe_start_ns = queued_ns.map(|_| infr_core::timeline::clock_ns());
+        let plan_t0 =
+            (pager_profile::active() || queued_ns.is_some()).then(std::time::Instant::now);
+        self.requests.clear();
+        if live.is_some_and(|mask| mask.len() != ids.len()) {
+            bail!("lookup row mask geometry mismatch");
+        }
+        for (dst_row, &id) in ids.iter().enumerate() {
+            if live.is_some_and(|mask| !mask[dst_row]) {
+                continue;
+            }
+            let row = usize::try_from(id).context("lookup row ID overflow")?;
+            if row >= self.rows {
+                bail!("lookup row {row} outside table of {} rows", self.rows);
+            }
+            let src_offset = row
+                .checked_mul(self.row_bytes)
+                .context("lookup byte offset overflow")?;
+            self.requests.push(RowRequest {
+                row,
+                src_offset,
+                dst_row,
+            });
+        }
+        self.gather_planned(
+            &[],
+            token_rows,
+            queued_ns,
+            probe_start_ns,
+            plan_t0,
+            ids.len(),
+            live.is_some(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_planned(
+        &mut self,
+        spans: &[JobSpan],
+        rows: usize,
+        queued_ns: Option<u64>,
+        probe_start_ns: Option<u64>,
+        plan_t0: Option<std::time::Instant>,
+        output_rows: usize,
+        clear: bool,
+    ) -> Result<PleRows> {
+        let profile = pager_profile::active();
+        let request_count = self.requests.len();
+        let output_len = output_rows
+            .checked_mul(self.row_dim)
+            .context("lookup output size overflow")?;
+        let output_bytes = output_len
+            .checked_mul(4)
+            .context("lookup output bytes overflow")?;
         self.requests
             .sort_unstable_by_key(|request| request.src_offset);
         let logical_pages = rebuild_row_groups(&self.requests, self.row_bytes, &mut self.groups);
         let plan_elapsed = pager_profile::elapsed(plan_t0).unwrap_or_default();
 
         let mut out = PleRows::new(Arc::clone(&self.output_pool), output_len);
+        if clear {
+            out.as_mut_slice().fill(0.0);
+        }
         let shared_out = SharedOutput {
             ptr: out.as_mut_slice().as_mut_ptr(),
             len: output_len,
         };
         let independent_batch = spans.len() > 1;
-        let multirow_span = spans.iter().any(|span| span.rows > 1);
+        let multirow_span = rows > 1 || spans.iter().any(|span| span.rows > 1);
         let parallel = self.gather_threads > 1
             && (self.groups.len() >= PARALLEL_MIN_UNIQUE_ROWS
                 || ((independent_batch || multirow_span)
@@ -778,6 +979,77 @@ fn ple_row_indices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row_table_fixture() -> (tempfile::NamedTempFile, Gguf) {
+        let mut bytes = Vec::new();
+        let string = |bytes: &mut Vec<u8>, value: &str| {
+            bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        };
+        bytes.extend_from_slice(&0x4655_4747u32.to_le_bytes());
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        string(&mut bytes, TABLE_NAME);
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&32u64.to_le_bytes());
+        bytes.extend_from_slice(&8u64.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        while !bytes.len().is_multiple_of(32) {
+            bytes.push(0);
+        }
+        for i in 0..256 {
+            bytes.extend_from_slice(&(i as f32).to_le_bytes());
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let g = Gguf::open(file.path()).unwrap();
+        (file, g)
+    }
+
+    #[test]
+    fn lookup_row_jobs_share_worker_and_keep_two_site_output_order() {
+        let (_file, g) = row_table_fixture();
+        let worker = PleWorker::for_rows(&g, 32, 8).unwrap();
+        // Two tokens, two injection sites each, including duplicate source rows.
+        let ids = vec![7, 1, 7, 4, 2, 0, 2, 1];
+        let result = worker.submit_rows(ids.clone(), 2).unwrap().wait().unwrap();
+        for (i, &row) in ids.iter().enumerate() {
+            for d in 0..32 {
+                assert_eq!(result.as_slice()[i * 32 + d], (row * 32 + d as u64) as f32);
+            }
+        }
+        assert!(worker.submit_rows(vec![8], 1).unwrap().wait().is_err());
+        // An invalid request or abandoned ticket does not kill or poison the worker.
+        drop(worker.submit_rows(vec![7, 0], 1).unwrap());
+        assert_eq!(
+            worker
+                .submit_rows(vec![0], 1)
+                .unwrap()
+                .wait()
+                .unwrap()
+                .len(),
+            32
+        );
+        assert!(worker.submit_rows(vec![1], 2).is_err());
+        assert!(worker.submit_rows(vec![], 0).is_err());
+        drop(result);
+        // Recycled output storage must not leak an earlier text row into an image row.
+        for _ in 0..4 {
+            let masked = worker
+                .submit_input(JobInput::Rows {
+                    ids: vec![7, 6],
+                    live: Some(vec![false, true]),
+                    token_rows: 1,
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+            assert!(masked.as_slice()[..32].iter().all(|&v| v == 0.0));
+            assert_eq!(masked.as_slice()[32], 192.0);
+        }
+    }
 
     #[test]
     fn probe_positions_preserve_absolute_offset_after_ngram_trimming() {

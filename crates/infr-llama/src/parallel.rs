@@ -147,6 +147,9 @@ pub(crate) fn expand_multimodal_prompt(
 }
 
 fn multimodal_token_position(plan: Option<&crate::seam::MropePlan>, token: usize) -> Result<i32> {
+    if plan.is_some_and(|p| p.has_linear_positions()) {
+        return i32::try_from(token).map_err(|_| anyhow!("linear position exceeds i32"));
+    }
     let Some(plan) = plan else {
         return i32::try_from(token).map_err(|_| anyhow!("text position exceeds i32"));
     };
@@ -159,6 +162,44 @@ fn multimodal_token_position(plan: Option<&crate::seam::MropePlan>, token: usize
     plan.decode_base
         .checked_add(delta)
         .ok_or_else(|| anyhow!("multimodal decode position overflow"))
+}
+
+/// Prepared embedding spans with ordinary 1D language positions. Framing belongs to the
+/// vision projector; this layer only replaces the placeholder and shares the input plan.
+pub(crate) fn expand_linear_embedding_prompt(
+    tokens: &[u32],
+    marker: u32,
+    images: Vec<MultimodalEmbedding>,
+    n_embd: usize,
+) -> Result<(Vec<u32>, crate::seam::MropePlan)> {
+    anyhow::ensure!(n_embd > 0, "invalid image embedding width");
+    let mut expanded = Vec::new();
+    let mut spans = Vec::new();
+    let mut images = images.into_iter();
+    for &token in tokens {
+        if token != marker {
+            expanded.push(token);
+            continue;
+        }
+        let image = images
+            .next()
+            .ok_or_else(|| anyhow!("image marker has no payload"))?;
+        anyhow::ensure!(
+            !image.values.is_empty() && image.values.len().is_multiple_of(n_embd),
+            "linear image embedding geometry mismatch"
+        );
+        let n_tokens = image.values.len() / n_embd;
+        let start = expanded.len();
+        expanded.extend(std::iter::repeat_n(marker, n_tokens));
+        spans.push(crate::seam::ImageSpanEmbeds {
+            start,
+            n_tokens,
+            embeds: image.values,
+        });
+    }
+    anyhow::ensure!(images.next().is_none(), "image payload has no marker");
+    let plan = crate::seam::InputEmbeddingPlan::linear(expanded.len(), spans)?;
+    Ok((expanded, plan))
 }
 
 fn should_handoff_multimodal_to_scheduler(
@@ -5374,8 +5415,8 @@ impl CompatibilityEngine {
                     guard.idx,
                     "scheduled_mtp_multimodal",
                 ),
+                prompt_end: prompt_tokens.len(),
                 prompt: prompt_tokens,
-                prompt_end: plan.prompt_pos4.len() / 4,
                 max_new,
                 generated: 0,
                 stats: GenStats::default(),

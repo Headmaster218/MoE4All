@@ -13,7 +13,7 @@ pub mod chat;
 mod config;
 pub mod seam;
 pub use seam::model::{BenchPlacement, SeamModel};
-/// DeepSeek V4.1 metadata and tensor-role contracts; inference lowering is not enabled yet.
+/// DeepSeek V4.1 metadata and tensor-role contracts consumed by the common model builder.
 pub mod deepseek41;
 pub mod diffusion;
 mod util;

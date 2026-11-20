@@ -104,6 +104,8 @@ pub const DEEPSEEK32: &str = "deepseek32";
 /// The LOAD path is complete — config, every tensor — and nothing emits it yet, so a graph build
 /// refuses this arch. See docs/deepseek.md § Stage 4.
 pub const DEEPSEEK4: &str = "deepseek4";
+/// V4.1's source-shared compression, lagged HC and Engram on the common MoE runtime.
+pub const DEEPSEEK41: &str = "deepseek41";
 /// Microsoft's official BitNet-b1.58 GGUFs (`microsoft/bitnet-b1.58-2B-4T-gguf`) declare
 /// `general.architecture = "bitnet-b1.58"` and prefix EVERY metadata key with it
 /// (`bitnet-b1.58.block_count`, …). Behaviorally identical to [`BITNET`] (same llama+SubLN
@@ -165,6 +167,7 @@ pub const ALL: &[&str] = &[
     DEEPSEEK2,
     DEEPSEEK32,
     DEEPSEEK4,
+    DEEPSEEK41,
     QWEN35,
     QWEN35_MOE,
     QWEN4EXP,

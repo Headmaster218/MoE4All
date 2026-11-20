@@ -20,6 +20,17 @@ use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
 use tokenizers::pre_tokenizers::PreTokenizerWrapper;
 use tokenizers::{AddedToken, DecoderWrapper, SplitDelimiterBehavior, Tokenizer};
 
+// Successive splits from the pinned V4.1 tokenizer.json (revision 08c8657f...).
+// The GGUF names this pre-tokenizer joyai-llm; falling through to GPT-2 changes token IDs.
+const JOYAI_PRE_RES: &[&str] = &[
+    r##"\p{N}{1,3}"##,
+    r##"[一-龥぀-ゟ゠-ヿ]+"##,
+    r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^
+\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[
+]*|\s*[
+]+|\s+(?!\S)|\s+"##,
+];
+
 /// The `tokenizer.ggml.merges` line grammar: each entry is `"left right"`, ONE space, and the
 /// right half may itself contain spaces (SPM pieces are `▁`-prefixed, but a byte-level BPE piece
 /// can be a literal space) — hence `splitn(2, ' ')`, not `split`. Entries that are not strings, or
@@ -139,6 +150,9 @@ pub(crate) fn build_tokenizer(g: &Gguf) -> Result<Tokenizer> {
     // infr detokenizes through `tokenizers::Tokenizer::decode`, which has no such pass at all, so
     // infr is unconditionally in the `clean_spaces = false` state the DeepSeek arms ask for.
     match pre {
+        "joyai-llm" => {
+            tok.with_pre_tokenizer(Some(build_multi_split_seq(JOYAI_PRE_RES)?));
+        }
         "deepseek-llm" => {
             let seq = build_multi_split_seq(DEEPSEEK_LLM_PRE_RES.as_slice())?;
             tok.with_pre_tokenizer(Some(seq));
@@ -750,5 +764,73 @@ mod tokenizer_tests {
         // template tokenizer: <|im_end|> matched as the special id; user tokenizer: NOT.
         assert!(tok.encode(s, false).unwrap().get_ids().contains(&im_end));
         assert!(!user.encode(s, false).unwrap().get_ids().contains(&im_end));
+    }
+}
+
+#[cfg(test)]
+mod deepseek41_tokenizer_reference {
+    use super::*;
+    #[test]
+    #[ignore = "requires pinned V4.1 GGUF; no GPU"]
+    fn deepseek41_chat_image_part_uses_native_marker() {
+        let path = std::env::var_os("DSV41_TEST_MODEL").expect("DSV41_TEST_MODEL");
+        let mut config = crate::EngineConfig::default();
+        config.sampling.no_think = true;
+        let model = crate::SeamModel::load_with(
+            std::path::Path::new(&path),
+            None,
+            std::sync::Arc::new(config),
+        )
+        .unwrap();
+        let messages = [infr_chat::ChatMessage {
+            role: "user".into(),
+            content: format!("{}Describe the bus.", infr_chat::IMAGE_PART_PLACEHOLDER),
+            images: vec!["fixture".into()],
+            ..Default::default()
+        }];
+        let rendered = infr_chat::render_chat_oai(
+            model.gguf(),
+            model.tokenizer(),
+            model.config().eos,
+            &messages,
+            None,
+            true,
+            model.engine_cfg(),
+        )
+        .unwrap();
+        assert!(rendered.contains("<｜deepseek_image｜>"), "{rendered}");
+        assert!(!rendered.contains("<|vision_start|>"));
+        let ids = model.encode(&rendered).unwrap();
+        assert_eq!(ids.iter().filter(|&&id| id == 129264).count(), 1);
+        println!("native_rendered_prompt={rendered:?}");
+    }
+    #[test]
+    #[ignore = "requires pinned V4.1 model and tokenizer reference; no GPU"]
+    fn embedded_joyai_token_ids_match_official_tokenizer() {
+        let model = std::env::var_os("DSV41_TEST_MODEL").expect("DSV41_TEST_MODEL");
+        let reference = std::env::var_os("DSV41_TEST_TOKENIZER").expect("DSV41_TEST_TOKENIZER");
+        let g = Gguf::open(std::path::Path::new(&model)).unwrap();
+        let embedded = build_tokenizer(&g).unwrap();
+        let expected = Tokenizer::from_file(reference).unwrap();
+        for text in [
+            "Hello, world!",
+            "1234567890 1.25e-9",
+            "公交车是什么颜色？请读出车身上的文字。",
+            "日本語ひらがなカタカナ",
+            "e\u{301} café 中文abc123",
+            "https://example.com/a?x=12&y=3",
+            "foo::bar->baz() #comment\n  next\r\n",
+            "  a\t b\n\n",
+            "!Hello /world .test",
+            "😀🚍红色",
+            "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜>",
+            "<｜deepseek_image｜>",
+            "<think></think>",
+        ] {
+            let actual = embedded.encode(text, false).unwrap();
+            let reference = expected.encode(text, false).unwrap();
+            assert_eq!(actual.get_ids(), reference.get_ids(), "{text:?}");
+        }
+        assert_eq!(embedded.token_to_id("<｜deepseek_image｜>"), Some(129264));
     }
 }

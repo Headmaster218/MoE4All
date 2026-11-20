@@ -1460,6 +1460,7 @@ dependencies = [
  "infr-metal",
  "infr-prof",
  "infr-prof-rt",
+ "infr-vision",
  "infr-vulkan",
  "llguidance",
  "rayon",
@@ -1469,6 +1470,7 @@ dependencies = [
  "tokenizers 0.20.4",
  "toktrie_hf_tokenizers",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

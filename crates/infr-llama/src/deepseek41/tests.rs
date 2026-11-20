@@ -268,9 +268,39 @@ fn actual_ista_header_contract() {
     let path = std::env::var_os("DSV41_TEST_MODEL").expect("DSV41_TEST_MODEL is required");
     let g = infr_gguf::Gguf::open(std::path::Path::new(&path)).unwrap();
     let layout = Layout::from_metadata(g.metadata()).unwrap();
+    let config = crate::Config::from_gguf(&g).unwrap();
+    assert!(config.deepseek41.is_some());
+    assert!(config.deepseek4 && !config.deepseek2);
+    assert_eq!(
+        (config.n_layer, config.n_embd, config.n_head),
+        (40, 5120, 64)
+    );
+    assert_eq!(config.shexp_ff, 2304);
+    assert_eq!(config.moe.unwrap().n_used, 6);
+    let layouts: Vec<_> = (0..40)
+        .map(|l| crate::seam::dsv4_layer_layout(&config, l, 4096))
+        .collect();
+    for (l, state) in layouts.iter().enumerate() {
+        assert_eq!(state.raw_bytes, 128 * 528);
+        if layout.layers[l].writes_compressed_kv() {
+            assert!(state.comp_bytes > 0 && state.lid_bytes > 0);
+        } else {
+            assert_eq!(state.comp_bytes + state.lid_bytes, 0);
+            assert_eq!(state.state_bytes, 4);
+        }
+    }
     assert_eq!(g.tensors().len(), 1043);
     assert_eq!(layout.layers.len(), 40);
     assert_eq!(layout.source_local_cuts(), [1, 2, 8, 14, 20]);
+    for cut in 1..40 {
+        let legal = layout.source_local_cuts().contains(&cut);
+        assert_eq!(
+            layout.span_is_source_local(&(0..cut)) && layout.span_is_source_local(&(cut..40)),
+            legal,
+            "cut {cut}"
+        );
+    }
+    assert!(!layout.span_is_source_local(&(24..40))); // New indexer does not own compressed KV.
     let e = layout.engram.as_ref().unwrap();
     assert_eq!(e.layers, [1, 14]);
     assert_eq!(e.heads_per_layer(), 24);

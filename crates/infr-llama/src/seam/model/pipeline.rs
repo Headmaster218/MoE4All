@@ -225,16 +225,7 @@ impl SeamModel {
             Arc::new(model)
         };
         let slot_values = prefill_chunk
-            .checked_mul(self.cfg.n_embd)
-            .and_then(|n| {
-                n.checked_mul(
-                    1 + if self.cfg.qwen4exp || self.cfg.deepseek4 {
-                        self.cfg.hc_mult
-                    } else {
-                        0
-                    },
-                )
-            })
+            .checked_mul(self.cfg.n_embd + self.cfg.stage_sideband_width())
             .ok_or_else(|| anyhow!("pipeline activation size overflow"))?;
         let mut runners = Vec::<VulkanStageRunner>::new();
         let mut measured_chunk = prefill_chunk;
@@ -386,7 +377,10 @@ impl SeamModel {
 /// A partition may retain shared-KV layers when their producer stays on this same device.
 /// No global architecture prohibition is needed for N=1 or for a valid shared tail.
 pub(super) fn stage_inputs_are_local(c: &crate::Config, layers: &std::ops::Range<usize>) -> bool {
-    (layers.start == 0 || c.n_embd_per_layer == 0)
+    c.deepseek41
+        .as_ref()
+        .is_none_or(|layout| layout.span_is_source_local(layers))
+        && (layers.start == 0 || c.n_embd_per_layer == 0)
         && layers
             .clone()
             .all(|layer| c.has_own_kv(layer) || layers.contains(&c.kv_src_layer(layer)))

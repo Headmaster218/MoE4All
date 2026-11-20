@@ -1,8 +1,8 @@
 //! DeepSeek V4.1's model-specific metadata and weight-role contract.
 //!
 //! This module does not own execution, paging, kernel selection or scheduling. The shared
-//! model builder will consume these facts when its V4.1 lowerings are implemented. Parsing
-//! a layout deliberately does not add this architecture to the runnable-model registry.
+//! model builder consumes these facts to construct its V4.1 mathematical operations and state.
+//! Parsing a layout alone does not verify inference correctness on a given backend.
 //! Names follow the upstream-format ISTA GGUF, not the older experimental PR layout.
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -13,6 +13,134 @@ use std::collections::HashMap;
 pub const ARCH: &str = "deepseek41";
 
 pub mod engram;
+
+/// Load model facts into the shared configuration. This does not register execution support.
+pub(crate) fn config(g: &infr_gguf::Gguf) -> Result<crate::Config> {
+    let md = g.metadata();
+    let layout = Layout::from_metadata(md)?;
+    layout.validate_tensors(g)?;
+    let n_layer = layout.layers.len();
+    let n_embd = layout.n_embd;
+    let n_ff = layout.n_ff;
+    let f = |name: &str| -> Result<f32> {
+        md.get(&key(name))
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .with_context(|| format!("missing {}", key(name)))
+    };
+    let norm = f("attention.layer_norm_rms_epsilon")?;
+    ensure!(norm.is_finite() && norm > 0.0, "invalid V4.1 norm epsilon");
+    let clamp = |name: &str| -> Result<Vec<f32>> {
+        let value = md
+            .get(&key(name))
+            .with_context(|| format!("missing {}", key(name)))?;
+        let values = if let Some(a) = value.as_arr() {
+            a.iter()
+                .take(n_layer)
+                .map(|v| v.as_f64().map(|f| f as f32).context("invalid clamp value"))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            vec![value.as_f64().context("invalid clamp value")? as f32; n_layer]
+        };
+        ensure!(
+            values.len() == n_layer && values.iter().all(|v| v.is_finite() && *v >= 0.0),
+            "invalid V4.1 clamp geometry"
+        );
+        Ok(values)
+    };
+    let vocab = g
+        .tensors()
+        .iter()
+        .find(|t| t.name == "token_embd.weight")
+        .context("missing token embedding")?
+        .shape
+        .get(1)
+        .copied()
+        .context("invalid token embedding")?;
+    let eos = md
+        .u64("tokenizer.ggml.eos_token_id")
+        .context("missing EOS token")? as u32;
+    let n_head = positive(md, "attention.head_count")?;
+    let hd = layout.head_dim;
+    let rd = positive(md, "rope.dimension_count")?;
+    let theta = f("rope.freq_base")?;
+    let window = positive(md, "attention.sliding_window")?;
+    let moe = crate::MoeConfig {
+        n_expert: layout.n_expert,
+        n_used: layout.n_used,
+        n_ff_exp: n_ff,
+        scale: f("expert_weights_scale")?,
+        gating: infr_core::graph::MoeGating::SqrtSoftplus,
+        norm_w: match md.get(&key("expert_weights_norm")) {
+            Some(infr_core::MetaValue::Bool(v)) => *v,
+            _ => return Err(anyhow!("missing or invalid expert_weights_norm")),
+        },
+        weight_before: false,
+        n_expert_groups: 0,
+        n_expert_groups_used: 0,
+    };
+    ensure!(
+        integer(md, "expert_gating_func")? == 4,
+        "V4.1 requires sqrt-softplus routing"
+    );
+    let shared = integer(md, "expert_shared_count")?;
+    let eps = f("hyper_connection.epsilon")?;
+    let c = crate::Config {
+        n_layer,
+        n_head,
+        n_kv: 1,
+        n_embd,
+        n_ff,
+        n_ff_layers: vec![n_ff; n_layer],
+        n_layer_kv_from_start: n_layer,
+        head_dim: hd,
+        rope_dim: rd,
+        rope_theta: theta,
+        rms_eps: norm,
+        norm_eps: norm,
+        vocab,
+        eos,
+        eos_ids: vec![eos],
+        head_dim_swa: hd,
+        n_kv_swa: 1,
+        rope_dim_swa: rd,
+        swa_window: window,
+        swa_rope_theta: theta,
+        deepseek4: true,
+        compress_ratios: layout.layers.iter().map(|r| r.ratio).collect(),
+        swiglu_clamp_exp: clamp("swiglu_clamp_exp")?,
+        swiglu_clamp_shexp: clamp("swiglu_clamp_shexp")?,
+        o_group_count: positive(md, "attention.output_group_count")?,
+        o_lora_rank: positive(md, "attention.output_lora_rank")?,
+        compress_rope_theta: f("attention.compress_rope_freq_base")?,
+        hc_mult: layout.hc_mult,
+        hc_sinkhorn_iters: positive(md, "hyper_connection.sinkhorn_iterations")?,
+        hc_eps: eps,
+        q_lora_rank: layout.q_rank,
+        indexer_n_head: layout.index_heads,
+        indexer_head_size: layout.index_dim,
+        indexer_top_k: layout.index_top_k,
+        moe: Some(moe),
+        shexp_ff: shared
+            .checked_mul(n_ff)
+            .context("shared expert width overflow")?,
+        expert_gating_func: 4,
+        n_ctx_train: positive(md, "context_length")?,
+        rope_scaling_yarn: md.str(&key("rope.scaling.type")) == Some("yarn"),
+        rope_scaling_factor: f("rope.scaling.factor")?,
+        rope_scaling_orig_ctx: positive(md, "rope.scaling.original_context_length")?,
+        rope_yarn_beta_fast: f("rope.scaling.yarn_beta_fast")?,
+        rope_yarn_beta_slow: f("rope.scaling.yarn_beta_slow")?,
+        rope_attn_factor: 1.0,
+        deepseek41: Some(std::sync::Arc::new(layout)),
+        ..Default::default()
+    };
+    ensure!(
+        c.shexp_ff > 0 && rd <= hd && hd == 512,
+        "unsupported V4.1 geometry"
+    );
+    Ok(c)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerRole {
@@ -292,6 +420,19 @@ impl Layout {
                 })
             })
             .collect()
+    }
+
+    /// A stage owns every source it reads; never transport shared KV or candidate state
+    /// just to permit an arbitrary layer cut.
+    pub fn span_is_source_local(&self, span: &std::ops::Range<usize>) -> bool {
+        span.start < span.end
+            && span.end <= self.layers.len()
+            && self.layers[span.clone()].iter().all(|role| {
+                [role.kv_source, role.index_source, role.candidate_source]
+                    .into_iter()
+                    .flatten()
+                    .all(|source| span.contains(&source))
+            })
     }
 
     /// Check source-dependent and fused weight roles without reading weight payloads.

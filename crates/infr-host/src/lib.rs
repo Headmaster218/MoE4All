@@ -257,13 +257,18 @@ impl GenBackend for ParallelGenerator {
         let embeddings = vision
             .encode_images(&image_bytes)?
             .into_iter()
-            .map(|image| infr_llama::parallel::MultimodalEmbedding {
-                values: image.values,
-                grid_nx: image.grid_nx,
-                grid_ny: image.grid_ny,
-                fingerprint: image.fingerprint,
+            .map(|image| {
+                Ok(infr_llama::parallel::MultimodalEmbedding {
+                    values: match vision.image_token_span(&image)? {
+                        Some(span) => Arc::new(span.values),
+                        None => image.values,
+                    },
+                    grid_nx: image.grid_nx,
+                    grid_ny: image.grid_ny,
+                    fingerprint: image.fingerprint,
+                })
             })
-            .collect();
+            .collect::<anyhow::Result<Vec<_>>>()?;
         self.engine.generate_multimodal_turn(
             prompt,
             checkpoint_prefixes.edit,
