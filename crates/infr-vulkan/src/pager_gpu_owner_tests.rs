@@ -126,6 +126,14 @@ impl Fixture {
     }
 
     fn new_with_ram(be: &VulkanBackend, ram_slots: Option<usize>) -> Self {
+        Self::new_with_ram_mode(be, ram_slots, false)
+    }
+
+    fn new_with_ram_mode(
+        be: &VulkanBackend,
+        ram_slots: Option<usize>,
+        native_pressure: bool,
+    ) -> Self {
         let host_tier = ram_slots.map(|n| {
             Arc::new(
                 InclusiveHostTier::new(
@@ -227,6 +235,22 @@ impl Fixture {
         assert!(initial.free().is_empty());
         assert_eq!(initial.resident_lru()[0].0, (2 * EXPERTS + 1) as u32);
 
+        // Reproduce the model failure without loading a large model: qualify Native first,
+        // then leave less mapped Runtime room than its operand table needs. Ordinary
+        // Staging would remain CPU-readable but lose the required GPU address.
+        let metadata_pressure = if native_pressure {
+            session.native_sdma_pool =
+                Some(crate::native_sdma::Pool::new(be).expect("qualified Native control pool"));
+            Some(
+                be.alloc_unified(
+                    RUNTIME_BYTES - 32 * 1024,
+                    crate::unified::UnifiedVramClass::LlmRuntime,
+                )
+                .unwrap(),
+            )
+        } else {
+            None
+        };
         let copy = GpuCopyBuffers::new_owned(
             be,
             session.gpu_copy_sources().unwrap().unwrap(),
@@ -235,6 +259,7 @@ impl Fixture {
         )
         .unwrap()
         .unwrap();
+        drop(metadata_pressure);
         assert!(copy.is_owned());
         // The real transfer-plan path, rather than patched metadata, must produce CPU jobs.
         // The source directory is GPU-only metadata; host mapping is not part of
@@ -521,6 +546,16 @@ fn linked_ram_owner_payload_and_phase_handoff() {
 #[test]
 #[ignore = "explicit idle GPU; mapped bounded RAM hit payloads and mixed CPU jobs"]
 fn linked_mapped_ram_gpu_payload_and_handoff() {
+    mapped_ram_payload_and_handoff(false);
+}
+
+#[test]
+#[ignore = "explicit idle GPU and qualified Native component; bounded RAM BDA operands"]
+fn linked_mapped_ram_native_payload_and_handoff() {
+    mapped_ram_payload_and_handoff(true);
+}
+
+fn mapped_ram_payload_and_handoff(require_native: bool) {
     assert!(super::linked::requested(), "select linked owner test mode");
     let device = std::env::var("MOE4ALL_TEST_DEVICE").expect("explicit device");
     let mut direct = 0;
@@ -528,7 +563,11 @@ fn linked_mapped_ram_gpu_payload_and_handoff() {
     for capacity in [1usize, 3, 4, 8] {
         let be = backend_on_device_mode(false, device.clone(), true);
         be.with_unified_exclusive(|| {
-            let mut fixture = Fixture::new_with_ram(&be, Some(capacity));
+            let mut fixture = Fixture::new_with_ram_mode(&be, Some(capacity), require_native);
+            if require_native {
+                assert!(fixture.copy.native_sdma.is_some(), "qualified Native pool required");
+                assert!(fixture.copy.jobs.device_addr().is_some(), "Native operands need a GPU address");
+            }
             assert!(fixture
                 .copy
                 .owned
@@ -576,10 +615,29 @@ fn linked_mapped_ram_gpu_payload_and_handoff() {
                         direct += mapped;
                         mixed += usize::from(mapped != 0 && mapped != count);
                         let rec = be.recorder().unwrap();
-                        rec.placement_copy_payload(
-                            fixture.journal.as_ref(),
-                            fixture.copy.jobs.as_ref(),
-                        );
+                        if require_native {
+                            let pool = fixture.copy.native_sdma.as_ref().unwrap();
+                            let recording = pool.checkout().expect("Native bank lease");
+                            let entry = recording.add(count).expect("bounded Native batch");
+                            rec.attach_native_recording(recording.clone());
+                            rec.seed_barrier();
+                            entry.prepare(
+                                &rec,
+                                fixture.copy.jobs.as_ref(),
+                                0,
+                                fixture.journal.device_addr().unwrap()
+                                    + (RESIDENT_JOURNAL_JOB_COUNT_WORD * 4) as u64,
+                                None, None, 0, 0,
+                            );
+                            rec.global_barrier();
+                            entry.wait(&rec, &recording);
+                            rec.publish_host_reads();
+                        } else {
+                            rec.placement_copy_payload(
+                                fixture.journal.as_ref(),
+                                fixture.copy.jobs.as_ref(),
+                            );
+                        }
                         rec.finish().unwrap();
                         if status == 5 {
                             let (push, leases) = fixture
@@ -604,7 +662,7 @@ fn linked_mapped_ram_gpu_payload_and_handoff() {
                     fixture.copy.finish_owned_forward();
                 }
                 fixture.session.handoff_gpu_decode(&be).unwrap();
-                eprintln!("MAPPED_RAM_PHASE capacity={capacity} phase={phase} passed");
+                eprintln!("MAPPED_RAM_PHASE native={require_native} capacity={capacity} phase={phase} passed");
             }
         });
     }

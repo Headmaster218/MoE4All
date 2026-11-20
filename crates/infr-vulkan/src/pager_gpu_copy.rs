@@ -546,6 +546,12 @@ impl GpuCopyBuffers {
                 if let Ok(buffer) = be_.alloc_unified_mapped_metadata(bytes) {
                     return Ok(Arc::from(buffer));
                 }
+                // Native preparation needs a BDA for GPU-generated operands. Ordinary
+                // Staging is coherent but deliberately has no device address. Reuse the
+                // same guarded control allocation as resident journals and Native IBs.
+                if let Ok((buffer, _)) = be_.alloc_mapped_arena_bda(bytes) {
+                    return Ok(Arc::from(buffer));
+                }
             }
             let buffer = be_.alloc_unified(bytes, UnifiedVramClass::LlmRuntime)?;
             if !host_access_required || coherent_metadata_mapping(buffer.as_ref())? {
@@ -602,6 +608,17 @@ impl GpuCopyBuffers {
         let copy_groups = effective_copy_groups(
             be_.cfg().kernels.vulkan.decode_gpu_resident_copy_groups,
             wide_copy,
+        );
+        tracing::info!(
+            native = native_sdma.is_some(),
+            jobs_gpu_address = jobs.device_addr().is_some(),
+            mapped_ram_slots = seed.as_ref().map_or(0, |s| s
+                .state
+                .ram_source_words
+                .chunks_exact(4)
+                .filter(|r| r[0] != 0 || r[1] != 0)
+                .count()),
+            "[infr] GPU Decode copy transport prepared"
         );
         Ok(Some(Arc::new(Self {
             native_sdma,
