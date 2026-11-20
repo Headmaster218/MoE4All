@@ -81,6 +81,7 @@ pub(super) fn linear(
     rows: usize,
     active_mask: u32,
     row_mask_bank: u32,
+    row_reuse: bool,
 ) {
     if let Some(pair) = pair {
         let c = pair.cohort;
@@ -128,5 +129,6 @@ pub(super) fn linear(
         rows,
         active_mask,
         row_mask_bank,
+        row_reuse,
     );
 }

@@ -401,6 +401,10 @@ cfg_struct! {
         sg_nr: u32 = 2,
         /// `INFR_GEMV_ID_GRID_NR`: output rows handled per 64-thread paged IQ id-GEMV workgroup.
         id_grid_nr: u32 = 8,
+        /// `INFR_GEMV_ID_GROUPED`: reuse expert weights across Decode token rows for qualified
+        /// IQ, Q4_K/Q5_K projections and Q6_K Down; others retain their selected kernel.
+        /// False retains the ordinary GEMV throughout.
+        id_grouped: bool = true,
         /// Output rows per immutable-codebook paged IQ2_S/IQ3_S workgroup. None selects the
         /// measured device policy; Some(1/2/4/8) is an explicit A/B override.
         id_grid_buffer_nr: Option<u32> = None,

@@ -271,6 +271,7 @@ knobs! {
     "INFR_GEMV_SG_MAXOUT" => "kernels.vulkan.gemv.sg_maxout", Int,            Ignored, "4096",  migrated;
     "INFR_GEMV_SG_NR"     => "kernels.vulkan.gemv.sg_nr",     Int,            Ignored, "4",     migrated;
     "INFR_GEMV_ID_GRID_NR" => "kernels.vulkan.gemv.id_grid_nr", Int,           Ignored, "4",     migrated;
+    "INFR_GEMV_ID_GROUPED" => "kernels.vulkan.gemv.id_grouped", Flag,         Ignored, "0",     migrated;
     "INFR_NO_GEMV_REG"    => "kernels.vulkan.gemv.variant",   PresenceClears, Ignored, "1",     migrated;
     "INFR_GEMV_VARIANT"   => "kernels.vulkan.gemv.variant",   Text,           Ignored, "rm",    migrated;
 

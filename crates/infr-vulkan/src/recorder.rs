@@ -25,6 +25,9 @@ use super::{as_vk_buf, be, Backing, VkBuffer, VulkanBackend};
 #[path = "recorder_owned_topk.rs"]
 pub(crate) mod owned_topk;
 
+#[path = "recorder_expert_groups.rs"]
+pub(crate) mod expert_groups;
+
 #[path = "recorder_owned_role_pipeline.rs"]
 pub(crate) mod owned_role_pipeline;
 

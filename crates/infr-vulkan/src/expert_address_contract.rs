@@ -2,6 +2,9 @@
 use super::*;
 use infr_core::{backend::BufferUsage, DType};
 
+#[path = "grouped_expert_contract.rs"]
+mod grouped;
+
 fn upload(be: &VulkanBackend, bytes: &[u8]) -> Box<dyn Buffer> {
     let b = be.alloc(bytes.len(), BufferUsage::Activations).unwrap();
     be.upload(b.as_ref(), bytes).unwrap();

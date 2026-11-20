@@ -1,0 +1,131 @@
+#version 460
+#ifndef PORTABLE_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+// Each bounded group has one expert and several distinct activation rows/assignments.
+// Decode a weight tile once, dot against every active member, retain the original slot outputs.
+#ifndef NR
+#define NR 2
+#endif
+#ifndef MR
+#define MR 2
+#endif
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC {
+    uint in_f; uint out_f; uint used; uint base; uint per_slot; uint rows;
+    uint arena_lo; uint arena_hi; uint slot_bytes; uint active_mask; uint mask_bank;
+} pc;
+layout(binding = 1) readonly buffer Input { vec4 x4[]; };
+layout(binding = 2) readonly buffer Ids { uint ids[]; };
+layout(binding = 3) readonly buffer Lut { uvec2 lut[]; };
+layout(binding = 4) buffer Output { float y[]; };
+#include "native_weight_addr.glsl"
+#define NW(i) arena_word(i)
+#include "native_decode.glsl"
+#ifdef PORTABLE_SUBGROUP
+const uint REDUCE = 64u;
+#else
+const uint REDUCE = 8u;
+#endif
+shared float part[NR * MR][REDUCE];
+
+bool selected(uint assignment) {
+    uint row = assignment / pc.used;
+    uint slot = assignment % pc.used;
+    uint mask = pc.mask_bank == 0u ? pc.active_mask
+        : ids[pc.rows * pc.used + (pc.mask_bank - 1u) * pc.rows + row];
+    return (mask & (1u << slot)) != 0u;
+}
+
+void main() {
+    uint tiles = (pc.out_f + NR - 1u) / NR;
+    uint unit = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint count = pc.rows * pc.used;
+    // Pair directly from the tiny routed-ID list. No prepare dispatch, indirect operands or
+    // output partition barrier: followers return before touching weights. Pairs bound register
+    // pressure independently of the batch size while retaining reuse for ordinary duplicates.
+    if (unit >= count * tiles) return;
+    uint assignment = unit / tiles;
+    uint rank = 0u;
+    for (uint j = 0u; j < assignment; ++j)
+        if (ids[j] == ids[assignment]) ++rank;
+    if (rank % MR != 0u) return;
+
+    uint members[MR];
+    uint member_count = 0u;
+    // Leaders may be inactive while a later member is active. Selection is always per member.
+    uint seen = 0u;
+    for (uint j = assignment; j < count && seen < MR; ++j) {
+        if (ids[j] != ids[assignment]) continue;
+        ++seen;
+        if (selected(j)) members[member_count++] = j;
+    }
+
+    if (member_count == 0u) return;
+    GRID_INIT;
+    w_addr = arena_base(lut[pc.base + ids[assignment]].x, lut[pc.base + ids[assignment]].y);
+    uint o0 = (unit % tiles) * NR;
+    uint lane = gl_LocalInvocationIndex;
+    float acc[NR][MR];
+    for (uint o = 0u; o < NR; ++o)
+        for (uint m = 0u; m < MR; ++m) acc[o][m] = 0.0;
+    for (uint s = lane; s < pc.in_f / 32u; s += 64u) {
+        for (uint o = 0u; o < NR; ++o) {
+            if (o0 + o >= pc.out_f) continue;
+            float values[32];
+            dqblk((o0 + o) * pc.in_f + s * 32u, values);
+            vec4 v[8];
+            for (uint t = 0u; t < 8u; ++t)
+                v[t] = vec4(values[4u*t], values[4u*t+1u], values[4u*t+2u], values[4u*t+3u]);
+            for (uint m = 0u; m < MR; ++m) {
+                if (m >= member_count) continue;
+                uint row = pc.per_slot != 0u ? members[m] : members[m] / pc.used;
+                uint b = row * (pc.in_f / 4u) + s * 8u;
+                // Match the retained id-GEMV's sub-block accumulation order. Weight decode is
+                // still shared; each token keeps precisely its own activation and accumulator.
+                float dot_sum = 0.0;
+                for (uint t = 0u; t < 32u; ++t)
+                    dot_sum += values[t] * x4[b + t / 4u][t % 4u];
+                acc[o][m] += dot_sum;
+
+            }
+        }
+    }
+#ifdef PORTABLE_SUBGROUP
+    for (uint o = 0u; o < NR; ++o)
+        for (uint m = 0u; m < MR; ++m) { if (m < member_count) part[o*MR+m][lane] = acc[o][m]; }
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            for (uint o = 0u; o < NR; ++o)
+                for (uint m = 0u; m < MR; ++m) { if (m < member_count) part[o*MR+m][lane] += part[o*MR+m][lane+s]; }
+        }
+        barrier();
+    }
+#else
+    for (uint o = 0u; o < NR; ++o) {
+        for (uint m = 0u; m < MR; ++m) {
+            if (m >= member_count) continue;
+            float sum = subgroupAdd(acc[o][m]);
+            if (subgroupElect()) part[o*MR+m][gl_SubgroupID] = sum;
+        }
+    }
+    barrier();
+#endif
+    if (lane == 0u) {
+        for (uint o = 0u; o < NR; ++o) {
+            if (o0 + o >= pc.out_f) continue;
+            for (uint m = 0u; m < MR; ++m) {
+                if (m >= member_count) continue;
+#ifdef PORTABLE_SUBGROUP
+                float sum = part[o*MR+m][0];
+#else
+                float sum = 0.0;
+                for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += part[o*MR+m][s];
+#endif
+                y[members[m] * pc.out_f + o0 + o] = sum;
+            }
+        }
+    }
+}

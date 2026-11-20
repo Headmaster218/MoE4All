@@ -90,6 +90,7 @@ pub(super) fn record(
         .then(|| moe_compute::DenseShared::prepare(be_, pool, shared, rows, ne, nff))
         .transpose()?;
     let slots = rows * (used + usize::from(!shared.dense));
+    let row_reuse = moe_compute::row_reuse_enabled(be_, graph, op);
     let logits = pooled(pool, be_, "moe_paged_logits", rows * experts * 4)?;
     let ids = pooled_usage(
         pool,
@@ -178,6 +179,7 @@ pub(super) fn record(
             rows,
             u32::MAX,
             0,
+            row_reuse,
         );
         Ok(())
     };

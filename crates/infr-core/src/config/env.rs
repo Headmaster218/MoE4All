@@ -353,6 +353,7 @@ pub fn parse(get: Get) -> Result<PartialConfig, ConfigError> {
     g.sg_maxout = num(get, "INFR_GEMV_SG_MAXOUT");
     g.sg_nr = num(get, "INFR_GEMV_SG_NR");
     g.id_grid_nr = num(get, "INFR_GEMV_ID_GRID_NR");
+    g.id_grouped = flag(get, "INFR_GEMV_ID_GROUPED");
     // `INFR_NO_GEMV_REG` silently WINS over `INFR_GEMV_VARIANT` — R1-frozen (§10.11).
     if get("INFR_NO_GEMV_REG").is_some() {
         g.variant = Some(None);

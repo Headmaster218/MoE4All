@@ -2248,6 +2248,7 @@ fn migrated_keys_are_exactly_the_landed_slices() {
     /// they were born reading `Config` (`docs/config-plan.md` R3), so they are `migrated` from
     /// their first commit and this list exists only to keep the count honest.
     const POST_MIGRATION: &[&str] = &[
+        "INFR_GEMV_ID_GROUPED",
         "INFR_EMBEDDING_DEVICE",
         "INFR_EMBEDDING_DEVICE_NAME",
         "INFR_EMBEDDING_THREADS",

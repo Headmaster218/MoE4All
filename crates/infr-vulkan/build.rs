@@ -2847,6 +2847,7 @@ fn main() {
         ("native_gemv_id_multi", "native_idm_q2_0", &["-DFMT_Q2_0"]),
         (
             "native_gemv_id_multi",
+        "native_gemv_id_grouped",
             "native_idm_iq2xxs",
             &["-DFMT_IQ2XXS", "-DUSE_GRID"],
         ),
@@ -5342,6 +5343,22 @@ fn main() {
             format!("native_mrow_q8_pair_m{mr}"),
             vec!["-DFMT_Q8_0".to_owned(), "-DPAIRED".to_owned(), format!("-DMR={mr}")],
         ));
+    }
+    for format in ["q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "q2k", "q3k", "q4k",
+        "q5k", "q6k", "bf16", "iq2s", "iq3s", "iq4nl", "iq4xs"] {
+        for nr in [1, 2, 4, 8] {
+            let mut defs = vec![format!("-DFMT_{}", format.to_ascii_uppercase()),
+                "-DMR=2".to_owned(), format!("-DNR={nr}")];
+            if matches!(format, "iq2s" | "iq3s") { defs.push("-DUSE_GRID".to_owned()); }
+            builds.push(("native_gemv_id_grouped".to_owned(),
+                format!("native_grouped_{format}_nr{nr}_direct"), defs.clone()));
+            if matches!(format, "iq2s" | "iq3s") {
+                defs.retain(|d| d != "-DUSE_GRID");
+                defs.push(format!("-D{}_GRID_BUFFER", if format == "iq2s" { "IQ2" } else { "IQ3" }));
+                builds.push(("native_gemv_id_grouped".to_owned(),
+                    format!("native_grouped_{format}_buffer_nr{nr}_direct"), defs));
+            }
+        }
     }
     for (name, defines) in [
         (
