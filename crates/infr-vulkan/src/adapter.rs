@@ -237,6 +237,14 @@ fn retarget_independent_delta(graph: &Graph, positions: &[usize]) -> Result<Opti
         graph.sequence_spans[0].start_pos
     };
     let delta = positions[0] as i64 - previous as i64;
+    if graph
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::IndexedCacheAttention { .. }))
+        && (!scalar || decode_positions::contract(graph).is_none())
+    {
+        return Ok(None);
+    }
     let shifted = |p: u32| u32::try_from(p as i64 + delta).ok();
     for op in &graph.ops {
         match op {
@@ -311,6 +319,27 @@ fn retarget_independent_delta(graph: &Graph, positions: &[usize]) -> Result<Opti
                     return Ok(None);
                 }
             }
+            Op::Dsv4Compress {
+                positions: Some(_),
+                rows: 1,
+                ..
+            }
+            | Op::PositionedCacheWrite { input_rows: 1, .. }
+            | Op::CacheRingCopy { rows: 1, .. }
+            | Op::PositionMap { rows: 1, .. }
+            | Op::IndexedCacheAttention { rows: 1, .. }
+            | Op::IndexedCacheSelect { rows: 1, .. } => (),
+            Op::Dsv4CacheWrite {
+                row: 0,
+                format:
+                    Dsv4CacheFormat::Fp8Block32
+                    | Dsv4CacheFormat::Mxfp4Block32
+                    | Dsv4CacheFormat::Nvfp4Block16,
+                ..
+            } => (),
+            Op::HyperConnectMix { .. }
+            | Op::HyperConnectPre { .. }
+            | Op::HyperConnectPost { .. } => (),
             Op::RmsNorm { .. }
             | Op::RmsNormAdd { .. }
             | Op::LayerNorm { .. }
@@ -672,8 +701,6 @@ fn decode_eligible(be_: &VulkanBackend, graph: &Graph) -> bool {
             // was recorded at.
             Op::Mla { .. }
             | Op::LightningIndexer { .. }
-            | Op::Dsv4Compress { .. }
-            | Op::Dsv4CacheWrite { .. }
             | Op::Dsv4Indexer { .. }
             | Op::Dsv4Gather { .. }
             | Op::QsaPrepare { .. }
@@ -681,6 +708,27 @@ fn decode_eligible(be_: &VulkanBackend, graph: &Graph) -> bool {
             | Op::QsaGather { .. }
             | Op::QsaBatchAttention { .. }
             | Op::QkNormMrope { .. } => return false,
+            Op::Dsv4Compress {
+                positions: Some(_),
+                rows: 1,
+                ..
+            } => (),
+            Op::Dsv4Compress { .. } => return false,
+            Op::Dsv4CacheWrite {
+                row: 0,
+                format:
+                    Dsv4CacheFormat::Fp8Block32
+                    | Dsv4CacheFormat::Mxfp4Block32
+                    | Dsv4CacheFormat::Nvfp4Block16,
+                ..
+            } => (),
+            Op::Dsv4CacheWrite { .. } => return false,
+            Op::IndexedCacheAttention { rows: 1, .. } => has_attn = true,
+            Op::IndexedCacheAttention { .. } => return false,
+            Op::PositionMap { .. }
+            | Op::PositionedCacheWrite { .. }
+            | Op::CacheRingCopy { .. }
+            | Op::IndexedCacheSelect { .. } => (),
             // Any mask (SWA windows ride push constants + the window-aware prologue) and any
             // scale (gemma4 uses 1.0) — both are baked per-layer into the recorded dispatch.
             // hd%4 ≤ 512 keeps every layer on the self-chunking split path or the scalar
@@ -734,8 +782,9 @@ fn decode_eligible(be_: &VulkanBackend, graph: &Graph) -> bool {
             Op::Rope {
                 dst, freq_factors, ..
             } => {
-                if freq_factors.is_some()
-                    || !matches!(graph.desc(*dst).dtype, infr_core::DType::F16)
+                if !matches!(graph.desc(*dst).dtype, infr_core::DType::F32)
+                    && (freq_factors.is_some()
+                        || !matches!(graph.desc(*dst).dtype, infr_core::DType::F16))
                 {
                     return false;
                 }
@@ -2822,6 +2871,56 @@ fn paged_tail_scratch_requests(
     Ok(requests)
 }
 
+fn indexed_cache_scratch_requests(graph: &Graph) -> Result<Vec<(&'static str, usize)>> {
+    let mut maxima = HashMap::new();
+    let bytes = |rows: u32, width: u32| {
+        (rows as usize)
+            .checked_mul(width as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| be("index workspace size overflow"))
+    };
+    for op in &graph.ops {
+        match op {
+            Op::IndexedCacheSelect {
+                rows,
+                kv_len,
+                candidate_block,
+                candidate_top_k,
+                candidate_dst,
+                ..
+            } => {
+                if *rows == 0 || *kv_len == 0 || *candidate_block == 0 || *candidate_top_k == 0 {
+                    return Err(be("invalid index workspace geometry"));
+                }
+                record_scratch_max(&mut maxima, "cache_index_scores", bytes(*rows, *kv_len)?);
+                if candidate_dst.is_some() {
+                    let blocks = kv_len.div_ceil(*candidate_block);
+                    record_scratch_max(
+                        &mut maxima,
+                        "index_candidate_scores",
+                        bytes(*rows, blocks)?,
+                    );
+                    record_scratch_max(
+                        &mut maxima,
+                        "index_candidate_indices",
+                        bytes(*rows, blocks.min(*candidate_top_k))?,
+                    );
+                }
+            }
+            Op::Dsv4Indexer { kv_len, .. } => {
+                record_scratch_max(&mut maxima, "dsv4_indexer_scores", bytes(1, *kv_len)?)
+            }
+            Op::Dsv4Gather { .. } => {
+                record_scratch_max(&mut maxima, "dsv4_gather_indices_dummy", 4)
+            }
+            _ => (),
+        }
+    }
+    let mut requests: Vec<_> = maxima.into_iter().collect();
+    requests.sort_unstable_by_key(|&(tag, _)| tag);
+    Ok(requests)
+}
+
 fn paged_phase_scratch_requests(
     be_: &VulkanBackend,
     graph: &Graph,
@@ -2892,6 +2991,7 @@ fn paged_phase_scratch_requests(
         .chain(owned_splitk_scratch_requests(be_, graph))
         .chain(paged_deltanet_scratch_requests(be_, graph))
         .chain(paged_tail_scratch_requests(be_, graph)?)
+        .chain(indexed_cache_scratch_requests(graph)?)
     {
         maxima
             .entry(tag)
@@ -5783,6 +5883,7 @@ fn lower_op(
             kv,
             weight,
             token_mask,
+            invert_mask,
             dst,
             rows,
             hc,
@@ -5798,6 +5899,7 @@ fn lower_op(
                 r(*dst)?,
                 [*rows, *hc, *dim],
                 *eps,
+                *invert_mask,
             );
         }
         Op::QwenPleGate {
@@ -6253,6 +6355,8 @@ fn lower_op(
             }
         }
         Op::Dsv4Compress {
+            rows,
+            positions,
             values,
             scores,
             ape,
@@ -6274,24 +6378,62 @@ fn lower_op(
                 Some(id) => Some(r(*id)?),
                 None => None,
             };
-            rec.dsv4_compress(
-                r(*values)?,
-                r(*scores)?,
-                r(*ape)?,
-                r(*norm)?,
-                ff,
-                r(*state)?,
-                r(*dst)?,
-                *state_values_off,
-                *state_scores_off,
-                *pos,
-                *ratio,
-                *dim,
-                *rope_dim,
-                *theta,
-                *eps,
-                *overlap,
-            );
+            if *rows > 1 {
+                if *overlap
+                    || *ratio == 0
+                    || *dim > 512
+                    || *dim == 0
+                    || rope_dim % 2 != 0
+                    || rope_dim > dim
+                {
+                    return Err(be("batched gated pooling requires non-overlap, positive ratio, dim<=512 and valid rope width"));
+                }
+                rec.dsv4_compress_batch(
+                    r(*values)?,
+                    r(*scores)?,
+                    r(*ape)?,
+                    r(*norm)?,
+                    ff,
+                    r(*state)?,
+                    r(*dst)?,
+                    *state_values_off,
+                    *state_scores_off,
+                    *pos,
+                    *rows,
+                    *ratio,
+                    *dim,
+                    *rope_dim,
+                    *theta,
+                    *eps,
+                );
+            } else {
+                let position_buffer = match positions {
+                    Some(id) => Some(match mode {
+                        RopeMode::Dynamic(p) => *p,
+                        _ => r(*id)?,
+                    }),
+                    None => None,
+                };
+                rec.dsv4_compress_with_positions(
+                    r(*values)?,
+                    r(*scores)?,
+                    r(*ape)?,
+                    r(*norm)?,
+                    ff,
+                    r(*state)?,
+                    r(*dst)?,
+                    *state_values_off,
+                    *state_scores_off,
+                    *pos,
+                    *ratio,
+                    *dim,
+                    *rope_dim,
+                    *theta,
+                    *eps,
+                    *overlap,
+                    position_buffer,
+                );
+            }
         }
         Op::Dsv4CacheWrite {
             src,
@@ -6301,6 +6443,15 @@ fn lower_op(
             cache_off,
             format,
         } => {
+            if let Some(mode) = match format {
+                Dsv4CacheFormat::Fp8Block32 => Some(0),
+                Dsv4CacheFormat::Mxfp4Block32 => Some(1),
+                Dsv4CacheFormat::Nvfp4Block16 => Some(2),
+                _ => None,
+            } {
+                rec.block_cache_write(r(*src)?, r(*cache)?, *rows, *row, *cache_off, mode);
+                return Ok(());
+            }
             rec.dsv4_cache_write(
                 r(*src)?,
                 r(*cache)?,
@@ -6308,6 +6459,235 @@ fn lower_op(
                 *row,
                 *cache_off,
                 matches!(format, Dsv4CacheFormat::Mxfp4),
+            );
+        }
+        Op::PositionedCacheWrite {
+            src,
+            cache,
+            positions,
+            input_rows,
+            ratio,
+            capacity,
+            cache_off,
+            format,
+        } => {
+            if *input_rows == 0
+                || *ratio == 0
+                || *capacity == 0
+                || cache_off % 4 != 0
+                || !matches!(
+                    format,
+                    Dsv4CacheFormat::Mxfp4Block32 | Dsv4CacheFormat::Nvfp4Block16
+                )
+            {
+                return Err(be("invalid positioned block cache write"));
+            }
+            let nvfp4 = matches!(format, Dsv4CacheFormat::Nvfp4Block16);
+            let (dim, stride) = if nvfp4 {
+                (512usize, 288usize)
+            } else {
+                (128usize, 68usize)
+            };
+            if r(*cache)?.len_bytes() < *cache_off as usize + *capacity as usize * stride
+                || r(*src)?.len_bytes() < input_rows.div_ceil(*ratio) as usize * dim * 4
+            {
+                return Err(be(
+                    "positioned cache buffers do not cover declared geometry",
+                ));
+            }
+            let params = match mode {
+                RopeMode::Dynamic(p) => *p,
+                _ => r(*positions)?,
+            };
+            rec.positioned_cache_write(
+                r(*src)?,
+                r(*cache)?,
+                params,
+                *input_rows,
+                *ratio,
+                *cache_off,
+                *capacity,
+                nvfp4,
+            );
+        }
+        Op::CacheRingCopy {
+            src,
+            cache,
+            positions,
+            rows,
+            row_bytes,
+            window,
+        } => {
+            if *rows == 0 || *window == 0 || *row_bytes == 0 || row_bytes % 4 != 0 {
+                return Err(be("invalid packed ring copy geometry"));
+            }
+            if r(*src)?.len_bytes() < *rows as usize * *row_bytes as usize
+                || r(*cache)?.len_bytes() < *window as usize * *row_bytes as usize
+            {
+                return Err(be("packed ring buffers do not cover declared geometry"));
+            }
+            let params = match mode {
+                RopeMode::Dynamic(p) => *p,
+                _ => r(*positions)?,
+            };
+            rec.cache_ring_copy(r(*src)?, r(*cache)?, params, *rows, *row_bytes, *window);
+        }
+        Op::PositionMap {
+            positions,
+            dst,
+            rows,
+            divisor,
+            stride,
+            offset,
+        } => {
+            if *rows == 0 || *divisor == 0 {
+                return Err(be("invalid position map geometry"));
+            }
+            let params = match mode {
+                RopeMode::Dynamic(p) => *p,
+                _ => r(*positions)?,
+            };
+            rec.position_map(params, r(*dst)?, *rows, *divisor, *stride, *offset);
+        }
+        Op::IndexedCacheSelect {
+            q,
+            k_cache,
+            weights,
+            positions,
+            candidates,
+            candidate_dst,
+            dst,
+            rows,
+            n_head,
+            kv_len,
+            cache_off,
+            ratio,
+            top_k,
+            candidate_block,
+            candidate_top_k,
+            scale,
+        } => {
+            if *rows == 0
+                || *n_head == 0
+                || *n_head > 64
+                || *ratio == 0
+                || *kv_len == 0
+                || *top_k == 0
+                || *top_k > 2048
+                || *candidate_block == 0
+                || *candidate_top_k == 0
+                || *candidate_top_k > 2048
+            {
+                return Err(be("invalid packed index selection geometry"));
+            }
+            let score_key = pooled(
+                pool,
+                be_,
+                "cache_index_scores",
+                *rows as usize * *kv_len as usize * 4,
+            )?;
+            let params = match mode {
+                RopeMode::Dynamic(p) => *p,
+                _ => r(*positions)?,
+            };
+            rec.cache_index_scores(
+                r(*q)?,
+                r(*k_cache)?,
+                r(*weights)?,
+                params,
+                candidates.map(&r).transpose()?,
+                pool[&score_key].as_ref(),
+                *rows,
+                *n_head,
+                *kv_len,
+                *cache_off,
+                *ratio,
+                *candidate_block,
+                *scale,
+            );
+            if let Some(output) = candidate_dst {
+                let blocks = kv_len.div_ceil(*candidate_block);
+                let top = (*candidate_top_k).min(blocks);
+                let bs = pooled(
+                    pool,
+                    be_,
+                    "index_candidate_scores",
+                    *rows as usize * blocks as usize * 4,
+                )?;
+                let bi = pooled(
+                    pool,
+                    be_,
+                    "index_candidate_indices",
+                    *rows as usize * top as usize * 4,
+                )?;
+                rec.index_candidates(
+                    pool[&score_key].as_ref(),
+                    params,
+                    pool[&bs].as_ref(),
+                    *rows,
+                    *kv_len,
+                    *candidate_block,
+                    top,
+                    *ratio,
+                    false,
+                );
+                rec.general_topk(pool[&bs].as_ref(), pool[&bi].as_ref(), *rows, blocks, top);
+                rec.index_candidates(
+                    pool[&bi].as_ref(),
+                    params,
+                    r(*output)?,
+                    *rows,
+                    *kv_len,
+                    *candidate_block,
+                    top,
+                    *ratio,
+                    true,
+                );
+            }
+            rec.general_topk(pool[&score_key].as_ref(), r(*dst)?, *rows, *kv_len, *top_k);
+        }
+        Op::IndexedCacheAttention {
+            q,
+            raw_cache,
+            raw_chunk,
+            comp_cache,
+            indices,
+            sinks,
+            positions,
+            dst,
+            rows,
+            n_head,
+            head_dim,
+            raw_window,
+            top_k,
+            ratio,
+            comp_off,
+            scale,
+        } => {
+            if *rows == 0 || *head_dim != 512 || *raw_window == 0 || *n_head == 0 {
+                return Err(be("indexed cache attention requires rows>0, heads>0, head_dim=512 and a raw window"));
+            }
+            let params = match mode {
+                RopeMode::Dynamic(params) => *params,
+                _ => r(*positions)?,
+            };
+            rec.indexed_cache_attention(
+                r(*q)?,
+                r(*raw_cache)?,
+                r(*comp_cache)?,
+                r(indices.unwrap_or(*positions))?,
+                r(*raw_chunk)?,
+                r(*sinks)?,
+                params,
+                r(*dst)?,
+                *rows,
+                *n_head,
+                *raw_window,
+                *top_k,
+                *ratio,
+                *comp_off,
+                *scale,
+                indices.is_none(),
             );
         }
         Op::Dsv4Indexer {
@@ -7477,6 +7857,31 @@ fn lower_op(
             ..
         } => {
             let f16_out = matches!(graph.desc(*dst).dtype, infr_core::DType::F16);
+            if !f16_out
+                && graph.desc(*positions).dtype == infr_core::DType::I32
+                && graph.desc(*positions).numel() >= *rows as usize
+            {
+                let internal = graph.kind(*positions) == infr_core::graph::TensorKind::Internal;
+                let (position_buffer, offset) = match mode {
+                    RopeMode::Dynamic(params) if !internal => (*params, 2),
+                    _ => (r(*positions)?, 0),
+                };
+                rec.rope_positions(
+                    r(*x)?,
+                    position_buffer,
+                    r(*dst)?,
+                    *rows,
+                    *n_head,
+                    *head_dim,
+                    *rope_dim,
+                    *theta,
+                    offset,
+                    freq_factors.map(&r).transpose()?,
+                    *neox,
+                    *backward,
+                );
+                return Ok(());
+            }
             // YaRN freq_factors (deepseek2 k_pe) are only supported on the STATIC f32 in-place
             // path (`rec.rope` → the `rope_ff` kernel build). The f16-out forms (`rope_f16`,
             // fused KV write) and the record-once `_dyn` variants have no ff kernel — reject
@@ -9954,7 +10359,8 @@ fn lower_op(
             // outputs (`moe_weight_scale`, exact since gate/up are linear — see its shader doc),
             // with the corresponding accumulate/reduce stage told `prescaled` so it doesn't also
             // apply the weight to the (already-weighted) down output.
-            let routing = moe_compute::Routing::from_op(op, graph.desc(*x).numel() / *ne as usize)?;
+            let routing =
+                moe_compute::Routing::from_op(op, graph.desc(*x).numel() / *ne as usize, graph)?;
             let dummy_key = pooled(pool, be_, "moe_dummy", 4)?;
             if swiglu_clamp.is_some() && (matches!(act, Activation::Sigmoid) || *weight_before) {
                 return Err(be(
@@ -11653,6 +12059,14 @@ impl GraphSetupAnalysis {
         for (i, op) in graph.ops.iter().enumerate() {
             match op {
                 Op::Rope { positions, .. } | Op::QkNormRope { positions, .. } => {
+                    if let Op::Rope { dst, rows, .. } = op {
+                        if graph.desc(*dst).dtype == infr_core::DType::F32
+                            && graph.desc(*positions).dtype == infr_core::DType::I32
+                            && graph.desc(*positions).numel() >= *rows as usize
+                        {
+                            continue;
+                        }
+                    }
                     rope_ops.push((i, *positions));
                     if seen_rope.insert(*positions) {
                         rope_ids.push(*positions);
@@ -19504,7 +19918,7 @@ fn execute_paged_moe<'a>(
     // Bias/hash descriptors are ignored when their flags are false, but the binding still has to
     // outlive the recorded command. One pooled dummy serves both absent inputs across every layer
     // and every execute in the current phase.
-    let routing = moe_compute::Routing::from_op(op, rows)?;
+    let routing = moe_compute::Routing::from_op(op, rows, graph)?;
     let has_bias = routing.params.has_bias;
     let hash = routing.params.hash;
     let dummy_key = pooled(pool, be_, "moe_dummy", 4)?;
@@ -19907,8 +20321,13 @@ fn execute_paged_moe<'a>(
             actual_copy_overlap = overlap,
             "Decode expert schedule selected"
         );
-        let native_sdma = overlap && route.copy.as_ref().is_some_and(|copy| rc.native_copy_supported(copy));
-        let splitk_plan = if overlap && !native_sdma
+        let native_sdma = overlap
+            && route
+                .copy
+                .as_ref()
+                .is_some_and(|copy| rc.native_copy_supported(copy));
+        let splitk_plan = if overlap
+            && !native_sdma
             && shared.is_none()
             && resume_ids.is_none()
             && precomputed_hit_masks.is_none()
@@ -30135,3 +30554,7 @@ mod qsa_verify_split;
 #[cfg(test)]
 #[path = "adapter_clamped_swiglu_tests.rs"]
 mod clamped_swiglu_tests;
+
+#[cfg(test)]
+#[path = "adapter_indexed_cache_tests.rs"]
+mod indexed_cache_tests;

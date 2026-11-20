@@ -36,7 +36,15 @@ layout(binding = 0) readonly buffer XB { float x[]; };
 // built WITHOUT OUT_F16/USE_PARAMS — the adapter rejects ff on the f16/dyn paths.)
 layout(binding = 1) readonly buffer FB { float ff[]; };
 #endif
-#ifdef USE_PARAMS
+#ifdef BUFFER_POSITIONS
+#ifdef FREQ_FACTORS
+layout(binding=2) readonly buffer PB {uint positions[];};
+layout(binding=3) buffer YB {float y[];};
+#else
+layout(binding=1) readonly buffer PB {uint positions[];};
+layout(binding=2) buffer YB {float y[];};
+#endif
+#elif defined(USE_PARAMS)
 layout(binding = 1) readonly buffer PB { uint p_pos; uint p_kvlen; uint p_rope_pos; };
 #ifndef KV_BDA
 layout(binding = 2) buffer YB { float16_t y[]; };
@@ -65,7 +73,10 @@ void main() {
 #endif
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= pc.t * pc.nheads) { return; }
-#ifdef USE_PARAMS
+#ifdef BUFFER_POSITIONS
+    uint pos=positions[pc.pos_offset+idx/pc.nheads];
+    uint out_base=0u;
+#elif defined(USE_PARAMS)
     uint pos = p_rope_pos + idx / pc.nheads;
     uint out_base = pc.out_base * p_pos; // pc.out_base is the 0/1 multiplier in dyn mode
 #else

@@ -1,0 +1,102 @@
+#version 460
+// Plain block quantization, without the older V4 Hadamard transform or mixed BF16 tail.
+// MODE=0: 512 E4M3 / UE8M0 block32; 1: 128 E2M1 / UE8M0 block32;
+// MODE=2: 512 E2M1 / E4M3 block16. One workgroup per row, compact native cache storage.
+layout(local_size_x=256) in;
+layout(push_constant) uniform PC { uint rows; uint row; uint cache_off;
+#ifdef POSITIONED
+uint ratio;uint capacity;
+#endif
+} pc;
+#ifdef POSITIONED
+layout(binding=1) readonly buffer PB {uint positions[];};
+#endif
+layout(binding=0) readonly buffer SB { float src[]; };
+#ifdef POSITIONED
+layout(binding=2) buffer DB {uint dst[];};
+#else
+layout(binding=1) buffer DB { uint dst[]; };
+#endif
+#if MODE == 1
+const uint DIM=128u, GROUP=32u, STRIDE=68u, DATA=64u;
+#elif MODE == 2
+const uint DIM=512u, GROUP=16u, STRIDE=288u, DATA=256u;
+#else
+const uint DIM=512u, GROUP=32u, STRIDE=528u, DATA=512u;
+#endif
+shared float scales[32];
+shared uint codes[32];
+float e4_value(uint code) {
+    uint e=code>>3u, m=code&7u;
+    return e==0u ? float(m)*exp2(-9.0) : (1.0+float(m)*0.125)*exp2(float(int(e)-7));
+}
+uint e4_quant(float value) {
+    uint sign=(floatBitsToUint(value)>>24u)&128u;
+    float a=min(abs(value),448.0);
+    if(a<exp2(-6.0)) return sign|uint(roundEven(a*512.0));
+    uint bits=floatBitsToUint(a);
+    bits+=0x7ffffu+((bits>>20u)&1u);
+    return sign|(((bits>>23u)-120u)<<3u)|((bits>>20u)&7u);
+}
+const float E2[8]=float[8](0.0,0.5,1.0,1.5,2.0,3.0,4.0,6.0);
+uint e2_quant(float value) {
+    uint sign=(floatBitsToUint(value)>>28u)&8u, best=0u;
+    float a=abs(value), error=a;
+    for(uint i=1u;i<8u;++i) {
+        float next=abs(a-E2[i]);
+        if(next<error || (next==error && (i&1u)==0u)) { best=i; error=next; }
+    }
+    return sign|best;
+}
+void main() {
+    uint row=gl_WorkGroupID.x, t=gl_LocalInvocationID.x;
+#ifdef POSITIONED
+    uint first=positions[0]/pc.ratio;
+    uint count=(positions[0]+pc.rows)/pc.ratio-first;
+    if(row>=count)return;
+    uint destination_row=first+row;
+    if(destination_row>=pc.capacity)return;
+#else
+    if(row>=pc.rows) return;
+    uint destination_row=pc.row+row;
+#endif
+    uint sb=row*DIM, base=pc.cache_off+destination_row*STRIDE;
+    if(t<DIM/GROUP) {
+        float a=0.0;
+        for(uint d=0u;d<GROUP;++d) a=max(a,abs(src[sb+t*GROUP+d]));
+#if MODE == 2
+        uint code=e4_quant(max(a,6.0*exp2(-9.0))/6.0);
+        codes[t]=code; scales[t]=e4_value(code);
+#else
+#if MODE == 0
+        float scaled=max(a,1e-4)/448.0;
+#else
+        float scaled=max(a,6.0*exp2(-126.0))/6.0;
+#endif
+        uint bits=floatBitsToUint(scaled);
+        int exponent=int((bits>>23u)&255u)-127+int((bits&0x7fffffu)!=0u);
+        exponent=clamp(exponent,-126,127);
+        codes[t]=uint(exponent+127); scales[t]=exp2(float(exponent));
+#endif
+    }
+    barrier();
+    if(t<DATA/4u) {
+        uint packed=0u;
+        for(uint j=0u;j<4u;++j) {
+#if MODE == 0
+            uint d=t*4u+j;
+            uint b=e4_quant(src[sb+d]/scales[d/GROUP]);
+#else
+            uint d=t*8u+2u*j;
+            float scale=scales[d/GROUP];
+            uint b=e2_quant(src[sb+d]/scale)|(e2_quant(src[sb+d+1u]/scale)<<4u);
+#endif
+            packed|=b<<(8u*j);
+        }
+        dst[base/4u+t]=packed;
+    }
+    if(t<DIM/GROUP/4u) {
+        uint i=t*4u;
+        dst[(base+DATA)/4u+t]=codes[i]|(codes[i+1u]<<8u)|(codes[i+2u]<<16u)|(codes[i+3u]<<24u);
+    }
+}

@@ -111,7 +111,7 @@ pub(super) fn record(
         experts,
         rec,
     );
-    moe_compute::Routing::from_op(op, rows)?.record(
+    moe_compute::Routing::from_op(op, rows, graph)?.record(
         rec,
         pool[&logits].as_ref(),
         pool[&ids].as_ref(),

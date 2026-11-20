@@ -1,0 +1,19 @@
+#version 460
+layout(local_size_x=128) in;
+layout(push_constant) uniform PC {uint keys;uint blocks;uint block_size;uint top_k;uint rows;uint ratio;} pc;
+layout(binding=0) readonly buffer SB {float scores[];};
+layout(binding=1) readonly buffer PB {uint positions[];};
+layout(binding=2) writeonly buffer DB {uint dst[];};
+void main(){uint b=gl_GlobalInvocationID.x;uint row=gl_WorkGroupID.y;if(b>=pc.blocks)return;
+#ifdef EXPAND_MASK
+    uint lo=0u,hi=pc.top_k;
+    while(lo<hi){uint mid=(lo+hi)/2u;uint j=floatBitsToUint(scores[row*pc.top_k+mid]);if(j<b)lo=mid+1u;else hi=mid;}
+    dst[row*pc.blocks+b]=uint(lo<pc.top_k && floatBitsToUint(scores[row*pc.top_k+lo])==b);
+#else
+    float best=uintBitsToFloat(0xff800000u);
+    for(uint j=b*pc.block_size;j<min((b+1u)*pc.block_size,pc.keys);++j)best=max(best,scores[row*pc.keys+j]);
+    uint visible=(positions[0]+row+1u)/pc.ratio;
+    if(visible>0u && b==(visible-1u)/pc.block_size)best=uintBitsToFloat(0x7f800000u);
+    dst[row*pc.blocks+b]=floatBitsToUint(best);
+#endif
+}

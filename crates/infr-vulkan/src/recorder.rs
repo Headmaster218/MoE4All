@@ -1817,7 +1817,7 @@ impl Drop for IndependentDispatchScope<'_, '_> {
 
 pub struct Recorder<'a> {
     native_recording: RefCell<Option<Arc<crate::native_sdma::Recording>>>,
-    native_entries: RefCell<HashMap<(u32,u32),crate::native_sdma::Entry>>,
+    native_entries: RefCell<HashMap<(u32, u32), crate::native_sdma::Entry>>,
     be: &'a VulkanBackend,
     cmd: vk::CommandBuffer,
     auxiliary_pool: RefCell<Option<crate::prefill_copy_queue::CommandPool>>,
@@ -3664,7 +3664,9 @@ impl<'a> Recorder<'a> {
     /// Record a payload and report the actual transport, including lease/admission fallback.
     /// The caller may overlap complete Hit only when independent native SDMA was recorded.
     pub(crate) fn prefill_owned_payload(&self, state: &crate::pager::PrefillGpu) -> bool {
-        if self.native_prefill_payload(state) { return true; }
+        if self.native_prefill_payload(state) {
+            return true;
+        }
         let k = self.kernel("moe_prefill_copy", crate::gemm::prefill_copy_spv(), 4, 0);
         self.dispatch(
             k,
@@ -3681,7 +3683,7 @@ impl<'a> Recorder<'a> {
         false
     }
     pub(crate) fn prefill_owned_publish(&self, state: &crate::pager::PrefillGpu, ordinal: usize) {
-        if let Some(entry) = self.native_entries.borrow_mut().remove(&(1,0)) {
+        if let Some(entry) = self.native_entries.borrow_mut().remove(&(1, 0)) {
             let recording = self.native_recording.borrow().as_ref().unwrap().clone();
             entry.wait(self, &recording);
         }
@@ -6557,13 +6559,20 @@ impl<'a> Recorder<'a> {
         dst: &dyn Buffer,
         geometry: [u32; 3],
         eps: f32,
+        invert_mask: bool,
     ) {
         let push = [
             geometry[0],
             geometry[1],
             geometry[2],
             eps.to_bits(),
-            u32::from(mask.is_some()),
+            if mask.is_none() {
+                0
+            } else if invert_mask {
+                2
+            } else {
+                1
+            },
         ];
         let kernel = self.kernel(
             "normalized_lookup_inject",
@@ -7407,6 +7416,51 @@ impl<'a> Recorder<'a> {
                 );
             }
         }
+    }
+
+    /// F32 RoPE over GPU-produced positions. Output remains the trailing write binding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_positions(
+        &self,
+        x: &dyn Buffer,
+        positions: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: u32,
+        heads: u32,
+        hd: u32,
+        rd: u32,
+        theta: f32,
+        offset: u32,
+        ff: Option<&dyn Buffer>,
+        neox: bool,
+        backward: bool,
+    ) {
+        let (name, spv) = match (ff.is_some(), neox, backward) {
+            (false, false, false) => ("rope_pos", crate::gemm::rope_pos_spv()),
+            (true, false, false) => ("rope_pos_ff", crate::gemm::rope_pos_ff_spv()),
+            (false, false, true) => ("rope_pos_back", crate::gemm::rope_pos_back_spv()),
+            (true, false, true) => ("rope_pos_ff_back", crate::gemm::rope_pos_ff_back_spv()),
+            (false, true, false) => ("rope_pos_neox", crate::gemm::rope_pos_neox_spv()),
+            (true, true, false) => ("rope_pos_ff_neox", crate::gemm::rope_pos_ff_neox_spv()),
+            (false, true, true) => ("rope_pos_neox_back", crate::gemm::rope_pos_neox_back_spv()),
+            (true, true, true) => (
+                "rope_pos_ff_neox_back",
+                crate::gemm::rope_pos_ff_neox_back_spv(),
+            ),
+        };
+        let mut buffers = vec![Self::vkb(x)];
+        if let Some(ff) = ff {
+            buffers.push(Self::vkb(ff));
+        }
+        buffers.extend([Self::vkb(positions), Self::vkb(y)]);
+        let kernel = self.kernel(name, spv, buffers.len(), 28);
+        self.dispatch(
+            kernel,
+            &buffers,
+            1,
+            bytemuck::cast_slice(&[rows, heads, hd, rd, theta.to_bits(), offset, 0]),
+            (rows * heads).div_ceil(64),
+        );
     }
 
     /// Qwen3-VL vision RoPE. One workgroup handles one `(row, head)` and reads the row's I32
@@ -12203,14 +12257,61 @@ impl<'a> Recorder<'a> {
         eps: f32,
         overlap: bool,
     ) {
+        self.dsv4_compress_with_positions(
+            values,
+            scores,
+            ape,
+            norm,
+            freq_factors,
+            state,
+            dst,
+            values_off,
+            scores_off,
+            pos,
+            ratio,
+            dim,
+            rope_dim,
+            theta,
+            eps,
+            overlap,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv4_compress_with_positions(
+        &self,
+        values: &dyn Buffer,
+        scores: &dyn Buffer,
+        ape: &dyn Buffer,
+        norm: &dyn Buffer,
+        freq_factors: Option<&dyn Buffer>,
+        state: &dyn Buffer,
+        dst: &dyn Buffer,
+        values_off: u32,
+        scores_off: u32,
+        pos: u32,
+        ratio: u32,
+        dim: u32,
+        rope_dim: u32,
+        theta: f32,
+        eps: f32,
+        overlap: bool,
+        positions: Option<&dyn Buffer>,
+    ) {
+        let (name, spv) = match (freq_factors.is_some(), positions.is_some()) {
+            (false, false) => ("dsv4_compress", crate::gemm::dsv4_compress_spv(false)),
+            (true, false) => ("dsv4_compress_ff", crate::gemm::dsv4_compress_spv(true)),
+            (false, true) => ("dsv4_compress_pos", crate::gemm::dsv4_compress_pos_spv()),
+            (true, true) => (
+                "dsv4_compress_pos_ff",
+                crate::gemm::dsv4_compress_pos_ff_spv(),
+            ),
+        };
         let k = self.kernel(
-            if freq_factors.is_some() {
-                "dsv4_compress_ff"
-            } else {
-                "dsv4_compress"
-            },
-            crate::gemm::dsv4_compress_spv(freq_factors.is_some()),
-            if freq_factors.is_some() { 7 } else { 6 },
+            name,
+            spv,
+            6 + usize::from(freq_factors.is_some()) + usize::from(positions.is_some()),
             36,
         );
         let mut push = [0u8; 36];
@@ -12232,8 +12333,350 @@ impl<'a> Recorder<'a> {
         if let Some(ff) = freq_factors {
             bufs.push(Self::vkb(ff));
         }
+        if let Some(p) = positions {
+            bufs.push(Self::vkb(p));
+        }
         bufs.extend([Self::vkb(state), Self::vkb(dst)]);
         self.dispatch(k, &bufs, 2, &push, 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv4_compress_batch(
+        &self,
+        values: &dyn Buffer,
+        scores: &dyn Buffer,
+        ape: &dyn Buffer,
+        norm: &dyn Buffer,
+        ff: Option<&dyn Buffer>,
+        state: &dyn Buffer,
+        dst: &dyn Buffer,
+        values_off: u32,
+        scores_off: u32,
+        pos: u32,
+        rows: u32,
+        ratio: u32,
+        dim: u32,
+        rope_dim: u32,
+        theta: f32,
+        eps: f32,
+    ) {
+        assert!(
+            rows > 0
+                && ratio > 0
+                && dim > 0
+                && dim <= 512
+                && rope_dim <= dim
+                && rope_dim.is_multiple_of(2)
+        );
+        let push_values = [
+            values_off / 4,
+            scores_off / 4,
+            pos,
+            ratio,
+            dim,
+            rope_dim,
+            theta.to_bits(),
+            eps.to_bits(),
+            rows,
+        ];
+        let push = bytemuck::cast_slice(&push_values);
+        let mut bufs = vec![
+            Self::vkb(values),
+            Self::vkb(scores),
+            Self::vkb(ape),
+            Self::vkb(norm),
+        ];
+        if let Some(f) = ff {
+            bufs.push(Self::vkb(f));
+        }
+        bufs.extend([Self::vkb(state), Self::vkb(dst)]);
+        let count = (pos.checked_add(rows).expect("pool position overflow")) / ratio - pos / ratio;
+        for update in [false, true] {
+            if !update && count == 0 {
+                continue;
+            }
+            let name = match (update, ff.is_some()) {
+                (false, false) => "dsv4_compress_batch",
+                (false, true) => "dsv4_compress_batch_ff",
+                (true, false) => "dsv4_compress_batch_state",
+                (true, true) => "dsv4_compress_batch_state_ff",
+            };
+            let kernel = self.kernel(
+                name,
+                crate::gemm::dsv4_compress_batch_spv(update, ff.is_some()),
+                bufs.len(),
+                36,
+            );
+            self.dispatch(kernel, &bufs, 2, push, if update { 1 } else { count });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn block_cache_write(
+        &self,
+        src: &dyn Buffer,
+        cache: &dyn Buffer,
+        rows: u32,
+        row: u32,
+        cache_off: u32,
+        mode: u32,
+    ) {
+        let name = match mode {
+            0 => "block_cache_write_fp8",
+            1 => "block_cache_write_mxfp4",
+            2 => "block_cache_write_nvfp4",
+            _ => unreachable!("invalid cache mode"),
+        };
+        let kernel = self.kernel(name, crate::gemm::block_cache_write_spv(mode), 2, 12);
+        self.dispatch(
+            kernel,
+            &[Self::vkb(src), Self::vkb(cache)],
+            1,
+            bytemuck::cast_slice(&[rows, row, cache_off]),
+            rows,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn positioned_cache_write(
+        &self,
+        src: &dyn Buffer,
+        cache: &dyn Buffer,
+        positions: &dyn Buffer,
+        input_rows: u32,
+        ratio: u32,
+        cache_off: u32,
+        capacity: u32,
+        nvfp4: bool,
+    ) {
+        let (name, spv) = if nvfp4 {
+            (
+                "positioned_cache_nvfp4",
+                crate::gemm::positioned_cache_nvfp4_spv(),
+            )
+        } else {
+            (
+                "positioned_cache_mxfp4",
+                crate::gemm::positioned_cache_mxfp4_spv(),
+            )
+        };
+        let kernel = self.kernel(name, spv, 3, 20);
+        self.dispatch(
+            kernel,
+            &[Self::vkb(src), Self::vkb(positions), Self::vkb(cache)],
+            1,
+            bytemuck::cast_slice(&[input_rows, 0, cache_off, ratio, capacity]),
+            input_rows.div_ceil(ratio),
+        );
+    }
+
+    pub fn cache_ring_copy(
+        &self,
+        src: &dyn Buffer,
+        cache: &dyn Buffer,
+        positions: &dyn Buffer,
+        rows: u32,
+        row_bytes: u32,
+        window: u32,
+    ) {
+        let kernel = self.kernel("cache_ring_copy", crate::gemm::cache_ring_copy_spv(), 3, 12);
+        self.dispatch(
+            kernel,
+            &[Self::vkb(src), Self::vkb(positions), Self::vkb(cache)],
+            1,
+            bytemuck::cast_slice(&[rows, row_bytes / 4, window]),
+            (rows.min(window) * (row_bytes / 4)).div_ceil(128),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn position_map(
+        &self,
+        positions: &dyn Buffer,
+        dst: &dyn Buffer,
+        rows: u32,
+        divisor: u32,
+        stride: u32,
+        offset: i32,
+    ) {
+        let k = self.kernel("position_map", crate::gemm::position_map_spv(), 2, 16);
+        self.dispatch(
+            k,
+            &[Self::vkb(positions), Self::vkb(dst)],
+            1,
+            bytemuck::cast_slice(&[rows, divisor, stride, offset as u32]),
+            rows.div_ceil(128),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cache_index_scores(
+        &self,
+        q: &dyn Buffer,
+        k: &dyn Buffer,
+        weights: &dyn Buffer,
+        positions: &dyn Buffer,
+        candidates: Option<&dyn Buffer>,
+        dst: &dyn Buffer,
+        rows: u32,
+        heads: u32,
+        keys: u32,
+        cache_off: u32,
+        ratio: u32,
+        block: u32,
+        scale: f32,
+    ) {
+        let kernel = self.kernel(
+            "cache_index_scores",
+            crate::gemm::cache_index_scores_spv(),
+            6,
+            36,
+        );
+        self.dispatch3(
+            kernel,
+            &[
+                Self::vkb(q),
+                Self::vkb(k),
+                Self::vkb(weights),
+                Self::vkb(positions),
+                Self::vkb(candidates.unwrap_or(positions)),
+                Self::vkb(dst),
+            ],
+            1,
+            bytemuck::cast_slice(&[
+                cache_off,
+                keys,
+                heads,
+                128,
+                scale.to_bits(),
+                rows,
+                ratio,
+                block,
+                u32::from(candidates.is_some()),
+            ]),
+            keys.min(65535),
+            keys.div_ceil(keys.min(65535)),
+            rows,
+        );
+    }
+
+    pub fn general_topk(
+        &self,
+        scores: &dyn Buffer,
+        dst: &dyn Buffer,
+        rows: u32,
+        keys: u32,
+        top: u32,
+    ) {
+        assert!(top > 0 && top <= 2048);
+        let kernel = self.kernel(
+            "general_topk_2048",
+            crate::gemm::general_topk_2048_spv(),
+            2,
+            20,
+        );
+        self.dispatch(
+            kernel,
+            &[Self::vkb(scores), Self::vkb(dst)],
+            1,
+            bytemuck::cast_slice(&[keys, top, rows, 0, 1]),
+            rows,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_candidates(
+        &self,
+        scores: &dyn Buffer,
+        positions: &dyn Buffer,
+        dst: &dyn Buffer,
+        rows: u32,
+        keys: u32,
+        block: u32,
+        top: u32,
+        ratio: u32,
+        expand: bool,
+    ) {
+        let (name, spv) = if expand {
+            (
+                "index_candidate_mask",
+                crate::gemm::index_candidate_mask_spv(),
+            )
+        } else {
+            (
+                "index_candidate_scores",
+                crate::gemm::index_candidate_scores_spv(),
+            )
+        };
+        let kernel = self.kernel(name, spv, 3, 24);
+        let blocks = keys.div_ceil(block);
+        self.dispatch3(
+            kernel,
+            &[Self::vkb(scores), Self::vkb(positions), Self::vkb(dst)],
+            1,
+            bytemuck::cast_slice(&[keys, blocks, block, top, rows, ratio]),
+            blocks.div_ceil(128),
+            rows,
+            1,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexed_cache_attention(
+        &self,
+        q: &dyn Buffer,
+        raw: &dyn Buffer,
+        compressed: &dyn Buffer,
+        indices: &dyn Buffer,
+        chunk: &dyn Buffer,
+        sinks: &dyn Buffer,
+        positions: &dyn Buffer,
+        dst: &dyn Buffer,
+        rows: u32,
+        heads: u32,
+        window: u32,
+        top_k: u32,
+        ratio: u32,
+        comp_off: u32,
+        scale: f32,
+        ordered: bool,
+    ) {
+        let kernel = self.kernel_sg(
+            "indexed_cache_attention",
+            crate::gemm::indexed_cache_attention_spv(),
+            8,
+            44,
+            32,
+        );
+        let push = [
+            rows,
+            0,
+            heads,
+            1,
+            512,
+            top_k,
+            ratio,
+            scale.to_bits(),
+            window,
+            comp_off,
+            u32::from(ordered),
+        ];
+        self.dispatch_wide(
+            kernel,
+            &[
+                Self::vkb(q),
+                Self::vkb(raw),
+                Self::vkb(compressed),
+                Self::vkb(indices),
+                Self::vkb(chunk),
+                Self::vkb(sinks),
+                Self::vkb(positions),
+                Self::vkb(dst),
+            ],
+            1,
+            bytemuck::cast_slice(&push),
+            rows * heads,
+        );
     }
 
     pub fn dsv4_cache_write(
@@ -14257,6 +14700,48 @@ impl<'a> Recorder<'a> {
         hash: bool,
         input_tap: Option<(&dyn Buffer, &dyn Buffer)>,
     ) {
+        self.moe_topk_with_bias_layout(
+            logits,
+            ids,
+            wts,
+            bias,
+            n_tokens,
+            n_expert,
+            n_used,
+            scale,
+            gating,
+            norm_w,
+            has_bias,
+            false,
+            n_expert_groups,
+            n_expert_groups_used,
+            hash_ids,
+            hash,
+            input_tap,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_topk_with_bias_layout(
+        &self,
+        logits: &dyn Buffer,
+        ids: &dyn Buffer,
+        wts: &dyn Buffer,
+        bias: &dyn Buffer,
+        n_tokens: usize,
+        n_expert: usize,
+        n_used: usize,
+        scale: f32,
+        gating: u32,
+        norm_w: bool,
+        has_bias: bool,
+        row_bias: bool,
+        n_expert_groups: u32,
+        n_expert_groups_used: u32,
+        hash_ids: &dyn Buffer,
+        hash: bool,
+        input_tap: Option<(&dyn Buffer, &dyn Buffer)>,
+    ) {
         if let Some((input, output)) = input_tap {
             assert!(n_tokens == 1 && !has_bias && !hash);
             assert!(input.len_bytes() >= 2560 * 4 && output.len_bytes() >= 2560 * 4);
@@ -14311,7 +14796,14 @@ impl<'a> Recorder<'a> {
         push[8..12].copy_from_slice(&scale.to_ne_bytes());
         push[12..16].copy_from_slice(&gating.to_ne_bytes());
         push[16..20].copy_from_slice(&(norm_w as u32).to_ne_bytes());
-        push[20..24].copy_from_slice(&(has_bias as u32).to_ne_bytes());
+        let bias_mode = if !has_bias {
+            0u32
+        } else if row_bias {
+            2
+        } else {
+            1
+        };
+        push[20..24].copy_from_slice(&bias_mode.to_ne_bytes());
         push[24..28].copy_from_slice(&n_expert_groups.to_ne_bytes());
         push[28..32].copy_from_slice(&n_expert_groups_used.to_ne_bytes());
         push[32..36].copy_from_slice(&(hash as u32).to_ne_bytes());
@@ -18572,8 +19064,8 @@ impl VulkanBackend {
 
 impl Recorder<'_> {
     pub(crate) fn attach_native_recording(&self, recording: Arc<crate::native_sdma::Recording>) {
-        self.be.shared.native_sdma.register(self.cmd,&recording);
-        *self.native_recording.borrow_mut()=Some(recording);
+        self.be.shared.native_sdma.register(self.cmd, &recording);
+        *self.native_recording.borrow_mut() = Some(recording);
     }
     /// An SDMA root must receive a release even when Vulkan skips its hit region.
     /// The predicate is immutable for this submission. A false predicate generates
@@ -18583,83 +19075,221 @@ impl Recorder<'_> {
             return false;
         }
         let condition = self.immutable_condition.get();
-        let predicate = condition.map_or(0, |(buffer, offset, word)| unsafe {
-            self.be.shared.device.get_buffer_device_address(
-                &vk::BufferDeviceAddressInfo::default().buffer(buffer),
-            ) + (offset + word * 4) as u64
-        });
+        let predicate =
+            condition.map_or(0, |(buffer, offset, word)| unsafe {
+                self.be.shared.device.get_buffer_device_address(
+                    &vk::BufferDeviceAddressInfo::default().buffer(buffer),
+                ) + (offset + word * 4) as u64
+            });
         if condition.is_some() {
-            unsafe { (self.be.shared.conditional_rendering.as_ref().unwrap().fp().cmd_end_conditional_rendering_ext)(self.cmd); }
+            unsafe {
+                (self
+                    .be
+                    .shared
+                    .conditional_rendering
+                    .as_ref()
+                    .unwrap()
+                    .fp()
+                    .cmd_end_conditional_rendering_ext)(self.cmd);
+            }
             self.conditional_active.set(false);
         }
         prepare(predicate);
         if let Some((buffer, offset, word)) = condition {
-            unsafe { (self.be.shared.conditional_rendering.as_ref().unwrap().fp().cmd_begin_conditional_rendering_ext)(
-                self.cmd, &vk::ConditionalRenderingBeginInfoEXT::default().buffer(buffer).offset((offset + word * 4) as u64),
-            ); }
+            unsafe {
+                (self
+                    .be
+                    .shared
+                    .conditional_rendering
+                    .as_ref()
+                    .unwrap()
+                    .fp()
+                    .cmd_begin_conditional_rendering_ext)(
+                    self.cmd,
+                    &vk::ConditionalRenderingBeginInfoEXT::default()
+                        .buffer(buffer)
+                        .offset((offset + word * 4) as u64),
+                );
+            }
             self.conditional_active.set(true);
         }
         true
     }
     pub(crate) fn native_copy_supported(&self, copy: &crate::pager::GpuCopyBuffers) -> bool {
-        let Some(pool)=&copy.native_sdma else {return false;};
-        if copy.jobs.device_addr().is_none() {return false;}
+        let Some(pool) = &copy.native_sdma else {
+            return false;
+        };
+        if copy.jobs.device_addr().is_none() {
+            return false;
+        }
         if self.native_recording.borrow().is_none() {
             // A lookahead worker leases private storage, never allocates GPU memory.
-            let Some(recording)=pool.checkout() else {return false;};
-            *self.native_recording.borrow_mut()=Some(recording);
+            let Some(recording) = pool.checkout() else {
+                return false;
+            };
+            *self.native_recording.borrow_mut() = Some(recording);
         }
         true
     }
     fn native_host_publication(&self) {
-        if self.native_recording.borrow().as_ref().is_some_and(|recording|recording.has_entries()) {
+        if self
+            .native_recording
+            .borrow()
+            .as_ref()
+            .is_some_and(|recording| recording.has_entries())
+        {
             self.publish_host_reads();
         }
     }
-    fn native_decode_payload(&self, copy: &crate::pager::GpuCopyBuffers, journal: &dyn Buffer, ordinal:u32) -> bool {
-        let Some(journal_address)=journal.device_addr() else {return false;};
-        if self.conditional_active.get() && self.immutable_condition.get().is_none() {return false;}
-        if !self.native_copy_supported(copy) {return false;}
-        let recording=self.native_recording.borrow().as_ref().unwrap().clone();
-        let capacity=RESIDENT_JOURNAL_ID_WORDS*3;
-        let Some(entry)=recording.add(capacity) else {return false;};
+    fn native_decode_payload(
+        &self,
+        copy: &crate::pager::GpuCopyBuffers,
+        journal: &dyn Buffer,
+        ordinal: u32,
+    ) -> bool {
+        let Some(journal_address) = journal.device_addr() else {
+            return false;
+        };
+        if self.conditional_active.get() && self.immutable_condition.get().is_none() {
+            return false;
+        }
+        if !self.native_copy_supported(copy) {
+            return false;
+        }
+        let recording = self.native_recording.borrow().as_ref().unwrap().clone();
+        let capacity = RESIDENT_JOURNAL_ID_WORDS * 3;
+        let Some(entry) = recording.add(capacity) else {
+            return false;
+        };
         self.attach_native_recording(recording);
-        self.native_entries.borrow_mut().insert((0,ordinal),entry);
-        self.native_prepare_unconditional(|predicate| entry.prepare(self,copy.jobs.as_ref(),ordinal as usize*capacity*32,
-            journal_address+ordinal as u64*RESIDENT_JOURNAL_BYTES as u64+(RESIDENT_JOURNAL_JOB_COUNT_WORD*4) as u64,None,None,0,predicate));
+        self.native_entries.borrow_mut().insert((0, ordinal), entry);
+        self.native_prepare_unconditional(|predicate| {
+            entry.prepare(
+                self,
+                copy.jobs.as_ref(),
+                ordinal as usize * capacity * 32,
+                journal_address
+                    + ordinal as u64 * RESIDENT_JOURNAL_BYTES as u64
+                    + (RESIDENT_JOURNAL_JOB_COUNT_WORD * 4) as u64,
+                None,
+                None,
+                0,
+                predicate,
+            )
+        });
         // This branch reads only the host-frozen mode flag, not producer results, so it
         // introduces no extra prepare->Hit dependency when native DMA is available.
-        let kernel=self.kernel(if copy.wide_copy {"native_sdma_cu_fallback1024"} else {"native_sdma_cu_fallback"},crate::gemm::native_sdma_fallback_spv(copy.wide_copy),2,16);
-        let args=Self::vk_of(copy.miss_predicates.as_ref().unwrap().as_ref());
-        self.dispatch_indirect(kernel,&[Self::vkb(journal),Self::vkb(copy.jobs.as_ref())],0,
-            bytemuck::cast_slice(&[ordinal,0,entry.flag() as u32,(entry.flag()>>32) as u32]),args.buffer,
-            (args.sub_offset+(ordinal as usize*GPU_COPY_PREDICATE_WORDS+1)*4) as u64);
+        let kernel = self.kernel(
+            if copy.wide_copy {
+                "native_sdma_cu_fallback1024"
+            } else {
+                "native_sdma_cu_fallback"
+            },
+            crate::gemm::native_sdma_fallback_spv(copy.wide_copy),
+            2,
+            16,
+        );
+        let args = Self::vk_of(copy.miss_predicates.as_ref().unwrap().as_ref());
+        self.dispatch_indirect(
+            kernel,
+            &[Self::vkb(journal), Self::vkb(copy.jobs.as_ref())],
+            0,
+            bytemuck::cast_slice(&[ordinal, 0, entry.flag() as u32, (entry.flag() >> 32) as u32]),
+            args.buffer,
+            (args.sub_offset + (ordinal as usize * GPU_COPY_PREDICATE_WORDS + 1) * 4) as u64,
+        );
         true
     }
-    fn native_decode_publish(&self,copy:&crate::pager::GpuCopyBuffers,journal:&dyn Buffer,ordinal:u32)->bool {
-        let Some(entry)=self.native_entries.borrow().get(&(0,ordinal)).copied() else {return false;};
-        let recording=self.native_recording.borrow().as_ref().unwrap().clone();
-        let kernel=self.kernel("native_sdma_publish",crate::gemm::native_sdma_publish_spv(),4,32);
-        let c=entry.control();let f=entry.flag();let t=entry.timeout(&recording);
-        self.dispatch(kernel,&[Self::vkb(journal),Self::vkb(copy.jobs.as_ref()),Self::vkb_exact(copy.candidates.as_ref()),Self::vkb(copy.overlay.as_ref())],2,
-            bytemuck::cast_slice(&[ordinal,0,c as u32,(c>>32) as u32,f as u32,(f>>32) as u32,t as u32,(t>>32) as u32]),1);
+    fn native_decode_publish(
+        &self,
+        copy: &crate::pager::GpuCopyBuffers,
+        journal: &dyn Buffer,
+        ordinal: u32,
+    ) -> bool {
+        let Some(entry) = self.native_entries.borrow().get(&(0, ordinal)).copied() else {
+            return false;
+        };
+        let recording = self.native_recording.borrow().as_ref().unwrap().clone();
+        let kernel = self.kernel(
+            "native_sdma_publish",
+            crate::gemm::native_sdma_publish_spv(),
+            4,
+            32,
+        );
+        let c = entry.control();
+        let f = entry.flag();
+        let t = entry.timeout(&recording);
+        self.dispatch(
+            kernel,
+            &[
+                Self::vkb(journal),
+                Self::vkb(copy.jobs.as_ref()),
+                Self::vkb_exact(copy.candidates.as_ref()),
+                Self::vkb(copy.overlay.as_ref()),
+            ],
+            2,
+            bytemuck::cast_slice(&[
+                ordinal,
+                0,
+                c as u32,
+                (c >> 32) as u32,
+                f as u32,
+                (f >> 32) as u32,
+                t as u32,
+                (t >> 32) as u32,
+            ]),
+            1,
+        );
         true
     }
     fn native_prefill_payload(&self, state: &crate::pager::PrefillGpu) -> bool {
         if !state.native_sdma
-            || self.be.cfg().paging.prefill_gpu_copy_mode != infr_core::config::PrefillCopyMode::Auto
+            || self.be.cfg().paging.prefill_gpu_copy_mode
+                != infr_core::config::PrefillCopyMode::Auto
             || (self.conditional_active.get() && self.immutable_condition.get().is_none())
-            || [&state.work,&state.jobs,&state.directory,&state.spans].iter().any(|b|b.device_addr().is_none())
+            || [&state.work, &state.jobs, &state.directory, &state.spans]
+                .iter()
+                .any(|b| b.device_addr().is_none())
             || !self.native_copy_supported(&state.owner)
-        { return false; }
-        let recording=self.native_recording.borrow().as_ref().unwrap().clone();
-        let Some(entry)=recording.add(512*3) else {return false;};
+        {
+            return false;
+        }
+        let recording = self.native_recording.borrow().as_ref().unwrap().clone();
+        let Some(entry) = recording.add(512 * 3) else {
+            return false;
+        };
         self.attach_native_recording(recording);
-        self.native_entries.borrow_mut().insert((1,0),entry);
-        self.native_prepare_unconditional(|predicate|entry.prepare(self,state.jobs.as_ref(),0,state.work.device_addr().unwrap()+4,
-            Some(state.directory.as_ref()),Some(state.spans.as_ref()),1,predicate));
-        let kernel=self.kernel("native_sdma_prefill_fallback",crate::gemm::native_sdma_prefill_fallback_spv(),4,8);
-        self.dispatch(kernel,&[Self::vkb(state.work.as_ref()),Self::vkb(state.jobs.as_ref()),Self::vkb(state.directory.as_ref()),Self::vkb(state.spans.as_ref())],0,bytemuck::bytes_of(&entry.flag()),state.owner.copy_groups.max(1));
+        self.native_entries.borrow_mut().insert((1, 0), entry);
+        self.native_prepare_unconditional(|predicate| {
+            entry.prepare(
+                self,
+                state.jobs.as_ref(),
+                0,
+                state.work.device_addr().unwrap() + 4,
+                Some(state.directory.as_ref()),
+                Some(state.spans.as_ref()),
+                1,
+                predicate,
+            )
+        });
+        let kernel = self.kernel(
+            "native_sdma_prefill_fallback",
+            crate::gemm::native_sdma_prefill_fallback_spv(),
+            4,
+            8,
+        );
+        self.dispatch(
+            kernel,
+            &[
+                Self::vkb(state.work.as_ref()),
+                Self::vkb(state.jobs.as_ref()),
+                Self::vkb(state.directory.as_ref()),
+                Self::vkb(state.spans.as_ref()),
+            ],
+            0,
+            bytemuck::bytes_of(&entry.flag()),
+            state.owner.copy_groups.max(1),
+        );
         true
     }
 }
@@ -19244,14 +19874,22 @@ impl PendingSegment {
             .extend(self.pools.drain(..));
         self.buffer_keepalive.clear();
         self.host_ready_wait.take();
-        let native_error = self.native_recording.as_ref().and_then(|r|r.check_error().err())
-            .or_else(||self.prepared_prefix.as_ref().and_then(|p|p.native_recording.as_ref()).and_then(|r|r.check_error().err()));
+        let native_error = self
+            .native_recording
+            .as_ref()
+            .and_then(|r| r.check_error().err())
+            .or_else(|| {
+                self.prepared_prefix
+                    .as_ref()
+                    .and_then(|p| p.native_recording.as_ref())
+                    .and_then(|r| r.check_error().err())
+            });
         self.native_recording.take();
         self.prepared_prefix.take();
         self.notice_fence_lease.take();
         self.copy_dependency.take();
         waited.map_err(|e| be(format!("wait segment fence: {e}")))?;
-        native_error.map_or(Ok(()), |e|Err(be(e)))
+        native_error.map_or(Ok(()), |e| Err(be(e)))
     }
 }
 
@@ -23486,7 +24124,7 @@ mod tests {
                             if parallel && (rows != 1 || blocks <= top) {
                                 continue;
                             }
-                            let mut expected = vec![0xa5a5a5a5u32; rows * top + 8];
+                            let mut expected = vec![0xa5a5a5a5u32; rows * top + 128];
                             for row in 0..rows {
                                 let visible = (kv_len - rows + row + 1) / 8;
                                 let mut indices: Vec<usize> = (0..visible).collect();
@@ -23498,7 +24136,7 @@ mod tests {
                                 indices.truncate(top);
                                 indices.sort_unstable();
                                 for (slot, value) in indices.iter().enumerate() {
-                                    expected[4 + row * top + slot] = *value as u32;
+                                    expected[64 + row * top + slot] = *value as u32;
                                 }
                             }
                             for scan in [false, true] {
@@ -23519,7 +24157,7 @@ mod tests {
                                     rows as u32,
                                     kv_len as u32,
                                     8,
-                                    16,
+                                    256,
                                     scan,
                                 );
                                 rec.finish().unwrap();

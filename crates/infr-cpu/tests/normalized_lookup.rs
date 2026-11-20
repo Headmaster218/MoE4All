@@ -19,6 +19,7 @@ fn zero_dot_floor_and_image_mask_are_part_of_the_shared_graph_contract() {
         x,
         kv,
         weight: w,
+        invert_mask: false,
         token_mask: Some(mask),
         dst,
         rows: rows as u32,
@@ -61,6 +62,17 @@ fn zero_dot_floor_and_image_mask_are_part_of_the_shared_graph_contract() {
     for v in &values[hc * dim..] {
         assert_eq!(*v, 0.);
     }
+    if let Op::NormalizedLookupInject { invert_mask, .. } = &mut graph.ops[0] {
+        *invert_mask = true;
+    }
+    let inverted = be.compile(&graph).unwrap();
+    be.execute(inverted.as_ref(), &bindings).unwrap();
+    be.download(output.as_ref(), &mut bytes).unwrap();
+    let values: &[f32] = bytemuck::cast_slice(&bytes);
+    assert!(values[..hc * dim].iter().all(|&v| v == 0.0));
+    assert!(values[hc * dim..]
+        .iter()
+        .all(|&v| (v - expected).abs() < 1e-7));
     if let Op::NormalizedLookupInject { dim, .. } = &mut graph.ops[0] {
         *dim = 38;
     }

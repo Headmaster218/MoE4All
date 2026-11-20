@@ -22,12 +22,31 @@ layout(binding = 2) readonly buffer AB { float ape[]; };
 layout(binding = 3) readonly buffer NB { float norm[]; };
 #ifdef FREQ_FACTORS
 layout(binding = 4) readonly buffer FB { float ff[]; };
+#ifdef GPU_POSITION
+layout(binding=5) readonly buffer PB {uint positions[];};
+layout(binding=6) buffer SB {float state[];};
+layout(binding=7) writeonly buffer DB {float dst[];};
+#else
 layout(binding = 5) buffer SB { float state[]; };
 layout(binding = 6) writeonly buffer DB { float dst[]; };
+#endif
+#else
+#ifdef GPU_POSITION
+layout(binding=4) readonly buffer PB {uint positions[];};
+layout(binding=5) buffer SB {float state[];};
+layout(binding=6) writeonly buffer DB {float dst[];};
 #else
 layout(binding = 4) buffer SB { float state[]; };
 layout(binding = 5) writeonly buffer DB { float dst[]; };
 #endif
+#endif
+uint current_position() {
+#ifdef GPU_POSITION
+    return positions[0];
+#else
+    return pc.pos;
+#endif
+}
 
 shared float pooled[512];
 shared float sums[256];
@@ -36,8 +55,8 @@ void main() {
     uint t = gl_LocalInvocationID.x;
     uint width = pc.overlap != 0u ? 2u * pc.dim : pc.dim;
     uint state_rows = pc.overlap != 0u ? 2u * pc.ratio : pc.ratio;
-    uint state_row = pc.pos % state_rows;
-    uint ape_row = (pc.pos % pc.ratio) * width;
+    uint state_row = current_position() % state_rows;
+    uint ape_row = (current_position() % pc.ratio) * width;
     for (uint i = t; i < width; i += 256u) {
         state[pc.values_off + state_row * width + i] = values[i];
         state[pc.scores_off + state_row * width + i] = scores[i] + ape[ape_row + i];
@@ -45,12 +64,12 @@ void main() {
     memoryBarrierBuffer();
     barrier();
 
-    if ((pc.pos + 1u) % pc.ratio != 0u) { return; }
+    if ((current_position() + 1u) % pc.ratio != 0u) { return; }
     uint count = pc.overlap != 0u ? 2u * pc.ratio : pc.ratio;
     for (uint d = t; d < pc.dim; d += 256u) {
         float mx = -1.0 / 0.0;
         for (uint j = 0u; j < count; ++j) {
-            int abs_pos = int(pc.pos + 1u) - int(count) + int(j);
+            int abs_pos = int(current_position() + 1u) - int(count) + int(j);
             if (abs_pos < 0) { continue; }
             uint projection_part = (pc.overlap != 0u && j >= pc.ratio) ? 1u : 0u;
             uint ix = (uint(abs_pos) % state_rows) * width + projection_part * pc.dim + d;
@@ -59,7 +78,7 @@ void main() {
         float den = 0.0;
         float acc = 0.0;
         for (uint j = 0u; j < count; ++j) {
-            int abs_pos = int(pc.pos + 1u) - int(count) + int(j);
+            int abs_pos = int(current_position() + 1u) - int(count) + int(j);
             if (abs_pos < 0) { continue; }
             uint projection_part = (pc.overlap != 0u && j >= pc.ratio) ? 1u : 0u;
             uint ix = (uint(abs_pos) % state_rows) * width + projection_part * pc.dim + d;
@@ -85,7 +104,7 @@ void main() {
 
     uint nope = pc.dim - pc.rope_dim;
     for (uint d = t; d < nope; d += 256u) { dst[d] = pooled[d]; }
-    uint rope_pos = pc.pos + 1u - pc.ratio;
+    uint rope_pos = current_position() + 1u - pc.ratio;
     for (uint p = t; p < pc.rope_dim / 2u; p += 256u) {
         uint i0 = nope + 2u * p;
         uint i1 = i0 + 1u;

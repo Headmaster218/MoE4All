@@ -42,13 +42,27 @@ layout(binding = 1) readonly buffer KB { uint k[]; };
 layout(binding = 2) readonly buffer VB { uint v[]; };
 #endif
 layout(binding = 3) readonly buffer IB { uint indices[]; };
+#ifdef CSA_CACHE
+layout(binding = 7) writeonly buffer DB { float dst[]; };
+#else
 layout(binding = 4) writeonly buffer DB { float dst[]; };
+#endif
 
+#ifdef CSA_CACHE
+#define COMPONENTS 16u
+#define MAX_HD 512
+layout(binding = 4) readonly buffer RC { uint current_raw[]; };
+layout(binding = 5) readonly buffer SK { float sinks[]; };
+layout(binding = 6) readonly buffer PB { uint positions[]; };
+#else
+#define COMPONENTS 8u
+#define MAX_HD 256
+#endif
 const uint SUBGROUP_WIDTH = 32u;
 const uint SUBGROUPS = 4u;
 shared float subgroup_max[SUBGROUPS][GQA_HEADS];
 shared float subgroup_sum[SUBGROUPS][GQA_HEADS];
-shared float subgroup_out[SUBGROUPS][GQA_HEADS][256];
+shared float subgroup_out[SUBGROUPS][GQA_HEADS][MAX_HD];
 
 float qread(uint i) {
     uint w = q[i >> 1u];
@@ -150,6 +164,36 @@ float vread(uint i) {
 }
 #endif
 
+#ifdef CSA_CACHE
+uint cache_byte(uint kind,uint off) {
+    uint packed=kind==0u?k[off/4u]:(kind==1u?current_raw[off/4u]:v[off/4u]);
+    return (packed>>(8u*(off%4u)))&255u;
+}
+float cache_e4(uint code) {
+    uint mag=code&127u, e=mag>>3u, m=mag&7u;
+    float value=e==0u?float(m)*exp2(-9.0):(1.0+float(m)*0.125)*exp2(float(int(e)-7));
+    return (code&128u)!=0u?-value:value;
+}
+float selected_value(uint query_row,uint logical,uint raw_live,uint dimension) {
+    uint base_pos=positions[0], visible=base_pos+query_row+1u;
+    if(logical<raw_live) {
+        uint source=visible-raw_live+logical;
+        uint kind=source>=base_pos?1u:0u;
+        uint row=kind==1u?source-base_pos:source%pc.kcap;
+        uint base=row*528u;
+        uint code=cache_byte(kind,base+dimension);
+        uint scale=cache_byte(kind,base+512u+dimension/32u);
+        return cache_e4(code)*exp2(float(int(scale)-127));
+    }
+    uint source=pc.segment_shift!=0u?logical-raw_live:indices[query_row*pc.top_blocks+logical-raw_live];
+    uint base=pc.vcap+source*288u;
+    uint packed=cache_byte(2u,base+dimension/2u);
+    uint code=(dimension%2u)==0u?packed&15u:packed>>4u;
+    const float levels[8]=float[8](0.0,0.5,1.0,1.5,2.0,3.0,4.0,6.0);
+    float value=levels[code&7u]*((code&8u)!=0u?-1.0:1.0);
+    return value*cache_e4(cache_byte(2u,base+256u+dimension/16u));
+}
+#endif
 uint source_row(uint row, uint logical, uint selected, uint complete) {
     uint selected_rows = selected * pc.ratio;
     if (logical < selected_rows) {
@@ -165,22 +209,34 @@ void main() {
     uint head_jobs = pc.n_head / GQA_HEADS;
     uint row = job / head_jobs;
     uint head_base = (job - row * head_jobs) * GQA_HEADS;
+    #ifdef CSA_CACHE
+    if(row>=pc.rows || pc.head_dim!=512u) return;
+#else
     if (row >= pc.rows || (pc.head_dim != 128u && pc.head_dim != 256u)) { return; }
+#endif
     uint subgroup = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
     uint group = pc.n_head / pc.n_kv;
     uint kv_head = head_base / group;
+#ifdef CSA_CACHE
+    uint visible=positions[0]+row+1u;
+    uint raw_live=min(visible,pc.kcap);
+    uint complete=pc.ratio==0u?0u:visible/pc.ratio;
+    uint selected=min(pc.top_blocks,complete);
+    uint keys=raw_live+selected;
+#else
     uint visible = pc.kv_len - pc.rows + row + 1u;
     uint complete = visible / pc.ratio;
     uint tail = visible - complete * pc.ratio;
     uint selected = min(pc.top_blocks, complete);
     uint keys = selected * pc.ratio + tail;
+#endif
     uint qbase = (row * pc.n_head + head_base) * pc.head_dim;
 
-    float qv[GQA_HEADS][8];
-    float accum[GQA_HEADS][8];
+    float qv[GQA_HEADS][COMPONENTS];
+    float accum[GQA_HEADS][COMPONENTS];
     for (uint query = 0u; query < GQA_HEADS; ++query) {
-        for (uint component = 0u; component < 8u; ++component) {
+        for (uint component = 0u; component < COMPONENTS; ++component) {
             uint d = lane + component * SUBGROUP_WIDTH;
             qv[query][component] = d < pc.head_dim
                 ? qread(qbase + query * pc.head_dim + d)
@@ -192,8 +248,13 @@ void main() {
     float local_max[GQA_HEADS];
     float local_sum[GQA_HEADS];
     for (uint query = 0u; query < GQA_HEADS; ++query) {
+#ifdef CSA_CACHE
+        local_max[query] = sinks[head_base+query];
+        local_sum[query] = subgroup==0u?1.0:0.0;
+#else
         local_max[query] = -3.402823466e+38;
         local_sum[query] = 0.0;
+#endif
     }
 #ifdef KV_SEGMENTED
     uint segment_elems = 1u << pc.segment_shift;
@@ -202,7 +263,16 @@ void main() {
     uint64_t v_address = 0ul;
 #endif
     for (uint logical = subgroup; logical < keys; logical += SUBGROUPS) {
+#ifdef CSA_CACHE
+        if(logical>=raw_live) {
+            uint index=pc.segment_shift!=0u?logical-raw_live:indices[row*pc.top_blocks+logical-raw_live];
+            if(index>=complete) continue;
+        }
+        uint src_row=0u;
+        float cache_values[COMPONENTS];
+#else
         uint src_row = source_row(row, logical, selected, complete);
+#endif
         uint kbase = (src_row * pc.n_kv + kv_head) * pc.head_dim;
 #ifdef KV_SEGMENTED
         // A physical segment contains whole 32K-token rows, so one selected KV row never crosses
@@ -220,13 +290,18 @@ void main() {
         for (uint query = 0u; query < GQA_HEADS; ++query) {
             dot[query] = 0.0;
         }
-        for (uint component = 0u; component < 8u; ++component) {
+        for (uint component = 0u; component < COMPONENTS; ++component) {
             uint d = lane + component * SUBGROUP_WIDTH;
             if (d < pc.head_dim) {
 #ifdef KV_SEGMENTED
                 float key = kread_local(k_address, local_base + d, segment_elems);
 #else
+#ifdef CSA_CACHE
+                float key = selected_value(row,logical,raw_live,d);
+                cache_values[component]=key;
+#else
                 float key = kread(kbase + d);
+#endif
 #endif
                 for (uint query = 0u; query < GQA_HEADS; ++query) {
                     dot[query] += qv[query][component] * key;
@@ -251,13 +326,17 @@ void main() {
             }
             local_sum[query] = local_sum[query] * previous_scale[query] + value_scale[query];
         }
-        for (uint component = 0u; component < 8u; ++component) {
+        for (uint component = 0u; component < COMPONENTS; ++component) {
             uint d = lane + component * SUBGROUP_WIDTH;
             if (d < pc.head_dim) {
 #ifdef KV_SEGMENTED
                 float value = vread_local(v_address, local_base + d, segment_elems);
 #else
+#ifdef CSA_CACHE
+                float value=cache_values[component];
+#else
                 float value = vread(kbase + d);
+#endif
 #endif
                 for (uint query = 0u; query < GQA_HEADS; ++query) {
                     accum[query][component] = accum[query][component] * previous_scale[query]
@@ -277,7 +356,7 @@ void main() {
         }
     }
     for (uint query = 0u; query < GQA_HEADS; ++query) {
-        for (uint component = 0u; component < 8u; ++component) {
+        for (uint component = 0u; component < COMPONENTS; ++component) {
             uint d = lane + component * SUBGROUP_WIDTH;
             if (d < pc.head_dim) {
                 subgroup_out[subgroup][query][d] = accum[query][component];
@@ -301,7 +380,7 @@ void main() {
             merged_sum += subgroup_sum[source][query] * merge_scale[source];
         }
         uint out_base = (row * pc.n_head + head_base + query) * pc.head_dim;
-        for (uint component = 0u; component < 8u; ++component) {
+        for (uint component = 0u; component < COMPONENTS; ++component) {
             uint d = lane + component * SUBGROUP_WIDTH;
             if (d < pc.head_dim) {
                 float merged = 0.0;

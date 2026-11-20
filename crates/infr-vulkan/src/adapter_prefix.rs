@@ -828,6 +828,27 @@ fn supported_op(op: &Op) -> bool {
 
 pub(super) fn supported_op_rows(op: &Op, rows: usize) -> bool {
     match op {
+        Op::Dsv4Compress {
+            rows: 1,
+            positions: Some(_),
+            ..
+        }
+        | Op::PositionedCacheWrite { input_rows: 1, .. }
+        | Op::CacheRingCopy { rows: 1, .. }
+        | Op::PositionMap { rows: 1, .. }
+        | Op::IndexedCacheAttention { rows: 1, .. }
+        | Op::IndexedCacheSelect { rows: 1, .. } => return rows == 1,
+        Op::Dsv4CacheWrite {
+            row: 0,
+            format:
+                infr_core::graph::Dsv4CacheFormat::Fp8Block32
+                | infr_core::graph::Dsv4CacheFormat::Mxfp4Block32
+                | infr_core::graph::Dsv4CacheFormat::Nvfp4Block16,
+            ..
+        } => return rows == 1,
+        Op::HyperConnectMix { rows: n, .. }
+        | Op::HyperConnectPre { rows: n, .. }
+        | Op::HyperConnectPost { rows: n, .. } => return *n as usize == rows,
         Op::Linear { m, .. } | Op::LinearPair { m, .. } => return *m as usize == rows,
         Op::QsaPrepare { rows: n, .. }
         | Op::QsaIndexer { rows: n, .. }

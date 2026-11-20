@@ -14,7 +14,7 @@ void main() {
     if (group>=p.rows*p.hc) return;
     uint t=gl_LocalInvocationIndex, row=group/p.hc, stream=group%p.hc;
     uint base=group*p.dim, keybase=(row*(p.hc+1u)+stream)*p.dim;
-    bool live=p.masked==0u || mask[row]!=0;
+    bool live=p.masked==0u || (p.masked==1u ? mask[row]!=0 : mask[row]==0);
     if (!live) {
         for (uint d=t; d<p.dim; d+=256u) y[base+d]=x[base+d];
         return;

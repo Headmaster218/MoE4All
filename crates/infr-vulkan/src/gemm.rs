@@ -4142,6 +4142,24 @@ macro_rules! qsa_spv {
     };
 }
 qsa_spv!(qsa_prepare_spv, "qsa_prepare");
+qsa_spv!(position_map_spv, "position_map");
+qsa_spv!(dsv4_compress_pos_spv, "dsv4_compress_pos");
+qsa_spv!(dsv4_compress_pos_ff_spv, "dsv4_compress_pos_ff");
+qsa_spv!(rope_pos_spv, "rope_pos");
+qsa_spv!(rope_pos_ff_spv, "rope_pos_ff");
+qsa_spv!(rope_pos_back_spv, "rope_pos_back");
+qsa_spv!(rope_pos_ff_back_spv, "rope_pos_ff_back");
+qsa_spv!(rope_pos_neox_spv, "rope_pos_neox");
+qsa_spv!(rope_pos_ff_neox_spv, "rope_pos_ff_neox");
+qsa_spv!(rope_pos_neox_back_spv, "rope_pos_neox_back");
+qsa_spv!(rope_pos_ff_neox_back_spv, "rope_pos_ff_neox_back");
+qsa_spv!(positioned_cache_mxfp4_spv, "positioned_cache_mxfp4");
+qsa_spv!(positioned_cache_nvfp4_spv, "positioned_cache_nvfp4");
+qsa_spv!(cache_ring_copy_spv, "cache_ring_copy");
+qsa_spv!(cache_index_scores_spv, "cache_index_scores");
+qsa_spv!(index_candidate_scores_spv, "index_candidate_scores");
+qsa_spv!(index_candidate_mask_spv, "index_candidate_mask");
+qsa_spv!(general_topk_2048_spv, "general_topk_2048");
 qsa_spv!(qsa_prepare_mrope_spv, "qsa_prepare_mrope");
 qsa_spv!(qsa_prepare_seg_spv, "qsa_prepare_seg");
 qsa_spv!(qsa_prepare_mrope_seg_spv, "qsa_prepare_mrope_seg");
@@ -4195,6 +4213,7 @@ qsa_spv!(qsa_gather_kq8_seg_spv, "qsa_gather_kq8_seg");
 qsa_spv!(qsa_gather_vq8_seg_spv, "qsa_gather_vq8_seg");
 qsa_spv!(qsa_gather_q8_seg_spv, "qsa_gather_q8_seg");
 qsa_spv!(qsa_attention_batch_spv, "qsa_attention_batch");
+qsa_spv!(indexed_cache_attention_spv, "indexed_cache_attention");
 qsa_spv!(qsa_attention_batch_kq8_spv, "qsa_attention_batch_kq8");
 qsa_spv!(qsa_attention_batch_vq8_spv, "qsa_attention_batch_vq8");
 qsa_spv!(qsa_attention_batch_q8_spv, "qsa_attention_batch_q8");
@@ -6524,3 +6543,37 @@ qsa_spv!(prefill_dispatch_args_spv, "moe_prefill_dispatch_args");
 qsa_spv!(prefill_khr_jobs_spv, "moe_prefill_khr_jobs");
 
 qsa_spv!(prefill_continue_spv, "moe_prefill_continue");
+
+pub(crate) fn dsv4_compress_batch_spv(state: bool, ff: bool) -> &'static [u32] {
+    macro_rules! shader {
+        ($name:literal) => {{
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            S.get_or_init(|| {
+                spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+            })
+        }};
+    }
+    match (state, ff) {
+        (false, false) => shader!("dsv4_compress_batch"),
+        (false, true) => shader!("dsv4_compress_batch_ff"),
+        (true, false) => shader!("dsv4_compress_batch_state"),
+        (true, true) => shader!("dsv4_compress_batch_state_ff"),
+    }
+}
+
+pub(crate) fn block_cache_write_spv(mode: u32) -> &'static [u32] {
+    macro_rules! shader {
+        ($name:literal) => {{
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            S.get_or_init(|| {
+                spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+            })
+        }};
+    }
+    match mode {
+        0 => shader!("block_cache_write_fp8"),
+        1 => shader!("block_cache_write_mxfp4"),
+        2 => shader!("block_cache_write_nvfp4"),
+        _ => unreachable!("invalid block cache mode"),
+    }
+}

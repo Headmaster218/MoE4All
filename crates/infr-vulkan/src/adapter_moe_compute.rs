@@ -7,11 +7,12 @@ use super::*;
 pub(super) struct Routing {
     pub params: crate::recorder::owned_topk::TopkParams,
     bias: Option<TensorId>,
+    row_bias: bool,
     hash: Option<TensorId>,
 }
 
 impl Routing {
-    pub fn from_op(op: &Op, rows: usize) -> Result<Self> {
+    pub fn from_op(op: &Op, rows: usize, graph: &Graph) -> Result<Self> {
         let Op::MoeFfn {
             n_expert,
             n_used,
@@ -48,6 +49,10 @@ impl Routing {
                 hash: expert_ids.is_some(),
             },
             bias: *exp_probs_b,
+            row_bias: exp_probs_b.is_some_and(|id| {
+                graph.desc(id).shape.len() == 2
+                    && graph.desc(id).numel() == rows * *n_expert as usize
+            }),
             hash: *expert_ids,
         })
     }
@@ -72,7 +77,7 @@ impl Routing {
             Some(id) => resolve(id)?,
             None => dummy,
         };
-        rec.moe_topk_with_tap(
+        rec.moe_topk_with_bias_layout(
             logits,
             ids,
             weights,
@@ -84,6 +89,7 @@ impl Routing {
             p.gating,
             p.norm_w,
             p.has_bias,
+            self.row_bias,
             p.groups,
             p.groups_used,
             hash,
@@ -854,7 +860,7 @@ pub(super) fn record_resident_mmq(
         experts,
         rec,
     );
-    Routing::from_op(op, rows)?.record(
+    Routing::from_op(op, rows, graph)?.record(
         rec,
         pool[&logits].as_ref(),
         pool[&ids].as_ref(),
