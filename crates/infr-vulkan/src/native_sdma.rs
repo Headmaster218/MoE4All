@@ -247,8 +247,23 @@ impl Pool {
                 2
             };
             for _ in 0..banks {
-                let buffer: Arc<dyn Buffer> =
-                    Arc::from(backend.alloc_unified_mapped_metadata(BANK_BYTES)?);
+                let buffer: Arc<dyn Buffer> = match backend
+                    .alloc_unified_mapped_metadata(BANK_BYTES)
+                {
+                    Ok(buffer) => Arc::from(buffer),
+                    Err(unified_error) => {
+                        // A mixed arena may place the entire frozen Runtime corridor in
+                        // private VRAM. IBs are bounded control storage, like mapped
+                        // predicates: use the existing budget-checked ReBAR allocator,
+                        // never a second Expert arena or an overcommit override.
+                        let (buffer, _) = backend.alloc_mapped_arena_bda(BANK_BYTES).map_err(|error| {
+                            be(format!("SDMA IB allocation: unified={unified_error}; bounded ReBAR={error}"))
+                        })?;
+                        tracing::info!(bytes = BANK_BYTES, %unified_error,
+                            "Native SDMA control bank uses budget-checked ReBAR storage");
+                        Arc::from(buffer)
+                    }
+                };
                 if !crate::pager::coherent_metadata_mapping(buffer.as_ref())? {
                     return Err(be("SDMA IB requires coherent mapped storage"));
                 }
