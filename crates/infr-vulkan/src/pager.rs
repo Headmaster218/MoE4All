@@ -4853,6 +4853,20 @@ impl MoePagerSession {
         if !self.print_stats {
             return;
         }
+        // End-of-request telemetry distinguishes physical arena capacity from Expert filler
+        // still available after live KV/runtime claims. This is outside the per-token path.
+        let memory = self.unified_pool.stats();
+        tracing::info!(
+            capacity_bytes = memory.capacity_bytes,
+            expert_bytes = memory.class_bytes(UnifiedVramClass::Expert),
+            kv_cache_bytes = memory.class_bytes(UnifiedVramClass::KvCache),
+            llm_runtime_bytes = memory.class_bytes(UnifiedVramClass::LlmRuntime),
+            prefill_bytes = memory.class_bytes(UnifiedVramClass::Prefill),
+            embedding_weight_bytes = memory.class_bytes(UnifiedVramClass::EmbeddingWeights),
+            embedding_runtime_bytes = memory.class_bytes(UnifiedVramClass::EmbeddingRuntime),
+            free_bytes = memory.free_bytes,
+            "[moe pager] unified VRAM class snapshot"
+        );
         let gpu_owned = self
             .gpu_decode_owner
             .as_ref()
