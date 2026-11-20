@@ -101,6 +101,111 @@ pub(super) enum ProjectionRole {
     Down,
 }
 
+/// Always-ready shared expert, scheduled with Hit but retaining the optimized dense Q8 math.
+/// Private pooled temporaries cannot alias a graph scratch value that still belongs to routed FFN.
+pub(super) struct DenseShared {
+    spec: PagedMoeShared,
+    gu: ScratchKey,
+    activation: ScratchKey,
+    output: ScratchKey,
+    rows: usize,
+    ne: usize,
+    nff: usize,
+}
+
+impl DenseShared {
+    pub fn requests(rows: usize, ne: usize, nff: usize) -> [(&'static str, usize); 3] {
+        [
+            ("moe_shared_dense_gu", rows * 2 * nff * 4),
+            ("moe_shared_dense_a", rows * nff * 4),
+            ("moe_shared_dense_y", rows * ne * 4),
+        ]
+    }
+
+    pub fn prepare(
+        be_: &VulkanBackend,
+        pool: &mut ScratchPool,
+        spec: PagedMoeShared,
+        rows: usize,
+        ne: usize,
+        nff: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            spec,
+            gu: pooled(pool, be_, "moe_shared_dense_gu", rows * 2 * nff * 4)?,
+            activation: pooled(pool, be_, "moe_shared_dense_a", rows * nff * 4)?,
+            output: pooled(pool, be_, "moe_shared_dense_y", rows * ne * 4)?,
+            rows,
+            ne,
+            nff,
+        })
+    }
+
+    pub fn record<'a>(
+        &self,
+        rec: &Recorder<'_>,
+        pool: &ScratchPool,
+        r: impl Fn(TensorId) -> Result<&'a dyn Buffer>,
+        input: &dyn Buffer,
+    ) -> Result<()> {
+        let _phase = infr_core::timeline::device_enabled()
+            .then(|| infr_core::timeline::device_phase_scope("expert_shared_hit_FFN"));
+        rec.linear_f32(
+            r(self.spec.gate_inp)?,
+            input,
+            r(self.spec.gate)?,
+            self.rows,
+            self.ne,
+            1,
+        );
+        rec.linear_q8_pair_mrow(
+            r(self.spec.wgate)?,
+            r(self.spec.wup)?,
+            input,
+            pool[&self.gu].as_ref(),
+            self.rows,
+            self.ne,
+            self.nff,
+        );
+        rec.silu_mul_fused(
+            pool[&self.gu].as_ref(),
+            pool[&self.activation].as_ref(),
+            self.rows,
+            self.nff,
+            None,
+        );
+        rec.linear_native_mrow(
+            infr_core::DType::Q8_0,
+            r(self.spec.wdown)?,
+            0,
+            pool[&self.activation].as_ref(),
+            pool[&self.output].as_ref(),
+            self.rows,
+            self.nff,
+            self.ne,
+        );
+        Ok(())
+    }
+
+    pub fn finish<'a>(
+        &self,
+        rec: &Recorder<'_>,
+        pool: &ScratchPool,
+        r: impl Fn(TensorId) -> Result<&'a dyn Buffer>,
+        routed: &dyn Buffer,
+    ) -> Result<()> {
+        rec.moe_shared_expert_add(
+            routed,
+            pool[&self.output].as_ref(),
+            r(self.spec.gate)?,
+            r(self.spec.dst)?,
+            self.rows,
+            self.ne,
+        );
+        Ok(())
+    }
+}
+
 /// The common Small-M FFN math. Providers supply only projection addresses/dispatches;
 /// copy, miss joins and conditional scopes stay at their actual dependency boundaries.
 #[derive(Clone, Copy)]

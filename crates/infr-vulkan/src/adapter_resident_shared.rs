@@ -72,6 +72,7 @@ pub(super) fn record(
         n_expert,
         n_used,
         n_ff_exp,
+        dst,
         ..
     } = op
     else {
@@ -84,7 +85,11 @@ pub(super) fn record(
         *n_used as usize,
     );
     let rows = graph.desc(*x).numel() / ne;
-    let slots = rows * (used + 1);
+    let dense = shared
+        .dense
+        .then(|| moe_compute::DenseShared::prepare(be_, pool, shared, rows, ne, nff))
+        .transpose()?;
+    let slots = rows * (used + usize::from(!shared.dense));
     let logits = pooled(pool, be_, "moe_paged_logits", rows * experts * 4)?;
     let ids = pooled_usage(
         pool,
@@ -120,7 +125,11 @@ pub(super) fn record(
         pool[&dummy].as_ref(),
         None,
     )?;
-    rec.linear_f32(r(shared.gate_inp)?, r(*x)?, r(shared.gate)?, rows, ne, 1);
+    if let Some(dense) = &dense {
+        dense.record(rec, pool, r, r(*x)?)?;
+    } else {
+        rec.linear_f32(r(shared.gate_inp)?, r(*x)?, r(shared.gate)?, rows, ne, 1);
+    }
     let ffn = moe_compute::SmallFfn {
         ne,
         nff,
@@ -160,7 +169,7 @@ pub(super) fn record(
             pool[&ids].as_ref(),
             used,
             0,
-            Some(r(shared_weight)?),
+            (!shared.dense).then(|| r(shared_weight)).transpose()?,
             input,
             per_slot,
             output,
@@ -186,12 +195,15 @@ pub(super) fn record(
         pool[&wts].as_ref(),
         pool[&ids].as_ref(),
         None,
-        Some(r(shared.gate)?),
-        r(shared.dst)?,
+        (!shared.dense).then(|| r(shared.gate)).transpose()?,
+        r(if shared.dense { *dst } else { shared.dst })?,
         ne,
         used,
         rows,
         false,
     );
+    if let Some(dense) = &dense {
+        dense.finish(rec, pool, r, r(*dst)?)?;
+    }
     Ok(())
 }
