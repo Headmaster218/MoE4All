@@ -108,14 +108,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         profiler.enable(profile);
         let ids = model.encode(&prompt)?;
         let (generated, stats) =
-            model.generate_backend_ids(&mut session, &ids, tokens, None, |piece| {
-                if !json {
-                    use std::io::Write;
-                    print!("{piece}");
-                    let _ = std::io::stdout().flush();
-                }
-            })?;
-        let same_tokens = reference.get_or_insert_with(|| generated.clone()) == &generated;
+            model.generate_backend_ids(&mut session, &ids, tokens, None, |_| {})?;
+        let text = model.decode(&generated)?;
+        let same_tokens = reference.as_ref().map(|first| first == &generated);
+        if reference.is_none() {
+            reference = Some(generated.clone());
+        }
         let phases = profiler.snapshot();
         let result = serde_json::json!({
             "prefill_rows": rows, "prompt_tokens": stats.n_prompt,
@@ -123,6 +121,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "prefill_tok_s": stats.n_prompt as f64 / stats.prompt_secs.max(1e-9),
             "decode_tokens": stats.n_gen, "decode_seconds": stats.decode_secs,
             "decode_tok_s": stats.n_gen as f64 / stats.decode_secs.max(1e-9),
+            "generated_token_ids": generated,
+            "generated_text": text,
             "same_greedy_tokens_as_first_case": same_tokens,
             "profile_enabled": profile,
             "warmup_before_measurement": warmup,
@@ -135,7 +135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if json {
             println!("{result}");
         } else {
-            println!();
+            println!("{text}");
             eprintln!("{result}");
         }
     }
