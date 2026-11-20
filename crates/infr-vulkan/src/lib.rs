@@ -1647,10 +1647,8 @@ impl VulkanShared {
             .map(|_| std::time::Instant::now());
         let submit_span = infr_core::timeline::span("mainqueue_vk_submit");
         let result = unsafe { self.device.queue_submit(self.queue, submits, fence) };
-        if result.is_err() {
-            if unsafe { self.device.queue_wait_idle(self.queue) }.is_ok() {
-                let _ = self.native_sdma.complete();
-            }
+        if result.is_err() && unsafe { self.device.queue_wait_idle(self.queue) }.is_ok() {
+            let _ = self.native_sdma.complete();
         }
         drop(submit_span);
         if let (Some(dispatches), Some(t0)) = (profile_dispatches, started) {

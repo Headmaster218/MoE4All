@@ -104,9 +104,9 @@ impl Device {
             context: Mutex::new(Some(Context {
                 module,
                 handle,
-                submit: unsafe { std::mem::transmute(submit) },
-                progress: unsafe { std::mem::transmute(progress) },
-                close: unsafe { std::mem::transmute(close) },
+                submit: unsafe { std::mem::transmute::<*mut c_void, Submit>(submit) },
+                progress: unsafe { std::mem::transmute::<*mut c_void, Progress>(progress) },
+                close: unsafe { std::mem::transmute::<*mut c_void, Close>(close) },
             })),
         })
     }
