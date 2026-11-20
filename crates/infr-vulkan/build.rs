@@ -2714,7 +2714,6 @@ fn main() {
         ("native_gemv_id_multi", "native_idm_q2_0", &["-DFMT_Q2_0"]),
         (
             "native_gemv_id_multi",
-        "native_gemv_id_grouped",
             "native_idm_iq2xxs",
             &["-DFMT_IQ2XXS", "-DUSE_GRID"],
         ),
