@@ -350,6 +350,50 @@ fn tail_graph_uses_a_prefix_view_of_larger_buffers() {
 }
 
 #[test]
+#[ignore = "requires pinned CPU ABI oracle; weight updates invalidate native command caching"]
+fn replacing_weights_rebuilds_the_native_plan_without_rebinding() {
+    let native = runtime();
+    let profile = native.profiler();
+    profile.enable(true);
+    let mut g = Graph::new();
+    let x = g.input(TensorDesc::new(vec![32], DType::F32));
+    let w = g.weight(TensorDesc::new(vec![32 * 32], DType::F32));
+    let y = g.output(TensorDesc::new(vec![32], DType::F32));
+    g.push(Op::Linear {
+        x,
+        weight: w,
+        dst: y,
+        m: 1,
+        in_f: 32,
+        out_f: 32,
+        w_off: 0,
+    });
+    let input = native.alloc(32 * 4, BufferUsage::Activations).unwrap();
+    let weights = native.alloc(32 * 32 * 4, BufferUsage::Weights).unwrap();
+    let output = native.alloc(32 * 4, BufferUsage::Readback).unwrap();
+    native
+        .upload(input.as_ref(), bytemuck::cast_slice(&[0.5f32; 32]))
+        .unwrap();
+    let mut b = Bindings::new();
+    b.bind(x, input.as_ref());
+    b.bind(w, weights.as_ref());
+    b.bind(y, output.as_ref());
+    let plan = native.compile(&g).unwrap();
+    for value in [0.25f32, 0.5] {
+        native
+            .upload(weights.as_ref(), bytemuck::cast_slice(&[value; 32 * 32]))
+            .unwrap();
+        native.execute(plan.as_ref(), &b).unwrap();
+        let mut actual = [0f32; 32];
+        native
+            .download(output.as_ref(), bytemuck::cast_slice_mut(&mut actual))
+            .unwrap();
+        assert_eq!(actual, [value * 16.; 32]);
+    }
+    assert_eq!(profile.snapshot().lowerings, 2);
+}
+
+#[test]
 #[ignore = "requires pinned CPU ABI oracle; bounded prefill chunks and recurrent transitions"]
 fn prefill_64_128_256_then_decode_preserves_recurrent_sequence() {
     fn graph(rows: u32) -> (Graph, Vec<(TensorId, usize)>) {

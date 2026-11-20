@@ -89,6 +89,7 @@ struct PersistentBuffer {
     len: usize,
     usage: BufferUsage,
     id: u64,
+    revision: AtomicU64,
     data: Mutex<Data>,
 }
 impl Buffer for PersistentBuffer {
@@ -118,7 +119,7 @@ struct Executable {
     _scratch: Allocation,
     graph: Handle,
     _leaves: Vec<Arc<Allocation>>,
-    ids: Vec<u64>,
+    ids: Vec<(u64, u64)>,
     position: Option<u32>,
     views: Vec<PositionView>,
     constants: Vec<(Handle, Vec<u8>)>,
@@ -693,6 +694,7 @@ impl Backend for PersistentHexagonBackend {
             len: bytes,
             usage,
             id: IDS.fetch_add(1, Ordering::Relaxed),
+            revision: AtomicU64::new(0),
             data: Mutex::new(Data {
                 pending: Vec::new(),
                 native: None,
@@ -748,6 +750,7 @@ impl Backend for PersistentHexagonBackend {
             }
             data.pending[off..off + src.len()].copy_from_slice(src);
         }
+        b.revision.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
     fn download_range(&self, b: &dyn Buffer, off: usize, dst: &mut [u8]) -> Result<()> {
@@ -846,11 +849,22 @@ impl Backend for PersistentHexagonBackend {
             .enumerate()
             .map(|(i, t)| {
                 if t.kind == TensorKind::Internal {
-                    Ok(0)
+                    Ok((0, 0))
                 } else {
                     b.get(TensorId(i as u32))
                         .ok_or_else(|| fail(format!("unbound NPU tensor {i}: {:?}", t.label)))
-                        .and_then(|b| self.own(b).map(|b| b.id))
+                        .and_then(|b| {
+                            self.own(b).map(|b| {
+                                (
+                                    b.id,
+                                    if t.kind == TensorKind::Weight {
+                                        b.revision.load(Ordering::Relaxed)
+                                    } else {
+                                        0
+                                    },
+                                )
+                            })
+                        })
                 }
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1090,7 +1104,7 @@ impl Lower<'_> {
     }
 }
 impl PersistentHexagonBackend {
-    unsafe fn lower(&self, g: &Graph, b: &Bindings, ids: Vec<u64>) -> Result<Executable> {
+    unsafe fn lower(&self, g: &Graph, b: &Bindings, ids: Vec<(u64, u64)>) -> Result<Executable> {
         let _timer = self.profile.timer(Phase::Lower);
         let a = &self.inner.shared.api;
         let capacity = g.ops.len() * 48 + g.tensors.len() * 3 + 256;
