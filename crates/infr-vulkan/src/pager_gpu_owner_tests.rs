@@ -243,7 +243,7 @@ impl Fixture {
                 Some(crate::native_sdma::Pool::new(be).expect("qualified Native control pool"));
             Some(
                 be.alloc_unified(
-                    RUNTIME_BYTES - 32 * 1024,
+                    RUNTIME_BYTES - SLOT_BYTES - 32 * 1024,
                     crate::unified::UnifiedVramClass::LlmRuntime,
                 )
                 .unwrap(),
