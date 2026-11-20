@@ -24,6 +24,13 @@ There is no runtime CPU compute fallback.
 - GDN and convolution history keep their native layouts. Upload, partial upload,
   download and generic graph consumers retain canonical engine semantics.
   No per-token CPU state copy is introduced.
+- Newly used static weights share native buffers, sized with the runtime's
+  tiled allocation size and alignment. Normal groups are bounded to 128 MiB;
+  an oversized tensor stays independent. Tensor/plan leases keep the bank alive
+  until its last consumer disappears. Unused headless-Prefill weights remain
+  deferred, and mutable KV/recurrent state is not placed in weight banks.
+  This reduces FastRPC buffers and DSP mapping-cache churn without changing
+  quantization, operator selection or the public buffer API.
 - Producer shapes are retained and safe full internal copies may become aliases.
   Partial/in-place copies remain ordered physical writes. GDN state writeback
   is adjacent to the producing operation to expose native fusion opportunities.
@@ -50,8 +57,14 @@ No new default is chosen without device measurements.
 `--profile --json` enables host Compile/Lower/Retarget/Compute-and-wait counters
 and workspace high water. Profiling is off by default. These counters include
 native host submission/synchronization and cannot identify pure DSP kernel time.
-Use `GGML_HEXAGON_PROFILE=1` on a separate short run for native operator timings,
+Use `GGML_HEXAGON_PROFILE=1` and `RUST_LOG=warn,infr_hexagon=debug` on a separate
+short run for native operator timings,
 then compare final speed with profiling disabled and identical model/input.
+`GGML_HEXAGON_PROFILE=3` additionally traces DSP buffer preparation; its large
+logs perturb wall speed. Compare DSP batch, buffer-preparation and operator
+times separately. Thread events overlap and cannot all be added as latency.
+JSON results include actual generated token IDs and decoded text. The first
+sweep case has no previous output to compare, so its comparison field is null.
 
 Initial Prefill can include deferred native weight allocation, upload and
 repacking; model-file parsing alone does not imply those steps already happened.

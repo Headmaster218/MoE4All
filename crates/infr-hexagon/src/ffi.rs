@@ -31,6 +31,12 @@ unsafe extern "C" {
     fn m4a_npu_call0(function: Handle) -> Handle;
     fn m4a_npu_device_init(function: Handle, device: Handle, params: *const c_char) -> Handle;
     fn m4a_npu_alloc_ctx(function: Handle, context: Handle, backend: Handle) -> Handle;
+    fn m4a_npu_alloc_batch(
+        function: Handle,
+        buft: Handle,
+        tensors: *mut Handle,
+        count: c_int,
+    ) -> Handle;
     fn m4a_npu_compute(function: Handle, backend: Handle, graph: Handle) -> c_int;
     fn m4a_npu_workspace_new(function: Handle, buffer_type: Handle) -> Handle;
     fn m4a_npu_workspace_alloc(function: Handle, workspace: Handle, graph: Handle) -> bool;
@@ -69,6 +75,7 @@ macro_rules! api {
             pub unsafe fn registration(&self)->Handle {m4a_npu_call0(self.ggml_backend_init as Handle)}
             pub unsafe fn device_init(&self,device:Handle,params:*const c_char)->Handle {m4a_npu_device_init(self.ggml_backend_dev_init as Handle,device,params)}
             pub unsafe fn alloc_context(&self,context:Handle,backend:Handle)->Handle {m4a_npu_alloc_ctx(self.ggml_backend_alloc_ctx_tensors as Handle,context,backend)}
+            pub unsafe fn alloc_batch(&self,buft:Handle,tensors:&mut [Handle])->Handle {m4a_npu_alloc_batch(self.ggml_backend_buft_alloc_buffer_n as Handle,buft,tensors.as_mut_ptr(),tensors.len() as c_int)}
             pub unsafe fn compute(&self,backend:Handle,graph:Handle)->c_int {m4a_npu_compute(self.ggml_backend_graph_compute as Handle,backend,graph)}
             pub unsafe fn workspace(&self,backend:Handle)->Handle {m4a_npu_workspace_new(self.ggml_gallocr_new as Handle,(self.ggml_backend_get_default_buffer_type)(backend))}
             pub unsafe fn allocate_graph(&self,workspace:Handle,graph:Handle)->bool {
@@ -134,6 +141,9 @@ api! {
     ggml_backend_free: (Handle) -> ();
     ggml_backend_graph_compute: (Handle, Handle) -> c_int;
     ggml_backend_get_default_buffer_type: (Handle) -> Handle;
+    ggml_backend_buft_alloc_buffer_n: (Handle, *mut Handle, c_int) -> Handle;
+    ggml_backend_buft_get_alloc_size: (Handle, Handle) -> usize;
+    ggml_backend_buft_get_alignment: (Handle) -> usize;
     ggml_gallocr_new: (Handle) -> Handle;
     ggml_gallocr_free: (Handle) -> ();
     ggml_gallocr_alloc_graph: (Handle, Handle) -> bool;

@@ -58,6 +58,9 @@ extern "C" void *m4a_npu_device_init(void *fn,void *device,const char *params) n
 extern "C" void *m4a_npu_alloc_ctx(void *fn,void *context,void *backend) noexcept {
     return guarded([=]{return reinterpret_cast<void *(*)(void *,void *)>(fn)(context,backend);},static_cast<void *>(nullptr));
 }
+extern "C" void *m4a_npu_alloc_batch(void *fn,void *buft,void **tensors,int count) noexcept {
+    return guarded([=]{return reinterpret_cast<void *(*)(void *,void **,int)>(fn)(buft,tensors,count);},static_cast<void *>(nullptr));
+}
 extern "C" int m4a_npu_compute(void *fn,void *backend,void *graph) noexcept {
     return guarded([=]{return reinterpret_cast<int (*)(void *,void *)>(fn)(backend,graph);},-1000);
 }

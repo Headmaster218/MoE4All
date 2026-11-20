@@ -6,6 +6,110 @@ fn runtime() -> PersistentHexagonBackend {
 }
 
 #[test]
+fn weight_banks_bound_normal_groups_and_isolate_oversized_tensors() {
+    assert!(weight_bank_counts(&[], 128).is_empty());
+    assert_eq!(
+        weight_bank_counts(&[64, 64, 256, 1, 127, 1], 128),
+        [2, 1, 2, 1]
+    );
+    assert_eq!(weight_bank_counts(&[usize::MAX, 1], 128), [1, 1]);
+}
+
+#[test]
+#[ignore = "requires pinned CPU ABI oracle; bank ownership across plan and sibling release"]
+fn packed_weights_outlive_siblings_and_defer_unused_bindings() {
+    let native = runtime();
+    let mut g = Graph::new();
+    let f = |n| TensorDesc::new(vec![n], DType::F32);
+    let x = g.input(f(32));
+    let w0 = g.weight(f(32 * 32));
+    let w1 = g.weight(f(32 * 32));
+    let unused = g.weight(f(32 * 32));
+    let a = g.internal(f(32));
+    let y = g.output(f(32));
+    for (input, weight, dst) in [(x, w0, a), (a, w1, y)] {
+        g.push(Op::Linear {
+            x: input,
+            weight,
+            dst,
+            m: 1,
+            in_f: 32,
+            out_f: 32,
+            w_off: 0,
+        });
+    }
+    let input = native.alloc(128, BufferUsage::Activations).unwrap();
+    let output = native.alloc(128, BufferUsage::Readback).unwrap();
+    let first = native.alloc(4096, BufferUsage::Weights).unwrap();
+    let second = native.alloc(4096, BufferUsage::HostWeights).unwrap();
+    let deferred = native.alloc(4096, BufferUsage::Weights).unwrap();
+    native
+        .upload(input.as_ref(), bytemuck::cast_slice(&[0.5f32; 32]))
+        .unwrap();
+    for weight in [&first, &second] {
+        native
+            .upload(weight.as_ref(), bytemuck::cast_slice(&[0.25f32; 1024]))
+            .unwrap();
+    }
+    let mut b = Bindings::new();
+    for (id, buffer) in [
+        (x, &input),
+        (w0, &first),
+        (w1, &second),
+        (unused, &deferred),
+        (y, &output),
+    ] {
+        b.bind(id, buffer.as_ref());
+    }
+    let plan = native.compile(&g).unwrap();
+    native.execute(plan.as_ref(), &b).unwrap();
+    drop(b);
+    let (bank, allocation) = {
+        let first = native.own(first.as_ref()).unwrap().data.lock().unwrap();
+        let second = native.own(second.as_ref()).unwrap().data.lock().unwrap();
+        let aa = first.native.as_ref().unwrap();
+        let bb = second.native.as_ref().unwrap();
+        assert!(aa.buffer.is_null() && bb.buffer.is_null());
+        assert!(Arc::ptr_eq(
+            aa.bank.as_ref().unwrap(),
+            bb.bank.as_ref().unwrap()
+        ));
+        (Arc::downgrade(aa.bank.as_ref().unwrap()), bb.clone())
+    };
+    assert!(native
+        .own(deferred.as_ref())
+        .unwrap()
+        .data
+        .lock()
+        .unwrap()
+        .native
+        .is_none());
+    drop(plan);
+    drop(first);
+    drop(second);
+    assert!(bank.upgrade().is_some());
+    // The remaining tensor still reads correctly after both handles and its
+    // original graph disappear. Its metadata does not own sibling contexts.
+    let mut values = [0f32; 1024];
+    unsafe {
+        (native.inner.shared.api.ggml_backend_tensor_get)(
+            allocation.tensor,
+            values.as_mut_ptr().cast(),
+            0,
+            4096,
+        );
+    }
+    assert_eq!(values, [0.25f32; 1024]);
+    drop(allocation);
+    assert!(bank.upgrade().is_none());
+    let mut actual = [0f32; 32];
+    native
+        .download(output.as_ref(), bytemuck::cast_slice_mut(&mut actual))
+        .unwrap();
+    assert_eq!(actual, [32f32; 32]);
+}
+
+#[test]
 fn backend_state_layout_roundtrips_non_square_and_multiple_heads() {
     let layout = StateLayout::Transposed {
         rows: 3,

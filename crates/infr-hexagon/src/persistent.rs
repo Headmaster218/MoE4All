@@ -53,10 +53,24 @@ impl StateLayout {
     }
 }
 
+// Static tensors retain their bank independently of graph metadata and sibling
+// tensor handles. Mutable state/workspace never shares a weight bank.
+struct WeightBank {
+    api: Arc<Api>,
+    buffer: Handle,
+}
+unsafe impl Send for WeightBank {}
+unsafe impl Sync for WeightBank {}
+impl Drop for WeightBank {
+    fn drop(&mut self) {
+        unsafe { (self.api.ggml_backend_buffer_free)(self.buffer) }
+    }
+}
 struct Allocation {
     api: Arc<Api>,
     context: Handle,
     buffer: Handle,
+    bank: Option<Arc<WeightBank>>,
     tensor: Handle,
     format: DType,
     shape: Vec<i64>,
@@ -67,6 +81,7 @@ unsafe impl Sync for Allocation {}
 impl Drop for Allocation {
     fn drop(&mut self) {
         unsafe {
+            self.bank.take();
             if !self.buffer.is_null() {
                 (self.api.ggml_backend_buffer_free)(self.buffer);
             }
@@ -489,6 +504,24 @@ impl PersistentHexagonBackend {
             return Ok(a.clone());
         }
         let a = &self.inner.shared.api;
+        let mut allocation = self.tensor_metadata(b, d, shape, layout)?;
+        allocation.buffer = nonnull(
+            a.alloc_context(allocation.context, self.inner.shared.backend),
+            "persistent NPU storage",
+        )?;
+        if matches!(b.usage, BufferUsage::Weights | BufferUsage::HostWeights) {
+            (a.ggml_backend_buffer_set_usage)(allocation.buffer, 1);
+        }
+        self.initialize_tensor(&mut data, allocation)
+    }
+    unsafe fn tensor_metadata(
+        &self,
+        b: &PersistentBuffer,
+        d: DType,
+        shape: &[i64],
+        layout: StateLayout,
+    ) -> Result<Allocation> {
+        let a = &self.inner.shared.api;
         let ctx = nonnull(
             (a.ggml_init)(InitParams {
                 mem_size: (a.ggml_tensor_overhead)() * 8,
@@ -501,6 +534,7 @@ impl PersistentHexagonBackend {
             api: a.clone(),
             context: ctx,
             buffer: null_mut(),
+            bank: None,
             tensor: null_mut(),
             format: d,
             shape: Vec::new(),
@@ -523,13 +557,15 @@ impl PersistentHexagonBackend {
         if (a.ggml_nbytes)(allocation.tensor) > b.len {
             return Err(fail("native tensor exceeds logical allocation"));
         }
-        allocation.buffer = nonnull(
-            a.alloc_context(ctx, self.inner.shared.backend),
-            "persistent NPU storage",
-        )?;
-        if matches!(b.usage, BufferUsage::Weights | BufferUsage::HostWeights) {
-            (a.ggml_backend_buffer_set_usage)(allocation.buffer, 1);
-        }
+        Ok(allocation)
+    }
+    unsafe fn initialize_tensor(
+        &self,
+        data: &mut Data,
+        allocation: Allocation,
+    ) -> Result<Arc<Allocation>> {
+        let a = &self.inner.shared.api;
+        let layout = allocation.layout;
         let bytes = (a.ggml_nbytes)(allocation.tensor);
         // A zero-filled buffer is a real initialized state, including KV and GDN.
         // Do not retain a second host copy after the first native upload.
@@ -561,6 +597,114 @@ impl PersistentHexagonBackend {
         data.native = Some(allocation.clone());
         Ok(allocation)
     }
+
+    // A separate FastRPC buffer per weight exceeds the DSP's 64-entry mapping
+    // cache. Group newly used static weights in graph order, using native tiled
+    // sizes/alignment rather than GGUF bytes. A large tensor gets its own bank;
+    // this cap is not a capacity reservation and never splits a tensor.
+    unsafe fn materialize_weights(
+        &self,
+        g: &Graph,
+        bindings: &Bindings,
+        active: &[bool],
+        widths: &[Option<u32>],
+    ) -> Result<()> {
+        const BANK_BYTES: usize = 128 * 1024 * 1024;
+        let a = &self.inner.shared.api;
+        let buft = (a.ggml_backend_get_default_buffer_type)(self.inner.shared.backend);
+        let alignment = (a.ggml_backend_buft_get_alignment)(buft);
+        if alignment == 0 {
+            return Err(fail("invalid NPU weight alignment"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        let mut sizes = Vec::new();
+        for (i, t) in g.tensors.iter().enumerate() {
+            if !active[i] || t.kind != TensorKind::Weight {
+                continue;
+            }
+            let id = TensorId(i as u32);
+            let b = self.own(bindings.get(id).ok_or_else(|| fail("unbound NPU weight"))?)?;
+            if !matches!(b.usage, BufferUsage::Weights | BufferUsage::HostWeights)
+                || !seen.insert(b.id)
+            {
+                continue;
+            }
+            if b.data
+                .lock()
+                .map_err(|_| fail("NPU buffer lock poisoned"))?
+                .native
+                .is_some()
+            {
+                continue;
+            }
+            let count = elements(g, id)?;
+            if storage(t.desc.dtype, count)? > b.len {
+                return Err(fail("NPU binding shorter than declaration"));
+            }
+            let shape = if let Some(width) = widths[i] {
+                if width == 0 || count % width as usize != 0 {
+                    return Err(fail("invalid native weight row"));
+                }
+                storage(t.desc.dtype, width as usize)?;
+                vec![width as i64, (count / width as usize) as i64]
+            } else {
+                vec![count as i64]
+            };
+            let allocation =
+                self.tensor_metadata(b, t.desc.dtype, &shape, StateLayout::Canonical)?;
+            let size = (a.ggml_backend_buft_get_alloc_size)(buft, allocation.tensor);
+            let padded = size
+                .checked_add(alignment - 1)
+                .and_then(|s| (s / alignment).checked_mul(alignment))
+                .ok_or_else(|| fail("NPU weight size overflow"))?;
+            sizes.push(padded);
+            pending.push((b, allocation));
+        }
+        let mut offset = 0;
+        for count in weight_bank_counts(&sizes, BANK_BYTES) {
+            let group = pending.drain(..count).collect::<Vec<_>>();
+            let mut tensors = group.iter().map(|(_, a)| a.tensor).collect::<Vec<_>>();
+            let bank = Arc::new(WeightBank {
+                api: a.clone(),
+                buffer: nonnull(a.alloc_batch(buft, &mut tensors), "NPU weight bank")?,
+            });
+            (a.ggml_backend_buffer_set_usage)(bank.buffer, 1);
+            tracing::debug!(
+                weights = count,
+                bytes = (a.ggml_backend_buffer_get_size)(bank.buffer),
+                first_weight = offset,
+                "NPU packed weight bank"
+            );
+            for (b, mut allocation) in group {
+                allocation.bank = Some(bank.clone());
+                let mut data = b
+                    .data
+                    .lock()
+                    .map_err(|_| fail("NPU buffer lock poisoned"))?;
+                self.initialize_tensor(&mut data, allocation)?;
+            }
+            offset += count;
+        }
+        Ok(())
+    }
+}
+fn weight_bank_counts(sizes: &[usize], cap: usize) -> Vec<usize> {
+    let mut result = Vec::new();
+    let (mut bytes, mut count) = (0usize, 0);
+    for &size in sizes {
+        if count != 0 && size > cap.saturating_sub(bytes) {
+            result.push(count);
+            bytes = 0;
+            count = 0;
+        }
+        bytes = bytes.saturating_add(size);
+        count += 1;
+    }
+    if count != 0 {
+        result.push(count);
+    }
+    result
 }
 fn native_dtype(d: DType) -> Result<i32> {
     match d {
@@ -1104,6 +1248,7 @@ impl PersistentHexagonBackend {
             api: a.clone(),
             context: c,
             buffer: null_mut(),
+            bank: None,
             tensor: null_mut(),
             format: DType::F32,
             shape: Vec::new(),
@@ -1189,6 +1334,7 @@ impl PersistentHexagonBackend {
                 _ => {}
             }
         }
+        self.materialize_weights(g, b, &active, &weight_widths)?;
         for (i, t) in g.tensors.iter().enumerate() {
             // Shared model graphs declare weights for all phases. In a headless
             // Prefill chunk the LM head is unused and its matrix width is not
