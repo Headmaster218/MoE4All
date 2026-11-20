@@ -101,6 +101,57 @@ pub(super) enum ProjectionRole {
     Down,
 }
 
+pub(super) fn row_reuse_enabled(be_: &VulkanBackend, graph: &Graph, op: &Op) -> bool {
+    let Op::MoeFfn {
+        x,
+        ne,
+        gate_exps,
+        up_exps,
+        down_exps,
+        ..
+    } = op
+    else {
+        return false;
+    };
+    let rows = graph.desc(*x).numel() / *ne as usize;
+    be_.cfg().kernels.vulkan.gemv.id_grouped
+        && !graph.mtp_verify
+        && (2..=8).contains(&rows)
+        && !paged_mmq_selected(graph, op, moe_small_m_threshold(be_), be_.caps().i8_dot)
+        && [*gate_exps, *up_exps, *down_exps]
+            .into_iter()
+            .enumerate()
+            .any(|(role, id)| {
+                crate::recorder::expert_groups::selected_nr(graph.desc(id).dtype, rows, role == 2)
+                    .is_some()
+            })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reused_projection(
+    rec: &Recorder<'_>,
+    dtype: infr_core::DType,
+    lut: &dyn Buffer,
+    lut_base: usize,
+    ids: &dyn Buffer,
+    used: usize,
+    input: &dyn Buffer,
+    per_slot: bool,
+    output: &dyn Buffer,
+    k: usize,
+    n: usize,
+    rows: usize,
+    mask: u32,
+    mask_bank: u32,
+) -> bool {
+    let Some(nr) = crate::recorder::expert_groups::selected_nr(dtype, rows, per_slot) else {
+        return false;
+    };
+    rec.linear_native_id_grouped(
+        dtype, lut, lut_base, ids, used, input, per_slot, output, k, n, rows, mask, mask_bank, nr,
+    )
+}
+
 /// Always-ready shared expert, scheduled with Hit but retaining the optimized dense Q8 math.
 /// Private pooled temporaries cannot alias a graph scratch value that still belongs to routed FFN.
 pub(super) struct DenseShared {
@@ -1078,7 +1129,29 @@ pub(super) fn projection(
     rows: usize,
     active_mask: u32,
     row_mask_bank: u32,
+    row_reuse: bool,
 ) {
+    if shared.is_none()
+        && row_reuse
+        && reused_projection(
+            rec,
+            dtype,
+            lut,
+            lut_base,
+            ids,
+            n_used,
+            x,
+            x_per_slot,
+            y,
+            in_f,
+            out_f,
+            rows,
+            active_mask,
+            row_mask_bank,
+        )
+    {
+        return;
+    }
     if let Some(shared) = shared {
         rec.linear_native_id_multi_paged_shared_for_verify(
             dtype,

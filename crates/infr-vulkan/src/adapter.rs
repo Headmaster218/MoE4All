@@ -10146,6 +10146,7 @@ fn lower_op(
             };
             let abuf = sm_buf(pool, be_, no_pool, "moe_paged_a", n_slots * nff)?;
             let ybuf = sm_buf(pool, be_, no_pool, "moe_paged_y", n_slots * ne)?;
+            let row_reuse = !no_pool && moe_compute::row_reuse_enabled(be_, graph, op);
             // All `sm_buf` allocations are done — from here `pool` is only indexed immutably (via
             // `SmB::get`), so multiple pooled buffers can be resolved at once (the batched arm's
             // `pool[&k]` discipline).
@@ -10201,6 +10202,35 @@ fn lower_op(
                     moe_compute::ProjectionRole::Up => (udt, *up_exps, stride),
                     moe_compute::ProjectionRole::Down => (ddt, *down_exps, down_stride),
                 };
+                if row_reuse
+                    && crate::recorder::expert_groups::selected_nr(dtype, rows, per_slot).is_some()
+                {
+                    if let Ok(table) = moe_compute::addresses(
+                        be_,
+                        r(bank)?,
+                        n_expert_local,
+                        crate::recorder::expert_stride_bytes(dtype, expert_stride) as usize,
+                    ) {
+                        if moe_compute::reused_projection(
+                            rec,
+                            dtype,
+                            table.as_ref(),
+                            0,
+                            ids.get(pool),
+                            n_used,
+                            input,
+                            per_slot,
+                            output,
+                            k,
+                            n,
+                            rows,
+                            u32::MAX,
+                            0,
+                        ) {
+                            return Ok(());
+                        }
+                    }
+                }
                 rec.linear_native_id_multi(
                     dtype,
                     r(bank)?,
@@ -16724,7 +16754,6 @@ fn owned_recovery_scratch_ready(
         ("moe_paged_y", slots * ne * 4),
     ];
     owned_recovery_scratch_capacities_ready(pool, &requests)
-
 }
 
 fn owned_recovery_scratch_capacities_ready(pool: &ScratchPool, requests: &[(&str, usize)]) -> bool {
@@ -19564,6 +19593,7 @@ fn execute_paged_moe<'a>(
     let has_bias = routing.params.has_bias;
     let hash = routing.params.hash;
     let dummy_key = pooled(pool, be_, "moe_dummy", 4)?;
+    let row_reuse = moe_compute::row_reuse_enabled(be_, graph, op);
     if swiglu_clamp.is_some() && (matches!(act, Activation::Sigmoid) || *weight_before) {
         return Err(be(
             "vulkan adapter: paged MoeFfn swiglu_clamp needs a gated SiLU/GELU with \
@@ -20229,6 +20259,9 @@ fn execute_paged_moe<'a>(
             };
             let dtype = [gdt, udt, ddt][index];
             let shared_weight = [shared_wgate, shared_wup, shared_wdown][index];
+            // Preserve the separately qualified CU-copy GU overlap; Down and Miss share reuse.
+            let grouping = row_reuse
+                && (!overlap || native_sdma || per_slot || mask_bank != MOE_ROW_MASK_HITS);
             if let Some(role) = pair_role.filter(|_| use_pair) {
                 pair_admission::linear(
                     graph.mtp_verify && !graph.independent_rows,
@@ -20251,6 +20284,7 @@ fn execute_paged_moe<'a>(
                     rows,
                     mask,
                     mask_bank,
+                    grouping,
                 );
             } else {
                 moe_compute::projection(
@@ -20272,6 +20306,7 @@ fn execute_paged_moe<'a>(
                     rows,
                     mask,
                     mask_bank,
+                    grouping,
                 );
             }
             Ok(())
@@ -20944,6 +20979,7 @@ fn execute_paged_moe<'a>(
                             rows,
                             first_mask,
                             first_row_mask_bank,
+                            row_reuse,
                         );
                         Ok(())
                     };
@@ -21143,6 +21179,7 @@ fn execute_paged_moe<'a>(
                         rows,
                         active_mask,
                         row_mask_bank,
+                        row_reuse,
                     );
                 }
             }
@@ -21373,6 +21410,7 @@ fn execute_paged_moe<'a>(
                 rows,
                 active_mask,
                 row_mask_bank,
+                row_reuse,
             );
         } else {
             moe_compute::projection(
@@ -21394,6 +21432,7 @@ fn execute_paged_moe<'a>(
                 rows,
                 active_mask,
                 row_mask_bank,
+                row_reuse,
             );
         }
         Ok(())

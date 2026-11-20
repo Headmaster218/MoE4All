@@ -262,6 +262,58 @@ pub(crate) fn native_mrow_q8_pair_spv(rows: usize) -> (&'static str, &'static [u
     }
 }
 
+pub(crate) fn native_grouped_spv(
+    dtype: infr_core::DType,
+    nr: u32,
+    buffer: bool,
+) -> Option<(&'static str, &'static [u32])> {
+    use infr_core::DType::*;
+    macro_rules! words {
+        ($name:expr) => {{
+            static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+            Some((
+                $name,
+                WORDS
+                    .get_or_init(|| {
+                        spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                    })
+                    .as_slice(),
+            ))
+        }};
+    }
+    macro_rules! variant {
+        ($fmt:literal) => {
+            match nr {
+                1 => words!(concat!("native_grouped_", $fmt, "_nr1_direct")),
+                2 => words!(concat!("native_grouped_", $fmt, "_nr2_direct")),
+                4 => words!(concat!("native_grouped_", $fmt, "_nr4_direct")),
+                8 => words!(concat!("native_grouped_", $fmt, "_nr8_direct")),
+                _ => None,
+            }
+        };
+    }
+    match dtype {
+        Q8_0 => variant!("q8_0"),
+        Q4_0 => variant!("q4_0"),
+        Q4_1 => variant!("q4_1"),
+        Q5_0 => variant!("q5_0"),
+        Q5_1 => variant!("q5_1"),
+        Q2K => variant!("q2k"),
+        Q3K => variant!("q3k"),
+        Q4K => variant!("q4k"),
+        Q5K => variant!("q5k"),
+        Q6K => variant!("q6k"),
+        Bf16 => variant!("bf16"),
+        Iq2S if buffer => variant!("iq2s_buffer"),
+        Iq2S => variant!("iq2s"),
+        Iq3S if buffer => variant!("iq3s_buffer"),
+        Iq3S => variant!("iq3s"),
+        Iq4Nl => variant!("iq4nl"),
+        Iq4Xs => variant!("iq4xs"),
+        _ => None,
+    }
+}
+
 /// SPIR-V (kernel-cache name + words) for [`native_mrow_kernel_name`]'s pick — the multi-row GEMV's
 /// weight read from a `bufferDeviceAddress` arena; the sole weight build. Production dispatches it
 /// via [`crate::recorder::Recorder::linear_native_mrow`]; parity tests call the streamed entry
