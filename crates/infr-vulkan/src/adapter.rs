@@ -2441,6 +2441,20 @@ fn paged_mmq_scratch_requests(
 /// maximum capacity for each tag is live.
 fn paged_moe_scratch_requests(be_: &VulkanBackend, graph: &Graph) -> Vec<(&'static str, usize)> {
     let mut maxima = HashMap::<&'static str, usize>::new();
+    for (index, shared) in paged_moe_shared_candidates(graph, false).filter(|(_, s)| s.dense) {
+        let Op::MoeFfn {
+            x, ne, n_ff_exp, ..
+        } = graph.ops[index]
+        else {
+            unreachable!()
+        };
+        let rows = graph.desc(x).numel() / ne as usize;
+        for (tag, bytes) in moe_compute::DenseShared::requests(rows, ne as usize, n_ff_exp as usize)
+        {
+            record_scratch_max(&mut maxima, tag, bytes);
+        }
+        debug_assert!(shared.dense);
+    }
     for op in &graph.ops {
         let Some(requests) = paged_mmq_scratch_requests(be_, graph, op) else {
             continue;
@@ -17216,6 +17230,7 @@ fn owned_recovery_scratch_ready(
         ("moe_paged_y", slots * ne * 4),
     ];
     owned_recovery_scratch_capacities_ready(pool, &requests)
+
 }
 
 fn owned_recovery_scratch_capacities_ready(pool: &ScratchPool, requests: &[(&str, usize)]) -> bool {
@@ -17259,7 +17274,7 @@ impl ResidentChunk {
                 graph,
                 graph.ops.get(*op_idx)?,
                 pool,
-                shared_ops.contains_key(op_idx),
+                shared_ops.get(op_idx).is_some_and(|s| !s.dense),
             )
         {
             return None;
@@ -19695,6 +19710,8 @@ struct PagedMoeShared {
     wup: TensorId,
     wdown: TensorId,
     dst: TensorId,
+    // Dense multi-row Q8 retains its weight reuse instead of adding one GEMV per token.
+    dense: bool,
 }
 
 fn paged_moe_shared_candidates(
@@ -19791,7 +19808,11 @@ fn paged_moe_shared_at_with_policy(
     {
         return None;
     }
+    let dense = rows > 1 && !graph.mtp_verify;
     let supported_routed = |id: TensorId| {
+        if dense {
+            return native_idm_paged_kernel_name(graph.desc(id).dtype).is_some();
+        }
         matches!(
             graph.desc(id).dtype,
             infr_core::DType::Q5K
@@ -19826,7 +19847,8 @@ fn paged_moe_shared_at_with_policy(
         && graph.desc(*gate_exps).dtype == infr_core::DType::Iq2S
         && graph.desc(*up_exps).dtype == infr_core::DType::Iq2S
         && graph.desc(*down_exps).dtype == infr_core::DType::Iq4Nl;
-    if rows > 1
+    if !dense
+        && rows > 1
         && !verify_iq2_nr8
         && (is_new_iq(*gate_exps) || is_new_iq(*up_exps) || is_new_iq(*down_exps))
     {
@@ -19951,6 +19973,7 @@ fn paged_moe_shared_at_with_policy(
         wup: *wup,
         wdown: *wdown,
         dst: *dst,
+        dense,
     })
 }
 
@@ -20010,6 +20033,11 @@ fn execute_paged_moe<'a>(
     );
     let rows = graph.desc(*x).numel() / ne;
     let n_slots = rows * n_used;
+    let dense_shared = shared
+        .filter(|s| s.dense)
+        .map(|s| moe_compute::DenseShared::prepare(be_, pool, s, rows, ne, nff))
+        .transpose()?;
+    let shared = shared.filter(|s| !s.dense);
     // MoE has no cross-row recurrence. The same per-row hit/miss masks used by parallel decode are
     // therefore valid for a short causal VERIFY batch too; attention and DeltaNet remain on their
     // original causal graph paths outside this local op.
@@ -20283,6 +20311,11 @@ fn execute_paged_moe<'a>(
             // One scalar raw gate logit per row. It is independent of top-k and remains a tiny
             // dense F32 projection; only the three large shared matrices join the routed slots.
             rc.linear_f32(r(shared.gate_inp)?, r(*x)?, r(shared.gate)?, rows, ne, 1);
+        }
+        if ps.gpu_route.is_none() {
+            if let Some(dense) = &dense_shared {
+                dense.record(rc, pool, r, r(*x)?)?;
+            }
         }
     }
 
@@ -20790,6 +20823,11 @@ fn execute_paged_moe<'a>(
         }
         // The scope joins BDA payload writes and hit Gate/Up before dependent FFN work.
         drop(independent);
+        if resume_ids.is_none() {
+            if let Some(dense) = &dense_shared {
+                dense.record(rc, pool, r, xb)?;
+            }
+        }
         if let Some(plan) = &splitk_plan {
             plan.reduce(rc);
         } else {
@@ -20897,6 +20935,10 @@ fn execute_paged_moe<'a>(
             rows,
             *weight_before,
         );
+
+        if let Some(dense) = &dense_shared {
+            dense.finish(rc, pool, r, r(*dst)?)?;
+        }
 
         let recovery_notice = (
             route.ordinal,
@@ -21992,6 +22034,9 @@ fn execute_paged_moe<'a>(
             *weight_before,
         );
     }
+    if let Some(dense) = &dense_shared {
+        dense.finish(rec2, pool, r, r(*dst)?)?;
+    }
     if layer_stream {
         prefetch_next_moe_layer(be_, rec, ps, pool, gate_id, graph.prefill_next_chunk)?;
     } else if rows <= MOE_HIT_FIRST_MAX_ROWS
@@ -22355,9 +22400,18 @@ mod tests {
                     .collect::<Vec<_>>();
                 let filtered = paged_moe_shared_candidates(&graph, false).collect::<Vec<_>>();
                 assert_eq!(filtered, original, "rows={rows}, dtype={dtype:?}");
-                let supported = rows <= 8
-                    && matches!(dtype, DType::Q5K | DType::Q6K | DType::Iq4Xs)
-                    || rows == 1 && matches!(dtype, DType::Iq2S | DType::Iq3S | DType::Iq4Nl);
+                let supported = (2..=8).contains(&rows)
+                    && native_idm_paged_kernel_name(dtype).is_some()
+                    || rows == 1
+                        && matches!(
+                            dtype,
+                            DType::Q5K
+                                | DType::Q6K
+                                | DType::Iq4Xs
+                                | DType::Iq2S
+                                | DType::Iq3S
+                                | DType::Iq4Nl
+                        );
                 assert_eq!(filtered.len(), if supported { 2 } else { 0 });
                 if supported {
                     assert_eq!(

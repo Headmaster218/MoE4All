@@ -5336,6 +5336,13 @@ fn main() {
             }
         })
         .collect();
+    for mr in [2, 4, 8] {
+        builds.push((
+            "native_gemv_mrow".to_owned(),
+            format!("native_mrow_q8_pair_m{mr}"),
+            vec!["-DFMT_Q8_0".to_owned(), "-DPAIRED".to_owned(), format!("-DMR={mr}")],
+        ));
+    }
     for (name, defines) in [
         (
             "gpu_owned_hit_splitk_iq2s_32",

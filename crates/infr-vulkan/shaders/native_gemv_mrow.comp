@@ -29,6 +29,9 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 // w_base keeps its within-slot element-offset meaning.
 layout(push_constant) uniform PC {
     uint rows; uint in_f; uint out_f; uint w_base; uint arena_lo; uint arena_hi;
+#ifdef PAIRED
+    uint second_lo; uint second_hi;
+#endif
 } pc;
 // Activations as vec4 (in_f % 32 == 0, so every row/sub-block boundary is vec4-aligned): 8 wide
 // loads per (row, sub-block) instead of 32 scalar ones — at m=8 the inner loop is issue-bound
@@ -60,7 +63,13 @@ void main() {
     if (o >= pc.out_f) { return; }
     uint t = gl_LocalInvocationID.x;
     w_addr = arena_base(pc.arena_lo, pc.arena_hi); // resident slot base byte address; NO slot multiply
+#ifdef PAIRED
+    uint width = pc.out_f / 2u;
+    if (o >= width) { w_addr = arena_base(pc.second_lo, pc.second_hi); }
+    uint wbase = pc.w_base + (o % width) * pc.in_f;
+#else
     uint wbase = pc.w_base + o * pc.in_f;
+#endif
     uint nsub = pc.in_f / 32u;
     uint in_f4 = pc.in_f >> 2u;
     float acc[MAX_ROWS];

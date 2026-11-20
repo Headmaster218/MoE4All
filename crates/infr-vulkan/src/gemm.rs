@@ -240,6 +240,28 @@ pub(crate) fn native_q8_wave32_spv(res: bool, nr: u32) -> Option<(&'static str, 
     })
 }
 
+/// Q8 Gate/Up projections sharing one input and the same dense multi-row weight reuse.
+pub(crate) fn native_mrow_q8_pair_spv(rows: usize) -> (&'static str, &'static [u32]) {
+    macro_rules! variant {
+        ($name:literal) => {{
+            static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                $name,
+                WORDS
+                    .get_or_init(|| {
+                        spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                    })
+                    .as_slice(),
+            )
+        }};
+    }
+    match rows {
+        2 => variant!("native_mrow_q8_pair_m2"),
+        3..=4 => variant!("native_mrow_q8_pair_m4"),
+        _ => variant!("native_mrow_q8_pair_m8"),
+    }
+}
+
 /// SPIR-V (kernel-cache name + words) for [`native_mrow_kernel_name`]'s pick — the multi-row GEMV's
 /// weight read from a `bufferDeviceAddress` arena; the sole weight build. Production dispatches it
 /// via [`crate::recorder::Recorder::linear_native_mrow`]; parity tests call the streamed entry

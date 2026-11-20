@@ -141,10 +141,20 @@ impl SharedGraph {
 fn resident_shared_graph_rows_and_formats() {
     let be = VulkanBackend::new_on(0).unwrap();
     for rows in [1, 2, 4, 8] {
-        for dtype in [DType::Q5K, DType::Q6K, DType::Iq3S] {
+        for dtype in [
+            DType::Q4K,
+            DType::Q5K,
+            DType::Q6K,
+            DType::Q8_0,
+            DType::Iq2S,
+            DType::Iq3S,
+        ] {
             let f = SharedGraph::new(rows, dtype);
             let recognized = paged_moe_shared_at(&f.graph, 0).is_some();
-            assert_eq!(recognized, rows == 1 || dtype != DType::Iq3S);
+            assert_eq!(
+                recognized,
+                rows > 1 || matches!(dtype, DType::Q5K | DType::Q6K | DType::Iq2S | DType::Iq3S)
+            );
             let vals = |n: usize, scale: f32| {
                 (0..n)
                     .map(|i| ((i * 17 % 131) as f32 - 65.0) * scale)
