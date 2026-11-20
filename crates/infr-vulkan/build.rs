@@ -5292,6 +5292,7 @@ fn main() {
         "attn_partial",
         "native_gemv_id",
         "native_gemv_id_multi",
+        "native_gemv_id_grouped",
         "native_gemv_mrow",
         "native_mmv_mrow",
     ];
