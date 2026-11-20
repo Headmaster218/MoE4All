@@ -5764,7 +5764,10 @@ fn main() {
                     .args(args)
                     .status()
                     .expect("failed to run glslc — install shaderc (provides glslc)");
-                assert!(status.success(), "glslc failed for {src}");
+                assert!(
+                    status.success(),
+                    "glslc failed for {src}: status={status}; args={args:?}"
+                );
             });
         }
     });
