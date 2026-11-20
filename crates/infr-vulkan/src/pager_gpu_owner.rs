@@ -149,6 +149,7 @@ pub(crate) struct OwnedSeed {
     pub nodes: Vec<u32>,
     pub blocks: Vec<u32>,
     pub state: OwnedState,
+    pub native_sdma: Option<Arc<crate::native_sdma::Pool>>,
 }
 
 pub(crate) struct OwnedState {
@@ -784,6 +785,7 @@ pub(crate) fn seed(session: &MoePagerSession, generation: u64) -> Result<OwnedSe
     Ok(OwnedSeed {
         nodes,
         blocks,
+        native_sdma: session.native_sdma_pool.clone(),
         state: OwnedState {
             linked: use_linked,
             active: AtomicBool::new(false),

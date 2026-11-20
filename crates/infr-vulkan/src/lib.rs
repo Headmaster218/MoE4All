@@ -10044,6 +10044,20 @@ impl Backend for VulkanBackend {
                 self.runtime_phase.lock().unwrap().release_phase();
                 Ok(())
             })?;
+            // Reserve bounded Native IB leases before bulk RAM aliases consume driver
+            // headroom and before Prefill freezes its mapped runtime corridor. Allocation
+            // still uses the shared pool and its ordinary Expert-filler retirement rules.
+            // Never hold the pager mutex across allocation or the functional GPU probe.
+            if self.cfg.paging.ram_gpu_copy
+                && self.cfg.paging.host_dma
+                && self.cfg.kernels.vulkan.decode_gpu_resident_copy_overlap
+                && !self.cfg.spec.mtp
+            {
+                let native = crate::native_sdma::Pool::new(self);
+                if let Some(session) = self.moe_pager.lock().unwrap().as_mut() {
+                    session.native_sdma_pool = native;
+                }
+            }
             let plan = Arc::new(self.build_session_transfer_plan(sources));
             self.moe_pager
                 .lock()

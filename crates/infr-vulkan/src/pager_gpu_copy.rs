@@ -535,7 +535,9 @@ impl GpuCopyBuffers {
                 || seed.as_ref().is_some_and(|s| {
                     crate::native_sdma::source_certificate(&s.state.ram_source_words)
                 })) {
-            crate::native_sdma::Pool::new(be_)
+            seed.as_ref()
+                .and_then(|s| s.native_sdma.clone())
+                .or_else(|| crate::native_sdma::Pool::new(be_))
         } else {
             None
         };
