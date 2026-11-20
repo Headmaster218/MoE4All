@@ -25,6 +25,7 @@ mod host_ready_combined_test_support;
 pub(crate) mod indirect_copy;
 pub mod linear;
 mod matmul;
+mod memory_recovery;
 mod narrow_projection;
 mod native_sdma;
 mod ops;
@@ -1106,6 +1107,47 @@ impl Drop for VramKeepalive {
 
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 impl VulkanShared {
+    /// Dedicated mapped allocations must use the same Host DMA pressure relief as ordinary
+    /// allocations. Releasing an idle Vulkan alias preserves its RAM payload; captured aliases
+    /// remain protected by transfer keepalives, and subsequent uploads retain their fallback.
+    fn allocate_mapped_memory_recovering(
+        &self,
+        info: &vk::MemoryAllocateInfo<'_>,
+    ) -> std::result::Result<vk::DeviceMemory, vk::Result> {
+        let initial = unsafe { self.device.allocate_memory(info, None) };
+        if initial
+            .as_ref()
+            .err()
+            .is_none_or(|&e| !retryable_queue_submit_error(e))
+        {
+            return initial;
+        }
+        let _queue = self.queue_access.lock().unwrap();
+        memory_recovery::recover(
+            initial,
+            || unsafe { self.device.allocate_memory(info, None) },
+            |delay_ms, shed| {
+                self.drain_queue_for_submit_retry()?;
+                let released = if shed {
+                    self.shed_host_dma_imports(HOST_DMA_SHED_STEP_BYTES)
+                } else {
+                    0
+                };
+                if shed && released == 0 {
+                    return Ok(false);
+                }
+                tracing::warn!(
+                    allocation_bytes = info.allocation_size,
+                    released_host_dma_bytes = released,
+                    delay_ms,
+                    "mapped Vulkan allocation OOM; retaining RAM payload and retrying after queue retirement"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                Ok(true)
+            },
+        )
+    }
+
     fn budget_used(&self) -> u64 {
         self.unified_ram.as_ref().map_or_else(
             || self.device_used.load(Ordering::Relaxed),
@@ -1790,7 +1832,12 @@ impl VulkanShared {
         let result = {
             let _queue = self.queue_access.lock().unwrap();
             let result = unsafe { self.device.queue_wait_idle(self.queue) };
-            if result.is_ok() { self.native_sdma.complete().map_err(|error| { tracing::error!(%error,"Native SDMA completion failed"); vk::Result::ERROR_DEVICE_LOST })?; }
+            if result.is_ok() {
+                self.native_sdma.complete().map_err(|error| {
+                    tracing::error!(%error,"Native SDMA completion failed");
+                    vk::Result::ERROR_DEVICE_LOST
+                })?;
+            }
             result
         };
         if result.is_ok() {
@@ -1803,7 +1850,11 @@ impl VulkanShared {
         let result = {
             let _queue = self.queue_access.lock().unwrap();
             let result = unsafe { self.device.device_wait_idle() };
-            if result.is_ok() { self.native_sdma.complete().map_err(|_|vk::Result::ERROR_DEVICE_LOST)?; }
+            if result.is_ok() {
+                self.native_sdma
+                    .complete()
+                    .map_err(|_| vk::Result::ERROR_DEVICE_LOST)?;
+            }
             result
         };
         if result.is_ok() {
@@ -4397,7 +4448,8 @@ impl VulkanBackend {
             shader_clock_ci.shader_device_clock =
                 u32::from(shader_clock_ci.shader_device_clock != vk::FALSE);
         }
-        let native_clock_enabled = native_clock_requested && shader_clock_ci.shader_device_clock != vk::FALSE;
+        let native_clock_enabled =
+            native_clock_requested && shader_clock_ci.shader_device_clock != vk::FALSE;
         let enable_shader_clock = test_shader_clock || native_clock_enabled;
 
         let has_coop_matrix = has_ext(c"VK_KHR_cooperative_matrix");
@@ -6664,7 +6716,9 @@ impl VulkanBackend {
         if device_address {
             alloc_info = alloc_info.push_next(&mut flags_info);
         }
-        let memory = unsafe { self.shared.device.allocate_memory(&alloc_info, None) }
+        let memory = self
+            .shared
+            .allocate_mapped_memory_recovering(&alloc_info)
             .map_err(|e| be(format!("rebar allocate_memory({}): {e}", requirements.size)))?;
 
         let ptr = match unsafe {
@@ -7329,9 +7383,7 @@ impl VulkanBackend {
             };
             let mut plan = self
                 .unified_phases
-                .claim_with_reclaim(self.unified_phase_id, || {
-                    plan_claim(&protected)
-                })?;
+                .claim_with_reclaim(self.unified_phase_id, || plan_claim(&protected))?;
             if !plan.victims().is_empty() && self.quiesce_decode_prefetch_for_vram_claim()? {
                 // The worker may have changed LRU residency before it was stopped. Physical arena
                 // ownership is unchanged, but recomputing keeps relocation/victim choice based on
@@ -7339,9 +7391,7 @@ impl VulkanBackend {
                 let protected = self.protected_unified_experts();
                 plan = self
                     .unified_phases
-                    .claim_with_reclaim(self.unified_phase_id, || {
-                        plan_claim(&protected)
-                    })?;
+                    .claim_with_reclaim(self.unified_phase_id, || plan_claim(&protected))?;
             }
             let mut handles = self.commit_unified_claim_locked(&pool, plan)?;
             let handle = handles
