@@ -702,13 +702,21 @@ impl SessionTransferPlan {
     }
 
     pub(crate) fn imported_ranges(&self, src: &[u8]) -> Option<Vec<crate::ImportedHostRange>> {
+        self.imported_pointer_ranges(src.as_ptr(), src.len())
+    }
+
+    fn imported_pointer_ranges(
+        &self,
+        ptr: *const u8,
+        len: usize,
+    ) -> Option<Vec<crate::ImportedHostRange>> {
         let _lookup = infr_core::timeline::background_span("resident_producer_import_lookup");
         self.imports
             .read()
             .unwrap()
             .iter()
-            .find(|import| import.contains(src.as_ptr(), src.len()))
-            .and_then(|import| import.ranges(src.as_ptr(), src.len()))
+            .find(|import| import.contains(ptr, len))
+            .and_then(|import| import.ranges(ptr, len))
     }
 
     /// Whether an entire source range is covered by the retained imported shards.
@@ -718,7 +726,17 @@ impl SessionTransferPlan {
     }
 
     pub(crate) fn imported_device_source(&self, src: &[u8]) -> Option<(Arc<dyn Buffer>, u64)> {
-        let ranges = self.imported_ranges(src)?;
+        self.imported_device_pointer(src.as_ptr(), src.len())
+    }
+
+    /// Resolve transport coordinates without creating a reference to mutable RAM slot contents.
+    /// Callers retain the returned alias; this routine inspects only pointer/range geometry.
+    pub(crate) fn imported_device_pointer(
+        &self,
+        ptr: *const u8,
+        len: usize,
+    ) -> Option<(Arc<dyn Buffer>, u64)> {
+        let ranges = self.imported_pointer_ranges(ptr, len)?;
         let [range] = ranges.as_slice() else {
             return None;
         };
@@ -726,7 +744,7 @@ impl SessionTransferPlan {
             .buffer
             .device_addr()?
             .checked_add(range.offset as u64)?;
-        (address.is_multiple_of(16) && src.len().is_multiple_of(16))
+        (address.is_multiple_of(16) && len.is_multiple_of(16))
             .then(|| (Arc::clone(&range.buffer), address))
     }
 

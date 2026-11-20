@@ -159,6 +159,8 @@ pub(crate) struct OwnedState {
     pool_starts: Vec<usize>,
     slot_counts: Vec<usize>,
     source_blocks: Vec<Option<OwnedBlockSource>>,
+    pub(super) ram_source_words: Vec<u32>,
+    _ram_sources: Vec<Arc<dyn Buffer>>,
     bank_geometry: HashMap<(u32, u32), [u32; 4]>,
     disabled_slots: std::sync::Mutex<Vec<Vec<bool>>>,
     layout_generation: AtomicU64,
@@ -769,10 +771,16 @@ pub(crate) fn seed(session: &MoePagerSession, generation: u64) -> Result<OwnedSe
         }
     }
     let use_linked = linked::requested();
+    let mut ram_sources = Vec::new();
     if use_linked {
         nodes = linked::encode(&nodes, &counts)?;
-        ram::append(&mut nodes, session, generation)?;
+        ram_sources = ram::append(&mut nodes, session, generation)?;
     }
+    let ram_source_words = if use_linked {
+        ram::mapped_sources(&nodes)?.to_vec()
+    } else {
+        Vec::new()
+    };
     Ok(OwnedSeed {
         nodes,
         blocks,
@@ -784,6 +792,8 @@ pub(crate) fn seed(session: &MoePagerSession, generation: u64) -> Result<OwnedSe
             pool_starts: starts,
             slot_counts: counts,
             source_blocks,
+            ram_source_words,
+            _ram_sources: ram_sources,
             bank_geometry,
             disabled_slots: std::sync::Mutex::new(disabled_slots),
             layout_generation: AtomicU64::new(session.unified_pool.generation()),
@@ -1026,6 +1036,11 @@ impl super::gpu_copy::GpuCopyBuffers {
             .iter()
             .map(|pool| pool.pager.n_slots())
             .collect::<Vec<_>>();
+        if state.linked && ram::mapped_sources(&nodes)? != state.ram_source_words.as_slice() {
+            return Err(be(
+                "RAM DMA address certificate changed during GPU ownership",
+            ));
+        }
         let ram_snapshots = if state.linked {
             ram::snapshots(&nodes, session, state.generation.load(Ordering::Acquire))?
         } else {
@@ -1320,7 +1335,8 @@ impl super::gpu_copy::GpuCopyBuffers {
                 )
                 .ok_or_else(|| be("GPU CPU-upload source directory is truncated"))?;
             if job[4] as usize != source.stride_bytes
-                || source_words != [job[0], job[1], job[4], pool_index as u32]
+                || (source_words != [job[0], job[1], job[4], pool_index as u32]
+                    && !ram::dma_job_source_matches(&state.ram_source_words, job, pool_index))
                 || state
                     .slot_counts
                     .get(pool_index)
@@ -1438,6 +1454,8 @@ mod geometry_tests {
             pool_starts: vec![0, 2],
             slot_counts: vec![2, 3],
             source_blocks: Vec::new(),
+            ram_source_words: Vec::new(),
+            _ram_sources: Vec::new(),
             bank_geometry: HashMap::new(),
             disabled_slots: std::sync::Mutex::new(vec![vec![false; 2], vec![false; 3]]),
             layout_generation: AtomicU64::new(9),

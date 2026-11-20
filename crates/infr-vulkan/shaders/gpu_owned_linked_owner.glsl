@@ -209,8 +209,10 @@ void update_pool(uint leader, bool skip_hits) {
             overlay[block] = uvec4(dst,COPYING,s);
             uint j = (p.ordinal*JOB_CAPACITY+linked_job[q])*2u;
             uvec4 src = sources[block];
+            uint assignment=ram_assignment(block,pool,ram_budget,tape_base(r)+ids[i]);
+            if (!present(src.xy)) src.xy=ram_source_address(block,pool,src.z);
             jobs[j] = uvec4(src.xy,dst);
-            jobs[j+1u] = uvec4(src.z,block,s,ram_assignment(block,pool,ram_budget,tape_base(r)+ids[i]));
+            jobs[j+1u] = uvec4(src.z,block,s,assignment);
         }
     }
     nodes[pn] = uvec4(head,tail,free_head,list.w);
@@ -314,7 +316,9 @@ void execute_owner(bool prefix_ready) {
                     if (firsts[i] == i) {
                         ++miss_count; ++linked_missing[r];
                         linked_job[q] = job_count++;
-                        if (!present(sources[block_base(r)+ids[i]].xy)) ++cpu_jobs;
+                        uvec4 source=sources[block_base(r)+ids[i]];
+                        if (!present(source.xy)
+                            && !present(ram_source_address(block_base(r)+ids[i],pool_info[r].x,source.z))) ++cpu_jobs;
                     }
                 }
             }

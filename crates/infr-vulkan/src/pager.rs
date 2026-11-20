@@ -2174,6 +2174,7 @@ pub struct MoePagerSession {
     /// Frozen host-to-device routes for this session. The pager submits opaque source/target
     /// requests through it and never branches on mapped memory, host import or staging details.
     transfer_plan: Arc<SessionTransferPlan>,
+    ram_gpu_copy: bool,
     /// Session-fixed scheduling property for the existing Prefill producer. It is derived from
     /// the transfer endpoints once during model setup, before any layer can enter the pipeline.
     prefill_uploader_ready: bool,
@@ -2236,10 +2237,10 @@ mod gpu_owner;
 #[path = "pager_prefill_gpu.rs"]
 mod prefill_gpu;
 pub(crate) use crate::recorder::PrefillKhrCopy;
+pub(crate) use gpu_copy::coherent_metadata_mapping;
 #[cfg(test)]
 pub(crate) use gpu_copy::completed_copies;
 pub(crate) use gpu_copy::GpuCopyBuffers;
-pub(crate) use gpu_copy::coherent_metadata_mapping;
 pub(crate) use gpu_owner::seed as owned_seed;
 pub(crate) use gpu_owner::OwnedHostLease;
 pub(crate) use prefill_gpu::{PrefillContinuation, PrefillGpu};
@@ -2588,6 +2589,7 @@ impl MoePagerSession {
             _host_tier: layout.host_tier,
             host_store_io: layout.host_store_io,
             transfer_plan: Arc::new(transfer_plan),
+            ram_gpu_copy: vk.cfg().paging.ram_gpu_copy,
             prefill_uploader_ready,
             pending_transfer_sources: transfer_sources,
             sources: HashMap::new(),

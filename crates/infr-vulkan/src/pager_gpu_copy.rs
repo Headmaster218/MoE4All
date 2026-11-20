@@ -531,8 +531,10 @@ impl GpuCopyBuffers {
         let native_sdma = if seed.is_some()
             && be_.cfg().kernels.vulkan.decode_gpu_resident_copy_overlap
             && !be_.cfg().spec.mtp
-            && crate::native_sdma::source_certificate(&inputs.words)
-        {
+            && (crate::native_sdma::source_certificate(&inputs.words)
+                || seed.as_ref().is_some_and(|s| {
+                    crate::native_sdma::source_certificate(&s.state.ram_source_words)
+                })) {
             crate::native_sdma::Pool::new(be_)
         } else {
             None

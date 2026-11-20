@@ -358,6 +358,9 @@ cfg_struct! {
         /// read them from shaders or copy them into VRAM. Does not control the transfer queue.
         /// Unsupported devices transparently keep direct or staged uploads.
         host_dma: bool = true,
+        /// Opt-in GPU copies for mapped hits in a bounded GPU-owned RAM cache. Unmapped hits
+        /// and file misses retain the existing asynchronous CPU I/O service.
+        ram_gpu_copy: bool = false,
         /// Use a transfer-only Vulkan queue for pager uploads when supported. Independent from
         /// `host_dma`: staging can use this queue without importing the RAM expert cache.
         dedicated_transfer: bool = true,

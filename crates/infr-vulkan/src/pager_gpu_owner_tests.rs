@@ -20,13 +20,15 @@ const ROLES: [usize; 3] = [GATE, GATE, DOWN];
 // Ownership tables are GPU-private. Unlike the CPU service mailbox, they need
 // not have a host mapping; inspecting a fixture must use the public readback path.
 fn gpu_words(be: &VulkanBackend, buffer: &dyn Buffer) -> Vec<u32> {
-    let mut words=vec![0; buffer.len_bytes()/4];
-    be.download(buffer,bytemuck::cast_slice_mut(&mut words)).unwrap();
+    let mut words = vec![0; buffer.len_bytes() / 4];
+    be.download(buffer, bytemuck::cast_slice_mut(&mut words))
+        .unwrap();
     words
 }
 fn gpu_range(be: &VulkanBackend, buffer: &dyn Buffer, word: usize, count: usize) -> Vec<u32> {
-    let mut words=vec![0;count];
-    be.download_range(buffer,word*4,bytemuck::cast_slice_mut(&mut words)).unwrap();
+    let mut words = vec![0; count];
+    be.download_range(buffer, word * 4, bytemuck::cast_slice_mut(&mut words))
+        .unwrap();
     words
 }
 
@@ -75,9 +77,14 @@ fn backend_with_stats(stats: bool) -> VulkanBackend {
 }
 
 fn backend_on_device(stats: bool, device: String) -> VulkanBackend {
+    backend_on_device_mode(stats, device, false)
+}
+
+fn backend_on_device_mode(stats: bool, device: String, ram_gpu_copy: bool) -> VulkanBackend {
     let mut cfg = infr_core::config::Config::default();
     cfg.device.dev = Some(device);
-    cfg.paging.host_dma = false;
+    cfg.paging.host_dma = ram_gpu_copy;
+    cfg.paging.ram_gpu_copy = ram_gpu_copy;
     cfg.paging.stats = stats;
     cfg.paging.expert_prefetch = false;
     cfg.kernels.vulkan.decode_gpu_resident = true;
@@ -233,7 +240,11 @@ impl Fixture {
         // The source directory is GPU-only metadata; host mapping is not part of
         // its contract (unlike the service journal and transfer job mailbox).
         let mut sources = vec![0u32; copy.sources.len_bytes() / 4];
-        be.download(copy.sources.as_ref(), bytemuck::cast_slice_mut(&mut sources)).unwrap();
+        be.download(
+            copy.sources.as_ref(),
+            bytemuck::cast_slice_mut(&mut sources),
+        )
+        .unwrap();
         for role in [GATE, DOWN] {
             let source = &session.sources[&role].2;
             for expert in 0..EXPERTS {
@@ -355,7 +366,12 @@ impl Fixture {
             .unwrap()
     }
 
-    fn cpu_jobs(&self, be: &VulkanBackend, words: &[u32; RESIDENT_JOURNAL_WORDS], expert: u32) -> Vec<Job> {
+    fn cpu_jobs(
+        &self,
+        be: &VulkanBackend,
+        words: &[u32; RESIDENT_JOURNAL_WORDS],
+        expert: u32,
+    ) -> Vec<Job> {
         assert_eq!(words[RESIDENT_JOURNAL_STATUS_WORD], 5);
         assert_eq!(words[RESIDENT_JOURNAL_JOB_COUNT_WORD], 2);
         assert_eq!(words[RESIDENT_JOURNAL_MASK_WORD], 6);
@@ -365,7 +381,7 @@ impl Fixture {
             &read_mapped_words(self.ids.as_ref()).unwrap()[3..5],
             &[6, 0]
         );
-        let nodes = gpu_words(be,self.copy.candidates.as_ref());
+        let nodes = gpu_words(be, self.copy.candidates.as_ref());
         let address_base = nodes[7] as usize;
         let words = read_mapped_range(self.copy.jobs.as_ref(), 0, 16).unwrap();
         words
@@ -502,6 +518,103 @@ fn linked_ram_owner_payload_and_phase_handoff() {
     }
 }
 
+#[test]
+#[ignore = "explicit idle GPU; mapped bounded RAM hit payloads and mixed CPU jobs"]
+fn linked_mapped_ram_gpu_payload_and_handoff() {
+    assert!(super::linked::requested(), "select linked owner test mode");
+    let device = std::env::var("MOE4ALL_TEST_DEVICE").expect("explicit device");
+    let mut direct = 0;
+    let mut mixed = 0;
+    for capacity in [1usize, 3, 4, 8] {
+        let be = backend_on_device_mode(false, device.clone(), true);
+        be.with_unified_exclusive(|| {
+            let mut fixture = Fixture::new_with_ram(&be, Some(capacity));
+            assert!(fixture
+                .copy
+                .owned
+                .as_ref()
+                .unwrap()
+                .ram_source_words
+                .iter()
+                .any(|&x| x != 0));
+            // The raw address table must retain its import aliases through the owner lease.
+            // The fixture also owns legacy full Host Store aliases, which are legitimately
+            // reclaimable. Only aliases certified by this RAM address table must survive.
+            fixture
+                .session
+                .transfer_plan
+                .shed_unused_import_tails(usize::MAX);
+            let after_shed = seed(&fixture.session, 0).unwrap();
+            assert_eq!(
+                after_shed.state.ram_source_words,
+                fixture.copy.owned.as_ref().unwrap().ram_source_words
+            );
+            for phase in 0..2 {
+                for routed in [
+                    [2u32, 1, 1],
+                    [0, 1, 1],
+                    [3, 0, 0],
+                    [1, 3, 3],
+                    [2, 1, 1],
+                    [0, 2, 2],
+                ] {
+                    fixture.copy.begin(&be, &mut fixture.session).unwrap();
+                    let words = fixture.prepare(&be, routed);
+                    let status = words[RESIDENT_JOURNAL_STATUS_WORD];
+                    assert!(
+                        matches!(status, 1 | 4 | 5),
+                        "status={status} capacity={capacity}"
+                    );
+                    if status != 1 {
+                        let count = words[RESIDENT_JOURNAL_JOB_COUNT_WORD] as usize;
+                        let jobs =
+                            read_mapped_range(fixture.copy.jobs.as_ref(), 0, count * 8).unwrap();
+                        let mapped = jobs
+                            .chunks_exact(8)
+                            .filter(|j| j[0] != 0 || j[1] != 0)
+                            .count();
+                        direct += mapped;
+                        mixed += usize::from(mapped != 0 && mapped != count);
+                        let rec = be.recorder().unwrap();
+                        rec.placement_copy_payload(
+                            fixture.journal.as_ref(),
+                            fixture.copy.jobs.as_ref(),
+                        );
+                        rec.finish().unwrap();
+                        if status == 5 {
+                            let (push, leases) = fixture
+                                .copy
+                                .prepare_owned_upload(&fixture.session, &be, 0, &words)
+                                .unwrap();
+                            push.complete_without_recorder(&be).unwrap();
+                            drop(leases);
+                        }
+                        for job in jobs.chunks_exact(8) {
+                            fixture.assert_payload(&be, job[5], job[6]);
+                        }
+                        let rec = be.recorder().unwrap();
+                        rec.publish_owned_cpu(fixture.copy.as_ref(), fixture.journal.as_ref(), 0);
+                        rec.publish_host_reads();
+                        rec.finish().unwrap();
+                        assert_eq!(
+                            fixture.prepare_recovery(&be, routed)[RESIDENT_JOURNAL_STATUS_WORD],
+                            1
+                        );
+                    }
+                    fixture.copy.finish_owned_forward();
+                }
+                fixture.session.handoff_gpu_decode(&be).unwrap();
+                eprintln!("MAPPED_RAM_PHASE capacity={capacity} phase={phase} passed");
+            }
+        });
+    }
+    assert!(direct > 0, "must exercise actual mapped RAM GPU copies");
+    assert!(
+        mixed > 0,
+        "must exercise mapped and CPU-serviced jobs together"
+    );
+}
+
 fn drive_linked_frame(be: &VulkanBackend, fixture: &mut Fixture, routed: [u32; 3]) {
     fixture.copy.begin(be, &mut fixture.session).unwrap();
     let words = fixture.prepare(be, routed);
@@ -603,19 +716,19 @@ fn linked_cancelled_ram_fill_frees_slots_without_resurrecting_old_bytes() {
         assert!(jobs
             .chunks_exact(8)
             .any(|j| j[7] & ram::FILL != 0 && j[7] & ram::SLOT_MASK != ram::SLOT_MASK));
-        let before_nodes = gpu_words(&be,fixture.copy.candidates.as_ref());
-        let before_overlay = gpu_words(&be,fixture.copy.overlay.as_ref());
+        let before_nodes = gpu_words(&be, fixture.copy.candidates.as_ref());
+        let before_overlay = gpu_words(&be, fixture.copy.overlay.as_ref());
         let rejected = fixture.prepare_recovery(&be, [2, 1, 1]);
         assert_eq!(
             rejected[RESIDENT_JOURNAL_STATUS_WORD], 3,
             "an assigned but unpublished payload must never become a recovery hit"
         );
         assert_eq!(
-            gpu_words(&be,fixture.copy.candidates.as_ref()),
+            gpu_words(&be, fixture.copy.candidates.as_ref()),
             before_nodes
         );
         assert_eq!(
-            gpu_words(&be,fixture.copy.overlay.as_ref()),
+            gpu_words(&be, fixture.copy.overlay.as_ref()),
             before_overlay
         );
         assert_eq!(
@@ -826,7 +939,7 @@ fn owned_session_cpu_upload_publish_and_handoff_match_payload_and_lru() {
                 fixture.initial,
                 "CPU upload must not replay host LRU"
             );
-            let before_publish = gpu_words(&be,fixture.copy.overlay.as_ref());
+            let before_publish = gpu_words(&be, fixture.copy.overlay.as_ref());
             for job in &jobs {
                 assert_eq!(before_publish[job.block as usize * 4 + 2], COPYING);
                 fixture.assert_payload(&be, job.block, job.slot);
@@ -835,7 +948,7 @@ fn owned_session_cpu_upload_publish_and_handoff_match_payload_and_lru() {
             rec.publish_owned_cpu(fixture.copy.as_ref(), fixture.journal.as_ref(), 0);
             rec.publish_host_reads();
             rec.finish().unwrap();
-            let published = gpu_words(&be,fixture.copy.overlay.as_ref());
+            let published = gpu_words(&be, fixture.copy.overlay.as_ref());
             for job in &jobs {
                 assert_eq!(published[job.block as usize * 4 + 2], READY);
             }
@@ -843,20 +956,17 @@ fn owned_session_cpu_upload_publish_and_handoff_match_payload_and_lru() {
                 read_mapped_words(fixture.journal.as_ref()).unwrap()[RESIDENT_JOURNAL_STATUS_WORD],
                 5
             );
-            let before_refresh = gpu_words(&be,fixture.copy.candidates.as_ref());
+            let before_refresh = gpu_words(&be, fixture.copy.candidates.as_ref());
             let before_jobs = read_mapped_range(fixture.copy.jobs.as_ref(), 0, 16).unwrap();
             let replay = fixture.prepare_recovery(&be, routed);
             assert_eq!(replay[RESIDENT_JOURNAL_STATUS_WORD], 1);
             assert_eq!(replay[RESIDENT_JOURNAL_JOB_COUNT_WORD], 0);
             assert_eq!(replay[RESIDENT_JOURNAL_MASK_WORD], 7);
             assert_eq!(
-                gpu_words(&be,fixture.copy.candidates.as_ref()),
+                gpu_words(&be, fixture.copy.candidates.as_ref()),
                 before_refresh
             );
-            assert_eq!(
-                gpu_words(&be,fixture.copy.overlay.as_ref()),
-                published
-            );
+            assert_eq!(gpu_words(&be, fixture.copy.overlay.as_ref()), published);
             assert_eq!(
                 read_mapped_range(fixture.copy.jobs.as_ref(), 0, 16).unwrap(),
                 before_jobs
@@ -865,7 +975,7 @@ fn owned_session_cpu_upload_publish_and_handoff_match_payload_and_lru() {
                 &read_mapped_words(fixture.control.as_ref()).unwrap()[..7],
                 &[1, NONE, 1, 0, 1, 1, 1]
             );
-            let tape = gpu_range(&be,fixture.tape.as_ref(),0,24);
+            let tape = gpu_range(&be, fixture.tape.as_ref(), 0, 24);
             for (role, base) in [0, 0, 2 * EXPERTS].into_iter().enumerate() {
                 for id in routed {
                     let word = (fixture.windows[role] as usize + id as usize) * 2;
@@ -926,8 +1036,8 @@ fn check_benign_runtime_generation(during_forward: bool) {
             .unwrap()
             .generation
             .load(Ordering::Acquire);
-        let nodes = gpu_words(&be,fixture.copy.candidates.as_ref());
-        let overlay = gpu_words(&be,fixture.copy.overlay.as_ref());
+        let nodes = gpu_words(&be, fixture.copy.candidates.as_ref());
+        let overlay = gpu_words(&be, fixture.copy.overlay.as_ref());
         if !during_forward {
             fixture.copy.finish_owned_forward();
         }
@@ -949,14 +1059,8 @@ fn check_benign_runtime_generation(during_forward: bool) {
             state.layout_generation.load(Ordering::Acquire),
             global_generation
         );
-        assert_eq!(
-            gpu_words(&be,fixture.copy.candidates.as_ref()),
-            nodes
-        );
-        assert_eq!(
-            gpu_words(&be,fixture.copy.overlay.as_ref()),
-            overlay
-        );
+        assert_eq!(gpu_words(&be, fixture.copy.candidates.as_ref()), nodes);
+        assert_eq!(gpu_words(&be, fixture.copy.overlay.as_ref()), overlay);
         fixture.copy.finish_owned_forward();
         fixture.session.handoff_gpu_decode(&be).unwrap();
         assert_eq!(fixture.snapshot(), fixture.initial);
@@ -990,7 +1094,7 @@ fn owned_session_rejects_changed_enabled_mask_after_global_generation_bump() {
             .unwrap()
             .generation
             .load(Ordering::Acquire);
-        let nodes = gpu_words(&be,fixture.copy.candidates.as_ref());
+        let nodes = gpu_words(&be, fixture.copy.candidates.as_ref());
         let (block, slot) = fixture.initial.resident_lru()[0];
         assert_eq!(
             fixture.session.pools[0].pager.pager.disable_slot(slot),
@@ -1007,10 +1111,7 @@ fn owned_session_rejects_changed_enabled_mask_after_global_generation_bump() {
         assert!(!fixture.copy.owned_in_forward());
         assert!(fixture.copy.owned_active());
         assert_eq!(fixture.snapshot(), tampered);
-        assert_eq!(
-            gpu_words(&be,fixture.copy.candidates.as_ref()),
-            nodes
-        );
+        assert_eq!(gpu_words(&be, fixture.copy.candidates.as_ref()), nodes);
         assert_eq!(
             fixture
                 .copy
@@ -1091,7 +1192,7 @@ fn owned_session_claim_rejects_active_forward_then_handoffs_and_reseeds() {
             .unwrap();
         assert_eq!(plan.victims(), &[placement.id]);
         let before = fixture.snapshot();
-        let nodes = gpu_words(&be,fixture.copy.candidates.as_ref());
+        let nodes = gpu_words(&be, fixture.copy.candidates.as_ref());
         let global_generation = fixture.session.unified_pool.generation();
         let error = fixture
             .session
@@ -1102,10 +1203,7 @@ fn owned_session_claim_rejects_active_forward_then_handoffs_and_reseeds() {
         assert!(fixture.copy.owned_in_forward());
         assert_eq!(fixture.snapshot(), before);
         assert_eq!(fixture.session.unified_pool.generation(), global_generation);
-        assert_eq!(
-            gpu_words(&be,fixture.copy.candidates.as_ref()),
-            nodes
-        );
+        assert_eq!(gpu_words(&be, fixture.copy.candidates.as_ref()), nodes);
 
         fixture.copy.finish_owned_forward();
         let plan = fixture
@@ -1132,7 +1230,7 @@ fn owned_session_claim_rejects_active_forward_then_handoffs_and_reseeds() {
                 .load(Ordering::Acquire)
                 > generation
         );
-        let nodes = gpu_words(&be,fixture.copy.candidates.as_ref());
+        let nodes = gpu_words(&be, fixture.copy.candidates.as_ref());
         let slot_base = nodes[6] as usize;
         assert_eq!(nodes[(slot_base + placement.id.slot) * 4 + 3], DISABLED);
         fixture.copy.finish_owned_forward();
@@ -1151,8 +1249,8 @@ fn owned_session_abort_frees_pending_slots_without_restoring_evicted_owners() {
         fixture.copy.begin(&be, &mut fixture.session).unwrap();
         let words = fixture.prepare(&be, [2, 1, 1]);
         let jobs = fixture.cpu_jobs(&be, &words, 2);
-        let before_abort = gpu_words(&be,fixture.copy.candidates.as_ref());
-        let before_overlay = gpu_words(&be,fixture.copy.overlay.as_ref());
+        let before_abort = gpu_words(&be, fixture.copy.candidates.as_ref());
+        let before_overlay = gpu_words(&be, fixture.copy.overlay.as_ref());
         let before_jobs = read_mapped_range(fixture.copy.jobs.as_ref(), 0, 16).unwrap();
         let rejected = fixture.prepare_recovery(&be, [2, 1, 1]);
         assert_eq!(
@@ -1163,7 +1261,7 @@ fn owned_session_abort_frees_pending_slots_without_restoring_evicted_owners() {
         // not a payload job count. No upload may consume it as a job count.
         assert_ne!(rejected[RESIDENT_JOURNAL_JOB_COUNT_WORD], 0);
         assert_eq!(
-            gpu_words(&be,fixture.copy.overlay.as_ref()),
+            gpu_words(&be, fixture.copy.overlay.as_ref()),
             before_overlay
         );
         assert_eq!(
@@ -1172,7 +1270,7 @@ fn owned_session_abort_frees_pending_slots_without_restoring_evicted_owners() {
         );
         fixture.copy.abort(&mut fixture.session);
         assert_eq!(
-            gpu_words(&be,fixture.copy.candidates.as_ref()),
+            gpu_words(&be, fixture.copy.candidates.as_ref()),
             before_abort
         );
         assert!(fixture.session.handoff_gpu_decode(&be).is_err());
@@ -1204,11 +1302,11 @@ fn owned_session_abort_frees_pending_slots_without_restoring_evicted_owners() {
 
         // A fresh generation must seed the exported free slots, never the abandoned owners.
         fixture.copy.begin(&be, &mut fixture.session).unwrap();
-        let nodes = gpu_words(&be,fixture.copy.candidates.as_ref());
+        let nodes = gpu_words(&be, fixture.copy.candidates.as_ref());
         let slot_base = nodes[6] as usize;
         let pool_base = nodes[5] as usize;
         assert_eq!(&nodes[(pool_base + 1) * 4..(pool_base + 2) * 4], &[0; 4]);
-        let overlay = gpu_words(&be,fixture.copy.overlay.as_ref());
+        let overlay = gpu_words(&be, fixture.copy.overlay.as_ref());
         for job in &jobs {
             assert_eq!(overlay[job.block as usize * 4 + 2], 0);
             let slot = &nodes[(slot_base + job.slot as usize) * 4..][..4];
@@ -1232,8 +1330,8 @@ fn owned_session_fifo_handoff_accepts_stale_logs_and_discards_copying() {
         let mut fixture = Fixture::new(&be);
         fixture.copy.begin(&be, &mut fixture.session).unwrap();
         fixture.copy.finish_owned_forward();
-        let mut nodes = gpu_words(&be,fixture.copy.candidates.as_ref());
-        let mut overlay = gpu_words(&be,fixture.copy.overlay.as_ref());
+        let mut nodes = gpu_words(&be, fixture.copy.candidates.as_ref());
+        let mut overlay = gpu_words(&be, fixture.copy.overlay.as_ref());
         let pool = nodes[5] as usize * 4;
         let queue = nodes[pool] as usize * 4;
         let slot_base = nodes[6] as usize;
@@ -1279,7 +1377,7 @@ fn owned_session_fifo_handoff_accepts_stale_logs_and_discards_copying() {
         // A new generation must reproduce the v4 buffer geometry after COPYING was discarded.
         let bytes = fixture.copy.candidates.len_bytes();
         fixture.copy.begin(&be, &mut fixture.session).unwrap();
-        let reseeded = gpu_words(&be,fixture.copy.candidates.as_ref());
+        let reseeded = gpu_words(&be, fixture.copy.candidates.as_ref());
         assert_eq!(reseeded[0], 4);
         assert_eq!(reseeded.len() * 4, bytes);
         assert_eq!(reseeded[3], nodes[3] + 1);
@@ -1297,8 +1395,8 @@ fn owned_session_handoff_rejects_corrupt_queue_and_overlay_without_partial_impor
         let mut fixture = Fixture::new(&be);
         fixture.copy.begin(&be, &mut fixture.session).unwrap();
         fixture.copy.finish_owned_forward();
-        let original = gpu_words(&be,fixture.copy.candidates.as_ref());
-        let overlay = gpu_words(&be,fixture.copy.overlay.as_ref());
+        let original = gpu_words(&be, fixture.copy.candidates.as_ref());
+        let overlay = gpu_words(&be, fixture.copy.overlay.as_ref());
         assert_eq!(original[0], 4);
         let pool = original[5] as usize * 4;
         let queue = original[pool] as usize * 4;
