@@ -16831,8 +16831,27 @@ impl ResidentChunk {
             .enumerate()
             .filter(|(_, e)| !e.host_notice)
         {
-            let words = resident_notice_words_impl(self.journal.as_ref(), ordinal, true)?;
+            // Raw diagnostic captures need the actual routes/masks to distinguish duplicate
+            // computation from compulsory distinct-expert work. Read only after GPU retirement;
+            // ordinary Decode and compact timelines keep their status-only protocol unchanged.
+            let raw = be_.cfg().prof.timeline_raw_kernels;
+            let words = resident_notice_words_impl(self.journal.as_ref(), ordinal, !raw)?;
             context.layer = session.registered_layer(entry.roles[0], entry.layout.n_expert)? as i32;
+            if raw
+                && matches!(
+                    words[crate::recorder::RESIDENT_JOURNAL_STATUS_WORD],
+                    1 | 4 | 5
+                )
+            {
+                infr_core::timeline::record_resident_notice(resident_notice_trace(
+                    context,
+                    ordinal,
+                    &words,
+                    entry.layout,
+                    false,
+                ));
+                continue;
+            }
             infr_core::timeline::record_resident_notice(infr_core::timeline::ResidentNotice {
                 context,
                 ordinal,
