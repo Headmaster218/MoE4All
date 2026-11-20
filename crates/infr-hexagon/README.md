@@ -1,0 +1,51 @@
+# Native Hexagon backend
+
+The engine owns model loading, semantic IR, sampling and fixed device placement.
+The optional b12549 (`8af68d486`) GGML libraries supply native HVX/HMX operators.
+They must match the pinned public tensor header used by the checked C++ bridge.
+There is no runtime CPU compute fallback.
+
+## Execution and memory
+
+- Single-row Decode plans opt into the common serial-plan retarget interface.
+  The plan retains its IR, native graph and external allocation leases. After
+  the previous execution drains, KV write offsets, actual attention length and
+  sliding-window masks are updated. Rebinding storage rebuilds native pointers.
+- Changing coordinates invalidates the scheduler split/UID and native command
+  parameters. It does **not** replay a cached command using stale KV geometry.
+  Unchanged graphs can use the native command cache.
+- A single-device scheduler performs native graph optimization and allocates
+  intermediates by liveness. At most one idle workspace is retained per backend;
+  active plans cannot borrow the same workspace. Explicit transient release and
+  backend destruction free it without changing persistent model state.
+- GDN and convolution history keep their native layouts. Upload, partial upload,
+  download and generic graph consumers retain canonical engine semantics.
+  No per-token CPU state copy is introduced.
+- Producer shapes are retained and safe full internal copies may become aliases.
+  Partial/in-place copies remain ordered physical writes. GDN state writeback
+  is adjacent to the producing operation to expose native fusion opportunities.
+
+## Tests and measurement
+
+Ignored native-ABI tests can use the checksum-qualified b12549 CPU plugin via
+`INFR_GGML_ABI_TEST_DIR`. They verify arithmetic, KV positions, sliding masks,
+rebinding, state I/O, workspace release, 64/128/256-row recurrent Prefill followed
+by Decode, and complete Qwen3.5-2B greedy output against the shared CPU runner
+when `INFR_NPU_MODEL_TEST` names that model. These are CPU ABI oracle tests,
+not NPU hardware measurements.
+
+`npu-run --prefill-sweep` measures 64/128/256 rows with the same prompt and fresh
+sequence state. It warms native weights first; `--no-warmup` requests cold cases.
+The ordinary default remains cold and 64 rows; `--warmup` opts into a warmed run.
+Use a prompt longer than 256 tokens to exercise all three full chunk sizes.
+No new default is chosen without device measurements.
+
+`--profile --json` enables host Compile/Lower/Retarget/Compute-and-wait counters
+and workspace high water. Profiling is off by default. These counters include
+native host submission/synchronization and cannot identify pure DSP kernel time.
+Use `GGML_HEXAGON_PROFILE=1` on a separate short run for native operator timings,
+then compare final speed with profiling disabled and identical model/input.
+
+Initial Prefill can include deferred native weight allocation, upload and
+repacking; model-file parsing alone does not imply those steps already happened.
+Actual v73/v75 correctness and speed acceptance remains a separate hardware step.

@@ -21,6 +21,7 @@ infr-cpu.workspace = true
 infr-gguf.workspace = true
 half.workspace = true
 bytemuck.workspace = true
+serde_json.workspace = true
 infr-llama = { path = "../infr-llama" }
 tracing-subscriber.workspace = true
 

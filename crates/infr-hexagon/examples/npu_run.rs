@@ -16,6 +16,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "  npu-run --runtime-dir DIR --diagnose [--device INDEX]\n\n",
             "Options: --prompt TEXT --tokens 32 --context 2048 --prefill-rows 64\n",
             "         --device 0 --help --version\n",
+            "         --profile --json --prefill-sweep (64/128/256, identical prompt)\n",
+            "         --warmup / --no-warmup (sweep defaults to warmup)\n",
             "Dense text models; fixed NPU placement; F16 KV; no runtime CPU fallback."
         ));
         return Ok(());
@@ -70,28 +72,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !(1..=256).contains(&rows) {
         return Err("prefill rows must be 1..256".into());
     }
-    let mut cfg = Config::default();
-    cfg.device.dev = Some(format!("NPU{index}"));
-    cfg.device.ubatch = Some(rows);
-    cfg.device.ubatch_specified = true;
-    cfg.sampling.temp = 0.;
-    cfg.kv.type_k = Some(infr_core::DType::F16);
-    cfg.kv.type_v = Some(infr_core::DType::F16);
-    let model = infr_llama::SeamModel::load_with(Path::new(&path), None, Arc::new(cfg))?;
-    let mut session = model.backend_session(Box::new(backend), context)?;
-    let stats = model.generate_backend_session(&mut session, &prompt, tokens, None, |piece| {
-        use std::io::Write;
-        print!("{piece}");
-        let _ = std::io::stdout().flush();
-    })?;
-    println!();
-    eprintln!(
-        "prefill_tokens={} prefill_seconds={:.3} decode_tokens={} decode_seconds={:.3} decode_tok_s={:.2}",
-        stats.n_prompt,
-        stats.prompt_secs,
-        stats.n_gen,
-        stats.decode_secs,
-        stats.n_gen as f64 / stats.decode_secs.max(1e-9)
-    );
+    let sweep = args.iter().any(|a| a == "--prefill-sweep");
+    let json = sweep || args.iter().any(|a| a == "--json");
+    let profile = args.iter().any(|a| a == "--profile");
+    let warmup =
+        args.iter().any(|a| a == "--warmup") || (sweep && !args.iter().any(|a| a == "--no-warmup"));
+    let choices = if sweep {
+        vec![64, 128, 256]
+    } else {
+        vec![rows]
+    };
+    let mut first_backend = Some(backend);
+    let mut reference = None;
+    for rows in choices {
+        // Independent state per case; the text and sampling are identical.
+        // Timings exclude model loading. Never retry a partially executed graph.
+        let backend = match first_backend.take() {
+            Some(backend) => backend,
+            None => PersistentHexagonBackend::open(Path::new(&directory), index)?,
+        };
+        let profiler = backend.profiler();
+        let mut cfg = Config::default();
+        cfg.device.dev = Some(format!("NPU{index}"));
+        cfg.device.ubatch = Some(rows);
+        cfg.device.ubatch_specified = true;
+        cfg.sampling.temp = 0.;
+        cfg.kv.type_k = Some(infr_core::DType::F16);
+        cfg.kv.type_v = Some(infr_core::DType::F16);
+        let model = infr_llama::SeamModel::load_with(Path::new(&path), None, Arc::new(cfg))?;
+        let mut session = model.backend_session(Box::new(backend), context)?;
+        if warmup {
+            let warm = model.encode("Hello")?;
+            model.generate_backend_ids(&mut session, &warm, 1, None, |_| {})?;
+        }
+        profiler.enable(profile);
+        let ids = model.encode(&prompt)?;
+        let (generated, stats) =
+            model.generate_backend_ids(&mut session, &ids, tokens, None, |piece| {
+                if !json {
+                    use std::io::Write;
+                    print!("{piece}");
+                    let _ = std::io::stdout().flush();
+                }
+            })?;
+        let same_tokens = reference.get_or_insert_with(|| generated.clone()) == &generated;
+        let phases = profiler.snapshot();
+        let result = serde_json::json!({
+            "prefill_rows": rows, "prompt_tokens": stats.n_prompt,
+            "prefill_seconds": stats.prompt_secs,
+            "prefill_tok_s": stats.n_prompt as f64 / stats.prompt_secs.max(1e-9),
+            "decode_tokens": stats.n_gen, "decode_seconds": stats.decode_secs,
+            "decode_tok_s": stats.n_gen as f64 / stats.decode_secs.max(1e-9),
+            "same_greedy_tokens_as_first_case": same_tokens,
+            "profile_enabled": profile,
+            "warmup_before_measurement": warmup,
+            "host_phases": {"compile_ns": phases.compile_ns, "lower_ns":phases.lower_ns,
+                "retarget_ns":phases.retarget_ns,"compute_and_wait_ns":phases.compute_ns,
+                "compiles":phases.compiles,"lowerings":phases.lowerings,
+                "retargets":phases.retargets,"executions":phases.executions,
+                "workspace_peak_bytes":phases.workspace_bytes}
+        });
+        if json {
+            println!("{result}");
+        } else {
+            println!();
+            eprintln!("{result}");
+        }
+    }
     Ok(())
 }

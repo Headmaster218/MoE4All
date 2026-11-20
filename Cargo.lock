@@ -1427,6 +1427,7 @@ dependencies = [
  "infr-llama",
  "infr-vulkan",
  "libloading",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
 ]
