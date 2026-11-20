@@ -22,6 +22,7 @@ infr-gguf.workspace = true
 half.workspace = true
 bytemuck.workspace = true
 infr-llama = { path = "../infr-llama" }
+tracing-subscriber.workspace = true
 
 [dependencies.infr-vulkan]
 workspace = true

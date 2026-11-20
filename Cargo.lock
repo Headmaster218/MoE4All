@@ -1428,6 +1428,7 @@ dependencies = [
  "infr-vulkan",
  "libloading",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
