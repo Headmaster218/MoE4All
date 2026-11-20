@@ -314,6 +314,42 @@ pub(crate) fn native_grouped_spv(
     }
 }
 
+/// Qualified short-K Down twin; it requires a pinned32 subgroup and retains the64-lane sums.
+pub(crate) fn native_grouped_compact_spv(
+    dtype: infr_core::DType,
+    nr: u32,
+) -> Option<(&'static str, &'static [u32])> {
+    macro_rules! words {
+        ($name:expr) => {{
+            static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+            Some((
+                $name,
+                WORDS
+                    .get_or_init(|| {
+                        spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                    })
+                    .as_slice(),
+            ))
+        }};
+    }
+    macro_rules! variant {
+        ($fmt:literal) => {
+            match nr {
+                1 => words!(concat!("native_grouped_", $fmt, "_nr1_compact")),
+                2 => words!(concat!("native_grouped_", $fmt, "_nr2_compact")),
+                4 => words!(concat!("native_grouped_", $fmt, "_nr4_compact")),
+                8 => words!(concat!("native_grouped_", $fmt, "_nr8_compact")),
+                _ => None,
+            }
+        };
+    }
+    match dtype {
+        infr_core::DType::Iq4Nl => variant!("iq4nl"),
+        infr_core::DType::Q6K => variant!("q6k"),
+        _ => None,
+    }
+}
+
 /// SPIR-V (kernel-cache name + words) for [`native_mrow_kernel_name`]'s pick — the multi-row GEMV's
 /// weight read from a `bufferDeviceAddress` arena; the sole weight build. Production dispatches it
 /// via [`crate::recorder::Recorder::linear_native_mrow`]; parity tests call the streamed entry

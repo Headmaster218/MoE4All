@@ -11,7 +11,11 @@
 #ifndef MR
 #define MR 2
 #endif
+#ifdef COMPACT_WG32
+layout(local_size_x = 32) in;
+#else
 layout(local_size_x = 64) in;
+#endif
 layout(push_constant) uniform PC {
     uint in_f; uint out_f; uint used; uint base; uint per_slot; uint rows;
     uint arena_lo; uint arena_hi; uint slot_bytes; uint active_mask; uint mask_bank;
@@ -68,9 +72,18 @@ void main() {
     uint o0 = (unit % tiles) * NR;
     uint lane = gl_LocalInvocationIndex;
     float acc[NR][MR];
+#ifdef COMPACT_WG32
+    // Preserve the original two logical wave32 K slices and their final sum order.
+    // Short-K Down has no useful work in the second wave; do not schedule it physically.
+    for (uint logical_wave=0u;logical_wave<2u;++logical_wave) {
+#endif
     for (uint o = 0u; o < NR; ++o)
         for (uint m = 0u; m < MR; ++m) acc[o][m] = 0.0;
+#ifdef COMPACT_WG32
+    for (uint s = lane + logical_wave * 32u; s < pc.in_f / 32u; s += 64u) {
+#else
     for (uint s = lane; s < pc.in_f / 32u; s += 64u) {
+#endif
         for (uint o = 0u; o < NR; ++o) {
             if (o0 + o >= pc.out_f) continue;
             float values[32];
@@ -92,7 +105,17 @@ void main() {
             }
         }
     }
-#ifdef PORTABLE_SUBGROUP
+#ifdef COMPACT_WG32
+        for (uint o=0u;o<NR;++o) {
+            for (uint m=0u;m<MR;++m) {
+                if (m>=member_count) continue;
+                float sum=subgroupAdd(acc[o][m]);
+                if (subgroupElect()) part[o*MR+m][logical_wave]=sum;
+            }
+        }
+    }
+    barrier();
+#elif defined(PORTABLE_SUBGROUP)
     for (uint o = 0u; o < NR; ++o)
         for (uint m = 0u; m < MR; ++m) { if (m < member_count) part[o*MR+m][lane] = acc[o][m]; }
     barrier();
@@ -122,7 +145,11 @@ void main() {
                 float sum = part[o*MR+m][0];
 #else
                 float sum = 0.0;
+#ifdef COMPACT_WG32
+                for (uint s = 0u; s < 2u; ++s) sum += part[o*MR+m][s];
+#else
                 for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += part[o*MR+m][s];
+#endif
 #endif
                 y[members[m] * pc.out_f + o0 + o] = sum;
             }

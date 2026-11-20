@@ -5185,6 +5185,20 @@ fn main() {
             }
         }
     }
+    for format in ["iq4nl", "q6k"] {
+        for nr in [1, 2, 4, 8] {
+            builds.push((
+                "native_gemv_id_grouped".to_owned(),
+                format!("native_grouped_{format}_nr{nr}_compact"),
+                vec![
+                    format!("-DFMT_{}", format.to_ascii_uppercase()),
+                    "-DMR=2".to_owned(),
+                    format!("-DNR={nr}"),
+                    "-DCOMPACT_WG32".to_owned(),
+                ],
+            ));
+        }
+    }
     for (name, defines) in [
         (
             "gpu_owned_hit_splitk_iq2s_32",
@@ -5298,7 +5312,10 @@ fn main() {
     ];
     let portable_builds: Vec<_> = builds
         .iter()
-        .filter(|(src, _, _)| portable_sources.contains(&src.as_str()))
+        .filter(|(src, _, defs)| {
+            portable_sources.contains(&src.as_str())
+                && !defs.iter().any(|d| d == "-DCOMPACT_WG32")
+        })
         .map(|(src, dst, defs)| {
             let mut portable_defs = defs.clone();
             portable_defs.push("-DPORTABLE_SUBGROUP".to_string());

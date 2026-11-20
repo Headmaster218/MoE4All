@@ -63,6 +63,41 @@ pub(crate) fn selected_nr(dtype: infr_core::DType, rows: usize, per_slot: bool) 
     }
 }
 
+fn compact_down(
+    dtype: infr_core::DType,
+    per_slot: bool,
+    k: usize,
+    subgroup32: bool,
+    portable: bool,
+) -> bool {
+    // One useful wave covers32 blocks of32 weights. Keep the existing generic path
+    // whenever either the geometry or required fixed subgroup is unavailable.
+    per_slot
+        && k > 0
+        && k <= 32 * 32
+        && k.is_multiple_of(32)
+        && subgroup32
+        && !portable
+        && matches!(dtype, infr_core::DType::Iq4Nl | infr_core::DType::Q6K)
+}
+
+#[test]
+fn compact_down_requires_short_k_and_fixed32() {
+    use infr_core::DType::*;
+    for dtype in [Iq4Nl, Q6K] {
+        for k in [32, 512, 640, 1024] {
+            assert!(compact_down(dtype, true, k, true, false));
+            assert!(!compact_down(dtype, false, k, true, false));
+            assert!(!compact_down(dtype, true, k, false, false));
+            assert!(!compact_down(dtype, true, k, true, true));
+        }
+        for k in [0, 31, 1025, 1056] {
+            assert!(!compact_down(dtype, true, k, true, false));
+        }
+    }
+    assert!(!compact_down(Iq2S, true, 640, true, false));
+}
+
 #[test]
 fn default_admission_keeps_unqualified_projections_on_selected_kernels() {
     use infr_core::DType::*;
@@ -138,13 +173,29 @@ impl Recorder<'_> {
         if reduce_bytes + grid_bytes > self.be.max_shared_memory_bytes() as usize {
             return false;
         }
-        let Some((name, spv)) = crate::gemm::native_grouped_spv(dtype, nr, grid.is_some()) else {
+        let compact = compact_down(
+            dtype,
+            per_slot,
+            k,
+            self.be.can_run_subgroup32(),
+            self.portable_subgroup_reductions(),
+        );
+        let variant = if compact {
+            crate::gemm::native_grouped_compact_spv(dtype, nr)
+        } else {
+            crate::gemm::native_grouped_spv(dtype, nr, grid.is_some())
+        };
+        let Some((name, spv)) = variant else {
             return false;
         };
         let (name, spv) = self.portable_matrix_kernel(name, spv);
         #[cfg(test)]
         let spv = module_spv(name, spv);
-        let kernel = self.kernel(name, spv, 5, 44);
+        let kernel = if compact {
+            self.be.kernel_sg(name, spv, 5, 44, 32)
+        } else {
+            self.kernel(name, spv, 5, 44)
+        };
         let pc = [
             k as u32,
             n as u32,
