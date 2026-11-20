@@ -14622,6 +14622,7 @@ fn generate_dense_backend_inner(
         first: Option<(Box<dyn Plan>, DecodeHandles)>,
         main: (Box<dyn Plan>, DecodeHandles),
     }
+    let mut retained_decode: Option<(Box<dyn Plan>, DecodeHandles, bool, bool)> = None;
     let prepare_ahead = ro.is_none()
         && ec.device.decode_prepare_ahead
         && be.supports_async_compile()
@@ -14634,7 +14635,7 @@ fn generate_dense_backend_inner(
             let span = c
                 .qwen4exp
                 .then_some(if first { 0..1 } else { 1..c.n_layer });
-            let (g, h) = build(
+            let (mut g, h) = build(
                 1,
                 shape.pos,
                 usize::from(!first),
@@ -14650,6 +14651,9 @@ fn generate_dense_backend_inner(
                 None,
                 span,
             );
+            if be.supports_decode_retarget() && !first && !shape.want_h && !c.qwen4exp {
+                g.retarget_single_decode = Some(shape.pos as u32);
+            }
             let plan = be.compile(&g).map_err(|e| anyhow!("{e}"))?;
             if prepare_ahead {
                 plan.prepare().map_err(|e| anyhow!("{e}"))?;
@@ -15300,9 +15304,23 @@ fn generate_dense_backend_inner(
                     )?;
                     exec_el = t_exec.elapsed().saturating_sub(ple_el);
                 } else {
-                    let (plan, h) = match prepared.take() {
-                        Some(plans) => plans.main,
-                        None => prepare_decode_plan(shape, false)?,
+                    let reuse = match retained_decode.as_mut() {
+                        Some((plan, _, embed, tap))
+                            if *embed == shape.gpu_embed_tok && *tap == shape.want_h =>
+                        {
+                            plan.retarget_independent_decode(&[shape.pos])?
+                        }
+                        _ => false,
+                    };
+                    let (plan, h) = if reuse {
+                        let (plan, h, _, _) = retained_decode.take().unwrap();
+                        (plan, h)
+                    } else {
+                        retained_decode = None;
+                        match prepared.take() {
+                            Some(plans) => plans.main,
+                            None => prepare_decode_plan(shape, false)?,
+                        }
                     };
                     let mut b = Bindings::new();
                     bind_step_input(
@@ -15359,6 +15377,9 @@ fn generate_dense_backend_inner(
                         &mut |_| Ok(()),
                     )?;
                     exec_el = t_exec.elapsed();
+                    if be.supports_decode_retarget() && !shape.want_h {
+                        retained_decode = Some((plan, h, shape.gpu_embed_tok, shape.want_h));
+                    }
                 }
                 if pos < prompt.len() {
                     if let Some(sink) = mtp_prefill_sink.as_deref_mut() {
