@@ -33,6 +33,48 @@ bool batch_selected(uint s) {
 #endif
 }
 
+#if LINKED_VARIANT >= 11
+// At most16 subgroups are needed by WG64/native or the pinned32 route wrappers.
+// Keep the extra LDS bounded so the two-row owner still fits16 KiB devices.
+shared uvec4 linked_prefix_counts[16];
+bool ready_writer(uint q) {
+    uint r=q/p.count, i=q%p.count;
+    return lasts[i]==i && linked_role_writer[r]!=0u && linked_miss[q]==0u;
+}
+
+// Pack the ready last-writers in the same role-major order as update_pool's hit loop.
+// All reads are shared metadata already validated by execute_owner; no new buffer/dispatch.
+void compact_ready_hits() {
+    uint lane=gl_LocalInvocationIndex;
+    for (uint j=lane;j<linked_pool_count;j+=gl_WorkGroupSize.x) linked_count[j]=0u;
+    barrier();
+    for (uint base=0u;base<request_count;base+=gl_WorkGroupSize.x) {
+        uint q=base+lane;
+        bool live=q<request_count;
+        bool ready=live && ready_writer(q);
+        uint pool=live?linked_role_pool[q/p.count]:0u;
+        uvec3 v=uvec3(uint(ready && pool==0u),uint(ready && pool==1u),uint(ready && pool==2u));
+        uvec3 rank=subgroupExclusiveAdd(v), count=subgroupAdd(v);
+        if (subgroupElect()) linked_prefix_counts[gl_SubgroupID]=uvec4(count,0u);
+        barrier();
+        for (uint s=0u;s<gl_SubgroupID;++s) rank+=linked_prefix_counts[s].xyz;
+        if (live) linked_rank[q]=NONE;
+        if (ready) {
+            uint at=linked_count[pool]+rank[pool];
+            linked_rank[q]=at;
+            linked_order[linked_base[pool]+at]=placements[q];
+        }
+        barrier();
+        if (lane<linked_pool_count) {
+            uint n=0u;
+            for (uint s=0u;s<gl_NumSubgroups;++s) n+=linked_prefix_counts[s][lane];
+            linked_count[lane]+=n;
+        }
+        barrier();
+    }
+}
+#endif
+
 void promote_hits_batch() {
     uint lane=gl_LocalInvocationIndex;
 #ifndef LINKED_FUSED_GATHER

@@ -414,7 +414,8 @@ fn gpu_owned_linked_free_cpu_and_handoff() {
     let q = queries(&be);
     for rows in [1usize, 2, 3, 4, 5, 6, 7, 8] {
         let (fifo, linked) = kernels(&be, rows);
-        for (experts, used) in [(256, 8), (512, 10)] {
+        // 8x16 crosses the 256-thread request prefix (three roles =>384 requests).
+        for (experts, used) in [(256, 8), (512, 10), (512, 16)] {
             for case in 0..3 {
                 let shape = Shape {
                     experts,

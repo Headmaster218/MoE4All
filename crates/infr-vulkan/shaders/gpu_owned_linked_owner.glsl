@@ -3,7 +3,7 @@
 // Previous FIFO format remains available only for explicit diagnostic comparison.
 // Seed/ownership handoff certifies full topology; the hot path checks used bounds.
 // Slot.xy = {prev,next}; slot.zw = {block,state}. Pool = {head,tail,free,capacity}.
-#if LINKED_VARIANT == 9 || LINKED_VARIANT == 10
+#if LINKED_VARIANT >= 9
 #define LINKED_FUSED_GATHER
 #endif
 
@@ -89,7 +89,7 @@ void initialize() {
     pool_count = nodes[0].y; slot_count = nodes[0].z;
     pool_base = nodes[1].y; slot_base = nodes[1].z; address_base = nodes[1].w;
     bool certified=false;
-#if LINKED_VARIANT == 10
+#if LINKED_VARIANT >= 10
     // The entry/handoff validator must certify immutable geometry and keep its
     // resource lease alive. No layer can change layout while this tag is used.
     certified=p.pool_count1==0x4c525531u;
@@ -258,7 +258,13 @@ void execute_owner(bool prefix_ready) {
             atomicOr(work_invalid,1u); continue;
         }
         if (e.z == FREE && p.pool_start0 == 0u) {
+#if LINKED_VARIANT >= 13
+            // The validated source is already in a register in this parallel gather.
+            // Keep its CPU-service bit instead of rereading sources serially in lane0.
+            linked_miss[q] = 1u | (present(source.xy) ? 0u : 2u);
+#else
             linked_miss[q] = 1u;
+#endif
             atomicOr(work_missing,1u);
             continue;
         }
@@ -314,7 +320,11 @@ void execute_owner(bool prefix_ready) {
                     if (firsts[i] == i) {
                         ++miss_count; ++linked_missing[r];
                         linked_job[q] = job_count++;
+#if LINKED_VARIANT >= 13
+                        if ((linked_miss[q] & 2u) != 0u) ++cpu_jobs;
+#else
                         if (!present(sources[block_base(r)+ids[i]].xy)) ++cpu_jobs;
+#endif
                     }
                 }
             }
@@ -352,6 +362,13 @@ void execute_owner(bool prefix_ready) {
         bool batch_hits = (LINKED_VARIANT == 3 || LINKED_VARIANT >= 6) ? job_count == 0u : true;
 #if LINKED_VARIANT == 8
         batch_hits = false;
+#endif
+#if LINKED_VARIANT >= 11
+        // Preserve the exact hit order before victim selection, including mixed requests.
+        // Miss admission remains one writer per pool; ready hits need not walk it serially.
+        if (job_count != 0u && gl_NumSubgroups <=16u) {
+            compact_ready_hits(); batch_hits = true;
+        }
 #endif
         if (batch_hits) promote_hits_batch();
         if (gl_SubgroupInvocationID == 0u)

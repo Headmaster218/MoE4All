@@ -96,7 +96,7 @@ shared uint route_unique_ids;
 shared uint route_unique_ids;
 #endif
 #ifndef LINKED_VARIANT
-#define LINKED_VARIANT 10
+#define LINKED_VARIANT 13
 #endif
 #include "gpu_owned_linked_owner.glsl"
 #ifdef OWNER_TOPK_MANY_ROW
