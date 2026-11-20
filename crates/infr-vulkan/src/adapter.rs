@@ -1593,6 +1593,47 @@ impl RuntimePhaseArena {
         layout: &ScratchLayout,
         pool_requests: &[(&'static str, usize)],
     ) -> Result<()> {
+        self.grow_workspace_with(layout, pool_requests, |sizes| {
+            be_.alloc_zeroed_batch(sizes, BufferUsage::Activations)
+        })
+    }
+
+    fn grow_workspace_with(
+        &mut self,
+        layout: &ScratchLayout,
+        pool_requests: &[(&'static str, usize)],
+        mut alloc: impl FnMut(&[usize]) -> Result<Vec<Box<dyn Buffer>>>,
+    ) -> Result<()> {
+        let first = self.try_grow_workspace(layout, pool_requests, &mut alloc);
+        let Err(first_error) = first else {
+            return Ok(());
+        };
+        if self.phase != Some(RuntimePhase::Prefill) {
+            return Err(first_error);
+        }
+        // Prefill has no record-once tape. The execution gate has drained the previous forward,
+        // and this preflight precedes recording any commands for the current forward. Keeping
+        // reusable high-water buffers can fragment the frozen corridor even when a fresh packing
+        // of this graph fits. On allocation pressure only, discard the reconstructable workspace
+        // and retry ALL current graph/pool ranges in one largest-first allocator transaction.
+        // Persistent KV, bound inputs/weights, lane banks and Decode recordings are not touched.
+        tracing::warn!(error = %first_error, "Prefill workspace allocation pressure; repacking drained scratch once");
+        self.scratch = (0..layout.len()).map(|_| None).collect();
+        self.scratch_layout = layout.iter().map(|_| None).collect();
+        self.parked_scratch.clear();
+        self.pool.clear();
+        self.try_grow_workspace(layout, pool_requests, &mut alloc)
+            .map_err(|retry_error| be(format!(
+                "Prefill workspace allocation failed after drained-scratch repack: {retry_error}; initial failure: {first_error}"
+            )))
+    }
+
+    fn try_grow_workspace(
+        &mut self,
+        layout: &ScratchLayout,
+        pool_requests: &[(&'static str, usize)],
+        alloc: &mut impl FnMut(&[usize]) -> Result<Vec<Box<dyn Buffer>>>,
+    ) -> Result<()> {
         debug_assert_eq!(self.scratch_topology.len(), layout.len());
         let mut indices = Vec::new();
         let mut capacities = Vec::new();
@@ -1626,9 +1667,7 @@ impl RuntimePhaseArena {
             allocations = sizes.len(),
             "[infr] runtime phase workspace growth"
         );
-        let mut buffers = be_
-            .alloc_zeroed_batch(&sizes, BufferUsage::Activations)?
-            .into_iter();
+        let mut buffers = alloc(&sizes)?.into_iter();
         for (i, capacity) in indices.into_iter().zip(capacities) {
             self.scratch_layout[i] = Some(capacity);
             self.scratch[i] = Some(
@@ -24878,6 +24917,127 @@ mod tests {
         assert!(arena.pool.buffers.is_empty());
         assert_eq!(arena.scratch_topology, vec![false, true]);
         assert_eq!(arena.scratch.len(), tail.len());
+        assert!(arena.scratch.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn prefill_workspace_pressure_reclaims_before_retry_and_keeps_decode_stable() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        for phase in [RuntimePhase::Prefill, RuntimePhase::Decode] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let mut arena = RuntimePhaseArena::default();
+            let layout = vec![Some(16)];
+            arena.begin_execute(phase, &layout);
+            arena.install_scratch(
+                &layout,
+                vec![Some(Box::new(DropCountBuffer {
+                    bytes: 16,
+                    drops: drops.clone(),
+                }))],
+            );
+            arena.pool.buffers.insert(
+                ("old_workspace", 32),
+                Box::new(DropCountBuffer {
+                    bytes: 32,
+                    drops: drops.clone(),
+                }),
+            );
+            let mut calls = 0;
+            let result = arena.grow_workspace_with(&layout, &[("needed_workspace", 8)], |sizes| {
+                calls += 1;
+                if calls == 1 {
+                    assert_eq!(sizes, &[8]);
+                    assert_eq!(drops.load(Ordering::Relaxed), 0);
+                    return Err(be("injected fragmented allocation"));
+                }
+                assert_eq!(phase, RuntimePhase::Prefill);
+                assert_eq!(
+                    drops.load(Ordering::Relaxed),
+                    2,
+                    "retained ranges must be released before retry"
+                );
+                assert_eq!(
+                    sizes,
+                    &[16, 8],
+                    "retry must pack the complete current workspace together"
+                );
+                Ok(sizes
+                    .iter()
+                    .map(|&bytes| {
+                        Box::new(DropCountBuffer {
+                            bytes,
+                            drops: drops.clone(),
+                        }) as Box<dyn Buffer>
+                    })
+                    .collect())
+            });
+            if phase == RuntimePhase::Prefill {
+                result.unwrap();
+                assert_eq!(calls, 2);
+                assert!(arena.scratch_satisfies(&layout));
+                assert!(!arena.pool.buffers.contains_key(&("old_workspace", 32)));
+                assert!(arena.pool.buffers.contains_key(&("needed_workspace", 8)));
+            } else {
+                assert!(result.is_err());
+                assert_eq!(
+                    calls, 1,
+                    "Decode must not relocate retained recordings on pressure"
+                );
+                assert_eq!(drops.load(Ordering::Relaxed), 0);
+                assert!(arena.scratch_satisfies(&layout));
+            }
+        }
+    }
+
+    #[test]
+    fn prefill_workspace_success_keeps_high_water_and_failed_retry_is_bounded() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut arena = RuntimePhaseArena::default();
+        let layout = vec![Some(16)];
+        arena.begin_execute(RuntimePhase::Prefill, &layout);
+        arena.install_scratch(
+            &layout,
+            vec![Some(Box::new(DropCountBuffer {
+                bytes: 16,
+                drops: drops.clone(),
+            }))],
+        );
+        arena.pool.buffers.insert(
+            ("kept", 32),
+            Box::new(DropCountBuffer {
+                bytes: 32,
+                drops: drops.clone(),
+            }),
+        );
+        arena
+            .grow_workspace_with(&layout, &[("kept", 24)], |sizes| {
+                assert!(sizes.is_empty());
+                Ok(vec![])
+            })
+            .unwrap();
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            0,
+            "successful high-water reuse must remain unchanged"
+        );
+        let mut calls = 0;
+        let error = arena
+            .grow_workspace_with(&layout, &[("missing", 8)], |_| {
+                calls += 1;
+                Err(be(format!("allocation failure {calls}")))
+            })
+            .unwrap_err();
+        assert_eq!(calls, 2);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert!(error.to_string().contains("allocation failure 1"));
+        assert!(error.to_string().contains("allocation failure 2"));
         assert!(arena.scratch.iter().all(Option::is_none));
     }
 
