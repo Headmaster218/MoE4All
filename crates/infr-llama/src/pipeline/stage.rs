@@ -800,6 +800,10 @@ impl StageExecutor for VulkanStageRunner {
     }
 
     fn park_session(&mut self, session: SessionId) -> Result<()> {
+        if self.model.engine_cfg().paging.stats && self.active.contains(&session) {
+            tracing::info!(?session, "stage pager counters before session park");
+            self.report_paging_stats();
+        }
         self.active.remove(&session);
         if let Some(mut runtime) = self.runtime.remove(&session) {
             runtime.park_runtime_io();
@@ -951,6 +955,10 @@ impl StageExecutor for VulkanStageRunner {
     }
 
     fn release_session(&mut self, session: SessionId) -> Result<()> {
+        if self.model.engine_cfg().paging.stats && self.active.contains(&session) {
+            tracing::info!(?session, "stage pager counters before session release");
+            self.report_paging_stats();
+        }
         self.idle_since.remove(&session);
         self.cold_released.remove(&session);
         self.active.remove(&session);
