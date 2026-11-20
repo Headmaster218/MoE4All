@@ -32,6 +32,16 @@ unsafe extern "C" {
     fn m4a_npu_device_init(function: Handle, device: Handle, params: *const c_char) -> Handle;
     fn m4a_npu_alloc_ctx(function: Handle, context: Handle, backend: Handle) -> Handle;
     fn m4a_npu_compute(function: Handle, backend: Handle, graph: Handle) -> c_int;
+    fn m4a_npu_sched_new(function: Handle, backends: *mut Handle, capacity: usize) -> Handle;
+    fn m4a_npu_sched_alloc(function: Handle, scheduler: Handle, graph: Handle) -> bool;
+    pub fn m4a_npu_retarget_view(
+        value: Handle,
+        bytes: usize,
+        offset: usize,
+        axis: c_int,
+        extent: i64,
+    ) -> bool;
+    pub fn m4a_npu_same_shape(value: Handle, x: i64, y: i64) -> bool;
 }
 pub fn native_error() -> String {
     unsafe {
@@ -58,6 +68,9 @@ macro_rules! api {
             pub unsafe fn device_init(&self,device:Handle,params:*const c_char)->Handle {m4a_npu_device_init(self.ggml_backend_dev_init as Handle,device,params)}
             pub unsafe fn alloc_context(&self,context:Handle,backend:Handle)->Handle {m4a_npu_alloc_ctx(self.ggml_backend_alloc_ctx_tensors as Handle,context,backend)}
             pub unsafe fn compute(&self,backend:Handle,graph:Handle)->c_int {m4a_npu_compute(self.ggml_backend_graph_compute as Handle,backend,graph)}
+            pub unsafe fn scheduler(&self,backend:Handle,capacity:usize)->Handle {let mut backend=backend;m4a_npu_sched_new(self.ggml_backend_sched_new as Handle,&mut backend,capacity)}
+            pub unsafe fn allocate_graph(&self,scheduler:Handle,graph:Handle)->bool {m4a_npu_sched_alloc(self.ggml_backend_sched_alloc_graph as Handle,scheduler,graph)}
+            pub unsafe fn compute_scheduled(&self,scheduler:Handle,graph:Handle)->c_int {m4a_npu_compute(self.ggml_backend_sched_graph_compute as Handle,scheduler,graph)}
             pub unsafe fn shared(base_path:&Path,plugin_path:&Path)->Result<Arc<Self>> {
                 // Pin the base's C++ handler, but let the device plugin release
                 // its registry, FastRPC sessions and power votes with its owner.
@@ -83,13 +96,21 @@ macro_rules! api {
                 let library: libloading::Library = libloading::os::windows::Library::load_with_flags(plugin_path, 0x100 | 0x1000).map_err(Error::backend)?.into();
                 #[cfg(not(windows))]
                 let library = libloading::Library::new(plugin_path).map_err(Error::backend)?;
-                Ok(Self {
+                let api=Self {
                     $($name: *library.get::<unsafe extern "C" fn($($arg),*) -> $ret>(if stringify!($name)=="ggml_backend_init" { b"ggml_backend_hexagon_reg\0" } else { concat!(stringify!($name), "\0").as_bytes() })
                         .or_else(|_| library.get::<unsafe extern "C" fn($($arg),*) -> $ret>(concat!(stringify!($name), "\0").as_bytes()))
                         .or_else(|_| base.get::<unsafe extern "C" fn($($arg),*) -> $ret>(concat!(stringify!($name), "\0").as_bytes()))
                         .map_err(|e| Error::backend(format!("missing runtime symbol {}: {e}", stringify!($name))))?,)*
                     _libraries: [library, base],
-                })
+                };
+                // The optional package pins b12549. Checked view retargeting
+                // uses its public tensor layout in C++, never an assumed ABI
+                // from an arbitrary newer/older shared library.
+                let commit=std::ffi::CStr::from_ptr((api.ggml_commit)()).to_string_lossy();
+                if commit != "8af68d486" {
+                    return Err(Error::backend(format!("NPU runtime ABI requires b12549 (8af68d486), found {commit}")));
+                }
+                Ok(api)
             }
         }
     }
@@ -106,6 +127,13 @@ api! {
     ggml_backend_dev_supports_op: (Handle, Handle) -> bool;
     ggml_backend_free: (Handle) -> ();
     ggml_backend_graph_compute: (Handle, Handle) -> c_int;
+    ggml_backend_sched_new: (*mut Handle, *mut Handle, c_int, usize, bool, bool) -> Handle;
+    ggml_backend_sched_free: (Handle) -> ();
+    ggml_backend_sched_alloc_graph: (Handle, Handle) -> bool;
+    ggml_backend_sched_graph_compute: (Handle, Handle) -> c_int;
+    ggml_backend_sched_reset: (Handle) -> ();
+    ggml_backend_sched_set_tensor_backend: (Handle, Handle, Handle) -> ();
+    ggml_backend_sched_get_buffer_size: (Handle, Handle) -> usize;
     ggml_backend_synchronize: (Handle) -> ();
     ggml_backend_alloc_ctx_tensors: (Handle, Handle) -> Handle;
     ggml_backend_buffer_free: (Handle) -> ();
@@ -115,9 +143,12 @@ api! {
     ggml_backend_tensor_get: (Handle, *mut c_void, usize, usize) -> ();
     ggml_init: (InitParams) -> Handle;
     ggml_free: (Handle) -> ();
+    ggml_get_first_tensor: (Handle) -> Handle;
+    ggml_get_next_tensor: (Handle, Handle) -> Handle;
     ggml_tensor_overhead: () -> usize;
     ggml_graph_overhead_custom: (usize, bool) -> usize;
     ggml_new_tensor: (Handle, c_int, c_int, *const i64) -> Handle;
+    ggml_set_input: (Handle) -> ();
     ggml_new_graph_custom: (Handle, usize, bool) -> Handle;
     ggml_build_forward_expand: (Handle, Handle) -> ();
     ggml_graph_n_nodes: (Handle) -> c_int;

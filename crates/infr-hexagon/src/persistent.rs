@@ -1,7 +1,57 @@
 //! Stateful IR lowering. GGML is used as an operator runtime, never as a model
 //! loader, sampler, scheduler or cross-device fallback.
 use super::*;
+use crate::profile::Phase;
 use std::ptr::null_mut;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StateLayout {
+    #[default]
+    Canonical,
+    Transposed {
+        rows: usize,
+        cols: usize,
+        batches: usize,
+    },
+}
+impl StateLayout {
+    fn elements(self) -> Option<usize> {
+        match self {
+            Self::Canonical => None,
+            Self::Transposed {
+                rows,
+                cols,
+                batches,
+            } => rows.checked_mul(cols)?.checked_mul(batches),
+        }
+    }
+    fn convert(self, source: &[u8], to_native: bool) -> Vec<u8> {
+        let Self::Transposed {
+            rows,
+            cols,
+            batches,
+        } = self
+        else {
+            return source.to_vec();
+        };
+        let mut target = vec![0; source.len()];
+        for b in 0..batches {
+            for row in 0..rows {
+                for col in 0..cols {
+                    let canonical = ((b * rows + row) * cols + col) * 4;
+                    let native = ((b * cols + col) * rows + row) * 4;
+                    let (from, to) = if to_native {
+                        (canonical, native)
+                    } else {
+                        (native, canonical)
+                    };
+                    target[to..to + 4].copy_from_slice(&source[from..from + 4]);
+                }
+            }
+        }
+        target
+    }
+}
 
 struct Allocation {
     api: Arc<Api>,
@@ -10,6 +60,7 @@ struct Allocation {
     tensor: Handle,
     format: DType,
     shape: Vec<i64>,
+    layout: StateLayout,
 }
 unsafe impl Send for Allocation {}
 unsafe impl Sync for Allocation {}
@@ -29,6 +80,10 @@ struct Data {
     pending: Vec<u8>,
     native: Option<Arc<Allocation>>,
 }
+
+#[cfg(test)]
+#[path = "persistent_execution_tests.rs"]
+mod execution_tests;
 struct PersistentBuffer {
     owner: Arc<Shared>,
     len: usize,
@@ -57,10 +112,157 @@ impl Drop for PersistentBuffer {
     }
 }
 struct Executable {
+    // Drop the scheduler BEFORE its graph metadata and external leaves. Only
+    // this one backend is registered: it cannot insert a CPU compute fallback.
+    scheduler: Scheduler,
     _scratch: Allocation,
     graph: Handle,
     _leaves: Vec<Arc<Allocation>>,
     ids: Vec<u64>,
+    position: Option<u32>,
+    views: Vec<PositionView>,
+    constants: Vec<(Handle, Vec<u8>)>,
+}
+enum PositionView {
+    Write {
+        target: Handle,
+        copy: Handle,
+        bytes: usize,
+        row_bytes: usize,
+        extent: i64,
+    },
+    Attention {
+        view: Handle,
+        bytes: usize,
+    },
+    Mask {
+        view: Handle,
+        base: Handle,
+        capacity: usize,
+        window: usize,
+    },
+}
+impl Executable {
+    unsafe fn retarget(&mut self, position: u32) -> Result<()> {
+        if self.position == Some(position) {
+            return Ok(());
+        }
+        for view in &self.views {
+            let ok = match *view {
+                PositionView::Write {
+                    target,
+                    copy,
+                    bytes,
+                    row_bytes,
+                    extent,
+                } => {
+                    let offset = position as usize * row_bytes;
+                    ffi::m4a_npu_retarget_view(target, bytes, offset, 0, extent)
+                        && ffi::m4a_npu_retarget_view(copy, bytes, offset, 0, extent)
+                }
+                PositionView::Attention { view, bytes } => {
+                    ffi::m4a_npu_retarget_view(view, bytes, 0, 1, position as i64 + 1)
+                }
+                PositionView::Mask { view, capacity, .. } => {
+                    ffi::m4a_npu_retarget_view(view, capacity * 2, 0, 0, position as i64 + 1)
+                }
+            };
+            if !ok {
+                return Err(fail("NPU decode view retarget outside persistent KV"));
+            }
+        }
+        // Changing a view changes the native attention kparams. Reset the
+        // scheduler's split/UID, retaining its arena, rather than replaying a
+        // stale native command cache with yesterday's KV length.
+        (self.scheduler.api.ggml_backend_sched_reset)(self.scheduler.handle);
+        self.scheduler.place(self._scratch.context);
+        if !self
+            .scheduler
+            .api
+            .allocate_graph(self.scheduler.handle, self.graph)
+        {
+            return Err(fail("NPU retarget workspace allocation failed"));
+        }
+        for view in &self.views {
+            if let PositionView::Mask { base, window, .. } = *view {
+                let (_, data) = self
+                    .constants
+                    .iter_mut()
+                    .find(|(tensor, _)| *tensor == base)
+                    .ok_or_else(|| fail("NPU replay mask missing"))?;
+                let end = position as usize + 1;
+                let begin = end.saturating_sub(window);
+                for (row, value) in data.chunks_exact_mut(2).take(end).enumerate() {
+                    value.copy_from_slice(&if row < begin { 0xfc00u16 } else { 0 }.to_le_bytes());
+                }
+            }
+        }
+        for (tensor, data) in &self.constants {
+            (self.scheduler.api.ggml_backend_tensor_set)(
+                *tensor,
+                data.as_ptr().cast(),
+                0,
+                data.len(),
+            );
+        }
+        self.position = Some(position);
+        Ok(())
+    }
+}
+struct Scheduler {
+    api: Arc<Api>,
+    handle: Handle,
+    capacity: usize,
+    pool: Arc<WorkspacePool>,
+    backend: Handle,
+}
+impl Scheduler {
+    unsafe fn place(&self, context: Handle) {
+        let mut tensor = (self.api.ggml_get_first_tensor)(context);
+        while !tensor.is_null() {
+            (self.api.ggml_backend_sched_set_tensor_backend)(self.handle, tensor, self.backend);
+            tensor = (self.api.ggml_get_next_tensor)(context, tensor);
+        }
+    }
+}
+#[derive(Default)]
+struct WorkspacePool {
+    cached: Mutex<Option<(Arc<Api>, Handle, usize)>>,
+}
+unsafe impl Send for WorkspacePool {}
+unsafe impl Sync for WorkspacePool {}
+impl Drop for WorkspacePool {
+    fn drop(&mut self) {
+        if let Some((api, handle, _)) = self
+            .cached
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            unsafe {
+                (api.ggml_backend_sched_free)(handle);
+            }
+        }
+    }
+}
+impl Drop for Scheduler {
+    fn drop(&mut self) {
+        unsafe {
+            (self.api.ggml_backend_sched_reset)(self.handle);
+            let mut cached = self.pool.cached.lock().unwrap_or_else(|e| e.into_inner());
+            if cached
+                .as_ref()
+                .is_none_or(|(_, _, capacity)| *capacity < self.capacity)
+            {
+                if let Some((api, handle, _)) = cached.take() {
+                    (api.ggml_backend_sched_free)(handle);
+                }
+                *cached = Some((self.api.clone(), self.handle, self.capacity));
+            } else {
+                (self.api.ggml_backend_sched_free)(self.handle);
+            }
+        }
+    }
 }
 unsafe impl Send for Executable {}
 struct PersistentPlan {
@@ -71,6 +273,81 @@ struct PersistentPlan {
 impl Plan for PersistentPlan {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+    fn retarget_independent_decode(&mut self, positions: &[usize]) -> Result<bool> {
+        let [position] = positions else {
+            return Ok(false);
+        };
+        let Some(previous) = self.graph.retarget_single_decode else {
+            return Ok(false);
+        };
+        if previous == u32::MAX {
+            return Ok(false);
+        }
+        let Ok(position) = u32::try_from(*position) else {
+            return Ok(false);
+        };
+        if position == u32::MAX {
+            return Ok(false);
+        }
+        for op in &self.graph.ops {
+            match *op {
+                Op::WriteKv {
+                    cache,
+                    rows,
+                    row_stride,
+                    pos,
+                    ..
+                } => {
+                    if rows != 1
+                        || pos != previous
+                        || (position as usize + 1) * row_stride as usize
+                            > elements(&self.graph, cache)?
+                    {
+                        return Ok(false);
+                    }
+                }
+                Op::Attention {
+                    rows,
+                    pos,
+                    kv_len,
+                    mask: infr_core::AttnMask::Causal | infr_core::AttnMask::SlidingWindow(_),
+                    k_cache,
+                    v_cache,
+                    n_kv,
+                    head_dim,
+                    ..
+                } if rows == 1 && pos == previous && kv_len == previous + 1 => {
+                    let count = (position as usize + 1) * n_kv as usize * head_dim as usize;
+                    if count > elements(&self.graph, k_cache)?
+                        || count > elements(&self.graph, v_cache)?
+                    {
+                        return Ok(false);
+                    }
+                }
+                Op::Attention { .. } => return Ok(false),
+                Op::Linear { m, .. }
+                | Op::Conv1dSilu { rows: m, .. }
+                | Op::DeltaNet { rows: m, .. }
+                    if m != 1 =>
+                {
+                    return Ok(false)
+                }
+                _ => {}
+            }
+        }
+        for op in &mut self.graph.ops {
+            match op {
+                Op::WriteKv { pos, .. } => *pos = position,
+                Op::Attention { pos, kv_len, .. } => {
+                    *pos = position;
+                    *kv_len = position + 1;
+                }
+                _ => {}
+            }
+        }
+        self.graph.retarget_single_decode = Some(position);
+        Ok(true)
     }
 }
 impl Drop for PersistentPlan {
@@ -84,6 +361,8 @@ impl Drop for PersistentPlan {
 }
 
 pub struct PersistentHexagonBackend {
+    workspace: Arc<WorkspacePool>,
+    profile: NpuProfiler,
     inner: HexagonBackend,
 }
 impl PersistentHexagonBackend {
@@ -168,6 +447,8 @@ impl PersistentHexagonBackend {
     }
     pub fn open(directory: &Path, index: usize) -> Result<Self> {
         Ok(Self {
+            workspace: Arc::default(),
+            profile: NpuProfiler::default(),
             inner: HexagonBackend::open(directory, index)?,
         })
     }
@@ -177,9 +458,14 @@ impl PersistentHexagonBackend {
     pub fn runtime_commit(&self) -> &str {
         &self.inner.runtime_commit
     }
+    pub fn profiler(&self) -> NpuProfiler {
+        self.profile.clone()
+    }
     #[cfg(test)]
     fn cpu_reference(directory: &Path) -> Result<Self> {
         Ok(Self {
+            workspace: Arc::default(),
+            profile: NpuProfiler::default(),
             inner: HexagonBackend::open_plugin(
                 directory,
                 0,
@@ -210,6 +496,7 @@ impl PersistentHexagonBackend {
         b: &PersistentBuffer,
         d: DType,
         shape: &[i64],
+        layout: StateLayout,
     ) -> Result<Arc<Allocation>> {
         let mut data = b
             .data
@@ -237,6 +524,7 @@ impl PersistentHexagonBackend {
             tensor: null_mut(),
             format: d,
             shape: Vec::new(),
+            layout,
         };
         let (block, bytes) = infr_core::decode_spec::block_layout(d);
         if !b.len.is_multiple_of(bytes) {
@@ -266,7 +554,17 @@ impl PersistentHexagonBackend {
         // A zero-filled buffer is a real initialized state, including KV and GDN.
         // Do not retain a second host copy after the first native upload.
         if !data.pending.is_empty() {
-            (a.ggml_backend_tensor_set)(allocation.tensor, data.pending.as_ptr().cast(), 0, bytes);
+            if layout == StateLayout::Canonical {
+                (a.ggml_backend_tensor_set)(
+                    allocation.tensor,
+                    data.pending.as_ptr().cast(),
+                    0,
+                    bytes,
+                );
+            } else {
+                let native = layout.convert(&data.pending, true);
+                (a.ggml_backend_tensor_set)(allocation.tensor, native.as_ptr().cast(), 0, bytes);
+            }
         } else {
             let zero = vec![0u8; bytes.min(1024 * 1024)];
             for off in (0..bytes).step_by(zero.len().max(1)) {
@@ -353,6 +651,26 @@ fn supported(op: &Op) -> bool {
     )
 }
 impl Backend for PersistentHexagonBackend {
+    fn release_transient_runtime(&self) {
+        let _gate = self
+            .inner
+            .shared
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cached = self
+            .workspace
+            .cached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((api, handle, _)) = cached {
+            unsafe { (api.ggml_backend_sched_free)(handle) }
+        }
+    }
+    fn supports_decode_retarget(&self) -> bool {
+        true
+    }
     fn name(&self) -> &str {
         "hexagon"
     }
@@ -405,7 +723,23 @@ impl Backend for PersistentHexagonBackend {
             .map_err(|_| fail("NPU buffer lock poisoned"))?;
         if let Some(n) = &data.native {
             unsafe {
-                (n.api.ggml_backend_tensor_set)(n.tensor, src.as_ptr().cast(), off, src.len());
+                if n.layout == StateLayout::Canonical {
+                    (n.api.ggml_backend_tensor_set)(n.tensor, src.as_ptr().cast(), off, src.len());
+                } else {
+                    let mut canonical = vec![0; b.len];
+                    if off != 0 || src.len() != b.len {
+                        (n.api.ggml_backend_tensor_get)(
+                            n.tensor,
+                            canonical.as_mut_ptr().cast(),
+                            0,
+                            b.len,
+                        );
+                        canonical = n.layout.convert(&canonical, false);
+                    }
+                    canonical[off..off + src.len()].copy_from_slice(src);
+                    let native = n.layout.convert(&canonical, true);
+                    (n.api.ggml_backend_tensor_set)(n.tensor, native.as_ptr().cast(), 0, b.len);
+                }
             }
         } else {
             if data.pending.is_empty() {
@@ -434,7 +768,19 @@ impl Backend for PersistentHexagonBackend {
             .map_err(|_| fail("NPU buffer lock poisoned"))?;
         if let Some(n) = &data.native {
             unsafe {
-                (n.api.ggml_backend_tensor_get)(n.tensor, dst.as_mut_ptr().cast(), off, dst.len());
+                if n.layout == StateLayout::Canonical {
+                    (n.api.ggml_backend_tensor_get)(
+                        n.tensor,
+                        dst.as_mut_ptr().cast(),
+                        off,
+                        dst.len(),
+                    );
+                } else {
+                    let mut native = vec![0; b.len];
+                    (n.api.ggml_backend_tensor_get)(n.tensor, native.as_mut_ptr().cast(), 0, b.len);
+                    let canonical = n.layout.convert(&native, false);
+                    dst.copy_from_slice(&canonical[off..off + dst.len()]);
+                }
             }
         } else if data.pending.is_empty() {
             dst.fill(0);
@@ -447,6 +793,7 @@ impl Backend for PersistentHexagonBackend {
         self.inner.sync()
     }
     fn compile(&self, g: &Graph) -> Result<Box<dyn Plan>> {
+        let _timer = self.profile.timer(Phase::Compile);
         self.healthy()?;
         if g.ops.is_empty() || g.ops.len() > 32768 || g.tensors.len() > 65536 {
             return Err(fail("NPU graph size outside supported bounds"));
@@ -511,12 +858,22 @@ impl Backend for PersistentHexagonBackend {
             *native = None;
             *native = Some(unsafe { self.lower(&p.graph, b, ids)? });
         }
-        let n = native.as_ref().unwrap();
+        let n = native.as_mut().unwrap();
+        if let Some(position) = p.graph.retarget_single_decode {
+            if n.position != Some(position) {
+                let _timer = self.profile.timer(Phase::Retarget);
+                if let Err(error) = unsafe { n.retarget(position) } {
+                    self.inner.shared.failed.store(true, Ordering::Release);
+                    return Err(error);
+                }
+            }
+        }
+        let _timer = self.profile.timer(Phase::Compute);
         let status = unsafe {
             self.inner
                 .shared
                 .api
-                .compute(self.inner.shared.backend, n.graph)
+                .compute_scheduled(n.scheduler.handle, n.graph)
         };
         if status != 0 {
             self.inner.shared.failed.store(true, Ordering::Release);
@@ -538,14 +895,38 @@ struct Lower<'a> {
     leaves: Vec<Handle>,
     roots: Vec<Handle>,
     constants: Vec<(Handle, Vec<u8>)>,
+    views: Vec<PositionView>,
+    layouts: Vec<StateLayout>,
+    aliasable: Vec<bool>,
 }
 impl Lower<'_> {
     fn get(&self, id: TensorId) -> Result<Handle> {
+        let value = self.raw(id)?;
+        unsafe { Ok(self.relayout(value, self.layouts[id.0 as usize], false)) }
+    }
+    fn raw(&self, id: TensorId) -> Result<Handle> {
         self.values
             .get(id.0 as usize)
             .copied()
             .filter(|p| !p.is_null())
             .ok_or_else(|| fail(format!("NPU read before write: {id:?}")))
+    }
+    unsafe fn relayout(&self, value: Handle, layout: StateLayout, to_native: bool) -> Handle {
+        let StateLayout::Transposed {
+            rows,
+            cols,
+            batches,
+        } = layout
+        else {
+            return value;
+        };
+        let (x, y) = if to_native {
+            (cols, rows)
+        } else {
+            (rows, cols)
+        };
+        let value = (self.a.ggml_reshape_3d)(self.c, value, x as i64, y as i64, batches as i64);
+        self.contiguous((self.a.ggml_permute)(self.c, value, 1, 0, 2, 3))
     }
     unsafe fn flat(&self, id: TensorId, n: usize, off: usize) -> Result<Handle> {
         if off
@@ -555,6 +936,9 @@ impl Lower<'_> {
             return Err(fail("NPU view exceeds tensor"));
         }
         let t = self.get(id)?;
+        if off == 0 && ffi::m4a_npu_same_shape(t, n as i64, 1) {
+            return Ok(t);
+        }
         let d = self.ir.tensors[id.0 as usize].desc.dtype;
         let offset = if off == 0 { 0 } else { storage(d, off)? };
         Ok((self.a.ggml_view_1d)(self.c, t, n as i64, offset))
@@ -562,6 +946,10 @@ impl Lower<'_> {
     unsafe fn matrix(&self, id: TensorId, cols: u32, rows: u32) -> Result<Handle> {
         if cols == 0 || rows == 0 {
             return Err(fail("empty NPU matrix"));
+        }
+        let value = self.get(id)?;
+        if ffi::m4a_npu_same_shape(value, cols as i64, rows as i64) {
+            return Ok(value);
         }
         let t = self.flat(id, cols as usize * rows as usize, 0)?;
         Ok((self.a.ggml_reshape_2d)(
@@ -589,13 +977,17 @@ impl Lower<'_> {
         if (self.a.ggml_nbytes)(t) != storage(self.ir.tensors[dst.0 as usize].desc.dtype, n)? {
             return Err(fail(format!("NPU output shape mismatch for {dst:?}")));
         }
-        self.values[dst.0 as usize] =
-            (self.a.ggml_reshape_1d)(self.c, self.contiguous(t), n as i64);
+        let t = self.relayout(t, self.layouts[dst.0 as usize], true);
+        // Preserve the producer's shape/identity. Consumers request a flat or
+        // matrix view only when needed; single-use producer chains stay visible
+        // to native RMSNorm/MUL/GLU and convolution/SiLU fusion matching.
+        self.values[dst.0 as usize] = self.contiguous(t);
         Ok(())
     }
-    unsafe fn copy_to(&self, src: Handle, dst: Handle) {
+    unsafe fn copy_to(&self, src: Handle, dst: Handle) -> Handle {
         let c = (self.a.ggml_cpy)(self.c, src, dst);
         (self.a.ggml_build_forward_expand)(self.g, c);
+        c
     }
     unsafe fn activation(&self, x: Handle, act: Activation) -> Handle {
         match act {
@@ -699,6 +1091,7 @@ impl Lower<'_> {
 }
 impl PersistentHexagonBackend {
     unsafe fn lower(&self, g: &Graph, b: &Bindings, ids: Vec<u64>) -> Result<Executable> {
+        let _timer = self.profile.timer(Phase::Lower);
         let a = &self.inner.shared.api;
         let capacity = g.ops.len() * 48 + g.tensors.len() * 3 + 256;
         let c = nonnull(
@@ -710,13 +1103,14 @@ impl PersistentHexagonBackend {
             }),
             "stateful graph context",
         )?;
-        let mut scratch = Allocation {
+        let scratch = Allocation {
             api: a.clone(),
             context: c,
             buffer: null_mut(),
             tensor: null_mut(),
             format: DType::F32,
             shape: Vec::new(),
+            layout: StateLayout::Canonical,
         };
         let graph = nonnull(
             (a.ggml_new_graph_custom)(c, capacity, false),
@@ -731,11 +1125,30 @@ impl PersistentHexagonBackend {
             leaves: vec![null_mut(); g.tensors.len()],
             roots: vec![null_mut(); g.tensors.len()],
             constants: Vec::new(),
+            views: Vec::new(),
+            layouts: vec![StateLayout::Canonical; g.tensors.len()],
+            aliasable: g
+                .tensors
+                .iter()
+                .map(|t| t.kind == TensorKind::Internal)
+                .collect(),
         };
         let mut held = Vec::new();
         let mut active = vec![false; g.tensors.len()];
         let mut weight_widths = vec![None; g.tensors.len()];
         let mut integer_outputs = vec![false; g.tensors.len()];
+        let mut layouts = vec![StateLayout::Canonical; g.tensors.len()];
+        for op in &g.ops {
+            match *op {
+                Op::CopyStrided { dst, .. } => l.aliasable[dst.0 as usize] = false,
+                Op::Copy {
+                    dst, dst_off, n, ..
+                } if dst_off != 0 || n as usize != elements(g, dst)? => {
+                    l.aliasable[dst.0 as usize] = false
+                }
+                _ => {}
+            }
+        }
         for op in &g.ops {
             let (read, write) = op.io();
             for id in read.iter().chain(&write) {
@@ -750,6 +1163,31 @@ impl PersistentHexagonBackend {
                     *width = Some(in_f);
                 }
                 Op::Argmax { dst, .. } => integer_outputs[dst.0 as usize] = true,
+                Op::DeltaNet {
+                    state,
+                    head_k,
+                    head_v,
+                    n_vhead,
+                    ..
+                } => {
+                    layouts[state.0 as usize] = StateLayout::Transposed {
+                        rows: head_k as usize,
+                        cols: head_v as usize,
+                        batches: n_vhead as usize,
+                    }
+                }
+                Op::Conv1dSilu {
+                    state,
+                    channels,
+                    kernel,
+                    ..
+                } => {
+                    layouts[state.0 as usize] = StateLayout::Transposed {
+                        rows: kernel.saturating_sub(1) as usize,
+                        cols: channels as usize,
+                        batches: 1,
+                    }
+                }
                 _ => {}
             }
         }
@@ -782,14 +1220,31 @@ impl PersistentHexagonBackend {
             } else {
                 t.desc.dtype
             };
-            let allocation = self.materialize(buf, native_format, &shape)?;
+            let layout = layouts[i];
+            if layout != StateLayout::Canonical
+                && (native_format != DType::F32
+                    || buf.len != count * 4
+                    || layout.elements() != Some(count))
+            {
+                return Err(fail(
+                    "NPU recurrent state must have an exact F32 allocation",
+                ));
+            }
+            let allocation = self.materialize(buf, native_format, &shape, layout)?;
+            l.layouts[i] = allocation.layout;
             l.roots[i] = if allocation.shape == shape {
                 allocation.tensor
             } else {
                 null_mut()
             };
             // A persistent buffer can appear with a different logical view in a later graph.
-            l.values[i] = (a.ggml_reshape_1d)(c, allocation.tensor, count as i64);
+            l.values[i] = if (a.ggml_nbytes)(allocation.tensor) == storage(native_format, count)? {
+                (a.ggml_reshape_1d)(c, allocation.tensor, count as i64)
+            } else {
+                // A shorter tail chunk can bind the same larger input/output
+                // allocation. It is a prefix VIEW, never a smaller reshape.
+                (a.ggml_view_1d)(c, allocation.tensor, count as i64, 0)
+            };
             l.leaves[i] = l.values[i];
             held.push(allocation);
         }
@@ -813,18 +1268,63 @@ impl PersistentHexagonBackend {
                 )));
             }
         }
-        scratch.buffer = nonnull(
-            a.alloc_context(c, self.inner.shared.backend),
-            "NPU graph workspace",
-        )?;
+        // Constants are uploaded after allocation and must survive until their
+        // consumers run. Mark them as inputs to the graph liveness allocator.
+        for (tensor, _) in &l.constants {
+            (a.ggml_set_input)(*tensor);
+        }
+        let cached = self
+            .workspace
+            .cached
+            .lock()
+            .map_err(|_| fail("NPU workspace pool poisoned"))?
+            .take();
+        let (handle, capacity) = match cached {
+            Some((_, handle, old_capacity)) if old_capacity >= capacity => (handle, old_capacity),
+            old => {
+                if let Some((api, handle, _)) = old {
+                    (api.ggml_backend_sched_free)(handle);
+                }
+                (
+                    nonnull(
+                        a.scheduler(self.inner.shared.backend, capacity),
+                        "NPU scheduler",
+                    )?,
+                    capacity,
+                )
+            }
+        };
+        let scheduler = Scheduler {
+            api: a.clone(),
+            handle,
+            capacity,
+            pool: self.workspace.clone(),
+            backend: self.inner.shared.backend,
+        };
+        scheduler.place(c);
+        if !a.allocate_graph(scheduler.handle, graph) {
+            return Err(fail(format!(
+                "NPU workspace allocation failed: {}",
+                ffi::native_error()
+            )));
+        }
+        self.profile
+            .workspace((a.ggml_backend_sched_get_buffer_size)(
+                scheduler.handle,
+                self.inner.shared.backend,
+            ));
         for (tensor, bytes) in &l.constants {
             (a.ggml_backend_tensor_set)(*tensor, bytes.as_ptr().cast(), 0, bytes.len());
         }
         Ok(Executable {
+            scheduler,
             _scratch: scratch,
             graph,
             _leaves: held,
             ids,
+            position: g.retarget_single_decode,
+            views: l.views,
+            constants: l.constants,
         })
     }
 }
@@ -1145,6 +1645,17 @@ impl Lower<'_> {
                 n,
             } => {
                 let source = self.flat(src, n as usize, src_off as usize)?;
+                if self.aliasable[src.0 as usize]
+                    && self.aliasable[dst.0 as usize]
+                    && dst_off == 0
+                    && n as usize == elements(self.ir, dst)?
+                    && self.ir.tensors[dst.0 as usize].kind == TensorKind::Internal
+                {
+                    // Alias complete internal assignments; external and partial
+                    // mutations keep their ordered physical copy.
+                    self.value(dst, source)?;
+                    return Ok(());
+                }
                 let target = self.partial_target(dst)?;
                 let target = (a.ggml_view_1d)(
                     c,
@@ -1202,7 +1713,16 @@ impl Lower<'_> {
                 let off = pos as usize * row_stride as usize;
                 let source = self.flat(src, count, 0)?;
                 let target = self.flat(cache, count, off)?;
-                self.copy_to(source, target);
+                let copy = self.copy_to(source, target);
+                if self.ir.retarget_single_decode.is_some() {
+                    self.views.push(PositionView::Write {
+                        target,
+                        copy,
+                        bytes: storage(self.ir.desc(cache).dtype, elements(self.ir, cache)?)?,
+                        row_bytes: storage(self.ir.desc(cache).dtype, row_stride as usize)?,
+                        extent: row_stride as i64,
+                    });
+                }
             }
             Op::Attention {
                 q,
@@ -1225,11 +1745,26 @@ impl Lower<'_> {
                 let q = (a.ggml_cast)(c, self.get(q)?, 0);
                 let q = (a.ggml_reshape_3d)(c, q, head_dim as i64, n_head as i64, rows as i64);
                 let q = (a.ggml_permute)(c, q, 0, 2, 1, 3);
-                let cache = |id: TensorId| -> Result<Handle> {
-                    let t =
-                        self.flat(id, kv_len as usize * n_kv as usize * head_dim as usize, 0)?;
-                    let t = (a.ggml_reshape_3d)(c, t, head_dim as i64, n_kv as i64, kv_len as i64);
-                    Ok((a.ggml_permute)(c, t, 0, 2, 1, 3))
+                let mut cache = |id: TensorId| -> Result<Handle> {
+                    let bytes = storage(self.ir.desc(id).dtype, elements(self.ir, id)?)?;
+                    let element = storage(self.ir.desc(id).dtype, 1)?;
+                    let t = (a.ggml_view_3d)(
+                        c,
+                        self.get(id)?,
+                        head_dim as i64,
+                        kv_len as i64,
+                        n_kv as i64,
+                        head_dim as usize * n_kv as usize * element,
+                        head_dim as usize * element,
+                        0,
+                    );
+                    if !ffi::m4a_npu_retarget_view(t, bytes, 0, 1, kv_len as i64) {
+                        return Err(fail("NPU attention view exceeds persistent KV"));
+                    }
+                    if self.ir.retarget_single_decode.is_some() {
+                        self.views.push(PositionView::Attention { view: t, bytes });
+                    }
+                    Ok(t)
                 };
                 let key = cache(k_cache)?;
                 let value = cache(v_cache)?;
@@ -1238,6 +1773,32 @@ impl Lower<'_> {
                     && kv_len == pos + 1
                 {
                     null_mut()
+                } else if rows == 1
+                    && self.ir.retarget_single_decode.is_some()
+                    && matches!(mask, infr_core::AttnMask::SlidingWindow(_))
+                {
+                    let capacity =
+                        elements(self.ir, k_cache)? / (n_kv as usize * head_dim as usize);
+                    let window = match mask {
+                        infr_core::AttnMask::SlidingWindow(window) => window,
+                        _ => unreachable!(),
+                    };
+                    let dims = [capacity as i64];
+                    let base = (a.ggml_new_tensor)(c, 1, 1, dims.as_ptr());
+                    let mut data = vec![0u8; capacity * 2];
+                    let begin = (pos as usize + 1).saturating_sub(window);
+                    for value in data.chunks_exact_mut(2).take(begin) {
+                        value.copy_from_slice(&0xfc00u16.to_le_bytes());
+                    }
+                    let view = (a.ggml_view_2d)(c, base, kv_len as i64, 1, kv_len as usize * 2, 0);
+                    self.constants.push((base, data));
+                    self.views.push(PositionView::Mask {
+                        view,
+                        base,
+                        capacity,
+                        window,
+                    });
+                    view
                 } else {
                     let dims = [kv_len as i64, rows as i64];
                     let t = (a.ggml_new_tensor)(c, 1, 2, dims.as_ptr());
@@ -1286,8 +1847,24 @@ impl Lower<'_> {
                         "NPU convolution requires positive rows and at least two taps",
                     ));
                 }
-                let st = self.matrix(state, channels, kernel - 1)?;
-                let st = self.contiguous((a.ggml_permute)(c, st, 1, 0, 2, 3));
+                let layout = StateLayout::Transposed {
+                    rows: (kernel - 1) as usize,
+                    cols: channels as usize,
+                    batches: 1,
+                };
+                let native = self.layouts[state.0 as usize] == layout;
+                let st = if native {
+                    (a.ggml_reshape_2d)(c, self.raw(state)?, (kernel - 1) as i64, channels as i64)
+                } else {
+                    self.contiguous((a.ggml_permute)(
+                        c,
+                        self.matrix(state, channels, kernel - 1)?,
+                        1,
+                        0,
+                        2,
+                        3,
+                    ))
+                };
                 let xt = self.matrix(x, channels, rows)?;
                 let xt = self.contiguous((a.ggml_permute)(c, xt, 1, 0, 2, 3));
                 let window = (a.ggml_concat)(c, st, xt, 0);
@@ -1304,8 +1881,16 @@ impl Lower<'_> {
                     time as usize * 4,
                     rows as usize * 4,
                 );
-                let next = self.contiguous((a.ggml_permute)(c, next, 1, 0, 2, 3));
-                self.value(state, next)?;
+                if native {
+                    self.values[state.0 as usize] = (a.ggml_reshape_1d)(
+                        c,
+                        self.contiguous(next),
+                        elements(self.ir, state)? as i64,
+                    );
+                } else {
+                    let next = self.contiguous((a.ggml_permute)(c, next, 1, 0, 2, 3));
+                    self.value(state, next)?;
+                }
             }
             Op::DeltaNet {
                 q,
@@ -1356,15 +1941,29 @@ impl Lower<'_> {
                 let decay = (a.ggml_reshape_4d)(c, decay, 1, n_vhead as i64, rows as i64, 1);
                 // Engine: [head,key,value]. Native GDN stores S transposed,
                 // so one value column is contiguous. Keep conversion on device.
+                let native = self.layouts[state.0 as usize]
+                    == StateLayout::Transposed {
+                        rows: head_k as usize,
+                        cols: head_v as usize,
+                        batches: n_vhead as usize,
+                    };
                 let st = (a.ggml_reshape_4d)(
                     c,
-                    self.get(state)?,
-                    head_v as i64,
-                    head_k as i64,
+                    if native {
+                        self.raw(state)?
+                    } else {
+                        self.get(state)?
+                    },
+                    if native { head_k } else { head_v } as i64,
+                    if native { head_v } else { head_k } as i64,
                     n_vhead as i64,
                     1,
                 );
-                let st = self.contiguous((a.ggml_permute)(c, st, 1, 0, 2, 3));
+                let st = if native {
+                    st
+                } else {
+                    self.contiguous((a.ggml_permute)(c, st, 1, 0, 2, 3))
+                };
                 let out = (a.ggml_gated_delta_net)(c, q, k, v, decay, beta, st, 1);
                 let head_count = head_v as usize * n_vhead as usize;
                 let count = head_count * rows as usize;
@@ -1372,9 +1971,16 @@ impl Lower<'_> {
                 self.value(dst, value)?;
                 let state_count = head_count * head_k as usize;
                 let st = (a.ggml_view_1d)(c, out, state_count as i64, count * 4);
-                let st = (a.ggml_reshape_3d)(c, st, head_k as i64, head_v as i64, n_vhead as i64);
-                let st = self.contiguous((a.ggml_permute)(c, st, 1, 0, 2, 3));
-                self.value(state, st)?;
+                if native {
+                    // Adjacent writeback enables the native GDN_CPY fusion.
+                    self.copy_to(st, self.leaves[state.0 as usize]);
+                    self.values[state.0 as usize] = self.leaves[state.0 as usize];
+                } else {
+                    let st =
+                        (a.ggml_reshape_3d)(c, st, head_k as i64, head_v as i64, n_vhead as i64);
+                    let st = self.contiguous((a.ggml_permute)(c, st, 1, 0, 2, 3));
+                    self.value(state, st)?;
+                }
             }
             _ => return Err(fail(format!("unsupported NPU operator semantics: {op:?}"))),
         }
@@ -1400,13 +2006,13 @@ impl Lower<'_> {
 mod tests {
     use super::*;
     use infr_core::TensorDesc;
-    fn runtime() -> PersistentHexagonBackend {
+    pub(super) fn runtime() -> PersistentHexagonBackend {
         PersistentHexagonBackend::cpu_reference(Path::new(
             &std::env::var_os("INFR_GGML_ABI_TEST_DIR").expect("explicit CPU ABI oracle directory"),
         ))
         .unwrap()
     }
-    fn compare(g: &Graph, initial: &[(TensorId, Vec<f32>)], steps: usize) {
+    pub(super) fn compare(g: &Graph, initial: &[(TensorId, Vec<f32>)], steps: usize) {
         let npu = runtime();
         let cpu = infr_cpu::CpuBackend::new_with(Arc::new(infr_core::config::Config::default()));
         let mut answers = Vec::new();
@@ -1634,21 +2240,19 @@ mod tests {
             let weight = native.own(weights.as_ref()).unwrap();
             assert!(weight.data.lock().unwrap().native.is_none());
             assert_eq!(weight.data.lock().unwrap().pending, encoded);
-            assert!(
-                native
-                    .own(output.as_ref())
-                    .unwrap()
-                    .data
-                    .lock()
-                    .unwrap()
-                    .native
-                    .is_none()
-            );
+            assert!(native
+                .own(output.as_ref())
+                .unwrap()
+                .data
+                .lock()
+                .unwrap()
+                .native
+                .is_none());
             if eager_flat {
                 let _gate = native.inner.shared.gate.lock().unwrap();
                 unsafe {
                     native
-                        .materialize(weight, DType::Q4_0, &[32 * 256])
+                        .materialize(weight, DType::Q4_0, &[32 * 256], StateLayout::Canonical)
                         .unwrap();
                 }
             }

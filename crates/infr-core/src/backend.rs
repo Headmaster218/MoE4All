@@ -901,6 +901,13 @@ pub trait Backend: Send + Sync {
     }
 
     // ---- execution (compile once per shape, execute per token/step) ----
+    /// The backend can retarget an explicitly opted-in one-token static plan
+    /// through `Plan::retarget_independent_decode`. Position changes are applied
+    /// before execution, after previous work drained; unsupported shapes return
+    /// false and are compiled normally. This does not enable dynamic GPU replay.
+    fn supports_decode_retarget(&self) -> bool {
+        false
+    }
     /// Opt in only when both `compile` and the returned [`Plan::prepare`] perform CPU-only work
     /// and may safely run concurrently with `execute` on this backend. Neither may allocate GPU
     /// resources, access bound buffers or KV state, or acquire/change resource leases.

@@ -4,6 +4,40 @@
 #include <cstdio>
 #include <exception>
 #include <stdexcept>
+#include <cstring>
+#include "../native/ggml-b12549.h"
+
+// Only public ggml_tensor metadata is touched, on the host, after synchronize.
+// No graph-private or DSP structures cross the Rust ABI. The header is pinned
+// alongside the runtime; all shape/offset bounds are checked before mutation.
+extern "C" bool m4a_npu_retarget_view(void *value, size_t bytes, size_t offset,
+                                      int axis, int64_t extent) noexcept {
+    auto *t = static_cast<ggml_tensor *>(value);
+    if (!t || !t->view_src || !t->view_src->data || axis < 0 || axis >= 4 || extent <= 0 ||
+        (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16)) return false;
+    size_t last = offset;
+    for (int i = 0; i < 4; ++i) {
+        const auto n = i == axis ? extent : t->ne[i];
+        if (n <= 0 || !t->nb[i] || size_t(n - 1) > (SIZE_MAX - last) / t->nb[i]) return false;
+        last += size_t(n - 1) * t->nb[i];
+    }
+    if (last >= bytes || t->nb[0] > bytes - last) return false;
+    t->ne[axis] = extent;
+    if (axis == 0 && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1) {
+        t->nb[1] = t->nb[0] * size_t(extent);
+        t->nb[2] = t->nb[3] = t->nb[1];
+    } else if (axis == 1 && t->ne[3] == 1 && t->nb[2] <= t->nb[1]) {
+        // [head_dim, kv_len, n_kv, 1], same batch stride as reshape+permute.
+        t->nb[3] = t->nb[1] * size_t(extent);
+    }
+    t->view_offs = offset;
+    t->data = static_cast<char *>(t->view_src->data) + offset;
+    return true;
+}
+extern "C" bool m4a_npu_same_shape(void *value,int64_t x,int64_t y) noexcept {
+    const auto *t = static_cast<const ggml_tensor *>(value);
+    return t && t->ne[0] == x && t->ne[1] == y && t->ne[2] == 1 && t->ne[3] == 1;
+}
 
 static thread_local char last_error[2048] = {};
 static void save(const char *text) { std::snprintf(last_error,sizeof(last_error),"%s",text); }
@@ -26,6 +60,12 @@ extern "C" void *m4a_npu_alloc_ctx(void *fn,void *context,void *backend) noexcep
 }
 extern "C" int m4a_npu_compute(void *fn,void *backend,void *graph) noexcept {
     return guarded([=]{return reinterpret_cast<int (*)(void *,void *)>(fn)(backend,graph);},-1000);
+}
+extern "C" void *m4a_npu_sched_new(void *fn,void **backends,size_t capacity) noexcept {
+    return guarded([=]{return reinterpret_cast<void *(*)(void **,void **,int,size_t,bool,bool)>(fn)(backends,nullptr,1,capacity,false,false);},static_cast<void *>(nullptr));
+}
+extern "C" bool m4a_npu_sched_alloc(void *fn,void *scheduler,void *graph) noexcept {
+    return guarded([=]{return reinterpret_cast<bool (*)(void *,void *)>(fn)(scheduler,graph);},false);
 }
 static void *exception_fixture() { throw std::runtime_error("native exception fixture"); }
 extern "C" int m4a_npu_exception_fixture_check() noexcept {

@@ -1,0 +1,512 @@
+use super::*;
+use infr_core::TensorDesc;
+
+fn runtime() -> PersistentHexagonBackend {
+    super::tests::runtime()
+}
+
+#[test]
+fn backend_state_layout_roundtrips_non_square_and_multiple_heads() {
+    let layout = StateLayout::Transposed {
+        rows: 3,
+        cols: 5,
+        batches: 2,
+    };
+    let bytes = (0..30u32).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    let native = layout.convert(&bytes, true);
+    assert_ne!(native, bytes);
+    assert_eq!(layout.convert(&native, false), bytes);
+}
+
+#[test]
+#[ignore = "requires pinned CPU ABI oracle; exact replay KV view coordinates"]
+fn retarget_reuses_graph_and_writes_each_kv_row() {
+    for mask in [
+        infr_core::AttnMask::Causal,
+        infr_core::AttnMask::SlidingWindow(3),
+    ] {
+        retarget_case(mask);
+    }
+}
+fn retarget_case(mask: infr_core::AttnMask) {
+    let native = runtime();
+    let profiler = native.profiler();
+    profiler.enable(true);
+    let f = |n| TensorDesc::new(vec![n], DType::F32);
+    let mut g = Graph::new();
+    let q = g.input(f(64));
+    let k = g.input(f(32));
+    let v = g.input(f(32));
+    let kc = g.input(f(8 * 32));
+    let vc = g.input(f(8 * 32));
+    let out = g.output(f(64));
+    for (src, cache) in [(k, kc), (v, vc)] {
+        g.push(Op::WriteKv {
+            src,
+            cache,
+            rows: 1,
+            row_stride: 32,
+            pos: 0,
+        });
+    }
+    g.push(Op::Attention {
+        q,
+        k_cache: kc,
+        v_cache: vc,
+        dst: out,
+        rows: 1,
+        kv_len: 1,
+        n_head: 2,
+        n_kv: 1,
+        head_dim: 32,
+        scale: 0.1767767,
+        mask,
+        pos: 0,
+        sinks: None,
+    });
+    g.retarget_single_decode = Some(0);
+    let buffers = g
+        .tensors
+        .iter()
+        .map(|t| {
+            native
+                .alloc(t.desc.numel() * 4, BufferUsage::Activations)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut bindings = Bindings::new();
+    for (i, b) in buffers.iter().enumerate() {
+        bindings.bind(TensorId(i as u32), b.as_ref());
+    }
+    native
+        .upload(
+            buffers[q.0 as usize].as_ref(),
+            bytemuck::cast_slice(&[0.25f32; 64]),
+        )
+        .unwrap();
+    native
+        .upload(
+            buffers[k.0 as usize].as_ref(),
+            bytemuck::cast_slice(&[0.5f32; 32]),
+        )
+        .unwrap();
+    let mut plan = native.compile(&g).unwrap();
+    let mut graph_handle = None;
+    for pos in 0..8 {
+        assert!(plan.retarget_independent_decode(&[pos]).unwrap());
+        native
+            .upload(
+                buffers[v.0 as usize].as_ref(),
+                bytemuck::cast_slice(&[pos as f32 + 1.; 32]),
+            )
+            .unwrap();
+        native.execute(plan.as_ref(), &bindings).unwrap();
+        let p = plan.as_any().downcast_ref::<PersistentPlan>().unwrap();
+        let executable = p.native.lock().unwrap();
+        let actual = executable.as_ref().unwrap().graph as usize;
+        assert_eq!(
+            *graph_handle.get_or_insert(actual),
+            actual,
+            "native graph rebuilt"
+        );
+        drop(executable);
+        let mut output = vec![0f32; 64];
+        native
+            .download(
+                buffers[out.0 as usize].as_ref(),
+                bytemuck::cast_slice_mut(&mut output),
+            )
+            .unwrap();
+        let expected = if matches!(mask, infr_core::AttnMask::SlidingWindow(3)) && pos >= 2 {
+            pos as f32
+        } else {
+            (pos as f32 + 2.) * 0.5
+        };
+        assert!(
+            output.iter().all(|v| (v - expected).abs() < 0.002),
+            "pos={pos} output={output:?}"
+        );
+    }
+    assert!(!plan.retarget_independent_decode(&[8]).unwrap());
+    assert!(!plan.retarget_independent_decode(&[1, 2]).unwrap());
+    let mut cache = vec![0f32; 8 * 32];
+    native
+        .download(
+            buffers[vc.0 as usize].as_ref(),
+            bytemuck::cast_slice_mut(&mut cache),
+        )
+        .unwrap();
+    for row in 0..8 {
+        assert!(cache[row * 32..(row + 1) * 32]
+            .iter()
+            .all(|v| *v == row as f32 + 1.));
+    }
+    let stats = profiler.snapshot();
+    assert_eq!(stats.compiles, 1);
+    assert_eq!(stats.lowerings, 1);
+    assert_eq!(stats.executions, 8);
+    let new_cache = native.alloc(8 * 32 * 4, BufferUsage::Activations).unwrap();
+    bindings.bind(vc, new_cache.as_ref());
+    assert!(plan.retarget_independent_decode(&[0]).unwrap());
+    native.execute(plan.as_ref(), &bindings).unwrap();
+    assert_eq!(
+        profiler.snapshot().lowerings,
+        2,
+        "rebinding must replace native pointers"
+    );
+    native
+        .download(new_cache.as_ref(), bytemuck::cast_slice_mut(&mut cache))
+        .unwrap();
+    assert!(cache[..32].iter().all(|v| *v == 8.));
+    assert!(cache[32..].iter().all(|v| *v == 0.));
+}
+
+#[test]
+#[ignore = "requires pinned CPU ABI oracle; native-layout boundary I/O"]
+fn state_layout_preserves_partial_upload_download_and_plain_graphs() {
+    let native = runtime();
+    let buffer = native.alloc(30 * 4, BufferUsage::Activations).unwrap();
+    let data = (0..30).map(|i| i as f32 / 7.).collect::<Vec<_>>();
+    native
+        .upload(buffer.as_ref(), bytemuck::cast_slice(&data))
+        .unwrap();
+    {
+        let _gate = native.inner.shared.gate.lock().unwrap();
+        unsafe {
+            native
+                .materialize(
+                    native.own(buffer.as_ref()).unwrap(),
+                    DType::F32,
+                    &[30],
+                    StateLayout::Transposed {
+                        rows: 3,
+                        cols: 5,
+                        batches: 2,
+                    },
+                )
+                .unwrap();
+        }
+    }
+    let patch = [91.25f32, -2.5, 8.75];
+    native
+        .upload_range(buffer.as_ref(), 11 * 4, bytemuck::cast_slice(&patch))
+        .unwrap();
+    let mut actual = vec![0f32; 30];
+    native
+        .download(buffer.as_ref(), bytemuck::cast_slice_mut(&mut actual))
+        .unwrap();
+    let mut expected = data;
+    expected[11..14].copy_from_slice(&patch);
+    assert_eq!(actual, expected);
+    let mut partial = [0f32; 3];
+    native
+        .download_range(
+            buffer.as_ref(),
+            11 * 4,
+            bytemuck::cast_slice_mut(&mut partial),
+        )
+        .unwrap();
+    assert_eq!(partial, patch);
+    let mut g = Graph::new();
+    let x = g.input(TensorDesc::new(vec![30], DType::F32));
+    let y = g.output(TensorDesc::new(vec![30], DType::F32));
+    g.push(Op::Scale {
+        x,
+        dst: y,
+        s: 2.,
+        n: 30,
+    });
+    let output = native.alloc(30 * 4, BufferUsage::Readback).unwrap();
+    let mut bindings = Bindings::new();
+    bindings.bind(x, buffer.as_ref());
+    bindings.bind(y, output.as_ref());
+    native
+        .execute(native.compile(&g).unwrap().as_ref(), &bindings)
+        .unwrap();
+    native
+        .download(output.as_ref(), bytemuck::cast_slice_mut(&mut actual))
+        .unwrap();
+    assert_eq!(actual, expected.iter().map(|v| v * 2.).collect::<Vec<_>>());
+}
+
+#[test]
+#[ignore = "requires pinned CPU ABI oracle; liveness workspace and imperative copies"]
+fn workspace_reuses_intermediates_without_aliasing_partial_writes() {
+    let mut g = Graph::new();
+    let f = |n| TensorDesc::new(vec![n], DType::F32);
+    let x = g.input(f(128));
+    let scratch = g.internal(f(128));
+    let snapshot = g.internal(f(128));
+    let y = g.output(f(128));
+    g.push(Op::Scale {
+        x,
+        dst: scratch,
+        s: 2.,
+        n: 128,
+    });
+    g.push(Op::Copy {
+        src: scratch,
+        src_off: 0,
+        dst: snapshot,
+        dst_off: 0,
+        n: 128,
+    });
+    g.push(Op::Copy {
+        src: x,
+        src_off: 0,
+        dst: scratch,
+        dst_off: 32,
+        n: 32,
+    });
+    g.push(Op::Add {
+        a: snapshot,
+        b: scratch,
+        dst: y,
+        n: 128,
+    });
+    super::tests::compare(&g, &[(x, (0..128).map(|i| i as f32 / 128.).collect())], 3);
+
+    let native = runtime();
+    let mut chain = Graph::new();
+    let x = chain.input(f(4096));
+    let y = chain.output(f(4096));
+    let mut previous = x;
+    for _ in 0..32 {
+        let next = chain.internal(f(4096));
+        chain.push(Op::Scale {
+            x: previous,
+            dst: next,
+            s: 1.001,
+            n: 4096,
+        });
+        previous = next;
+    }
+    chain.push(Op::Copy {
+        src: previous,
+        src_off: 0,
+        dst: y,
+        dst_off: 0,
+        n: 4096,
+    });
+    let input = native.alloc(4096 * 4, BufferUsage::Activations).unwrap();
+    let output = native.alloc(4096 * 4, BufferUsage::Readback).unwrap();
+    let mut bindings = Bindings::new();
+    bindings.bind(x, input.as_ref());
+    bindings.bind(y, output.as_ref());
+    let plan = native.compile(&chain).unwrap();
+    native.execute(plan.as_ref(), &bindings).unwrap();
+    let p = plan.as_any().downcast_ref::<PersistentPlan>().unwrap();
+    let lock = p.native.lock().unwrap();
+    let n = lock.as_ref().unwrap();
+    let bytes = unsafe {
+        (native.inner.shared.api.ggml_backend_sched_get_buffer_size)(
+            n.scheduler.handle,
+            native.inner.shared.backend,
+        )
+    };
+    assert!(
+        bytes < 4096 * 4 * 16,
+        "workspace failed to reuse temporaries: {bytes}"
+    );
+    eprintln!("liveness workspace: {bytes} bytes for 32 x 16-KiB intermediates");
+    drop(lock);
+    drop(plan);
+    assert!(native.workspace.cached.lock().unwrap().is_some());
+    native.release_transient_runtime();
+    assert!(native.workspace.cached.lock().unwrap().is_none());
+}
+
+#[test]
+#[ignore = "requires pinned CPU ABI oracle; larger reusable I/O allocation"]
+fn tail_graph_uses_a_prefix_view_of_larger_buffers() {
+    let native = runtime();
+    let input = native.alloc(128 * 4, BufferUsage::Activations).unwrap();
+    let output = native.alloc(128 * 4, BufferUsage::Readback).unwrap();
+    native
+        .upload(input.as_ref(), bytemuck::cast_slice(&[0.25f32; 128]))
+        .unwrap();
+    for length in [64, 17, 1] {
+        let mut g = Graph::new();
+        let x = g.input(TensorDesc::new(vec![length], DType::F32));
+        let y = g.output(TensorDesc::new(vec![length], DType::F32));
+        g.push(Op::Scale {
+            x,
+            dst: y,
+            s: 2.,
+            n: length as u32,
+        });
+        let mut b = Bindings::new();
+        b.bind(x, input.as_ref());
+        b.bind(y, output.as_ref());
+        native
+            .execute(native.compile(&g).unwrap().as_ref(), &b)
+            .unwrap();
+        let mut values = vec![0f32; length];
+        native
+            .download_range(output.as_ref(), 0, bytemuck::cast_slice_mut(&mut values))
+            .unwrap();
+        assert_eq!(values, vec![0.5; length]);
+    }
+}
+
+#[test]
+#[ignore = "requires pinned CPU ABI oracle; bounded prefill chunks and recurrent transitions"]
+fn prefill_64_128_256_then_decode_preserves_recurrent_sequence() {
+    fn graph(rows: u32) -> (Graph, Vec<(TensorId, usize)>) {
+        let mut g = Graph::new();
+        let f = |n| TensorDesc::new(vec![n], DType::F32);
+        let x = g.input(f(rows as usize * 24));
+        let w = g.weight(f(96));
+        let history = g.input(f(72));
+        let b = g.input(f(rows as usize * 2));
+        let alpha = g.input(f(rows as usize * 2));
+        let coef = g.weight(f(2));
+        let bias = g.weight(f(2));
+        let state = g.input(f(32));
+        let conv = g.internal(f(rows as usize * 24));
+        let q = g.internal(f(rows as usize * 8));
+        let k = g.internal(f(rows as usize * 8));
+        let v = g.internal(f(rows as usize * 8));
+        let out = g.output(f(rows as usize * 8));
+        g.push(Op::Conv1dSilu {
+            x,
+            weight: w,
+            state: history,
+            state_trace: None,
+            dst: conv,
+            rows,
+            channels: 24,
+            kernel: 4,
+        });
+        for (offset, dst) in [(0, q), (8, k), (16, v)] {
+            g.push(Op::CopyStrided {
+                src: conv,
+                src_off: offset,
+                src_stride: 24,
+                dst,
+                dst_off: 0,
+                dst_stride: 8,
+                rows,
+                n: 8,
+            });
+        }
+        g.push(Op::DeltaNet {
+            q,
+            k,
+            v,
+            b,
+            a: alpha,
+            a_coef: coef,
+            dt_bias: bias,
+            state,
+            state_trace: None,
+            dst: out,
+            rows,
+            n_vhead: 2,
+            n_khead: 2,
+            head_k: 4,
+            head_v: 4,
+            eps: 1e-6,
+            src_stride: 0,
+        });
+        (
+            g,
+            vec![
+                (x, 256 * 24),
+                (w, 96),
+                (history, 72),
+                (b, 256 * 2),
+                (alpha, 256 * 2),
+                (coef, 2),
+                (bias, 2),
+                (state, 32),
+                (out, 256 * 8),
+            ],
+        )
+    }
+    let mut results = Vec::new();
+    for chunk in [64, 128, 256] {
+        for be in [
+            Box::new(runtime()) as Box<dyn Backend>,
+            Box::new(infr_cpu::CpuBackend::new_with(Arc::new(
+                infr_core::config::Config::default(),
+            ))),
+        ] {
+            let (_, specs) = graph(1);
+            let mut buffers = specs
+                .iter()
+                .map(|(id, n)| (*id, be.alloc(n * 4, BufferUsage::Activations).unwrap()))
+                .collect::<Vec<_>>();
+            let upload = |buffers: &[(TensorId, Box<dyn Buffer>)], idx: usize, values: &[f32]| {
+                be.upload_range(buffers[idx].1.as_ref(), 0, bytemuck::cast_slice(values))
+                    .unwrap()
+            };
+            upload(
+                &buffers,
+                1,
+                &(0..96)
+                    .map(|i| (i % 7) as f32 / 20. - 0.2)
+                    .collect::<Vec<_>>(),
+            );
+            upload(&buffers, 5, &[-0.7, -1.2]);
+            upload(&buffers, 6, &[0.1, -0.2]);
+            let mut start = 0;
+            let mut all = Vec::new();
+            for rows in std::iter::repeat_n(chunk, 273 / chunk)
+                .chain((273 % chunk != 0).then_some(273 % chunk))
+                .chain([1, 1, 1])
+            {
+                let (g, _) = graph(rows as u32);
+                // The generic CPU oracle requires exact output buffers. Keep
+                // recurrent state and weights across chunks, replace only I/O.
+                for (idx, width) in [(0, 24), (3, 2), (4, 2), (8, 8)] {
+                    buffers[idx].1 = be
+                        .alloc(rows * width * 4, BufferUsage::Activations)
+                        .unwrap();
+                }
+                let mut bindings = Bindings::new();
+                for (id, buffer) in &buffers {
+                    bindings.bind(*id, buffer.as_ref());
+                }
+                upload(
+                    &buffers,
+                    0,
+                    &(start * 24..(start + rows) * 24)
+                        .map(|i| (i % 31) as f32 / 32. - 0.3)
+                        .collect::<Vec<_>>(),
+                );
+                upload(&buffers, 3, &vec![0.2; rows * 2]);
+                upload(&buffers, 4, &vec![-0.5; rows * 2]);
+                let plan = be.compile(&g).unwrap();
+                be.execute(plan.as_ref(), &bindings).unwrap();
+                let mut values = vec![0f32; rows * 8];
+                be.download(buffers[8].1.as_ref(), bytemuck::cast_slice_mut(&mut values))
+                    .unwrap();
+                all.extend(values);
+                start += rows;
+            }
+            for idx in [2, 7] {
+                let mut state = vec![0f32; specs[idx].1];
+                be.download(
+                    buffers[idx].1.as_ref(),
+                    bytemuck::cast_slice_mut(&mut state),
+                )
+                .unwrap();
+                all.extend(state);
+            }
+            assert_eq!(start, 276);
+            results.push(all);
+        }
+    }
+    for result in &results[1..] {
+        let max = result
+            .iter()
+            .zip(&results[0])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            result.iter().all(|v| v.is_finite()) && max < 0.003,
+            "chunk/state transition error={max}"
+        );
+    }
+}

@@ -3,6 +3,8 @@
 //! Initial coverage is dense FFN segments; unsupported semantics fail at compile.
 mod ffi;
 mod persistent;
+mod profile;
+pub use profile::{NpuExecutionStats, NpuProfiler};
 pub use persistent::PersistentHexagonBackend;
 
 use ffi::{Api, Handle, InitParams};
