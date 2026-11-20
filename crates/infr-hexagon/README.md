@@ -11,11 +11,14 @@ There is no runtime CPU compute fallback.
   The plan retains its IR, native graph and external allocation leases. After
   the previous execution drains, KV write offsets, actual attention length and
   sliding-window masks are updated. Rebinding storage rebuilds native pointers.
-- Changing coordinates invalidates the scheduler split/UID and native command
-  parameters. It does **not** replay a cached command using stale KV geometry.
-  Unchanged graphs can use the native command cache.
-- A single-device scheduler performs native graph optimization and allocates
-  intermediates by liveness. At most one idle workspace is retained per backend;
+- Direct graph execution resolves native command parameters on each call. It
+  does **not** replay a cached command using stale KV geometry. Graph metadata
+  and allocated intermediate storage remain reusable across Decode positions.
+- A single-device graph allocator allocates intermediates by liveness. New
+  lowerings replan offsets while reusing device buffers. This path does not call
+  GGML's multi-backend scheduler, which requires a CPU backend as its last entry.
+  All nodes are checked against the selected NPU before execution; no CPU plugin
+  is required or loaded. At most one idle workspace is retained per backend;
   active plans cannot borrow the same workspace. Explicit transient release and
   backend destruction free it without changing persistent model state.
 - GDN and convolution history keep their native layouts. Upload, partial upload,
@@ -24,6 +27,10 @@ There is no runtime CPU compute fallback.
 - Producer shapes are retained and safe full internal copies may become aliases.
   Partial/in-place copies remain ordered physical writes. GDN state writeback
   is adjacent to the producing operation to expose native fusion opportunities.
+- Linear roots are recorded in engine order to keep independent Q/K/V and
+  Gate/Up projections adjacent with identical input tensors. Native compute
+  still performs operator fusion; the scheduler-only graph reorder pass and
+  scheduler UID command cache are not used.
 
 ## Tests and measurement
 

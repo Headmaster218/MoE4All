@@ -32,8 +32,10 @@ unsafe extern "C" {
     fn m4a_npu_device_init(function: Handle, device: Handle, params: *const c_char) -> Handle;
     fn m4a_npu_alloc_ctx(function: Handle, context: Handle, backend: Handle) -> Handle;
     fn m4a_npu_compute(function: Handle, backend: Handle, graph: Handle) -> c_int;
-    fn m4a_npu_sched_new(function: Handle, backends: *mut Handle, capacity: usize) -> Handle;
-    fn m4a_npu_sched_alloc(function: Handle, scheduler: Handle, graph: Handle) -> bool;
+    fn m4a_npu_workspace_new(function: Handle, buffer_type: Handle) -> Handle;
+    fn m4a_npu_workspace_alloc(function: Handle, workspace: Handle, graph: Handle) -> bool;
+    #[cfg(test)]
+    pub fn m4a_npu_matmul_input(value: Handle) -> Handle;
     pub fn m4a_npu_retarget_view(
         value: Handle,
         bytes: usize,
@@ -68,9 +70,13 @@ macro_rules! api {
             pub unsafe fn device_init(&self,device:Handle,params:*const c_char)->Handle {m4a_npu_device_init(self.ggml_backend_dev_init as Handle,device,params)}
             pub unsafe fn alloc_context(&self,context:Handle,backend:Handle)->Handle {m4a_npu_alloc_ctx(self.ggml_backend_alloc_ctx_tensors as Handle,context,backend)}
             pub unsafe fn compute(&self,backend:Handle,graph:Handle)->c_int {m4a_npu_compute(self.ggml_backend_graph_compute as Handle,backend,graph)}
-            pub unsafe fn scheduler(&self,backend:Handle,capacity:usize)->Handle {let mut backend=backend;m4a_npu_sched_new(self.ggml_backend_sched_new as Handle,&mut backend,capacity)}
-            pub unsafe fn allocate_graph(&self,scheduler:Handle,graph:Handle)->bool {m4a_npu_sched_alloc(self.ggml_backend_sched_alloc_graph as Handle,scheduler,graph)}
-            pub unsafe fn compute_scheduled(&self,scheduler:Handle,graph:Handle)->c_int {m4a_npu_compute(self.ggml_backend_sched_graph_compute as Handle,scheduler,graph)}
+            pub unsafe fn workspace(&self,backend:Handle)->Handle {m4a_npu_workspace_new(self.ggml_gallocr_new as Handle,(self.ggml_backend_get_default_buffer_type)(backend))}
+            pub unsafe fn allocate_graph(&self,workspace:Handle,graph:Handle)->bool {
+                // A new lowering may have the same node sizes but different
+                // liveness. Replan offsets while reusing the device buffers.
+                m4a_npu_workspace_alloc(self.ggml_gallocr_reserve as Handle,workspace,graph) &&
+                m4a_npu_workspace_alloc(self.ggml_gallocr_alloc_graph as Handle,workspace,graph)
+            }
             pub unsafe fn shared(base_path:&Path,plugin_path:&Path)->Result<Arc<Self>> {
                 // Pin the base's C++ handler, but let the device plugin release
                 // its registry, FastRPC sessions and power votes with its owner.
@@ -127,13 +133,12 @@ api! {
     ggml_backend_dev_supports_op: (Handle, Handle) -> bool;
     ggml_backend_free: (Handle) -> ();
     ggml_backend_graph_compute: (Handle, Handle) -> c_int;
-    ggml_backend_sched_new: (*mut Handle, *mut Handle, c_int, usize, bool, bool) -> Handle;
-    ggml_backend_sched_free: (Handle) -> ();
-    ggml_backend_sched_alloc_graph: (Handle, Handle) -> bool;
-    ggml_backend_sched_graph_compute: (Handle, Handle) -> c_int;
-    ggml_backend_sched_reset: (Handle) -> ();
-    ggml_backend_sched_set_tensor_backend: (Handle, Handle, Handle) -> ();
-    ggml_backend_sched_get_buffer_size: (Handle, Handle) -> usize;
+    ggml_backend_get_default_buffer_type: (Handle) -> Handle;
+    ggml_gallocr_new: (Handle) -> Handle;
+    ggml_gallocr_free: (Handle) -> ();
+    ggml_gallocr_alloc_graph: (Handle, Handle) -> bool;
+    ggml_gallocr_reserve: (Handle, Handle) -> bool;
+    ggml_gallocr_get_buffer_size: (Handle, c_int) -> usize;
     ggml_backend_synchronize: (Handle) -> ();
     ggml_backend_alloc_ctx_tensors: (Handle, Handle) -> Handle;
     ggml_backend_buffer_free: (Handle) -> ();
@@ -143,8 +148,6 @@ api! {
     ggml_backend_tensor_get: (Handle, *mut c_void, usize, usize) -> ();
     ggml_init: (InitParams) -> Handle;
     ggml_free: (Handle) -> ();
-    ggml_get_first_tensor: (Handle) -> Handle;
-    ggml_get_next_tensor: (Handle, Handle) -> Handle;
     ggml_tensor_overhead: () -> usize;
     ggml_graph_overhead_custom: (usize, bool) -> usize;
     ggml_new_tensor: (Handle, c_int, c_int, *const i64) -> Handle;

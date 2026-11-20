@@ -19,6 +19,122 @@ fn backend_state_layout_roundtrips_non_square_and_multiple_heads() {
 }
 
 #[test]
+#[ignore = "requires pinned CPU ABI oracle; native sibling-projection fusion prerequisites"]
+fn direct_graph_keeps_sibling_projections_adjacent_with_shared_input() {
+    let native = runtime();
+    for rows in [1, 64] {
+        let mut g = Graph::new();
+        let f = |n| TensorDesc::new(vec![n], DType::F32);
+        let x = g.input(f(rows * 32));
+        let w0 = g.weight(f(32 * 32));
+        let w1 = g.weight(f(32 * 32));
+        let norm = g.internal(f(rows * 32));
+        let gate = g.internal(f(rows * 32));
+        let up = g.internal(f(rows * 32));
+        let activated = g.internal(f(rows * 32));
+        let y = g.output(f(rows * 32));
+        g.push(Op::Scale {
+            x,
+            dst: norm,
+            s: 2.,
+            n: (rows * 32) as u32,
+        });
+        for (weight, dst) in [(w0, gate), (w1, up)] {
+            g.push(Op::Linear {
+                x: norm,
+                weight,
+                dst,
+                m: rows as u32,
+                in_f: 32,
+                out_f: 32,
+                w_off: 0,
+            });
+        }
+        g.push(Op::Silu {
+            x: gate,
+            dst: activated,
+            n: (rows * 32) as u32,
+            scale: 1.,
+        });
+        g.push(Op::Add {
+            a: activated,
+            b: up,
+            dst: y,
+            n: (rows * 32) as u32,
+        });
+        let buffers = g
+            .tensors
+            .iter()
+            .map(|t| {
+                native
+                    .alloc(
+                        t.desc.numel() * 4,
+                        if t.kind == TensorKind::Weight {
+                            BufferUsage::Weights
+                        } else {
+                            BufferUsage::Activations
+                        },
+                    )
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut bindings = Bindings::new();
+        for id in [x, w0, w1, y] {
+            bindings.bind(id, buffers[id.0 as usize].as_ref());
+        }
+        native
+            .upload(
+                buffers[x.0 as usize].as_ref(),
+                bytemuck::cast_slice(&vec![0.25f32; rows * 32]),
+            )
+            .unwrap();
+        for id in [w0, w1] {
+            native
+                .upload(
+                    buffers[id.0 as usize].as_ref(),
+                    bytemuck::cast_slice(&[0.125f32; 32 * 32]),
+                )
+                .unwrap();
+        }
+        let plan = native.compile(&g).unwrap();
+        native.execute(plan.as_ref(), &bindings).unwrap();
+        let p = plan.as_any().downcast_ref::<PersistentPlan>().unwrap();
+        let lock = p.native.lock().unwrap();
+        let graph = lock.as_ref().unwrap().graph;
+        let api = &native.inner.shared.api;
+        let mut projections = Vec::new();
+        unsafe {
+            for i in 0..(api.ggml_graph_n_nodes)(graph) {
+                let node = (api.ggml_graph_node)(graph, i);
+                let input = ffi::m4a_npu_matmul_input(node);
+                if !input.is_null() {
+                    projections.push((i, input));
+                }
+            }
+        }
+        assert_eq!(projections.len(), 2);
+        assert_eq!(
+            projections[0].0 + 1,
+            projections[1].0,
+            "matmuls must be adjacent for native stacking"
+        );
+        assert_eq!(
+            projections[0].1, projections[1].1,
+            "native stacking requires identical input pointers"
+        );
+        let mut output = vec![0f32; rows * 32];
+        native
+            .download(
+                buffers[y.0 as usize].as_ref(),
+                bytemuck::cast_slice_mut(&mut output),
+            )
+            .unwrap();
+        let expected = 2. + 2. / (1. + (-2f32).exp());
+        assert!(output.iter().all(|v| (*v - expected).abs() < 1e-5));
+    }
+}
+
+#[test]
 #[ignore = "requires pinned CPU ABI oracle; exact replay KV view coordinates"]
 fn retarget_reuses_graph_and_writes_each_kv_row() {
     for mask in [
@@ -298,12 +414,8 @@ fn workspace_reuses_intermediates_without_aliasing_partial_writes() {
     let p = plan.as_any().downcast_ref::<PersistentPlan>().unwrap();
     let lock = p.native.lock().unwrap();
     let n = lock.as_ref().unwrap();
-    let bytes = unsafe {
-        (native.inner.shared.api.ggml_backend_sched_get_buffer_size)(
-            n.scheduler.handle,
-            native.inner.shared.backend,
-        )
-    };
+    let bytes =
+        unsafe { (native.inner.shared.api.ggml_gallocr_get_buffer_size)(n.workspace.handle, 0) };
     assert!(
         bytes < 4096 * 4 * 16,
         "workspace failed to reuse temporaries: {bytes}"

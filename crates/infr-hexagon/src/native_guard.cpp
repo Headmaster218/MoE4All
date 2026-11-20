@@ -61,11 +61,15 @@ extern "C" void *m4a_npu_alloc_ctx(void *fn,void *context,void *backend) noexcep
 extern "C" int m4a_npu_compute(void *fn,void *backend,void *graph) noexcept {
     return guarded([=]{return reinterpret_cast<int (*)(void *,void *)>(fn)(backend,graph);},-1000);
 }
-extern "C" void *m4a_npu_sched_new(void *fn,void **backends,size_t capacity) noexcept {
-    return guarded([=]{return reinterpret_cast<void *(*)(void **,void **,int,size_t,bool,bool)>(fn)(backends,nullptr,1,capacity,false,false);},static_cast<void *>(nullptr));
+extern "C" void *m4a_npu_workspace_new(void *fn,void *buffer_type) noexcept {
+    return guarded([=]{return reinterpret_cast<void *(*)(void *)>(fn)(buffer_type);},static_cast<void *>(nullptr));
 }
-extern "C" bool m4a_npu_sched_alloc(void *fn,void *scheduler,void *graph) noexcept {
-    return guarded([=]{return reinterpret_cast<bool (*)(void *,void *)>(fn)(scheduler,graph);},false);
+extern "C" bool m4a_npu_workspace_alloc(void *fn,void *workspace,void *graph) noexcept {
+    return guarded([=]{return reinterpret_cast<bool (*)(void *,void *)>(fn)(workspace,graph);},false);
+}
+extern "C" void *m4a_npu_matmul_input(void *value) noexcept {
+    const auto *t = static_cast<const ggml_tensor *>(value);
+    return t && t->op == GGML_OP_MUL_MAT ? t->src[1] : nullptr;
 }
 static void *exception_fixture() { throw std::runtime_error("native exception fixture"); }
 extern "C" int m4a_npu_exception_fixture_check() noexcept {

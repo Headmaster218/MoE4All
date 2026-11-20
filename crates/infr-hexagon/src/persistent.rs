@@ -113,9 +113,9 @@ impl Drop for PersistentBuffer {
     }
 }
 struct Executable {
-    // Drop the scheduler BEFORE its graph metadata and external leaves. Only
-    // this one backend is registered: it cannot insert a CPU compute fallback.
-    scheduler: Scheduler,
+    // Return the single-device workspace BEFORE dropping graph metadata and
+    // external leaves. No multi-backend scheduler or CPU sentinel is needed.
+    workspace: NativeWorkspace,
     _scratch: Allocation,
     graph: Handle,
     _leaves: Vec<Arc<Allocation>>,
@@ -172,18 +172,9 @@ impl Executable {
                 return Err(fail("NPU decode view retarget outside persistent KV"));
             }
         }
-        // Changing a view changes the native attention kparams. Reset the
-        // scheduler's split/UID, retaining its arena, rather than replaying a
-        // stale native command cache with yesterday's KV length.
-        (self.scheduler.api.ggml_backend_sched_reset)(self.scheduler.handle);
-        self.scheduler.place(self._scratch.context);
-        if !self
-            .scheduler
-            .api
-            .allocate_graph(self.scheduler.handle, self.graph)
-        {
-            return Err(fail("NPU retarget workspace allocation failed"));
-        }
+        // Only external KV/mask views change size; allocated intermediate
+        // tensors keep their geometry. Direct graphs have no scheduler UID,
+        // so HTP resolves fresh kparams instead of replaying stale KV geometry.
         for view in &self.views {
             if let PositionView::Mask { base, window, .. } = *view {
                 let (_, data) = self
@@ -199,7 +190,7 @@ impl Executable {
             }
         }
         for (tensor, data) in &self.constants {
-            (self.scheduler.api.ggml_backend_tensor_set)(
+            (self.workspace.api.ggml_backend_tensor_set)(
                 *tensor,
                 data.as_ptr().cast(),
                 0,
@@ -210,57 +201,45 @@ impl Executable {
         Ok(())
     }
 }
-struct Scheduler {
+struct NativeWorkspace {
     api: Arc<Api>,
     handle: Handle,
-    capacity: usize,
     pool: Arc<WorkspacePool>,
-    backend: Handle,
-}
-impl Scheduler {
-    unsafe fn place(&self, context: Handle) {
-        let mut tensor = (self.api.ggml_get_first_tensor)(context);
-        while !tensor.is_null() {
-            (self.api.ggml_backend_sched_set_tensor_backend)(self.handle, tensor, self.backend);
-            tensor = (self.api.ggml_get_next_tensor)(context, tensor);
-        }
-    }
 }
 #[derive(Default)]
 struct WorkspacePool {
-    cached: Mutex<Option<(Arc<Api>, Handle, usize)>>,
+    cached: Mutex<Option<(Arc<Api>, Handle)>>,
 }
 unsafe impl Send for WorkspacePool {}
 unsafe impl Sync for WorkspacePool {}
 impl Drop for WorkspacePool {
     fn drop(&mut self) {
-        if let Some((api, handle, _)) = self
+        if let Some((api, handle)) = self
             .cached
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
             unsafe {
-                (api.ggml_backend_sched_free)(handle);
+                (api.ggml_gallocr_free)(handle);
             }
         }
     }
 }
-impl Drop for Scheduler {
+impl Drop for NativeWorkspace {
     fn drop(&mut self) {
         unsafe {
-            (self.api.ggml_backend_sched_reset)(self.handle);
             let mut cached = self.pool.cached.lock().unwrap_or_else(|e| e.into_inner());
-            if cached
-                .as_ref()
-                .is_none_or(|(_, _, capacity)| *capacity < self.capacity)
-            {
-                if let Some((api, handle, _)) = cached.take() {
-                    (api.ggml_backend_sched_free)(handle);
+            if cached.as_ref().is_none_or(|(api, handle)| {
+                (api.ggml_gallocr_get_buffer_size)(*handle, 0)
+                    < (self.api.ggml_gallocr_get_buffer_size)(self.handle, 0)
+            }) {
+                if let Some((api, handle)) = cached.take() {
+                    (api.ggml_gallocr_free)(handle);
                 }
-                *cached = Some((self.api.clone(), self.handle, self.capacity));
+                *cached = Some((self.api.clone(), self.handle));
             } else {
-                (self.api.ggml_backend_sched_free)(self.handle);
+                (self.api.ggml_gallocr_free)(self.handle);
             }
         }
     }
@@ -665,8 +644,8 @@ impl Backend for PersistentHexagonBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some((api, handle, _)) = cached {
-            unsafe { (api.ggml_backend_sched_free)(handle) }
+        if let Some((api, handle)) = cached {
+            unsafe { (api.ggml_gallocr_free)(handle) }
         }
     }
     fn supports_decode_retarget(&self) -> bool {
@@ -887,7 +866,7 @@ impl Backend for PersistentHexagonBackend {
             self.inner
                 .shared
                 .api
-                .compute_scheduled(n.scheduler.handle, n.graph)
+                .compute(self.inner.shared.backend, n.graph)
         };
         if status != 0 {
             self.inner.shared.failed.store(true, Ordering::Release);
@@ -908,6 +887,7 @@ struct Lower<'a> {
     values: Vec<Handle>,
     leaves: Vec<Handle>,
     roots: Vec<Handle>,
+    matrix_views: std::cell::RefCell<std::collections::HashMap<(usize, u32, u32), Handle>>,
     constants: Vec<(Handle, Vec<u8>)>,
     views: Vec<PositionView>,
     layouts: Vec<StateLayout>,
@@ -965,13 +945,16 @@ impl Lower<'_> {
         if ffi::m4a_npu_same_shape(value, cols as i64, rows as i64) {
             return Ok(value);
         }
+        let key = (value as usize, cols, rows);
+        if let Some(view) = self.matrix_views.borrow().get(&key) {
+            return Ok(*view);
+        }
         let t = self.flat(id, cols as usize * rows as usize, 0)?;
-        Ok((self.a.ggml_reshape_2d)(
-            self.c,
-            t,
-            cols as i64,
-            rows as i64,
-        ))
+        let view = (self.a.ggml_reshape_2d)(self.c, t, cols as i64, rows as i64);
+        // Equal data addresses are insufficient for HTP projection stacking:
+        // sibling projections must reference the same ggml_tensor object.
+        self.matrix_views.borrow_mut().insert(key, view);
+        Ok(view)
     }
     unsafe fn contiguous(&self, t: Handle) -> Handle {
         if (self.a.ggml_is_contiguous)(t) {
@@ -1138,6 +1121,7 @@ impl PersistentHexagonBackend {
             values: vec![null_mut(); g.tensors.len()],
             leaves: vec![null_mut(); g.tensors.len()],
             roots: vec![null_mut(); g.tensors.len()],
+            matrix_views: Default::default(),
             constants: Vec::new(),
             views: Vec::new(),
             layouts: vec![StateLayout::Canonical; g.tensors.len()],
@@ -1293,45 +1277,28 @@ impl PersistentHexagonBackend {
             .lock()
             .map_err(|_| fail("NPU workspace pool poisoned"))?
             .take();
-        let (handle, capacity) = match cached {
-            Some((_, handle, old_capacity)) if old_capacity >= capacity => (handle, old_capacity),
-            old => {
-                if let Some((api, handle, _)) = old {
-                    (api.ggml_backend_sched_free)(handle);
-                }
-                (
-                    nonnull(
-                        a.scheduler(self.inner.shared.backend, capacity),
-                        "NPU scheduler",
-                    )?,
-                    capacity,
-                )
-            }
+        let handle = match cached {
+            Some((_, handle)) => handle,
+            None => nonnull(a.workspace(self.inner.shared.backend), "NPU workspace")?,
         };
-        let scheduler = Scheduler {
+        let workspace = NativeWorkspace {
             api: a.clone(),
             handle,
-            capacity,
             pool: self.workspace.clone(),
-            backend: self.inner.shared.backend,
         };
-        scheduler.place(c);
-        if !a.allocate_graph(scheduler.handle, graph) {
+        if !a.allocate_graph(workspace.handle, graph) {
             return Err(fail(format!(
                 "NPU workspace allocation failed: {}",
                 ffi::native_error()
             )));
         }
         self.profile
-            .workspace((a.ggml_backend_sched_get_buffer_size)(
-                scheduler.handle,
-                self.inner.shared.backend,
-            ));
+            .workspace((a.ggml_gallocr_get_buffer_size)(workspace.handle, 0));
         for (tensor, bytes) in &l.constants {
             (a.ggml_backend_tensor_set)(*tensor, bytes.as_ptr().cast(), 0, bytes.len());
         }
         Ok(Executable {
-            scheduler,
+            workspace,
             _scratch: scratch,
             graph,
             _leaves: held,
@@ -1376,6 +1343,10 @@ impl Lower<'_> {
                     (a.ggml_reshape_2d)(c, w, in_f as i64, out_f as i64)
                 };
                 self.value(dst, (a.ggml_mul_mat)(c, w, self.matrix(x, in_f, m)?))?;
+                // Preserve engine order for sibling projections (Q/K/V,
+                // Gate/Up). HTP's native compute can then stack adjacent
+                // matmuls sharing the exact input tensor, without a scheduler.
+                (a.ggml_build_forward_expand)(self.g, self.values[dst.0 as usize]);
             }
             Op::RmsNorm {
                 x,
