@@ -733,9 +733,14 @@ impl PersistentHexagonBackend {
             constants: Vec::new(),
         };
         let mut held = Vec::new();
+        let mut active = vec![false; g.tensors.len()];
         let mut weight_widths = vec![None; g.tensors.len()];
         let mut integer_outputs = vec![false; g.tensors.len()];
         for op in &g.ops {
+            let (read, write) = op.io();
+            for id in read.iter().chain(&write) {
+                active[id.0 as usize] = true;
+            }
             match *op {
                 Op::Linear { weight, in_f, .. } => {
                     let width = &mut weight_widths[weight.0 as usize];
@@ -749,7 +754,13 @@ impl PersistentHexagonBackend {
             }
         }
         for (i, t) in g.tensors.iter().enumerate() {
-            if t.kind == TensorKind::Internal {
+            // Shared model graphs declare weights for all phases. In a headless
+            // Prefill chunk the LM head is unused and its matrix width is not
+            // known here. Materializing it as a flat quantized tensor makes HTP
+            // reserve 32 padded rows and permanently loses its matrix layout.
+            // Leave unused bindings pending until an actual consumer defines
+            // their layout; they have no role in this executable's lifetime.
+            if t.kind == TensorKind::Internal || !active[i] {
                 continue;
             }
             let id = TensorId(i as u32);
@@ -840,7 +851,12 @@ impl Lower<'_> {
                     self.roots[weight.0 as usize]
                 } else {
                     if self.ir.tensors[weight.0 as usize].desc.dtype.is_quant() {
-                        return Err(fail("NPU quantized submatrix requires an independently prepared weight; no runtime fallback"));
+                        return Err(fail(format!(
+                            "NPU quantized submatrix requires an independently prepared weight: tensor={weight:?}, dtype={:?}, elements={}, requested=[{out_f},{in_f}], offset={w_off}, original_matrix={}; no runtime fallback",
+                            self.ir.tensors[weight.0 as usize].desc.dtype,
+                            elements(self.ir, weight)?,
+                            !self.roots[weight.0 as usize].is_null(),
+                        )));
                     }
                     let w = self.flat(weight, in_f as usize * out_f as usize, w_off as usize)?;
                     (a.ggml_reshape_2d)(c, w, in_f as i64, out_f as i64)
@@ -1578,6 +1594,110 @@ mod tests {
         );
     }
     #[test]
+    #[ignore = "requires pinned CPU ABI oracle; headless-first quantized matrix lifetime"]
+    fn headless_prefill_defers_unused_quantized_matrix() {
+        // The same quantized weight is declared but unused in the first graph,
+        // then becomes a matrix in a later graph (the real model's LM head).
+        // Eager flattening reproduces the old failure even on the CPU ABI oracle.
+        for eager_flat in [true, false] {
+            let native = runtime();
+            let mut headless = Graph::new();
+            let x = headless.input(TensorDesc::new(vec![256], DType::F32));
+            let w = headless.weight(TensorDesc::new(vec![32 * 256], DType::Q4_0));
+            let out = headless.output(TensorDesc::new(vec![32], DType::F32));
+            headless.push(Op::Scale {
+                x,
+                dst: x,
+                s: 1.,
+                n: 256,
+            });
+            let input = native.alloc(256 * 4, BufferUsage::Activations).unwrap();
+            let weights = native
+                .alloc(32 * 256 / 32 * 18, BufferUsage::Weights)
+                .unwrap();
+            let output = native.alloc(32 * 4, BufferUsage::Readback).unwrap();
+            native
+                .upload(input.as_ref(), &0.5f32.to_le_bytes().repeat(256))
+                .unwrap();
+            let mut encoded = Vec::new();
+            for _ in 0..256 {
+                encoded.extend_from_slice(&half::f16::ONE.to_bits().to_le_bytes());
+                encoded.extend_from_slice(&[0x99; 16]);
+            }
+            native.upload(weights.as_ref(), &encoded).unwrap();
+            let mut bindings = Bindings::new();
+            bindings.bind(x, input.as_ref());
+            bindings.bind(w, weights.as_ref());
+            bindings.bind(out, output.as_ref());
+            let first = native.compile(&headless).unwrap();
+            native.execute(first.as_ref(), &bindings).unwrap();
+            let weight = native.own(weights.as_ref()).unwrap();
+            assert!(weight.data.lock().unwrap().native.is_none());
+            assert_eq!(weight.data.lock().unwrap().pending, encoded);
+            assert!(
+                native
+                    .own(output.as_ref())
+                    .unwrap()
+                    .data
+                    .lock()
+                    .unwrap()
+                    .native
+                    .is_none()
+            );
+            if eager_flat {
+                let _gate = native.inner.shared.gate.lock().unwrap();
+                unsafe {
+                    native
+                        .materialize(weight, DType::Q4_0, &[32 * 256])
+                        .unwrap();
+                }
+            }
+            let mut tail = headless.clone();
+            tail.ops.clear();
+            tail.push(Op::Linear {
+                x,
+                weight: w,
+                dst: out,
+                m: 1,
+                in_f: 256,
+                out_f: 32,
+                w_off: 0,
+            });
+            let last = native.compile(&tail).unwrap();
+            if eager_flat {
+                let error = native
+                    .execute(last.as_ref(), &bindings)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("quantized submatrix"), "{error}");
+                continue;
+            }
+            native.execute(last.as_ref(), &bindings).unwrap();
+            let data = weight.data.lock().unwrap();
+            assert_eq!(data.native.as_ref().unwrap().shape, [256, 32]);
+            assert!(data.pending.is_empty());
+            drop(data);
+            let mut answer = [0f32; 32];
+            native
+                .download(output.as_ref(), bytemuck::cast_slice_mut(&mut answer))
+                .unwrap();
+            // Native Q4_0 GEMV may quantize the activation to Q8_0 with an
+            // fp16 scale. Bound that scale's rounding error analytically rather
+            // than requiring equality with an unquantized f32 dot product.
+            let exact_scale = 0.5f32 / 127.;
+            let stored_scale = half::f16::from_f32(exact_scale).to_f32();
+            let rounding_bound = 256. * 127. * (stored_scale - exact_scale).abs() + 1e-5;
+            assert!(answer.iter().all(|a| (a - 128.).abs() <= rounding_bound));
+            // Returning to a headless graph must not replace the matrix allocation.
+            native.execute(first.as_ref(), &bindings).unwrap();
+            native.execute(last.as_ref(), &bindings).unwrap();
+            assert_eq!(
+                weight.data.lock().unwrap().native.as_ref().unwrap().shape,
+                [256, 32]
+            );
+        }
+    }
+    #[test]
     #[ignore = "requires actual Qwen3.5 2B file and pinned CPU ABI oracle"]
     fn full_qwen35_model_matches_shared_cpu_runner() {
         let path = std::env::var_os("INFR_NPU_MODEL_TEST").expect("explicit model path");
@@ -1599,9 +1719,9 @@ mod tests {
             let mut session = model.backend_session(be, 128).unwrap();
             let mut runs = Vec::new();
             for prompt in [
-                "Hello",
                 "Explain why the sky is blue in one short sentence:",
                 "Hello",
+                "Explain why the sky is blue in one short sentence:",
             ] {
                 let ids = model.encode(prompt).unwrap();
                 let (out, _) = model
