@@ -1256,6 +1256,17 @@ fn main() {
             "indexed_cache_attention",
             &["-DCSA_CACHE"],
         ),
+        (
+            "qsa_attention_batch",
+            "indexed_cache_attention_split8",
+            &["-DCSA_CACHE", "-DCSA_SPLITS=8"],
+        ),
+        (
+            "qsa_attention_batch",
+            "indexed_cache_attention_split8_gqa2",
+            &["-DCSA_CACHE", "-DCSA_SPLITS=8", "-DGQA_HEADS=2"],
+        ),
+        ("indexed_cache_combine", "indexed_cache_combine", &[]),
         ("qsa_prepare", "qsa_prepare", &[]),
         ("qsa_prepare", "qsa_prepare_mrope", &["-DQSA_MROPE"]),
         ("qsa_prepare", "qsa_prepare_seg", &["-DKV_SEGMENTED"]),
@@ -5379,6 +5390,31 @@ fn main() {
                     format!("-D{grid}"),
                     "-DLOCAL=64".to_owned(),
                     format!("-DNR={nr}"),
+                ],
+            ));
+        }
+    }
+    builds.push((
+        "native_gemv".to_owned(),
+        "native_q5k_grouped".to_owned(),
+        vec!["-DFMT_Q5K".to_owned(), "-DGROUPED".to_owned()],
+    ));
+    // The low-bit IQ formats share the same output tiling and read-only codebook ABI.
+    // Keep both address providers on the same kernels; only PAGED's LUT differs.
+    for (format, grid) in [
+        ("iq1m", "IQ1_GRID_BUFFER"),
+        ("iq2xxs", "IQ2XXS_GRID_BUFFER"),
+        ("iq2xs", "IQ2XS_GRID_BUFFER"),
+    ] {
+        for nr in [1, 2, 4, 8] {
+            builds.push((
+                "native_gemv_id_multi".to_owned(),
+                format!("native_idm_{format}_buffer_nr{nr}_paged"),
+                vec![
+                    format!("-DFMT_{}", format.to_ascii_uppercase()),
+                    format!("-D{grid}"),
+                    format!("-DNR={nr}"),
+                    "-DPAGED".to_owned(),
                 ],
             ));
         }

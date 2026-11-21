@@ -16,6 +16,9 @@
 #ifndef GQA_HEADS
 #define GQA_HEADS 1
 #endif
+#ifndef CSA_SPLITS
+#define CSA_SPLITS 1
+#endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -206,6 +209,8 @@ uint source_row(uint row, uint logical, uint selected, uint complete) {
 
 void main() {
     uint job = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint split = job % uint(CSA_SPLITS);
+    job /= uint(CSA_SPLITS);
     uint head_jobs = pc.n_head / GQA_HEADS;
     uint row = job / head_jobs;
     uint head_base = (job - row * head_jobs) * GQA_HEADS;
@@ -250,7 +255,8 @@ void main() {
     for (uint query = 0u; query < GQA_HEADS; ++query) {
 #ifdef CSA_CACHE
         local_max[query] = sinks[head_base+query];
-        local_sum[query] = subgroup==0u?1.0:0.0;
+        // The zero-valued sink is a single softmax entry, not one entry per split.
+        local_sum[query] = subgroup==0u && split==0u?1.0:0.0;
 #else
         local_max[query] = -3.402823466e+38;
         local_sum[query] = 0.0;
@@ -262,7 +268,7 @@ void main() {
     uint64_t k_address = 0ul;
     uint64_t v_address = 0ul;
 #endif
-    for (uint logical = subgroup; logical < keys; logical += SUBGROUPS) {
+    for (uint logical = subgroup + split * SUBGROUPS; logical < keys; logical += SUBGROUPS * uint(CSA_SPLITS)) {
 #ifdef CSA_CACHE
         if(logical>=raw_live) {
             uint index=pc.segment_shift!=0u?logical-raw_live:indices[row*pc.top_blocks+logical-raw_live];
@@ -380,6 +386,14 @@ void main() {
             merged_sum += subgroup_sum[source][query] * merge_scale[source];
         }
         uint out_base = (row * pc.n_head + head_base + query) * pc.head_dim;
+#if CSA_SPLITS > 1
+        out_base = ((row * pc.n_head + head_base + query) * uint(CSA_SPLITS) + split) * (pc.head_dim + 2u);
+        if (lane == 0u) {
+            dst[out_base] = merged_max;
+            dst[out_base + 1u] = merged_sum;
+        }
+        out_base += 2u;
+#endif
         for (uint component = 0u; component < COMPONENTS; ++component) {
             uint d = lane + component * SUBGROUP_WIDTH;
             if (d < pc.head_dim) {
@@ -387,7 +401,11 @@ void main() {
                 for (uint source = 0u; source < SUBGROUPS; ++source) {
                     merged += subgroup_out[source][query][d] * merge_scale[source];
                 }
+#if CSA_SPLITS > 1
+                dst[out_base + d] = merged;
+#else
                 dst[out_base + d] = merged / merged_sum;
+#endif
             }
         }
     }

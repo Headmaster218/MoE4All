@@ -5363,6 +5363,40 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Packed groups share the established 64-lane tree GEMV and its accumulation order.
+    pub fn linear_q5_grouped(
+        &self,
+        weight: &dyn Buffer,
+        x: &dyn Buffer,
+        dst: &dyn Buffer,
+        input: u32,
+        output: u32,
+        groups: u32,
+    ) {
+        let addr = weight.device_addr().expect("grouped weight BDA");
+        let kernel = self.kernel(
+            "native_q5k_grouped",
+            crate::gemm::native_q5k_grouped_spv(),
+            3,
+            28,
+        );
+        self.dispatch_wide(
+            kernel,
+            &[Self::vkb(x), Self::vkb(x), Self::vkb(dst)],
+            1,
+            bytemuck::cast_slice(&[
+                1,
+                input,
+                output,
+                0,
+                addr as u32,
+                (addr >> 32) as u32,
+                groups,
+            ]),
+            groups * output,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn linear_native_q8_wave32_at(
         &self,
@@ -12640,14 +12674,36 @@ impl<'a> Recorder<'a> {
         comp_off: u32,
         scale: f32,
         ordered: bool,
+        partials: Option<(&dyn Buffer, bool)>,
     ) {
-        let kernel = self.kernel_sg(
-            "indexed_cache_attention",
-            crate::gemm::indexed_cache_attention_spv(),
-            8,
-            44,
-            32,
+        let (name, spv, groups) = match partials {
+            Some((_, true)) => (
+                "indexed_cache_attention_split8_gqa2",
+                crate::gemm::indexed_cache_attention_split8_gqa2_spv(),
+                2,
+            ),
+            Some((_, false)) => (
+                "indexed_cache_attention_split8",
+                crate::gemm::indexed_cache_attention_split8_spv(),
+                1,
+            ),
+            None => (
+                "indexed_cache_attention",
+                crate::gemm::indexed_cache_attention_spv(),
+                1,
+            ),
+        };
+        let kernel = self.kernel_sg(name, spv, 8, 44, 32);
+        assert!(
+            heads.is_multiple_of(groups),
+            "indexed attention head grouping"
         );
+        if let Some((buffer, _)) = partials {
+            assert!(
+                buffer.len_bytes() >= rows as usize * heads as usize * 8 * 514 * 4,
+                "indexed attention partial workspace"
+            );
+        }
         let push = [
             rows,
             0,
@@ -12671,12 +12727,27 @@ impl<'a> Recorder<'a> {
                 Self::vkb(chunk),
                 Self::vkb(sinks),
                 Self::vkb(positions),
-                Self::vkb(dst),
+                Self::vkb(partials.map_or(dst, |(buffer, _)| buffer)),
             ],
             1,
             bytemuck::cast_slice(&push),
-            rows * heads,
+            rows * heads / groups * if partials.is_some() { 8 } else { 1 },
         );
+        if let Some((buffer, _)) = partials {
+            let kernel = self.kernel(
+                "indexed_cache_combine",
+                crate::gemm::indexed_cache_combine_spv(),
+                2,
+                12,
+            );
+            self.dispatch_wide(
+                kernel,
+                &[Self::vkb(buffer), Self::vkb(dst)],
+                1,
+                bytemuck::cast_slice(&[rows * heads, 512, 8]),
+                rows * heads,
+            );
+        }
     }
 
     pub fn dsv4_cache_write(
@@ -17916,21 +17987,17 @@ impl<'a> Recorder<'a> {
         if !paged {
             bufs[3] = Self::vkb(y);
         }
-        if matches!(dtype, infr_core::DType::Iq2S | infr_core::DType::Iq3S)
+        if (matches!(dtype, infr_core::DType::Iq2S | infr_core::DType::Iq3S)
             // The measured automatic grid-buffer tier is qualified for the indexed ABI.
             // In particular its new contiguous IQ3S twin loses to the established tree kernel.
             // Keep explicit experimentation available without slowing immutable layers by default.
             && (paged || self.gemv().id_grid_buffer == Some(true))
-            && self.be.use_expert_grid_buffer(in_f, out_f, rows)
+            && self.be.use_expert_grid_buffer(in_f, out_f, rows))
+            || self.be.use_low_bit_expert_grid(dtype, in_f, out_f, rows)
         {
-            let nr = self.be.expert_grid_buffer_nr();
-            let grid = if dtype == infr_core::DType::Iq2S {
-                &self.be.iq2s_grid
-            } else {
-                &self.be.iq3s_grid
-            };
+            let nr = self.be.expert_grid_nr_for(dtype);
             if let (Some(grid), Some((name, spv))) = (
-                grid.as_ref(),
+                self.be.expert_grid(dtype),
                 crate::gemm::native_idm_optimized_spv(dtype, nr, true, paged),
             ) {
                 let (name, spv) = self.portable_matrix_kernel(name, spv);
@@ -19274,7 +19341,10 @@ impl Recorder<'_> {
         };
         if self.conditional_active.get() && self.immutable_condition.get().is_none() {
             if copy.exclusive_layout().is_some() {
-                tracing::error!(ordinal, "Exclusive Native SDMA payload declined: mutable condition");
+                tracing::error!(
+                    ordinal,
+                    "Exclusive Native SDMA payload declined: mutable condition"
+                );
             }
             return false;
         }
@@ -27317,3 +27387,6 @@ thread_local! { static REPLAY_SUBMIT_RETURN: std::cell::Cell<u64> = const {std::
 #[cfg(test)]
 #[path = "recorder_completion_tests.rs"]
 mod completion_tests;
+#[cfg(test)]
+#[path = "recorder_compute_opt_tests.rs"]
+mod compute_opt_tests;

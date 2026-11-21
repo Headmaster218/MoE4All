@@ -1,0 +1,34 @@
+#version 460
+// Merge unnormalised online-softmax states. The partial pass owns sink insertion,
+// masking and cache decoding; this pass only merges disjoint subsets of the keys.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint jobs; uint dim; uint splits; } pc;
+layout(binding = 0) readonly buffer PB { float partials[]; };
+layout(binding = 1) writeonly buffer DB { float dst[]; };
+shared float weights[8];
+shared float denominator;
+void main() {
+    uint job = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (job >= pc.jobs) return;
+    uint base = job * pc.splits * (pc.dim + 2u);
+    if (gl_LocalInvocationIndex == 0u) {
+        float m = -3.402823466e+38;
+        for (uint s = 0u; s < pc.splits; ++s) {
+            m = max(m, partials[base + s * (pc.dim + 2u)]);
+        }
+        denominator = 0.0;
+        for (uint s = 0u; s < pc.splits; ++s) {
+            uint offset = base + s * (pc.dim + 2u);
+            weights[s] = partials[offset + 1u] == 0.0 ? 0.0 : exp(partials[offset] - m);
+            denominator += partials[offset + 1u] * weights[s];
+        }
+    }
+    barrier();
+    for (uint d = gl_LocalInvocationIndex; d < pc.dim; d += gl_WorkGroupSize.x) {
+        float value = 0.0;
+        for (uint s = 0u; s < pc.splits; ++s) {
+            value += partials[base + s * (pc.dim + 2u) + 2u + d] * weights[s];
+        }
+        dst[job * pc.dim + d] = value / denominator;
+    }
+}

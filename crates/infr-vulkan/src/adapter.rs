@@ -40,6 +40,8 @@ mod dense_mmq_fallback_tests;
 #[cfg(test)]
 #[path = "adapter_e2b_fusion_contract.rs"]
 mod e2b_fusion_contract;
+#[path = "adapter_grouped_projection.rs"]
+mod grouped_projection;
 
 #[cfg(test)]
 #[path = "adapter_flat_q8_fusion_contract.rs"]
@@ -2949,6 +2951,23 @@ fn indexed_cache_scratch_requests(graph: &Graph) -> Result<Vec<(&'static str, us
             Op::Dsv4Indexer { kv_len, .. } => {
                 record_scratch_max(&mut maxima, "dsv4_indexer_scores", bytes(1, *kv_len)?)
             }
+            Op::IndexedCacheAttention {
+                rows,
+                n_head,
+                head_dim: 512,
+                ..
+            } if *rows <= 3 => {
+                record_scratch_max(
+                    &mut maxima,
+                    "indexed_attention_partials",
+                    bytes(
+                        *rows,
+                        n_head
+                            .checked_mul(8 * 514)
+                            .ok_or_else(|| be("attention workspace size overflow"))?,
+                    )?,
+                );
+            }
             Op::Dsv4Gather { .. } => {
                 record_scratch_max(&mut maxima, "dsv4_gather_indices_dummy", 4)
             }
@@ -4571,6 +4590,7 @@ fn lower_op(
     // before the loop).
     wsub: Option<u64>,
     shared: Option<PagedMoeShared>,
+    grouped: Option<grouped_projection::GroupedProjection>,
 ) -> Result<()> {
     let _timeline_lower = infr_core::timeline::span(op.kind());
     let memo_prev = mmv_memo.take();
@@ -6004,6 +6024,17 @@ fn lower_op(
             rows,
             n,
         } => {
+            if let Some(grouped) = grouped {
+                rec.linear_q5_grouped(
+                    r(grouped.weight)?,
+                    r(grouped.x)?,
+                    r(grouped.dst)?,
+                    grouped.input,
+                    grouped.output,
+                    grouped.groups,
+                );
+                return Ok(());
+            }
             let eb = graph.desc(*src).dtype.dense_bytes(1).unwrap_or(4);
             let (rows_, n_) = (*rows as usize, *n as usize);
             let (so, ss, do_, ds) = (
@@ -6727,6 +6758,23 @@ fn lower_op(
                 *comp_off,
                 *scale,
                 indices.is_none(),
+                if *rows <= 3
+                    && be_.can_run_subgroup32()
+                    && graph.retarget_single_decode.is_some_and(|pos| pos >= 128)
+                {
+                    let key = pooled(
+                        pool,
+                        be_,
+                        "indexed_attention_partials",
+                        *rows as usize * *n_head as usize * 8 * 514 * 4,
+                    )?;
+                    Some((
+                        pool[&key].as_ref(),
+                        n_head.is_multiple_of(2) && *n_head >= 64,
+                    ))
+                } else {
+                    None
+                },
             );
         }
         Op::Dsv4Indexer {
@@ -11141,7 +11189,7 @@ fn record_decode_replay(
     let mut skip_op = plan.skip;
     skip_op.extend(fused_q8_kv_write.keys().map(|&i| i + 1));
     skip_op.extend(fused_q8_segmented_write.keys().map(|&i| i + 1));
-    analysis.extend_peephole_skips(
+    let grouped = analysis.extend_peephole_skips(
         be_,
         graph,
         &scratch,
@@ -11222,6 +11270,7 @@ fn record_decode_replay(
             &mut mmv_memo,
             None,
             shared_ops.get(&op_idx).copied(),
+            grouped.get(&op_idx).copied(),
         )?;
     }
     for c in dyn_args.drain(..) {
@@ -12078,6 +12127,7 @@ struct GraphSetupAnalysis {
     shared: [Vec<(usize, PagedMoeShared)>; 2],
     hc: Vec<(usize, HcUpMixPair)>,
     e2b: Vec<usize>,
+    grouped: Vec<(usize, grouped_projection::GroupedProjection)>,
     ple: Vec<(usize, PleGateNormPair)>,
     delta: Vec<usize>,
     token_rows_match: bool,
@@ -12093,9 +12143,22 @@ impl GraphSetupAnalysis {
         let mut q8_candidates = Vec::new();
         let mut hc = Vec::new();
         let mut e2b = Vec::new();
+        let mut grouped = Vec::new();
         let mut ple = Vec::new();
         let mut delta = Vec::new();
         for (i, op) in graph.ops.iter().enumerate() {
+            if matches!(
+                op,
+                Op::CopyStrided {
+                    src_off: 0,
+                    rows: 1,
+                    ..
+                }
+            ) {
+                if let Some(pair) = grouped_projection::at(graph, i) {
+                    grouped.push((i, pair));
+                }
+            }
             match op {
                 Op::Rope { positions, .. } | Op::QkNormRope { positions, .. } => {
                     if let Op::Rope { dst, rows, .. } = op {
@@ -12163,6 +12226,7 @@ impl GraphSetupAnalysis {
             }),
             hc,
             e2b,
+            grouped,
             ple,
             delta,
             token_rows_match,
@@ -12201,7 +12265,17 @@ impl GraphSetupAnalysis {
         bindings: &Bindings,
         skip: &mut HashSet<usize>,
         end: usize,
-    ) {
+    ) -> HashMap<usize, grouped_projection::GroupedProjection> {
+        let mut groups = HashMap::new();
+        for &(i, pair) in &self.grouped {
+            if let Some(grouped) = grouped_projection::candidate(be_, pair, scratch, bindings) {
+                let block_end = i + grouped.groups as usize * 3;
+                if block_end <= end {
+                    skip.extend(i + 1..block_end);
+                    groups.insert(i, grouped);
+                }
+            }
+        }
         skip.extend(
             self.e2b.iter().filter(|&&i| i < end).filter_map(|&i| {
                 e2b_gate_candidate(be_, graph, i, scratch, bindings).map(|_| i + 1)
@@ -12231,6 +12305,7 @@ impl GraphSetupAnalysis {
                     }),
             );
         }
+        groups
     }
 
     fn shared_fusions(
@@ -12325,6 +12400,7 @@ struct StageSetup {
     fused_q8_segmented_write: HashMap<usize, Q8SegmentedWrite>,
     fused_add: HashMap<usize, (TensorId, TensorId)>,
     skip_op: HashSet<usize>,
+    grouped: HashMap<usize, grouped_projection::GroupedProjection>,
     paged_moe_shared: HashMap<usize, PagedMoeShared>,
     token_row_moe: bool,
 }
@@ -12456,7 +12532,7 @@ impl StageSetup {
         // still carry one routed row per draft token and can use the same resident continuation
         // protocol once that exact row count is recognized here.
         let token_row_moe = analysis.token_rows_match;
-        analysis.extend_peephole_skips(
+        let grouped = analysis.extend_peephole_skips(
             be_,
             graph,
             scratch,
@@ -12471,6 +12547,7 @@ impl StageSetup {
             fused_q8_segmented_write,
             fused_add,
             skip_op,
+            grouped,
             paged_moe_shared,
             token_row_moe,
         })
@@ -13584,6 +13661,7 @@ fn execute_static_walk(
         fused_q8_segmented_write,
         fused_add,
         skip_op,
+        grouped,
         paged_moe_shared,
         token_row_moe,
     } = setup;
@@ -14595,6 +14673,7 @@ fn execute_static_walk(
                                                 &mut mmv_memo,
                                                 None,
                                                 paged_moe_shared.get(&tail_index).copied(),
+                                                grouped.get(&tail_index).copied(),
                                             ) {
                                                 return Err(abort_segment(rec.take(), error));
                                             }
@@ -14762,6 +14841,7 @@ fn execute_static_walk(
                                         &mut mmv_memo,
                                         Some(arena_addr),
                                         None,
+                                        None,
                                     ) {
                                         return Err(abort_segment(
                                             rec.take(),
@@ -14794,6 +14874,7 @@ fn execute_static_walk(
                             &mut mmv_memo,
                             None,
                             paged_moe_shared.get(&op_idx).copied(),
+                            grouped.get(&op_idx).copied(),
                         ) {
                             return Err(abort_segment(
                                 rec.take(),

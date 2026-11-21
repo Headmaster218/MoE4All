@@ -582,6 +582,18 @@ pub(crate) fn native_idm_optimized_spv(
         }};
     }
     match (dtype, nr, buffer) {
+        (Iq1M, 1, true) => v!("native_idm_iq1m_buffer_nr1"),
+        (Iq1M, 2, true) => v!("native_idm_iq1m_buffer_nr2"),
+        (Iq1M, 4, true) => v!("native_idm_iq1m_buffer_nr4"),
+        (Iq1M, 8, true) => v!("native_idm_iq1m_buffer_nr8"),
+        (Iq2Xxs, 1, true) => v!("native_idm_iq2xxs_buffer_nr1"),
+        (Iq2Xxs, 2, true) => v!("native_idm_iq2xxs_buffer_nr2"),
+        (Iq2Xxs, 4, true) => v!("native_idm_iq2xxs_buffer_nr4"),
+        (Iq2Xxs, 8, true) => v!("native_idm_iq2xxs_buffer_nr8"),
+        (Iq2Xs, 1, true) => v!("native_idm_iq2xs_buffer_nr1"),
+        (Iq2Xs, 2, true) => v!("native_idm_iq2xs_buffer_nr2"),
+        (Iq2Xs, 4, true) => v!("native_idm_iq2xs_buffer_nr4"),
+        (Iq2Xs, 8, true) => v!("native_idm_iq2xs_buffer_nr8"),
         (Iq2S, 2, false) => v!("native_idm_iq2s_nr2"),
         (Iq2S, 4, false) => v!("native_idm_iq2s_nr4"),
         (Iq2S, 8, false) => v!("native_idm_iq2s_nr8"),
@@ -4214,6 +4226,16 @@ qsa_spv!(qsa_gather_vq8_seg_spv, "qsa_gather_vq8_seg");
 qsa_spv!(qsa_gather_q8_seg_spv, "qsa_gather_q8_seg");
 qsa_spv!(qsa_attention_batch_spv, "qsa_attention_batch");
 qsa_spv!(indexed_cache_attention_spv, "indexed_cache_attention");
+qsa_spv!(
+    indexed_cache_attention_split8_spv,
+    "indexed_cache_attention_split8"
+);
+qsa_spv!(
+    indexed_cache_attention_split8_gqa2_spv,
+    "indexed_cache_attention_split8_gqa2"
+);
+qsa_spv!(indexed_cache_combine_spv, "indexed_cache_combine");
+
 qsa_spv!(qsa_attention_batch_kq8_spv, "qsa_attention_batch_kq8");
 qsa_spv!(qsa_attention_batch_vq8_spv, "qsa_attention_batch_vq8");
 qsa_spv!(qsa_attention_batch_q8_spv, "qsa_attention_batch_q8");
@@ -6583,3 +6605,5 @@ pub(crate) fn block_cache_write_spv(mode: u32) -> &'static [u32] {
         _ => unreachable!("invalid block cache mode"),
     }
 }
+
+qsa_spv!(native_q5k_grouped_spv, "native_q5k_grouped");

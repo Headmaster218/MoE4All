@@ -1787,7 +1787,7 @@ fn record_with_horizon(
     let mut skip = fusions.skip;
     let shared_ops = analysis.shared_fusions(be_, graph, scratch, bindings, &mut skip)?;
     recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
-    analysis.extend_peephole_skips(be_, graph, scratch, bindings, &mut skip, end);
+    let grouped = analysis.extend_peephole_skips(be_, graph, scratch, bindings, &mut skip, end);
     recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
     let mode = RopeMode::Static(&rope_positions);
     let segmented = analysis.segmented_fusions(be_, graph, scratch, bindings, &mode, &skip)?;
@@ -1929,6 +1929,7 @@ fn record_with_horizon(
             &mut memo,
             None,
             shared_ops.get(&index).copied(),
+            grouped.get(&index).copied(),
         )?;
     }
     recording_checkpoint(cancelled, RecordingCheckpoint::Finalize)?;

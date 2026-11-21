@@ -17,6 +17,9 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 // maxStorageBufferRange cap a bound SSBO arena has.
 layout(push_constant) uniform PC {
     uint rows; uint in_f; uint out_f; uint w_base; uint arena_lo; uint arena_hi;
+#ifdef GROUPED
+    uint groups;
+#endif
 } pc;
 layout(binding = 1) readonly buffer XB { float x_buf[]; };
 #ifdef USE_RES
@@ -46,13 +49,18 @@ void main() {
     GRID_INIT; // barrier inside — must precede the (workgroup-uniform) early return below
     // Flat-index recovery for a possibly-2-D dispatch grid — see linear_f16.comp's main() for why.
     uint unit = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
-    if (unit >= pc.rows * pc.out_f) { return; }
+    uint groups = 1u;
+#ifdef GROUPED
+    groups = pc.groups;
+#endif
+    if (unit >= pc.rows * groups * pc.out_f) { return; }
     uint o = unit % pc.out_f;
-    uint r = unit / pc.out_f;
+    uint group = (unit / pc.out_f) % groups;
+    uint r = unit / (groups * pc.out_f);
     uint t = gl_LocalInvocationID.x;
     w_addr = arena_base(pc.arena_lo, pc.arena_hi); // resident slot base byte address; NO slot multiply
-    uint wbase = pc.w_base + o * pc.in_f;
-    uint xbase = r * pc.in_f;
+    uint wbase = pc.w_base + (group * pc.out_f + o) * pc.in_f;
+    uint xbase = (r * groups + group) * pc.in_f;
     uint nsub = pc.in_f / 32u;
     float acc = 0.0;
     for (uint s = t; s < nsub; s += 64u) {

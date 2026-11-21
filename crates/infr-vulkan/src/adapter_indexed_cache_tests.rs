@@ -660,7 +660,14 @@ fn indexed_cache_attention_matches_f64_across_ring_and_chunk() {
     let ids = [0i32, 2, -1, 1, 2, 3, 0, 3, 99, 2, 3, 4];
     let ib = upload(bytemuck::cast_slice(&ids));
     let out = upload(&vec![0; rows * heads * dim * 4]);
-    for ordered in [false, true] {
+    let partials = upload(&vec![0; rows * heads * 8 * 514 * 4]);
+    for (ordered, split, group) in [false, true].into_iter().flat_map(|ordered| {
+        [
+            (ordered, false, false),
+            (ordered, true, false),
+            (ordered, true, true),
+        ]
+    }) {
         let rec = be.recorder().unwrap();
         rec.indexed_cache_attention(
             qb.as_ref(),
@@ -679,6 +686,7 @@ fn indexed_cache_attention_matches_f64_across_ring_and_chunk() {
             16,
             1.0 / (dim as f32).sqrt(),
             ordered,
+            split.then_some((partials.as_ref(), group)),
         );
         rec.finish().unwrap();
         let mut bytes = vec![0; rows * heads * dim * 4];
@@ -738,6 +746,108 @@ fn indexed_cache_attention_matches_f64_across_ring_and_chunk() {
                         got[qb + d]
                     );
                 }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires selected Vulkan GPU; optional probe requires performance lease"]
+fn indexed_cache_split_attention_real_decode_shapes() {
+    let mut cfg = infr_core::config::Config::default();
+    cfg.device.dev = Some(std::env::var("MOE4ALL_TEST_DEVICE").expect("select GPU"));
+    cfg.kernels.vulkan.pipeline_cache_disk = false;
+    let be = VulkanBackend::new_with(Arc::new(cfg)).unwrap();
+    let upload = |bytes: &[u8]| {
+        let b = be.alloc(bytes.len(), BufferUsage::Activations).unwrap();
+        be.upload(b.as_ref(), bytes).unwrap();
+        b
+    };
+    let (heads, dim, window, top) = (64u32, 512u32, 128u32, 512u32);
+    let values: Vec<f32> = (0..1024 * dim)
+        .map(|i| (i as f32 * 0.017).sin() * 0.4)
+        .collect();
+    let input = upload(bytemuck::cast_slice(&values));
+    let raw = upload(&vec![0; window as usize * 528]);
+    let chunk = upload(&vec![0; 528]);
+    let comp = upload(&vec![0; 1024 * 288]);
+    let rec = be.recorder().unwrap();
+    rec.block_cache_write(input.as_ref(), raw.as_ref(), window, 0, 0, 0);
+    rec.block_cache_write(input.as_ref(), chunk.as_ref(), 1, 0, 0, 0);
+    rec.block_cache_write(input.as_ref(), comp.as_ref(), 1024, 0, 0, 2);
+    rec.finish().unwrap();
+    let queries: Vec<u16> = (0..heads * dim)
+        .map(|i| half::f16::from_f32((i as f32 * 0.019).cos() * 0.25).to_bits())
+        .collect();
+    let q = upload(bytemuck::cast_slice(&queries));
+    let sink_values: Vec<f32> = (0..heads).map(|i| (i as f32 - 31.0) * 0.2).collect();
+    let sinks = upload(bytemuck::cast_slice(&sink_values));
+    let ids: Vec<u32> = (0..top)
+        .map(|i| {
+            if i % 17 == 0 {
+                u32::MAX
+            } else {
+                (i * 37) % top
+            }
+        })
+        .collect();
+    let ids = upload(bytemuck::cast_slice(&ids));
+    let pos = upload(&[0; 4]);
+    let output = upload(&vec![0; (heads * dim * 4) as usize]);
+    let partials = upload(&vec![0; (heads * 8 * 514 * 4) as usize]);
+    for (start, ratio, ordered) in [(0u32, 4u32, false), (1433, 4, false), (8191, 128, true)] {
+        be.upload(pos.as_ref(), bytemuck::bytes_of(&start)).unwrap();
+        let mut reference = Vec::<f32>::new();
+        for variant in 0..3 {
+            let record = |rec: &Recorder<'_>| {
+                rec.indexed_cache_attention(
+                    q.as_ref(),
+                    raw.as_ref(),
+                    comp.as_ref(),
+                    ids.as_ref(),
+                    chunk.as_ref(),
+                    sinks.as_ref(),
+                    pos.as_ref(),
+                    output.as_ref(),
+                    1,
+                    heads,
+                    window,
+                    top,
+                    ratio,
+                    0,
+                    1. / (dim as f32).sqrt(),
+                    ordered,
+                    (variant != 0).then_some((partials.as_ref(), variant == 2)),
+                );
+            };
+            let rec = be.recorder().unwrap();
+            record(&rec);
+            rec.finish().unwrap();
+            let mut bytes = vec![0; (heads * dim * 4) as usize];
+            be.download(output.as_ref(), &mut bytes).unwrap();
+            let values: &[f32] = bytemuck::cast_slice(&bytes);
+            if variant == 0 {
+                reference = values.to_vec();
+            } else {
+                for (&a, &b) in values.iter().zip(&reference) {
+                    assert!(
+                        a.is_finite() && (a - b).abs() < 2e-5,
+                        "start={start} ratio={ratio} variant={variant}: {a} != {b}"
+                    );
+                }
+            }
+            if std::env::var("MOE4ALL_COMPUTE_PROBE").as_deref() == Ok("1") {
+                let mut samples = Vec::new();
+                for _ in 0..5 {
+                    let rec = be.recorder().unwrap();
+                    for _ in 0..32 {
+                        record(&rec);
+                    }
+                    let begin = std::time::Instant::now();
+                    rec.finish().unwrap();
+                    samples.push(begin.elapsed().as_secs_f64() * 1e6 / 32.);
+                }
+                println!("COMPUTE_PROBE indexed attention pos={start} ratio={ratio} ordered={ordered} variant={variant} us={samples:?}");
             }
         }
     }

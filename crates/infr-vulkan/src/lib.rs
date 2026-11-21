@@ -3241,6 +3241,9 @@ pub struct VulkanBackend {
     bda_weight_arena: Mutex<Option<BdaWeightArena>>,
     iq2s_grid: Option<Arc<dyn Buffer>>,
     iq3s_grid: Option<Arc<dyn Buffer>>,
+    iq1m_grid: Option<Arc<dyn Buffer>>,
+    iq2xxs_grid: Option<Arc<dyn Buffer>>,
+    iq2xs_grid: Option<Arc<dyn Buffer>>,
     /// Service-level elastic VRAM arena. Kept on backend handles rather than `VulkanShared`
     /// because its physical shard buffers retain `Arc<VulkanShared>` and would otherwise form a
     /// device-leaking reference cycle.
@@ -3864,6 +3867,50 @@ impl VulkanBackend {
                     4
                 }
             })
+    }
+
+    pub(crate) fn expert_grid_nr_for(&self, dtype: infr_core::DType) -> u32 {
+        if matches!(
+            dtype,
+            infr_core::DType::Iq1M | infr_core::DType::Iq2Xxs | infr_core::DType::Iq2Xs
+        ) {
+            self.cfg()
+                .kernels
+                .vulkan
+                .gemv
+                .id_grid_buffer_nr
+                .unwrap_or(1)
+        } else {
+            self.expert_grid_buffer_nr()
+        }
+    }
+
+    pub(crate) fn expert_grid(&self, dtype: infr_core::DType) -> Option<&Arc<dyn Buffer>> {
+        use infr_core::DType::*;
+        match dtype {
+            Iq1M => self.iq1m_grid.as_ref(),
+            Iq2Xxs => self.iq2xxs_grid.as_ref(),
+            Iq2Xs => self.iq2xs_grid.as_ref(),
+            Iq2S => self.iq2s_grid.as_ref(),
+            Iq3S => self.iq3s_grid.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn use_low_bit_expert_grid(
+        &self,
+        dtype: infr_core::DType,
+        k: usize,
+        n: usize,
+        rows: usize,
+    ) -> bool {
+        use infr_core::DType::*;
+        matches!(dtype, Iq1M | Iq2Xxs | Iq2Xs)
+            && self.cfg().kernels.vulkan.gemv.id_grid_buffer.unwrap_or(
+                self.measured_decode_kernel_device()
+                    && rows == 1
+                    && matches!((k, n), (5120, 2304) | (2304, 5120)),
+            )
     }
 
     pub(crate) fn use_q8_wave32(&self) -> bool {
@@ -5700,6 +5747,9 @@ impl VulkanBackend {
             bda_weight_arena: Mutex::new(None),
             iq2s_grid: None,
             iq3s_grid: None,
+            iq1m_grid: None,
+            iq2xxs_grid: None,
+            iq2xs_grid: None,
             unified_pool: Arc::new(Mutex::new(None)),
             unified_exec: Arc::new(RwLock::new(())),
             unified_phases,
@@ -5837,6 +5887,38 @@ impl VulkanBackend {
                 bytemuck::cast_slice(&infr_core::iquant_grids::IQ3S_GRID),
             )?;
             backend.iq3s_grid = Some(Arc::new(grid));
+            for (index, (table, signs, name)) in [
+                (&infr_core::iquant_grids::IQ1S_GRID[..], false, "iq1m-grid"),
+                (
+                    &infr_core::iquant_grids::IQ2XXS_GRID[..],
+                    true,
+                    "iq2xxs-grid",
+                ),
+                (&infr_core::iquant_grids::IQ2XS_GRID[..], true, "iq2xs-grid"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut words: Vec<u32> = table
+                    .iter()
+                    .flat_map(|&v| [v as u32, (v >> 32) as u32])
+                    .collect();
+                if signs {
+                    words.extend(
+                        infr_core::iquant_grids::KSIGNS_IQ2XS
+                            .iter()
+                            .map(|&v| v as u32),
+                    );
+                }
+                let grid = backend.make_buf(words.len() * 4, MemoryLocation::GpuOnly, name)?;
+                backend.upload(&grid, bytemuck::cast_slice(&words))?;
+                let target = match index {
+                    0 => &mut backend.iq1m_grid,
+                    1 => &mut backend.iq2xxs_grid,
+                    _ => &mut backend.iq2xs_grid,
+                };
+                *target = Some(Arc::new(grid));
+            }
         }
 
         Ok(backend)
@@ -7251,6 +7333,9 @@ impl VulkanBackend {
             bda_weight_arena: Mutex::new(None),
             iq2s_grid: self.iq2s_grid.clone(),
             iq3s_grid: self.iq3s_grid.clone(),
+            iq1m_grid: self.iq1m_grid.clone(),
+            iq2xxs_grid: self.iq2xxs_grid.clone(),
+            iq2xs_grid: self.iq2xs_grid.clone(),
             unified_pool: Arc::clone(&self.unified_pool),
             unified_exec: Arc::clone(&self.unified_exec),
             unified_phases: Arc::clone(&self.unified_phases),
