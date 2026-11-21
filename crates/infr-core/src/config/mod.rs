@@ -361,6 +361,9 @@ cfg_struct! {
         /// Opt-in GPU copies for mapped hits in a bounded GPU-owned RAM cache. Unmapped hits
         /// and file misses retain the existing asynchronous CPU I/O service.
         ram_gpu_copy: bool = false,
+        /// Exchange RAM and VRAM expert ownership using ordered native H2D/D2H copies.
+        /// Requires GPU-owned Decode, imported RAM, and qualified native SDMA.
+        ram_vram_exclusive: bool = false,
         /// Use a transfer-only Vulkan queue for pager uploads when supported. Independent from
         /// `host_dma`: staging can use this queue without importing the RAM expert cache.
         dedicated_transfer: bool = true,

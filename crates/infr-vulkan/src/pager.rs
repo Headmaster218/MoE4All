@@ -2175,6 +2175,7 @@ pub struct MoePagerSession {
     /// requests through it and never branches on mapped memory, host import or staging details.
     transfer_plan: Arc<SessionTransferPlan>,
     ram_gpu_copy: bool,
+    ram_vram_exclusive: bool,
     pub(crate) native_sdma_pool: Option<Arc<crate::native_sdma::Pool>>,
     /// Session-fixed scheduling property for the existing Prefill producer. It is derived from
     /// the transfer endpoints once during model setup, before any layer can enter the pipeline.
@@ -2591,6 +2592,7 @@ impl MoePagerSession {
             host_store_io: layout.host_store_io,
             transfer_plan: Arc::new(transfer_plan),
             ram_gpu_copy: vk.cfg().paging.ram_gpu_copy,
+            ram_vram_exclusive: vk.cfg().paging.ram_vram_exclusive,
             native_sdma_pool: None,
             prefill_uploader_ready,
             pending_transfer_sources: transfer_sources,

@@ -191,13 +191,13 @@ void update_pool(uint leader, bool skip_hits) {
         for (uint i = 0u; i < p.count; ++i) {
             uint q = r*p.count+i;
             if (firsts[i] != i || linked_miss[q] == 0u) continue;
-            uint s;
+            uint s, old_block=NONE;
             if (free_head != NONE) {
                 s = free_head;
                 free_head = nodes[slot_base+s].y;
             } else {
                 s = head;
-                uint old_block = nodes[slot_base+s].z;
+                old_block = nodes[slot_base+s].z;
                 unlink_slot(s,head,tail);
                 overlay[old_block] = uvec4(0u,0u,0u,NONE);
                 ++evictions;
@@ -213,6 +213,14 @@ void update_pool(uint leader, bool skip_hits) {
             if (!present(src.xy)) src.xy=ram_source_address(block,pool,src.z);
             jobs[j] = uvec4(src.xy,dst);
             jobs[j+1u] = uvec4(src.z,block,s,assignment);
+            if (ram_enabled()) {
+                uint exchange=nodes[ram_pool(pool)+1u].z;
+                if (exchange!=0u) {
+                    uint at=jobs[exchange+1u].z+(p.ordinal*JOB_CAPACITY+linked_job[q])*2u;
+                    jobs[at]=uvec4(old_block,s,NONE,0u);
+                    jobs[at+1u]=uvec4(NONE,NONE,s,pool);
+                }
+            }
         }
     }
     nodes[pn] = uvec4(head,tail,free_head,list.w);

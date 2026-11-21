@@ -8,6 +8,72 @@ use crate::pager::PagerSnapshot;
 mod tests;
 
 impl InclusiveHostCache {
+    /// At a drained CPU ownership boundary, discard duplicate GPU copies and fill
+    /// the remaining RAM capacity. No residency decisions are made by CPU service
+    /// workers once the directory has been handed to the device.
+    pub fn prepare_exclusive_gpu_owner(
+        &self,
+        gpu: &std::collections::HashSet<BlockId>,
+    ) -> Result<(usize, usize)> {
+        let wanted = {
+            let mut inner = self.inner.lock().unwrap();
+            Self::require_cpu_owner(&inner)?;
+            if !inner.shadows.is_empty() || inner.state.values().any(|s| *s != SlotState::Ready) {
+                return Err(Error::backend(
+                    "exclusive RAM bootstrap requires drained readers",
+                ));
+            }
+            for &block in gpu {
+                if let Some(pager) = inner.pager.as_mut() {
+                    pager.evict(block);
+                }
+                inner.state.remove(&block);
+            }
+            let mut wanted = inner
+                .descs
+                .keys()
+                .copied()
+                .filter(|b| !gpu.contains(b))
+                .collect::<Vec<_>>();
+            // Keep the already-resident subset if the complete model does not fit.
+            wanted.sort_unstable_by_key(|b| (!inner.state.contains_key(b), *b));
+            wanted.truncate(self.n_slots());
+            wanted
+        };
+        self.preload(&wanted)
+    }
+
+    /// Execute a device-selected RAM relocation after the incoming upload source
+    /// has been detached. Both slots stay unavailable to other readers until ACK.
+    ///
+    /// # Safety
+    /// Caller certifies unique, same-class slots, the current generation, and no
+    /// outstanding DMA reader of `destination`.
+    pub unsafe fn service_gpu_relocation(
+        &self,
+        generation: u64,
+        source: u32,
+        destination: u32,
+        len: usize,
+    ) -> Result<()> {
+        let inner = self.inner.lock().unwrap();
+        if inner.gpu_generation != Some(generation)
+            || source == destination
+            || source as usize >= self.n_slots()
+            || destination as usize >= self.n_slots()
+            || len != self.arena.slot_bytes
+        {
+            return Err(Error::backend("invalid sealed RAM relocation"));
+        }
+        drop(inner);
+        std::ptr::copy_nonoverlapping(
+            self.arena.slot_ptr(source, len),
+            self.arena.slot_ptr(destination, len),
+            len,
+        );
+        Ok(())
+    }
+
     pub(super) fn require_cpu_owner(inner: &InclusiveInner) -> Result<()> {
         if inner.gpu_generation.is_some() {
             return Err(Error::backend(

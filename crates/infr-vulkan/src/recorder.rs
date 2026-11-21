@@ -15848,6 +15848,9 @@ impl<'a> Recorder<'a> {
             extra,
             copy.copy_groups,
         );
+        if extra[3] == 0 {
+            self.exclusive_step(copy, journal, tape, control, params[5], 0, Some(&all));
+        }
         // The ordinary router leaves IDs dirty, so dispatch's tracked WAW dependency already
         // orders all earlier compute (including BDA expert readers). First use/recovery also
         // imports HOST/TRANSFER writes; debug or disjoint-batch modes need the explicit fence.
@@ -15920,6 +15923,9 @@ impl<'a> Recorder<'a> {
                 1,
             );
         }
+        if extra[3] == 0 {
+            self.exclusive_step(copy, journal, tape, control, params[5], 1, Some(&all));
+        }
         drop(prepare_phase);
         if owned && notice != vk::Event::null() {
             // The immutable request is complete before any payload work. CPU-only jobs
@@ -15937,7 +15943,11 @@ impl<'a> Recorder<'a> {
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .buffer(buffer.buffer)
                     .offset((buffer.sub_offset + offset) as u64)
-                    .size(bytes as u64)
+                    .size(if copy.exclusive_layout().is_some() && index == 2 {
+                        vk::WHOLE_SIZE
+                    } else {
+                        bytes as u64
+                    })
             });
             unsafe {
                 self.be.shared.device.cmd_pipeline_barrier(
@@ -15955,6 +15965,16 @@ impl<'a> Recorder<'a> {
                     vk::PipelineStageFlags::ALL_COMMANDS,
                 );
             }
+        }
+        if copy.exclusive_layout().is_some() {
+            assert!(
+                self.native_decode_payload(copy, journal, params[5]),
+                "exclusive serial upload requires native SDMA"
+            );
+            assert!(self.native_decode_publish(copy, journal, params[5]));
+            self.exclusive_step(copy, journal, tape, control, params[5], 2, None);
+            self.owned_copy_barrier(false, false);
+            return;
         }
         if owned && !tracked_compute {
             // Keep this dependency GPU-local. A HOST_READ publication here would flush every
@@ -16334,6 +16354,61 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)] // Same input/ownership buffers as ordinary admission.
+    fn exclusive_step(
+        &self,
+        copy: &crate::pager::GpuCopyBuffers,
+        journal: &dyn Buffer,
+        tape: &dyn Buffer,
+        control: &dyn Buffer,
+        ordinal: u32,
+        mode: u32,
+        prepare: Option<&[u32; 19]>,
+    ) {
+        if copy.exclusive_layout().is_none() {
+            return;
+        }
+        let mut pc = [0u32; 16];
+        pc[0] = ordinal;
+        pc[1] = mode;
+        pc[7] = u32::from(control.len_bytes() == RESIDENT_CONTROL_BYTES);
+        if let Some(p) = prepare {
+            pc[2] = p[0];
+            pc[3] = p[1];
+            pc[4..7].copy_from_slice(&p[9..12]);
+            pc[8..11].copy_from_slice(&p[2..5]);
+        }
+        let address = copy.jobs.device_addr().expect("exclusive GPU job address");
+        pc[12] = address as u32;
+        pc[13] = (address >> 32) as u32;
+        // Bounded device-side join; failure invalidates the forward instead of
+        // publishing incomplete RAM. Same realtime-clock domain as native waits.
+        let timeout = copy
+            .native_sdma
+            .as_ref()
+            .expect("exclusive native pool")
+            .timeout_ticks();
+        pc[14] = timeout as u32;
+        pc[15] = (timeout >> 32) as u32;
+        let kernel = self.kernel("gpu_exclusive", crate::gemm::gpu_exclusive_spv(), 6, 64);
+        self.owned_copy_barrier(false, false);
+        self.dispatch(
+            kernel,
+            &[
+                Self::vkb_exact(copy.candidates.as_ref()),
+                Self::vkb(copy.jobs.as_ref()),
+                Self::vkb(copy.overlay.as_ref()),
+                Self::vkb(journal),
+                Self::vkb(tape),
+                Self::vkb(control),
+            ],
+            6,
+            bytemuck::cast_slice(&pc),
+            1,
+        );
+        self.owned_copy_barrier(false, false);
+    }
+
     /// Call after the CPU-only jobs' transfers have completed (including any cross-queue wait).
     /// This publishes readiness only; recovery owns control predicates and the stopped FFN.
     pub(crate) fn publish_owned_cpu(
@@ -16347,6 +16422,16 @@ impl<'a> Recorder<'a> {
         assert!((ordinal as usize) < journal.len_bytes() / RESIDENT_JOURNAL_BYTES);
         self.owned_copy_barrier(true, false);
         self.dispatch_owned_publish(copy, journal, ordinal, 1);
+        self.exclusive_step(
+            copy,
+            journal,
+            copy.overlay.as_ref(),
+            copy.overlay.as_ref(),
+            ordinal,
+            3,
+            None,
+        );
+        self.native_exclusive_returns(copy, journal, ordinal, false);
         self.owned_copy_barrier(false, false);
     }
 
@@ -16363,6 +16448,16 @@ impl<'a> Recorder<'a> {
         self.begin_immutable_conditional_at(control, RESIDENT_SEED_WORD);
         self.owned_copy_barrier(true, false);
         self.dispatch_owned_publish(copy, journal, ordinal, 1);
+        self.exclusive_step(
+            copy,
+            journal,
+            copy.overlay.as_ref(),
+            control,
+            ordinal,
+            3,
+            None,
+        );
+        self.native_exclusive_returns(copy, journal, ordinal, false);
         self.owned_copy_barrier(false, false);
         self.end_conditional();
     }
@@ -16611,6 +16706,9 @@ impl<'a> Recorder<'a> {
             }
         }
         let all = gpu_copy_prepare_push(params, true, extra, copy.copy_groups);
+        if extra[3] == 0 {
+            self.exclusive_step(copy, journal, tape, control, ordinal as u32, 0, Some(&all));
+        }
         let buffers = [
             Self::vkb(ids),
             Self::vkb(tape),
@@ -16646,6 +16744,9 @@ impl<'a> Recorder<'a> {
             );
             self.dispatch(kernel, &buffers, 9, bytemuck::cast_slice(&all), 1);
         }
+        if extra[3] == 0 {
+            self.exclusive_step(copy, journal, tape, control, ordinal as u32, 1, Some(&all));
+        }
         let job_bytes = RESIDENT_JOURNAL_ID_WORDS * 3 * 32;
         let metadata = [
             (
@@ -16656,8 +16757,16 @@ impl<'a> Recorder<'a> {
             (copy.jobs.as_ref(), ordinal * job_bytes, job_bytes),
             (control, 0, 16),
         ];
+        let exchange_metadata = copy.exclusive_layout().map(|layout| {
+            (
+                copy.jobs.as_ref(),
+                layout.assignments * 16 + ordinal * job_bytes,
+                job_bytes,
+            )
+        });
         let barriers: Vec<_> = metadata
             .iter()
+            .chain(exchange_metadata.iter())
             .map(|&(buffer, offset, bytes)| {
                 assert!(offset + bytes <= buffer.len_bytes());
                 let buffer = Self::vk_of(buffer);
@@ -16719,6 +16828,15 @@ impl<'a> Recorder<'a> {
             if !self.native_decode_publish(copy, journal, ordinal) {
                 self.dispatch_owned_publish(copy, journal, ordinal, 0);
             }
+            self.exclusive_step(
+                copy,
+                journal,
+                copy.overlay.as_ref(),
+                copy.overlay.as_ref(),
+                ordinal,
+                2,
+                None,
+            );
             self.owned_copy_barrier(false, false);
         }
     }
@@ -16732,8 +16850,12 @@ impl<'a> Recorder<'a> {
         ordinal: u32,
     ) {
         assert!(self.independent_dispatch.borrow().is_some());
-        if copy.is_owned() && self.native_decode_payload(copy, journal, ordinal) {
-            return;
+        if copy.is_owned() {
+            let native = self.native_decode_payload(copy, journal, ordinal);
+            assert!(native || copy.exclusive_layout().is_none(),"exclusive payload requires its preallocated native bank; CU fallback cannot perform returns");
+            if native {
+                return;
+            }
         }
         let _phase = infr_core::timeline::device_enabled()
             .then(|| infr_core::timeline::device_phase_scope("resident_gpu_copy_payload_overlap"));
@@ -19158,7 +19280,12 @@ impl Recorder<'_> {
         }
         let recording = self.native_recording.borrow().as_ref().unwrap().clone();
         let capacity = RESIDENT_JOURNAL_ID_WORDS * 3;
-        let Some(entry) = recording.add(capacity) else {
+        let packet_capacity = if copy.exclusive_layout().is_some() {
+            crate::native_sdma::EXCLUSIVE_MAX_JOBS
+        } else {
+            capacity
+        };
+        let Some(entry) = recording.add(packet_capacity) else {
             return false;
         };
         self.attach_native_recording(recording);
@@ -19173,10 +19300,11 @@ impl Recorder<'_> {
                     + (RESIDENT_JOURNAL_JOB_COUNT_WORD * 4) as u64,
                 None,
                 None,
-                0,
+                2,
                 predicate,
             )
         });
+        self.native_exclusive_returns(copy, journal, ordinal, true);
         // This branch reads only the host-frozen mode flag, not producer results, so it
         // introduces no extra prepare->Hit dependency when native DMA is available.
         let kernel = self.kernel(
@@ -19241,6 +19369,41 @@ impl Recorder<'_> {
             1,
         );
         true
+    }
+
+    fn native_exclusive_returns(
+        &self,
+        copy: &crate::pager::GpuCopyBuffers,
+        journal: &dyn Buffer,
+        ordinal: u32,
+        primary: bool,
+    ) {
+        let Some(layout) = copy.exclusive_layout() else {
+            return;
+        };
+        assert!(
+            self.native_copy_supported(copy),
+            "exclusive return exhausted its preallocated native recording banks"
+        );
+        let recording = self.native_recording.borrow().as_ref().unwrap().clone();
+        let entry = recording
+            .add_returns(crate::native_sdma::EXCLUSIVE_MAX_JOBS)
+            .expect("exclusive return entry capacity");
+        self.attach_native_recording(recording);
+        self.native_prepare_unconditional(|predicate| {
+            entry.prepare(
+                self,
+                copy.jobs.as_ref(),
+                layout.returns * 16 + ordinal as usize * RESIDENT_JOURNAL_ID_WORDS * 3 * 32,
+                journal.device_addr().unwrap()
+                    + ordinal as u64 * RESIDENT_JOURNAL_BYTES as u64
+                    + (RESIDENT_JOURNAL_JOB_COUNT_WORD * 4) as u64,
+                None,
+                None,
+                if primary { 3 } else { 4 },
+                predicate,
+            );
+        });
     }
     fn native_prefill_payload(&self, state: &crate::pager::PrefillGpu) -> bool {
         if !state.native_sdma

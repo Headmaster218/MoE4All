@@ -577,7 +577,11 @@ impl GpuCopyBuffers {
             seed.is_none(),
         )?;
         let overlay = alloc(inputs.words.len() * 4, seed.is_none())?;
-        let jobs = alloc(layers * JOBS_PER_LAYER * JOB_WORDS * 4, true)?;
+        let jobs_bytes = seed
+            .as_ref()
+            .and_then(|s| s.state.exclusive_layout_bytes())
+            .unwrap_or(layers * JOBS_PER_LAYER * JOB_WORDS * 4);
+        let jobs = alloc(jobs_bytes, true)?;
         let miss_predicates = if copy_overlap_predicates_requested(
             be_.cfg().kernels.vulkan.decode_gpu_resident_copy_overlap,
             be_.cfg().spec.mtp,
@@ -593,6 +597,13 @@ impl GpuCopyBuffers {
         } else {
             None
         };
+        if seed
+            .as_ref()
+            .is_some_and(|s| s.state.exclusive_layout().is_some())
+            && (native_sdma.is_none() || jobs.device_addr().is_none() || miss_predicates.is_none())
+        {
+            return Err(be("exclusive expert tiers require qualified native SDMA and mapped GPU job/predicate storage"));
+        }
         let metadata_staging = new_metadata_staging(
             be_,
             &[sources.as_ref(), candidates.as_ref(), overlay.as_ref()],
@@ -603,6 +614,21 @@ impl GpuCopyBuffers {
             uploads.push((overlay.as_ref(), bytemuck::cast_slice(&seed.blocks)));
         }
         upload_metadata_batch(be_, metadata_staging.as_ref(), &uploads)?;
+        if let Some(seed) = &seed {
+            if let Some(layout) = seed.state.exclusive_layout() {
+                let vk = as_vk_buf(jobs.as_ref())?;
+                let ptr = vk
+                    .mapped_ptr()
+                    .ok_or_else(|| be("exclusive jobs require coherent mapping"))?;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        seed.exchange_words.as_ptr().cast::<u8>(),
+                        ptr.add(layout.base * 16),
+                        seed.exchange_words.len() * 4,
+                    );
+                }
+            }
+        }
         let wide_copy = properties.limits.max_compute_work_group_invocations >= 1024
             && properties.limits.max_compute_work_group_size[0] >= 1024;
         let copy_groups = effective_copy_groups(

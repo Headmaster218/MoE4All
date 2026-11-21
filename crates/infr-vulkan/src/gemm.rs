@@ -4534,6 +4534,12 @@ pub(crate) fn gpu_owned_publish_spv() -> &'static [u32] {
     static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
     WORDS.get_or_init(|| spv_words(BYTES))
 }
+
+pub(crate) fn gpu_exclusive_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_exclusive.spv"));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
 pub(crate) fn native_sdma_jobs_spv(prefill: bool) -> &'static [u32] {
     let bytes: &[u8] = if prefill {
         include_bytes!(concat!(env!("OUT_DIR"), "/native_sdma_jobs64.spv"))

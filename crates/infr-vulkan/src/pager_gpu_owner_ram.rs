@@ -287,7 +287,12 @@ fn snapshots_impl(
     let mut covered = HashSet::new();
     for (pool, &count) in counts.iter().enumerate() {
         let p = (pools + 3 * pool) * 4;
-        if nodes[p + 3..p + 8] != [count as u32, start as u32, count as u32, 0, 0] {
+        let exchange_base = if session.ram_vram_exclusive {
+            (exclusive::LAYERS * exclusive::JOB_CAP * 2) as u32
+        } else {
+            0
+        };
+        if nodes[p + 3..p + 8] != [count as u32, start as u32, count as u32, exchange_base, 0] {
             return Err(be("RAM handoff pool geometry differs"));
         }
         let mut order = Vec::new();

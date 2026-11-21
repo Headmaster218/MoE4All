@@ -529,6 +529,29 @@ pub(crate) struct SessionTransferPlan {
 }
 
 impl SessionTransferPlan {
+    /// Snapshot a sealed RAM source before an ownership exchange can reuse it.
+    /// In particular, an imported range spanning two aliases must not retain a
+    /// deferred DMA read while CPU relocates the outgoing RAM block into it.
+    pub(crate) fn prepare_detached_upload<E: TransferExecutor>(
+        &self,
+        executor: &E,
+        src: &[u8],
+        target: &DeviceTransferTarget,
+        prepared: &mut PreparedTransfer,
+    ) -> Result<()> {
+        if src.len() != target.len() {
+            return Err(be("detached upload length differs"));
+        }
+        self.prepare_fill(
+            executor,
+            target,
+            |dst| {
+                dst.copy_from_slice(src);
+                Ok(())
+            },
+            prepared,
+        )
+    }
     pub(crate) fn contains_imported_upload(&self, src: &[u8]) -> bool {
         self.imports
             .read()

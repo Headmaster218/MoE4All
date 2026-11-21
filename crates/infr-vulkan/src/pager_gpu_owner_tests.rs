@@ -81,7 +81,16 @@ fn backend_on_device(stats: bool, device: String) -> VulkanBackend {
 }
 
 fn backend_on_device_mode(stats: bool, device: String, ram_gpu_copy: bool) -> VulkanBackend {
+    backend_on_device_options(stats, device, ram_gpu_copy, false)
+}
+fn backend_on_device_options(
+    stats: bool,
+    device: String,
+    ram_gpu_copy: bool,
+    exclusive: bool,
+) -> VulkanBackend {
     let mut cfg = infr_core::config::Config::default();
+    cfg.paging.ram_vram_exclusive = exclusive;
     cfg.device.dev = Some(device);
     cfg.paging.host_dma = ram_gpu_copy;
     cfg.paging.ram_gpu_copy = ram_gpu_copy;
@@ -174,13 +183,24 @@ impl Fixture {
         let claim = session
             .unified_pool
             .plan_owner_claim(
-                &[RUNTIME_BYTES - if ram_slots.is_some() { SLOT_BYTES } else { 0 }],
+                &[RUNTIME_BYTES
+                    - if be.cfg().paging.ram_vram_exclusive {
+                        6 * SLOT_BYTES
+                    } else if ram_slots.is_some() {
+                        SLOT_BYTES
+                    } else {
+                        0
+                    }],
                 crate::unified::UnifiedVramClass::LlmRuntime,
                 &[],
             )
             .unwrap();
         drop(session.commit_unified_claim(be, claim).unwrap());
-        assert_eq!(session.pools[0].pager.enabled_slots(), 4);
+        if be.cfg().paging.ram_vram_exclusive {
+            assert!(session.pools[0].pager.enabled_slots() >= 6);
+        } else {
+            assert_eq!(session.pools[0].pager.enabled_slots(), 4);
+        }
         for (index, (role, id)) in [(Role::Gate, GATE), (Role::Down, DOWN)]
             .into_iter()
             .enumerate()
@@ -232,12 +252,18 @@ impl Fixture {
         }
         let initial = session.pools[0].pager.pager.snapshot_for_handoff().unwrap();
         assert_eq!(initial.resident_lru().len(), 4);
-        assert!(initial.free().is_empty());
+        if !be.cfg().paging.ram_vram_exclusive {
+            assert!(initial.free().is_empty());
+        }
         assert_eq!(initial.resident_lru()[0].0, (2 * EXPERTS + 1) as u32);
 
         // Reproduce the model failure without loading a large model: qualify Native first,
         // then leave less mapped Runtime room than its operand table needs. Ordinary
         // Staging would remain CPU-readable but lose the required GPU address.
+        if be.cfg().paging.ram_vram_exclusive {
+            session.native_sdma_pool =
+                Some(crate::native_sdma::Pool::new(be).expect("exclusive native qualification"));
+        }
         let metadata_pressure = if native_pressure {
             session.native_sdma_pool =
                 Some(crate::native_sdma::Pool::new(be).expect("qualified Native control pool"));
@@ -1542,5 +1568,188 @@ fn owned_session_handoff_rejects_corrupt_queue_and_overlay_without_partial_impor
         .unwrap();
         fixture.session.handoff_gpu_decode(&be).unwrap();
         assert_eq!(fixture.snapshot(), fixture.initial);
+    });
+}
+
+#[test]
+#[ignore = "explicit idle GPU and Native component; continuous exclusive H2D/D2H and mixed RAM relocation"]
+fn linked_exclusive_native_roundtrips_and_handoff() {
+    let device = std::env::var("MOE4ALL_TEST_DEVICE").expect("explicit device");
+    for mixed in [false, true] {
+        let be = backend_on_device_options(false, device.clone(), true, true);
+        be.with_unified_exclusive(|| {
+            let (mut f,mixed_expert)=if mixed {exclusive_mixed_fixture(&be)}else {
+                let mut f=Fixture::new_with_ram_mode(&be,Some(8),false);
+                f.copy.begin(&be,&mut f.session).unwrap();(f,0)
+            };
+            let mut direct=0usize;let mut cpu=0usize;
+            for iteration in 0..if mixed {1}else{64} {
+                let routed=if mixed {[mixed_expert;3]}else{match iteration%4 {0=>[2,1,1],1=>[0,3,3],2=>[3,0,0],_=>[1,2,2]}};
+                if iteration!=0 {f.copy.begin(&be,&mut f.session).unwrap();}
+                let words=f.prepare(&be,routed);
+                let status=words[RESIDENT_JOURNAL_STATUS_WORD];
+                assert!(matches!(status,1|4|5),"exclusive status {status}, mixed {mixed}, iteration {iteration}");
+                let n=words[RESIDENT_JOURNAL_JOB_COUNT_WORD] as usize;
+                let jobs=read_mapped_range(f.copy.jobs.as_ref(),0,n*8).unwrap();
+                direct+=jobs.chunks_exact(8).filter(|j|j[0]!=0||j[1]!=0).count();
+                if status==5 {
+                    cpu+=1;
+                    let (push,leases)=f.copy.prepare_owned_upload(&f.session,&be,0,&words).unwrap();
+                    push.complete_without_recorder(&be).unwrap();drop(leases);
+                    let r=be.recorder().unwrap();
+                    r.publish_owned_cpu(f.copy.as_ref(),f.journal.as_ref(),0);
+                    r.publish_host_reads();r.finish().unwrap();
+                    assert_eq!(f.prepare_recovery(&be,routed)[RESIDENT_JOURNAL_STATUS_WORD],1);
+                }
+                for job in jobs.chunks_exact(8) {f.assert_payload(&be,job[5],job[6]);}
+                f.copy.finish_owned_forward();
+            }
+            let layout=f.copy.exclusive_layout().unwrap();
+            let counters=read_mapped_range(f.copy.jobs.as_ref(),(layout.base+2)*4,4).unwrap();
+            if !mixed {assert!(direct>0);}assert!(counters[2]>0,"actual returns required");
+            if mixed {assert!(cpu>0);assert!(counters[3]>0,"assigned RAM relocation required");}
+            f.session.handoff_gpu_decode(&be).unwrap();
+            let host=f.session.pools[0].host.as_ref().unwrap();
+            let ram=host.gpu_owner_snapshot().unwrap();
+            let gpu=f.snapshot();
+            let mut unique=HashSet::new();
+            for &(b,_) in gpu.resident_lru().iter().chain(ram.resident_lru()) {
+                assert!(unique.insert(b),"exclusive RAM/VRAM duplicate");
+            }
+            assert_eq!(unique.len(),2*EXPERTS,"complete unique expert set must survive exchanges");
+            for &(block,_) in ram.resident_lru() {
+                host.promote(block,None,|bytes| {
+                    for (offset,&byte) in bytes.iter().enumerate() {
+                        assert_eq!(byte,pattern(block/EXPERTS as u32,(block as usize%EXPERTS)*SLOT_BYTES+offset),"returned RAM payload {block}");
+                    }
+                    Ok(())
+                }).unwrap();host.release_gpu_blocks(&[block]);
+            }
+            eprintln!("EXCLUSIVE_NATIVE mixed={mixed} direct={direct} cpu={cpu} counters={counters:?} unique={}",unique.len());
+        });
+    }
+}
+
+fn exclusive_mixed_fixture(be: &VulkanBackend) -> (Fixture, u32) {
+    let mut f = Fixture::new_with_ram_mode(be, Some(8), false);
+    f.session.pools[0].min_enabled_slots = 4;
+    f.copy.begin(be, &mut f.session).unwrap();
+    let mixed_expert;
+    {
+        // Fill the five-slot active GPU cache before restricting aliases.
+        // Three blocks remain in RAM, including a single-role miss and a
+        // different cold block. One return can now require a true RAM move.
+        assert_eq!(f.prepare(be, [2, 1, 1])[RESIDENT_JOURNAL_STATUS_WORD], 4);
+        assert_eq!(f.prepare(be, [2, 1, 1])[RESIDENT_JOURNAL_STATUS_WORD], 1);
+        let live = gpu_words(be, f.copy.candidates.as_ref());
+        let overlay = gpu_words(be, f.copy.overlay.as_ref());
+        let root = ram::base(&live).unwrap().unwrap();
+        let rs = live[root * 4 + 4] as usize;
+        let ready = (0..8)
+            .filter(|&r| live[(rs + r) * 4 + 3] == READY)
+            .collect::<Vec<_>>();
+        let input = *ready
+            .iter()
+            .find(|&&r| {
+                let b = live[(rs + r) * 4 + 2] as usize;
+                let sibling = if b < EXPERTS {
+                    b + 2 * EXPERTS
+                } else {
+                    b - 2 * EXPERTS
+                };
+                overlay[sibling * 4 + 2] == READY
+            })
+            .expect("one requested role in RAM and its peer in GPU");
+        let expert = live[(rs + input) * 4 + 2] as usize % EXPERTS;
+        let keep = *ready
+            .iter()
+            .find(|&&r| live[(rs + r) * 4 + 2] as usize % EXPERTS != expert)
+            .unwrap();
+        mixed_expert = expert as u32;
+        f.session.gpu_decode_owner.take();
+        let copy = Arc::get_mut(&mut f.copy).expect("fixture is sole directory owner");
+        let state = copy.owned.as_mut().unwrap();
+        for (i, row) in state.ram_source_words.chunks_exact_mut(4).enumerate() {
+            if i != keep {
+                row[0] = 0;
+                row[1] = 0;
+            }
+        }
+        let source_words = state.ram_source_words.clone();
+        let mut nodes = gpu_words(be, copy.candidates.as_ref());
+        let blocks = gpu_words(be, copy.overlay.as_ref());
+        let root = ram::base(&nodes).unwrap().unwrap();
+        let at = nodes[root * 4 + 7] as usize * 4;
+        nodes[at..].copy_from_slice(&source_words);
+        copy.upload_owned_seed(be, &nodes, &blocks).unwrap();
+        let layout = copy.exclusive_layout().unwrap();
+        let ptr = as_vk_buf(copy.jobs.as_ref()).unwrap().mapped_ptr().unwrap();
+        unsafe {
+            ptr.cast::<u32>().add((layout.pools + 1) * 4 + 2).write(1);
+        }
+        f.session.gpu_decode_owner = Some(f.copy.clone());
+    }
+
+    (f, mixed_expert)
+}
+
+#[test]
+#[ignore = "explicit idle GPU and Native component; aborted exchange cannot publish false RAM readiness"]
+fn linked_exclusive_cancel_and_admission_are_safe() {
+    let device = std::env::var("MOE4ALL_TEST_DEVICE").expect("explicit device");
+    let be = backend_on_device_options(false, device, true, true);
+    be.with_unified_exclusive(|| {
+        let (mut f, expert) = exclusive_mixed_fixture(&be);
+        let words = f.prepare(&be, [expert; 3]);
+        assert_eq!(words[RESIDENT_JOURNAL_STATUS_WORD], 5);
+        // CPU never ACKs this source. The primary native return was NOP, so
+        // neither its old destination nor any copied partial source is Ready.
+        f.copy.finish_owned_forward();
+        f.session.handoff_gpu_decode(&be).unwrap();
+        f.session.pools[0]
+            .host
+            .as_ref()
+            .unwrap()
+            .gpu_owner_snapshot()
+            .unwrap();
+        for &(b, slot) in f.snapshot().resident_lru() {
+            f.assert_payload(&be, b, slot);
+        }
+        eprintln!(
+            "EXCLUSIVE_CANCEL safely handed back without publishing the unacknowledged input"
+        );
+    });
+    let device = std::env::var("MOE4ALL_TEST_DEVICE").unwrap();
+    let be = backend_on_device_options(false, device, true, true);
+    be.with_unified_exclusive(|| {
+        let (mut f, _) = exclusive_mixed_fixture(&be);
+        let nodes = gpu_words(&be, f.copy.candidates.as_ref());
+        let root = ram::base(&nodes).unwrap().unwrap();
+        let rs = nodes[root * 4 + 4] as usize;
+        let mut counts = [0usize; EXPERTS];
+        for r in 0..8 {
+            let at = (rs + r) * 4;
+            if nodes[at + 3] == READY {
+                counts[nodes[at + 2] as usize % EXPERTS] += 1;
+            }
+        }
+        let expert = counts
+            .iter()
+            .position(|&n| n == 2)
+            .expect("pair entirely in RAM");
+        let blocks = gpu_words(&be, f.copy.overlay.as_ref());
+        let words = f.prepare(&be, [expert as u32; 3]);
+        assert_eq!(words[RESIDENT_JOURNAL_STATUS_WORD], 3);
+        assert_eq!(
+            gpu_words(&be, f.copy.candidates.as_ref()),
+            nodes,
+            "reject before LRU/RAM mutation"
+        );
+        assert_eq!(gpu_words(&be, f.copy.overlay.as_ref()), blocks);
+        f.copy.finish_owned_forward();
+        f.session.handoff_gpu_decode(&be).unwrap();
+        eprintln!(
+            "EXCLUSIVE_ADMISSION two returns rejected against one mapped RAM slot before mutation"
+        );
     });
 }

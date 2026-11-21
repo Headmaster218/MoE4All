@@ -25,6 +25,10 @@ bool ram_valid_pool(uint role, uint requests) {
     if (geom.w==0u ? map_end!=uint(nodes.length())
         : (geom.w!=map_end || uint(nodes.length())-map_end!=geom.z)) return false;
     uvec4 list=nodes[pn], limits=nodes[pn+1u], stats=nodes[pn+2u];
+    if(limits.z!=0u){
+        uvec4 bounds=jobs[jobs[limits.z+1u].x+pool*2u+1u];
+        if(requests>bounds.x || requests>bounds.z)return false;
+    }
     if (list.w!=limits.y || limits.x>geom.z || limits.y>geom.z-limits.x) return false;
     for (uint c=0u;c<3u;++c) {
         uint s=list[c];

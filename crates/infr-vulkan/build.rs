@@ -1824,6 +1824,7 @@ fn main() {
             &["-DCOPY_OVERLAP"],
         ),
         ("gpu_owned_publish", "gpu_owned_publish", &[]),
+        ("gpu_exclusive", "gpu_exclusive", &[]),
         (
             "gpu_owned_publish",
             "native_sdma_publish",
@@ -5719,6 +5720,7 @@ fn main() {
             || src_stem == "gpu_owned_prepare_slow"
             || src_stem == "gpu_owned_prepare_reference"
             || src_stem == "gpu_owned_publish"
+            || src_stem == "gpu_exclusive"
             || src_stem == "gpu_owned_copy_publish"
             || src_stem == "gpu_owned_indirect_jobs"
         {

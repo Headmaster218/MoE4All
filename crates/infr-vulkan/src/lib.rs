@@ -1639,6 +1639,10 @@ impl VulkanShared {
                 return Err(vk::Result::ERROR_DEVICE_LOST);
             }
             self.native_sdma.disable();
+            if self.native_sdma.requires_native(submits) {
+                tracing::error!(%error,"Exclusive expert return aborted before submission; CU fallback cannot preserve RAM ownership");
+                return Err(vk::Result::ERROR_DEVICE_LOST);
+            }
             self.native_sdma.select_fallback(submits);
             tracing::warn!(%error,"Native SDMA prearm failed; retaining the pre-recorded CU copy path");
         }

@@ -2,6 +2,8 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[path = "pager_gpu_owner_exclusive.rs"]
+mod exclusive;
 #[path = "pager_gpu_owner_linked.rs"]
 mod linked;
 #[path = "pager_gpu_owner_ram.rs"]
@@ -150,10 +152,12 @@ pub(crate) struct OwnedSeed {
     pub blocks: Vec<u32>,
     pub state: OwnedState,
     pub native_sdma: Option<Arc<crate::native_sdma::Pool>>,
+    pub exchange_words: Vec<u32>,
 }
 
 pub(crate) struct OwnedState {
     linked: bool,
+    exclusive: Option<exclusive::Layout>,
     pub active: AtomicBool,
     pub in_forward: AtomicBool,
     pub generation: AtomicU64,
@@ -169,6 +173,12 @@ pub(crate) struct OwnedState {
 }
 
 impl OwnedState {
+    pub(super) fn exclusive_layout(&self) -> Option<exclusive::Layout> {
+        self.exclusive
+    }
+    pub(super) fn exclusive_layout_bytes(&self) -> Option<usize> {
+        self.exclusive.map(|x| x.bytes())
+    }
     fn role_geometry(&self, bases: [u32; 3], experts: u32) -> Option<[u32; 12]> {
         let mut geometry = [0; 12];
         for (role, base) in bases.into_iter().enumerate() {
@@ -233,6 +243,7 @@ type BoundedTransfers = (Arc<InclusiveHostCache>, Vec<BoundedJob>);
 struct RamAssignment {
     generation: u64,
     slot: Option<(u32, bool)>,
+    relocation: Option<u32>,
 }
 
 pub(crate) struct OwnedUploadPlan {
@@ -326,8 +337,13 @@ impl OwnedUploadPlan {
                             assignment.ok_or_else(|| be("mixed CPU/GPU RAM owners in one pool"))?;
                         let upload = |data: &[u8]| {
                             let mut part = PreparedTransfer::default();
-                            self.transfer_plan
-                                .prepare_upload(executor, data, target, &mut part)?;
+                            if assignment.relocation.is_some() {
+                                self.transfer_plan
+                                    .prepare_detached_upload(executor, data, target, &mut part)?;
+                            } else {
+                                self.transfer_plan
+                                    .prepare_upload(executor, data, target, &mut part)?;
+                            }
                             collected.lock().unwrap().append(part);
                             Ok(())
                         };
@@ -343,7 +359,16 @@ impl OwnedUploadPlan {
                                         slot,
                                         fill,
                                         upload,
-                                    )
+                                    )?;
+                                    if let Some(from) = assignment.relocation {
+                                        host.service_gpu_relocation(
+                                            assignment.generation,
+                                            from,
+                                            slot,
+                                            target.len(),
+                                        )?;
+                                    }
+                                    Ok(())
                                 }
                             }
                             None => host.service_gpu_stream(assignment.generation, *block, upload),
@@ -782,12 +807,20 @@ pub(crate) fn seed(session: &MoePagerSession, generation: u64) -> Result<OwnedSe
     } else {
         Vec::new()
     };
+    let exchange = if use_linked {
+        exclusive::encode(&mut nodes, &mut blocks, session)?
+    } else {
+        None
+    };
+    let (exclusive, exchange_words) = exchange.map_or((None, Vec::new()), |(l, w)| (Some(l), w));
     Ok(OwnedSeed {
         nodes,
         blocks,
         native_sdma: session.native_sdma_pool.clone(),
+        exchange_words,
         state: OwnedState {
             linked: use_linked,
+            exclusive,
             active: AtomicBool::new(false),
             in_forward: AtomicBool::new(false),
             generation: AtomicU64::new(generation),
@@ -827,6 +860,25 @@ impl MoePagerSession {
 }
 
 impl super::gpu_copy::GpuCopyBuffers {
+    pub(super) fn upload_exchange_seed(&self, words: &[u32]) -> Result<()> {
+        if let Some(layout) = self.exclusive_layout() {
+            if words.len() != (layout.assignments - layout.base) * 4 {
+                return Err(be("exclusive seed size differs"));
+            }
+            let vk = as_vk_buf(self.jobs.as_ref())?;
+            let ptr = vk
+                .mapped_ptr()
+                .ok_or_else(|| be("exclusive jobs require coherent mapping"))?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    words.as_ptr().cast::<u8>(),
+                    ptr.add(layout.base * 16),
+                    words.len() * 4,
+                );
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn owned_statistics(
         &self,
         backend: &VulkanBackend,
@@ -845,6 +897,7 @@ impl super::gpu_copy::GpuCopyBuffers {
             self.overlay.as_ref(),
             &state.readback,
         )?;
+        self.normalize_exclusive_snapshot(backend, &mut nodes)?;
         let counts = session
             .pools
             .iter()
@@ -885,6 +938,84 @@ impl super::gpu_copy::GpuCopyBuffers {
 
     pub(crate) fn linked_owner(&self) -> bool {
         self.owned.as_ref().is_some_and(|s| s.linked)
+    }
+
+    pub(crate) fn exclusive_layout(&self) -> Option<exclusive::Layout> {
+        self.owned.as_ref()?.exclusive
+    }
+
+    fn normalize_exclusive_snapshot(
+        &self,
+        backend: &VulkanBackend,
+        nodes: &mut [u32],
+    ) -> Result<()> {
+        if let Some(layout) = self.exclusive_layout() {
+            backend.shared.native_sdma.complete().map_err(be)?;
+            let exchange = read_mapped_range(
+                self.jobs.as_ref(),
+                layout.base * 4,
+                (layout.assignments - layout.base) * 4,
+            )?;
+            exclusive::normalize(nodes, &exchange, layout)?;
+            let state = self.owned.as_ref().unwrap();
+            let root =
+                ram::base(nodes)?.ok_or_else(|| be("exclusive statistics lost RAM geometry"))?;
+            let rs = nodes[root * 4 + 4] as usize;
+            let ram_count = nodes[root * 4 + 6] as usize;
+            let sb = nodes[6] as usize;
+            let vram_count = nodes[2] as usize;
+            let mut seen = HashSet::new();
+            let mut gpu = vec![0usize; state.slot_counts.len()];
+            let mut host = gpu.clone();
+            for (base, count, is_gpu) in [(sb, vram_count, true), (rs, ram_count, false)] {
+                for s in 0..count {
+                    let at = (base + s) * 4;
+                    if nodes[at + 3] != READY {
+                        continue;
+                    }
+                    let block = nodes[at + 2];
+                    let source = state
+                        .source_blocks
+                        .get(block as usize)
+                        .and_then(Option::as_ref)
+                        .ok_or_else(|| be("exclusive statistics found an unknown expert"))?;
+                    if !seen.insert(block) {
+                        return Err(be("exclusive RAM/VRAM ownership overlap"));
+                    }
+                    if is_gpu {
+                        gpu[source.pool] += 1;
+                    } else {
+                        host[source.pool] += 1;
+                    }
+                }
+            }
+            for pool in 0..gpu.len() {
+                let expected = state
+                    .source_blocks
+                    .iter()
+                    .flatten()
+                    .filter(|s| s.pool == pool)
+                    .count();
+                let at = (layout.pools + pool * 2 + 1 - layout.base) * 4;
+                tracing::info!(
+                    pool,
+                    expected_blocks = expected,
+                    gpu_ready = gpu[pool],
+                    ram_ready = host[pool],
+                    missing_blocks = expected.saturating_sub(gpu[pool] + host[pool]),
+                    exchange_spares = exchange[at],
+                    "[infr] Exclusive expert coverage at drained boundary"
+                );
+            }
+            tracing::info!(
+                uploads = exchange[9],
+                returns = exchange[10],
+                ram_relocations = exchange[11],
+                expert_file_fills = exchange[12],
+                "[infr] Exclusive expert exchange counters"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn is_owned(&self) -> bool {
@@ -938,7 +1069,11 @@ impl super::gpu_copy::GpuCopyBuffers {
                     host.release_gpu_blocks(&ids);
                 }
             }
-            let initial = seed(session, generation)?;
+            let mut initial = seed(session, generation)?;
+            if state.exclusive.is_some() {
+                exclusive::bootstrap(session, &initial)?;
+                initial = seed(session, generation)?;
+            }
             if initial.nodes.len() * 4 != self.candidates.len_bytes()
                 || initial.blocks.len() * 4 != self.overlay.len_bytes()
                 || initial.state.pool_starts != state.pool_starts
@@ -969,7 +1104,10 @@ impl super::gpu_copy::GpuCopyBuffers {
             } else {
                 Vec::new()
             };
-            if let Err(error) = self.upload_owned_seed(backend, &initial.nodes, &initial.blocks) {
+            if let Err(error) = self
+                .upload_owned_seed(backend, &initial.nodes, &initial.blocks)
+                .and_then(|_| self.upload_exchange_seed(&initial.exchange_words))
+            {
                 for host in claims {
                     // Metadata seed upload failed before any owned kernel ran.
                     unsafe {
@@ -1033,6 +1171,7 @@ impl super::gpu_copy::GpuCopyBuffers {
             self.overlay.as_ref(),
             &state.readback,
         )?;
+        self.normalize_exclusive_snapshot(backend, &mut nodes)?;
         let counts = session
             .pools
             .iter()
@@ -1269,7 +1408,72 @@ impl super::gpu_copy::GpuCopyBuffers {
             let _read = infr_core::timeline::background_span("resident_owned_upload_jobs_read");
             read_mapped_range(self.jobs.as_ref(), start, count * 8)?
         };
-        self.plan_owned_upload_jobs(session, generation, &jobs)
+        let mut plan = self.plan_owned_upload_jobs(session, generation, &jobs)?;
+        if let Some(layout) = state.exclusive {
+            let moves = read_mapped_range(
+                self.jobs.as_ref(),
+                layout.assignments * 4 + start,
+                count * 8,
+            )?;
+            let requested_slots = jobs
+                .chunks_exact(8)
+                .filter(|j| j[7] & ram::JOB != 0)
+                .map(|j| j[7] & ram::SLOT_MASK)
+                .filter(|&s| s != ram::SLOT_MASK)
+                .collect::<HashSet<_>>();
+            let mut move_sources = HashSet::new();
+            for (host, bounded) in &mut plan.bounded {
+                for (block, target, assignment) in bounded {
+                    let index = jobs
+                        .chunks_exact(8)
+                        .position(|j| j[5] == *block)
+                        .ok_or_else(|| be("exclusive relocation lost its upload"))?;
+                    let m = &moves[index * 8..index * 8 + 8];
+                    if m[5] == NONE {
+                        continue;
+                    }
+                    let source = state.source_blocks[*block as usize]
+                        .as_ref()
+                        .ok_or_else(|| be("exclusive relocation source missing"))?;
+                    let start: usize = session
+                        .pools
+                        .iter()
+                        .take(source.pool)
+                        .map(|p| p.host.as_ref().map_or(0, |h| h.n_slots()))
+                        .sum();
+                    let from = (m[4] as usize)
+                        .checked_sub(start)
+                        .filter(|&s| s < host.n_slots())
+                        .ok_or_else(|| be("exclusive relocation crosses RAM pool"))?;
+                    let destination = assignment
+                        .as_mut()
+                        .ok_or_else(|| be("exclusive relocation omitted RAM assignment"))?;
+                    let (to, _) = destination
+                        .slot
+                        .ok_or_else(|| be("exclusive relocation has no consumed RAM slot"))?;
+                    let address =
+                        &state.ram_source_words[(start + from) * 4..(start + from + 1) * 4];
+                    if !move_sources.insert(m[4])
+                        || requested_slots.contains(&m[4])
+                        || from == to as usize
+                        || (address[0] == 0 && address[1] == 0)
+                        || address[2] as usize != target.len()
+                        || address[3] as usize != source.pool
+                        || state
+                            .source_blocks
+                            .get(m[5] as usize)
+                            .and_then(Option::as_ref)
+                            .is_none_or(|s| s.pool != source.pool)
+                    {
+                        return Err(be(
+                            "exclusive relocation differs from its immutable class certificate",
+                        ));
+                    }
+                    destination.relocation = Some(from as u32);
+                }
+            }
+        }
+        Ok(plan)
     }
 
     /// Shared exact-destination validation for Decode notices and bulk Prefill CPU misses.
@@ -1399,7 +1603,11 @@ impl super::gpu_copy::GpuCopyBuffers {
                                 return Err(be("GPU CPU-upload repeated a RAM destination"));
                             }
                         }
-                        Some(RamAssignment { generation, slot })
+                        Some(RamAssignment {
+                            generation,
+                            slot,
+                            relocation: None,
+                        })
                     } else {
                         None
                     };
@@ -1450,6 +1658,7 @@ mod geometry_tests {
         nodes[..8].copy_from_slice(&[4, 2, 5, 42, 0, 3, 7, 12]);
         let state = OwnedState {
             linked: false,
+            exclusive: None,
             active: AtomicBool::new(true),
             in_forward: AtomicBool::new(false),
             generation: AtomicU64::new(42),

@@ -83,3 +83,51 @@ fn gpu_ram_claim_exact_io_handoff_and_cpu_exclusion() {
     }
     assert_eq!(host.block_state(2).unwrap(), InclusiveBlockState::Ready);
 }
+
+#[test]
+fn exclusive_bootstrap_and_sealed_relocation_preserve_bytes() {
+    let host = InclusiveHostCache::new(3, 16, Arc::new(TestIo)).unwrap();
+    for id in 0..5 {
+        host.register(BlockDesc {
+            id,
+            extents: vec![BlockExtent { offset: 0, len: 16 }],
+        })
+        .unwrap();
+    }
+    host.preload(&[0, 1, 2]).unwrap();
+    let gpu = std::collections::HashSet::from([0, 1]);
+    let (loaded, bytes) = host.prepare_exclusive_gpu_owner(&gpu).unwrap();
+    assert_eq!((loaded, bytes), (2, 32));
+    let before = host.gpu_owner_snapshot().unwrap();
+    assert_eq!(
+        before
+            .resident_lru()
+            .iter()
+            .map(|e| e.0)
+            .collect::<std::collections::HashSet<_>>(),
+        std::collections::HashSet::from([2, 3, 4])
+    );
+    host.claim_gpu_owner(11, &before).unwrap();
+    assert!(host.prepare_exclusive_gpu_owner(&gpu).is_err());
+    let from = before.resident_lru().iter().find(|e| e.0 == 3).unwrap().1;
+    let to = before.resident_lru().iter().find(|e| e.0 == 2).unwrap().1;
+    unsafe {
+        assert!(host.service_gpu_relocation(10, from, to, 16).is_err());
+        assert!(host.service_gpu_relocation(11, from, from, 16).is_err());
+        assert!(host.service_gpu_relocation(11, from, to, 17).is_err());
+        host.service_gpu_relocation(11, from, to, 16).unwrap();
+        host.service_gpu_slot(11, 3, to, false, |data| {
+            assert_eq!(data, &[3; 16]);
+            Ok(())
+        })
+        .unwrap();
+        let other = before.resident_lru().iter().find(|e| e.0 == 4).unwrap().1;
+        let after = PagerSnapshot::from_parts(
+            vec![false; 3],
+            vec![from],
+            vec![(3, to), (4, other)],
+            before.stats(),
+        );
+        host.restore_gpu_handoff(11, &after).unwrap();
+    }
+}
