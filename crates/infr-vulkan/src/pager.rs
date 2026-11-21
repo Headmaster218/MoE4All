@@ -3019,7 +3019,9 @@ impl MoePagerSession {
         }
         match self.unified_pool.commit_claim(plan) {
             Ok(handles) => {
-                self.unified_generation = self.unified_pool.generation();
+                // A claim is not a restoration scan. In particular, an auxiliary
+                // release may precede this claim; consuming its generation here
+                // would leave the released Expert cells disabled indefinitely.
                 if loaned != 0 && tracing::enabled!(tracing::Level::DEBUG) {
                     tracing::debug!(
                         loaned_slots = loaned,
@@ -3032,10 +3034,11 @@ impl MoePagerSession {
             Err(error) => {
                 // The execution gate makes a stale plan unexpected, but restore every now-free
                 // physical cell so a failed allocation cannot permanently shrink the cache.
+                let observed_generation = self.unified_pool.generation();
                 for pool in &mut self.pools {
                     pool.pager.try_restore_loaned_slots();
                 }
-                self.unified_generation = self.unified_pool.generation();
+                self.unified_generation = observed_generation;
                 Err(error)
             }
         }
@@ -3051,7 +3054,8 @@ impl MoePagerSession {
         {
             return 0;
         }
-        if self.unified_pool.generation() == self.unified_generation {
+        let observed_generation = self.unified_pool.generation();
+        if observed_generation == self.unified_generation {
             return 0;
         }
         let restored = self
@@ -3059,7 +3063,9 @@ impl MoePagerSession {
             .iter_mut()
             .map(|pool| pool.pager.try_restore_loaned_slots())
             .sum();
-        self.unified_generation = self.unified_pool.generation();
+        // Retain a concurrent release for the next boundary. The restoration
+        // claims themselves may also advance the arena generation.
+        self.unified_generation = observed_generation;
         // Phase changes and auxiliary clients may release elastic runtime ranges and make their
         // loaned expert slots reclaimable. This is allocator topology detail, not a per-request
         // status event, so keep it out of streamed terminal output unless debug tracing is enabled.

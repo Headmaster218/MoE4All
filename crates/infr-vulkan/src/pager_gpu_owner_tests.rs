@@ -1336,6 +1336,64 @@ fn owned_session_claim_rejects_active_forward_then_handoffs_and_reseeds() {
 }
 
 #[test]
+#[ignore = "explicit idle GPU; a later allocation must not consume an auxiliary release"]
+fn released_expert_slots_survive_an_unrelated_owner_claim() {
+    let be = backend();
+    be.with_unified_exclusive(|| {
+        let mut fixture = Fixture::new(&be);
+        let placement = fixture
+            .session
+            .unified_pool
+            .expert_layout()
+            .unwrap()
+            .slots(0)
+            .unwrap()
+            .iter()
+            .find(|slot| {
+                fixture.session.pools[0]
+                    .pager
+                    .pager
+                    .slot_enabled(slot.id.slot as u32)
+            })
+            .copied()
+            .unwrap();
+        let range = crate::unified::PlannedRange {
+            shard: placement.shard,
+            offset: placement.offset,
+            len: placement.len,
+            requested_len: placement.len,
+        };
+        let plan = fixture
+            .session
+            .unified_pool
+            .plan_exact_owner_claim(&[range], crate::unified::UnifiedVramClass::Prefill, &[])
+            .unwrap();
+        let borrowed = fixture.session.commit_unified_claim(&be, plan).unwrap();
+        fixture.session.restore_released_unified_slots();
+        assert!(!fixture.session.pools[0]
+            .pager
+            .pager
+            .slot_enabled(placement.id.slot as u32));
+        drop(borrowed);
+        // A real, unrelated runtime allocation follows the release before the next
+        // restoration boundary. It must not mark the release as already scanned.
+        let plan = fixture
+            .session
+            .unified_pool
+            .plan_owner_claim(&[256], crate::unified::UnifiedVramClass::LlmRuntime, &[])
+            .unwrap();
+        assert!(plan.victims().is_empty());
+        let unrelated = fixture.session.commit_unified_claim(&be, plan).unwrap();
+        assert!(fixture.session.restore_released_unified_slots() > 0);
+        assert!(fixture.session.pools[0]
+            .pager
+            .pager
+            .slot_enabled(placement.id.slot as u32));
+        drop(unrelated);
+    });
+}
+
+#[test]
 #[ignore = "central serial GPU runner only; requires MOE4ALL_TEST_DEVICE and mapped Vulkan BDA"]
 fn owned_session_abort_frees_pending_slots_without_restoring_evicted_owners() {
     let be = backend();
