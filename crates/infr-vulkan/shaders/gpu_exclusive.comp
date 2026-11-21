@@ -40,6 +40,10 @@ void main(){
     if(jobs[ex].x!=0x45584331u){fail();return;}
     ep=jobs[ex+1u].x;es=jobs[ex+1u].y;ej=jobs[ex+1u].z;er=jobs[ex+1u].w;
     if(p.mode==0u){
+        // A stopped primary chain still records later admissions as NOPs.
+        // Its CPU-source returns are released only by the ACK recorder; do not
+        // wait for them from an unreachable future layer in this primary chain.
+        if(control[0]==0u)return;
         // A previous return may overlap Miss FFN and the following attention.
         // Join on device before issuing the next layer's uploads, enforcing half duplex.
         for(uint pool=0u;pool<nodes[0].y;++pool){

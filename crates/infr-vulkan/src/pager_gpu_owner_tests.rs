@@ -280,7 +280,11 @@ impl Fixture {
         let copy = GpuCopyBuffers::new_owned(
             be,
             session.gpu_copy_sources().unwrap().unwrap(),
-            1,
+            if be.cfg().paging.ram_vram_exclusive {
+                2
+            } else {
+                1
+            },
             crate::pager::owned_seed(&session, 0).unwrap(),
         )
         .unwrap()
@@ -322,7 +326,14 @@ impl Fixture {
             extra,
             ids: mapped(5 * 4),
             control: mapped(RESIDENT_CONTROL_BYTES),
-            journal: mapped(RESIDENT_JOURNAL_BYTES),
+            journal: mapped(
+                RESIDENT_JOURNAL_BYTES
+                    * if be.cfg().paging.ram_vram_exclusive {
+                        2
+                    } else {
+                        1
+                    },
+            ),
         }
     }
 
@@ -411,7 +422,7 @@ impl Fixture {
         let signaled = unsafe { be.shared.device.get_event_status(notice) }.unwrap();
         unsafe { be.shared.device.destroy_event(notice, None) };
         assert!(signaled);
-        read_mapped_words(self.journal.as_ref())
+        read_mapped_range(self.journal.as_ref(), 0, RESIDENT_JOURNAL_WORDS)
             .unwrap()
             .try_into()
             .unwrap()
@@ -1702,6 +1713,44 @@ fn linked_exclusive_cancel_and_admission_are_safe() {
         let (mut f, expert) = exclusive_mixed_fixture(&be);
         let words = f.prepare(&be, [expert; 3]);
         assert_eq!(words[RESIDENT_JOURNAL_STATUS_WORD], 5);
+        // The same stopped primary chain may contain later recorded layers.
+        // They must not join this return before the CPU has issued its ACK.
+        let rec = be.recorder().unwrap();
+        rec.gpu_resident_copy_check(
+            f.ids.as_ref(),
+            f.tape.as_ref(),
+            f.control.as_ref(),
+            f.journal.as_ref(),
+            f.copy.as_ref(),
+            [
+                3,
+                EXPERTS as u32,
+                f.windows[0],
+                f.windows[1],
+                f.windows[2],
+                1,
+                3,
+                0,
+            ],
+            f.extra,
+            vk::Event::null(),
+        );
+        rec.publish_host_reads();
+        rec.finish().unwrap();
+        assert_eq!(
+            read_mapped_words(f.control.as_ref()).unwrap()[3],
+            0,
+            "stopped future admission must not wait for a CPU-dependent return"
+        );
+        assert_eq!(
+            read_mapped_range(
+                f.journal.as_ref(),
+                RESIDENT_JOURNAL_WORDS,
+                RESIDENT_JOURNAL_WORDS
+            )
+            .unwrap()[RESIDENT_JOURNAL_STATUS_WORD],
+            0
+        );
         // CPU never ACKs this source. The primary native return was NOP, so
         // neither its old destination nor any copied partial source is Ready.
         f.copy.finish_owned_forward();
