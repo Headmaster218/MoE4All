@@ -17,6 +17,77 @@ const GATE: usize = 101;
 const DOWN: usize = 103;
 const ROLES: [usize; 3] = [GATE, GATE, DOWN];
 
+#[test]
+#[ignore = "explicit idle GPU; retire real exclusive experts, overwrite their VRAM and restore RAM/SSD bytes"]
+fn exclusive_prefill_ram_loan_survives_vram_overwrite() {
+    let device = std::env::var("MOE4ALL_TEST_DEVICE").unwrap();
+    for retain in [false, true] {
+        let be = backend_on_device_options(false, device.clone(), true, true);
+        be.with_unified_exclusive(|| {
+            let mut f = Fixture::new_with_ram_mode(&be, Some(8), false);
+            f.session.prefill_ram_loan = retain;
+            let host = f.session.pools[0].host.as_ref().unwrap().clone();
+            // The fixture has synchronously warmed real GPU payloads. Establish its drained
+            // exclusive RAM complement without starting a new, unrecorded GPU forward.
+            let gpu = f.snapshot().resident_lru().iter().map(|&(b,_)| b).collect::<Vec<_>>();
+            host.release_gpu_blocks(&gpu);
+            host.prepare_exclusive_gpu_owner(&gpu.iter().copied().collect()).unwrap();
+            // Keep live metadata allocations protected, but allow Prefill to borrow the
+            // unused runtime corridor just as the real lane planner does.
+            f.session.configure_prefill_runtime(Some(0)).unwrap();
+            let plan = (1..=PHYSICAL_SLOTS).find_map(|n| {
+                let plan = f.session.unified_pool.plan_owner_claim(
+                    &[n * SLOT_BYTES], crate::unified::UnifiedVramClass::Prefill, &[]).ok()?;
+                let slots = plan.victims().iter().filter(|v| v.pool == 0).map(|v| v.slot).collect::<Vec<_>>();
+                let loan = f.session.pools[0].pager.plan_slot_loan(&slots, 0).ok()?;
+                loan.retirement.evicted.iter().any(|&b| host.block_state(b).unwrap() == InclusiveBlockState::Absent)
+                    .then_some(plan)
+            }).expect("fixture must retire at least one GPU-only expert");
+            let slots = plan.victims().iter().filter(|v| v.pool == 0).map(|v| v.slot).collect::<Vec<_>>();
+            let loan = f.session.pools[0].pager.plan_slot_loan(&slots, 0).unwrap();
+            let expected = loan.retirement.evicted.iter().copied()
+                .filter(|&b| host.block_state(b).unwrap() == InclusiveBlockState::Absent)
+                .map(|block| {
+                    let slot = f.session.pools[0].pager.pager.slot_of(block).unwrap();
+                    let target = f.session.pools[0].pager.slot_copy_target(slot).unwrap();
+                    let mut bytes = vec![0; SLOT_BYTES];
+                    be.download_range(target.buffer(), target.buffer_offset(), &mut bytes).unwrap();
+                    (block, bytes)
+                }).collect::<Vec<_>>();
+            assert!(!expected.is_empty());
+            let handles = f.session.commit_unified_claim(&be, plan).unwrap();
+            for (block, _) in &expected {
+                assert_eq!(host.has_phase_block(*block)
+                    || host.block_state(*block).unwrap() == InclusiveBlockState::Ready, retain);
+            }
+            for handle in &handles {
+                let range = handle.range();
+                be.upload_range(handle.buffer(), range.offset, &vec![0xa5; range.requested_len]).unwrap();
+            }
+            // Prove that the source survives physical reuse, not merely metadata retirement.
+            for (block, bytes) in &expected {
+                let mut restored = vec![0; SLOT_BYTES];
+                host.materialize_stream(*block, 1, SLOT_BYTES, &mut restored).unwrap();
+                assert!(restored == *bytes, "Prefill source differs retain={retain} block={block}");
+            }
+            let remaining = f.session.pools[0].pager.pager.snapshot_for_handoff().unwrap()
+                .resident_lru().iter().map(|&(b, _)| b).collect::<HashSet<_>>();
+            let before = host.stats().preload_reads;
+            host.prepare_exclusive_gpu_owner(&remaining).unwrap();
+            let ssd = host.stats().preload_reads - before;
+            assert_eq!(ssd == 0, retain, "loan bytes must replace bootstrap SSD reads");
+            for (block, bytes) in &expected {
+                assert!(!host.has_phase_block(*block));
+                let mut restored = vec![0; SLOT_BYTES];
+                host.materialize_stream(*block, 1, SLOT_BYTES, &mut restored).unwrap();
+                assert!(restored == *bytes, "Decode restored bytes differ");
+            }
+            println!("PHASE_RAM_EXACT retain={retain} retired={} bootstrap_ssd_blocks={ssd} overwritten=true released=true",expected.len());
+            drop(handles);
+        });
+    }
+}
+
 // Ownership tables are GPU-private. Unlike the CPU service mailbox, they need
 // not have a host mapping; inspecting a fixture must use the public readback path.
 fn gpu_words(be: &VulkanBackend, buffer: &dyn Buffer) -> Vec<u32> {

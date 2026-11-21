@@ -12,6 +12,7 @@ use gpu_allocator::MemoryLocation;
 use infr_core::backend::Buffer;
 use infr_core::error::Result;
 use infr_core::pager_profile;
+use infr_core::Backend;
 
 use crate::{
     as_vk_buf, be, copy_to_mapped, Backing, ImportedHostAllocation, VkBuffer, VulkanBackend,
@@ -467,6 +468,17 @@ fn timestamp_delta_ns(start: u64, end: u64, valid_bits: u32, period_ns: f32) -> 
 /// types or queue choices; a different executor can satisfy the same requests without changing
 /// pager policy.
 pub(crate) trait TransferExecutor: Sync {
+    fn phase_readback_supported(&self) -> bool {
+        false
+    }
+    /// One drained-boundary batch, with consecutive destinations in `dst`.
+    fn read_device_ranges_now(
+        &self,
+        _sources: &[DeviceTransferTarget],
+        _dst: &mut [u8],
+    ) -> Result<bool> {
+        Err(be("transfer executor has no phase readback capability"))
+    }
     fn handoff_gpu_decode(&self, session: &mut crate::pager::MoePagerSession) -> Result<()> {
         if session
             .gpu_decode_owner
@@ -1716,6 +1728,45 @@ impl TransferExecutor for VulkanBackend {
         copies: &[(DeviceTransferTarget, DeviceTransferTarget)],
     ) -> Result<()> {
         VulkanBackend::relocate_device_targets_now(self, copies)
+    }
+
+    fn phase_readback_supported(&self) -> bool {
+        true
+    }
+
+    fn read_device_ranges_now(
+        &self,
+        sources: &[DeviceTransferTarget],
+        dst: &mut [u8],
+    ) -> Result<bool> {
+        let bytes = sources
+            .iter()
+            .try_fold(0usize, |n, s| n.checked_add(s.len()))
+            .ok_or_else(|| be("phase readback size overflow"))?;
+        if bytes != dst.len() || bytes == 0 {
+            return Err(be("phase readback destination size mismatch"));
+        }
+        let readback: Arc<dyn Buffer> =
+            match self.alloc(bytes, infr_core::backend::BufferUsage::Readback) {
+                Ok(buffer) => Arc::from(buffer),
+                Err(error) => {
+                    // No transfer has been submitted; staging pressure retains ordinary SSD reads.
+                    tracing::warn!(%error, "Prefill RAM loan readback allocation declined");
+                    return Ok(false);
+                }
+            };
+        let mut offset = 0;
+        let copies = sources
+            .iter()
+            .map(|src| {
+                let dest = DeviceTransferTarget::new(readback.clone(), offset, src.len())?;
+                offset += src.len();
+                Ok((src.clone(), dest))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.relocate_device_targets_now(&copies)?;
+        self.download(readback.as_ref(), dst)?;
+        Ok(true)
     }
 
     fn fill_target_now(

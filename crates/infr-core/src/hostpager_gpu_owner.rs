@@ -40,7 +40,19 @@ impl InclusiveHostCache {
             wanted.truncate(self.n_slots());
             wanted
         };
-        self.preload(&wanted)
+        let before = self.stats();
+        let result = self.preload(&wanted)?;
+        let after = self.stats();
+        let (released, retained) = self.prune_phase_blocks(gpu);
+        tracing::info!(
+            released_bytes = released,
+            retained_bytes = retained,
+            ssd_blocks = after.preload_reads.saturating_sub(before.preload_reads),
+            ssd_bytes = after.bytes_preloaded.saturating_sub(before.bytes_preloaded),
+            loan_blocks = after.ram_hits.saturating_sub(before.ram_hits),
+            "[infr] Exclusive bootstrap sources; uncovered Prefill loans remain for async misses"
+        );
+        Ok(result)
     }
 
     /// Execute a device-selected RAM relocation after the incoming upload source
@@ -166,11 +178,10 @@ impl InclusiveHostCache {
                 .ok_or_else(|| Error::backend("RAM stream block is not registered"))?
         };
         let mut data = vec![0u8; desc.nbytes()];
-        self.io.read_block(&desc, &mut data)?;
-        self.ssd_reads.fetch_add(1, Ordering::Relaxed);
-        self.bytes_read
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        upload(&data)
+        self.read_gpu_phase_or_disk(&desc, &mut data)?;
+        upload(&data)?;
+        self.consume_phase_block(block);
+        Ok(())
     }
 
     /// Validate before either RAM or VRAM state is imported. The caller drains all
@@ -268,14 +279,15 @@ impl InclusiveHostCache {
         let len = desc.nbytes();
         if fill {
             let dst = std::slice::from_raw_parts_mut(self.arena.slot_ptr(slot, len), len);
-            self.io.read_block(&desc, dst)?;
-            self.ssd_reads.fetch_add(1, Ordering::Relaxed);
-            self.bytes_read.fetch_add(len as u64, Ordering::Relaxed);
+            self.read_gpu_phase_or_disk(&desc, dst)?;
         } else {
             self.ram_hits.fetch_add(1, Ordering::Relaxed);
         }
         let src = self.arena.slot_ref(slot, len);
         upload(src)?;
+        if fill {
+            self.consume_phase_block(block);
+        }
         self.bytes_promoted.fetch_add(len as u64, Ordering::Relaxed);
         Ok(())
     }

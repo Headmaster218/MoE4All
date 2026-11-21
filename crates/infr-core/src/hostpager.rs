@@ -33,6 +33,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 #[path = "hostpager_gpu_owner.rs"]
 mod gpu_owner;
+#[path = "hostpager_phase.rs"]
+mod phase;
 
 /// Stable, page-aligned host storage suitable for optional
 /// `VK_EXT_external_memory_host` import. The logical byte count remains the pager budget; only the
@@ -460,6 +462,7 @@ impl Drop for InclusiveReadPins<'_> {
 /// scratch buffer and simply have no shadow; correctness never depends on a shadow being present.
 pub struct InclusiveHostCache {
     inner: Mutex<InclusiveInner>,
+    phase: Mutex<HashMap<BlockId, phase::PhaseBlock>>,
     ready: Condvar,
     arena: Arena,
     io: Arc<dyn BlockIo>,
@@ -586,6 +589,7 @@ impl InclusiveHostCache {
             }),
             ready: Condvar::new(),
             arena: Arena::new(n_slots, slot_bytes)?,
+            phase: Mutex::new(HashMap::new()),
             io,
             slot_bytes,
             preload_reads: AtomicU64::new(0),
@@ -820,7 +824,12 @@ impl InclusiveHostCache {
             // SAFETY: this slot was just reserved as Loading under `inner`; no reader can hold it.
             let dst =
                 unsafe { std::slice::from_raw_parts_mut(self.arena.slot_ptr(slot, len), len) };
-            if let Err(err) = self.io.read_block(&desc, dst) {
+            let loan = self.phase_block(id);
+            let read = match &loan {
+                Some(loan) => loan.copy_into(dst),
+                None => self.io.read_block(&desc, dst),
+            };
+            if let Err(err) = read {
                 inner.state.remove(&id);
                 let removed = inner
                     .pager
@@ -836,9 +845,13 @@ impl InclusiveHostCache {
             loaded += 1;
             bytes += len;
             on_block(len);
-            self.preload_reads.fetch_add(1, Ordering::Relaxed);
-            self.bytes_preloaded
-                .fetch_add(len as u64, Ordering::Relaxed);
+            if loan.is_none() {
+                self.preload_reads.fetch_add(1, Ordering::Relaxed);
+                self.bytes_preloaded
+                    .fetch_add(len as u64, Ordering::Relaxed);
+            } else {
+                self.ram_hits.fetch_add(1, Ordering::Relaxed);
+            }
         }
         drop(inner);
         self.ready.notify_all();
@@ -1288,6 +1301,7 @@ impl InclusiveHostCache {
 
         enum Source {
             Ram { slot: u32 },
+            Loan(phase::PhaseBlock),
             Ssd { desc: BlockDesc },
         }
 
@@ -1378,8 +1392,11 @@ impl InclusiveHostCache {
                     id,
                     offset: block * block_bytes,
                     len: block_bytes,
-                    source: Source::Ssd {
-                        desc: inner.descs[&id].clone(),
+                    source: match self.phase_block(id) {
+                        Some(loan) => Source::Loan(loan),
+                        None => Source::Ssd {
+                            desc: inner.descs[&id].clone(),
+                        },
                     },
                 });
                 break;
@@ -1412,6 +1429,10 @@ impl InclusiveHostCache {
                     Source::Ssd { desc } => {
                         self.io.read_block(desc, out)?;
                         Kind::Ssd
+                    }
+                    Source::Loan(loan) => {
+                        loan.copy_into(out)?;
+                        Kind::Ram
                     }
                 };
                 Ok(Outcome {

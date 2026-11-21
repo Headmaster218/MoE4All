@@ -367,6 +367,11 @@ cfg_struct! {
         /// Exchange RAM and VRAM expert ownership using ordered native H2D/D2H copies.
         /// Requires GPU-owned Decode, imported RAM, and qualified native SDMA.
         ram_vram_exclusive: bool = false,
+        /// Temporarily retain GPU-only experts retired for Prefill in otherwise available RAM.
+        /// Failure or insufficient headroom keeps the existing SSD source.
+        prefill_ram_loan: bool = true,
+        /// Physical/commit headroom retained while borrowing RAM at a drained phase boundary.
+        prefill_ram_loan_reserve_mib: usize = 3072,
         /// Use a transfer-only Vulkan queue for pager uploads when supported. Independent from
         /// `host_dma`: staging can use this queue without importing the RAM expert cache.
         dedicated_transfer: bool = true,

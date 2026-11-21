@@ -2176,6 +2176,8 @@ pub struct MoePagerSession {
     transfer_plan: Arc<SessionTransferPlan>,
     ram_gpu_copy: bool,
     ram_vram_exclusive: bool,
+    prefill_ram_loan: bool,
+    prefill_ram_loan_reserve: u64,
     pub(crate) native_sdma_pool: Option<Arc<crate::native_sdma::Pool>>,
     /// Session-fixed scheduling property for the existing Prefill producer. It is derived from
     /// the transfer endpoints once during model setup, before any layer can enter the pipeline.
@@ -2238,6 +2240,8 @@ mod gpu_copy;
 mod gpu_owner;
 #[path = "pager_prefill_gpu.rs"]
 mod prefill_gpu;
+#[path = "pager_prefill_ram.rs"]
+mod prefill_ram;
 pub(crate) use crate::recorder::PrefillKhrCopy;
 pub(crate) use gpu_copy::coherent_metadata_mapping;
 #[cfg(test)]
@@ -2593,6 +2597,9 @@ impl MoePagerSession {
             transfer_plan: Arc::new(transfer_plan),
             ram_gpu_copy: vk.cfg().paging.ram_gpu_copy,
             ram_vram_exclusive: vk.cfg().paging.ram_vram_exclusive,
+            prefill_ram_loan: vk.cfg().paging.prefill_ram_loan,
+            prefill_ram_loan_reserve: (vk.cfg().paging.prefill_ram_loan_reserve_mib as u64)
+                .saturating_mul(1 << 20),
             native_sdma_pool: None,
             prefill_uploader_ready,
             pending_transfer_sources: transfer_sources,
@@ -3010,6 +3017,9 @@ impl MoePagerSession {
 
         // All physical movement succeeds before any size class changes its LRU, LUT or owner
         // metadata. A transfer error therefore leaves every prepared pool untouched.
+        if floor_suspended && self.ram_vram_exclusive && self.prefill_ram_loan {
+            self.preserve_prefill_victims(executor, &loans)?;
+        }
         executor.relocate_device_ranges_now(&copies)?;
         for (pool, loan) in self.pools.iter_mut().zip(loans) {
             let evicted = pool.pager.commit_slot_loan(loan);
