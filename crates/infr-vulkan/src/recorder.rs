@@ -19273,6 +19273,9 @@ impl Recorder<'_> {
             return false;
         };
         if self.conditional_active.get() && self.immutable_condition.get().is_none() {
+            if copy.exclusive_layout().is_some() {
+                tracing::error!(ordinal, "Exclusive Native SDMA payload declined: mutable condition");
+            }
             return false;
         }
         if !self.native_copy_supported(copy) {

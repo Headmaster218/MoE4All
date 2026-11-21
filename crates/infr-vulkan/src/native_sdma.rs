@@ -18,6 +18,9 @@ const MAX_JOBS: usize = 512 * 3;
 // most three pools. Invalid/larger unions are rejected before directory writes.
 pub(crate) const EXCLUSIVE_MAX_JOBS: usize = 16 * 3 * 3;
 const MAX_ENTRIES: usize = crate::recorder::RESIDENT_MAX_LAYERS;
+// The segment window and the stream's compute window may retain independent
+// recordings. Also cover the current encoder and its prepared continuation.
+const EXCLUSIVE_BANKS: usize = 2 * crate::recorder::MAX_COMPUTE_INFLIGHT + 2;
 const GUARD_WORDS: usize = 2048;
 const PAYLOAD: usize = 6 + GUARD_WORDS;
 const ENTRY_WORDS: usize = (PAYLOAD + MAX_JOBS * 7 + 8 + 7) & !7;
@@ -276,11 +279,11 @@ impl Pool {
             let root_bytes = (ROOT_START + entry_words * max_entries) * 4;
             let control_base = root_bytes + 256;
             let bank_bytes = control_base + max_entries * CONTROL_STRIDE;
-            // Prefill encodes a new command while two submitted segments still own their IBs.
-            // Decode retains its original two-bank lookahead budget. Allocate before ownership,
-            // never in a hot recorder or by overwriting an in-flight bank.
+            // Exclusive recovery must stay native while both existing bounded windows and
+            // their encoders own private IBs. Default Decode retains its two-bank budget.
+            // Allocate before ownership, never in a hot recorder or over an in-flight bank.
             let banks = if exclusive {
-                4
+                EXCLUSIVE_BANKS
             } else if backend.cfg().paging.prefill_hit_first
                 && backend.cfg().paging.prefill_gpu_copy_mode
                     == infr_core::config::PrefillCopyMode::Auto
@@ -361,9 +364,18 @@ impl Pool {
     }
     pub(crate) fn checkout(self: &Arc<Self>) -> Option<Arc<Recording>> {
         if self.device.disabled.load(Ordering::Acquire) {
+            if self.max_entries > MAX_ENTRIES {
+                tracing::error!("Exclusive Native SDMA checkout declined: device disabled");
+            }
             return None;
         }
-        let bank = self.free.lock().unwrap().pop()?;
+        let bank = self.free.lock().unwrap().pop();
+        let Some(bank) = bank else {
+            if self.max_entries > MAX_ENTRIES {
+                tracing::error!("Exclusive Native SDMA checkout declined: all private banks leased");
+            }
+            return None;
+        };
         bank.write(0, 1);
         bank.write(4, 0);
         bank.write(8, u32::from(self.profile_join));
@@ -445,6 +457,10 @@ impl Recording {
     fn add_inner(&self, capacity: usize, packet_words: usize) -> Option<Entry> {
         let mut entries = self.entries.lock().unwrap();
         if entries.len() >= self.pool.max_entries || capacity == 0 || capacity > MAX_JOBS {
+            if self.pool.max_entries > MAX_ENTRIES {
+                tracing::error!(entries = entries.len(), limit = self.pool.max_entries, capacity,
+                    "Exclusive Native SDMA entry admission declined");
+            }
             return None;
         }
         let mut words = self.words.lock().unwrap();
@@ -452,6 +468,10 @@ impl Recording {
         let footer = start + PAYLOAD + capacity * packet_words;
         let end = (footer + 8 + 7) & !7;
         if end * 4 > self.pool.root_bytes {
+            if self.pool.max_entries > MAX_ENTRIES {
+                tracing::error!(end_bytes = end * 4, root_bytes = self.pool.root_bytes,
+                    "Exclusive Native SDMA packet storage exhausted");
+            }
             return None;
         }
         let control_offset = self.pool.control_base + entries.len() * CONTROL_STRIDE;

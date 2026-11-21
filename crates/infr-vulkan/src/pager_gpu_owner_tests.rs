@@ -1705,6 +1705,65 @@ fn exclusive_mixed_fixture(be: &VulkanBackend) -> (Fixture, u32) {
 }
 
 #[test]
+#[ignore = "explicit idle GPU and Native component; recovery with retained segment and compute windows"]
+fn linked_exclusive_recovery_with_retained_prefixes_preserves_bytes() {
+    let device = std::env::var("MOE4ALL_TEST_DEVICE").expect("explicit device");
+    let be = backend_on_device_options(false, device, true, true);
+    be.with_unified_exclusive(|| {
+        let (mut f, expert) = exclusive_mixed_fixture(&be);
+        let native = f.copy.native_sdma.as_ref().unwrap().clone();
+        // Each existing pending window may keep its own private command alive. A
+        // prepared continuation must not consume the current encoder's last bank.
+        let pending: Vec<_> = (0..2 * crate::recorder::MAX_COMPUTE_INFLIGHT)
+            .map(|_| native.checkout().expect("bounded pending windows"))
+            .collect();
+        let lookahead = be.recorder().unwrap();
+        assert!(lookahead.native_copy_supported(f.copy.as_ref()));
+        let routed = [expert; 3];
+        let words = f.prepare(&be, routed);
+        assert_eq!(words[RESIDENT_JOURNAL_STATUS_WORD], 5);
+        let n = words[RESIDENT_JOURNAL_JOB_COUNT_WORD] as usize;
+        let jobs = read_mapped_range(f.copy.jobs.as_ref(), 0, n * 8).unwrap();
+        let (push, leases) = f
+            .copy
+            .prepare_owned_upload(&f.session, &be, 0, &words)
+            .unwrap();
+        push.complete_without_recorder(&be).unwrap();
+        drop(leases);
+        let ack = be.recorder().unwrap();
+        ack.publish_owned_cpu(f.copy.as_ref(), f.journal.as_ref(), 0);
+        ack.publish_host_reads();
+        ack.finish().unwrap();
+        assert_eq!(
+            f.prepare_recovery(&be, routed)[RESIDENT_JOURNAL_STATUS_WORD],
+            1
+        );
+        for job in jobs.chunks_exact(8) {
+            f.assert_payload(&be, job[5], job[6]);
+        }
+        f.copy.finish_owned_forward();
+        drop(lookahead);
+        drop(pending);
+        f.session.handoff_gpu_decode(&be).unwrap();
+        let ram = f.session.pools[0]
+            .host
+            .as_ref()
+            .unwrap()
+            .gpu_owner_snapshot()
+            .unwrap();
+        let gpu = f.snapshot();
+        let mut unique = HashSet::new();
+        for &(block, _) in gpu.resident_lru().iter().chain(ram.resident_lru()) {
+            assert!(
+                unique.insert(block),
+                "RAM/VRAM ownership must remain disjoint"
+            );
+        }
+        assert_eq!(unique.len(), 2 * EXPERTS);
+    });
+}
+
+#[test]
 #[ignore = "explicit idle GPU and Native component; aborted exchange cannot publish false RAM readiness"]
 fn linked_exclusive_cancel_and_admission_are_safe() {
     let device = std::env::var("MOE4ALL_TEST_DEVICE").expect("explicit device");
