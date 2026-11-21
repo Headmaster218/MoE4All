@@ -12,6 +12,7 @@ pub(crate) struct PrefillGpuInput {
 }
 pub(crate) struct PrefillGpu {
     pub(crate) native_sdma: bool,
+    pub(crate) stream: Option<Arc<crate::recorder::prefill_stream::State>>,
     pub(crate) continuation: Option<PrefillContinuation>,
     pub(crate) khr: Option<super::PrefillKhrCopy>,
     pub(crate) owner: Arc<GpuCopyBuffers>,
@@ -30,6 +31,12 @@ pub(crate) struct PrefillContinuation {
 }
 impl MoePagerSession {
     pub(crate) fn prefill_gpu_capacity(&self) -> bool {
+        // Bulk admission below uses fixed immutable source spans and retires victims in place.
+        // Exclusive bounded RAM requires the linked RAM lookup and ordered return protocol;
+        // never silently use this ordinary owner shader for that layout.
+        if self.ram_vram_exclusive {
+            return false;
+        }
         let mut needs = BTreeMap::<(u32, usize), usize>::new();
         for (_, pool, s) in self.sources.values() {
             if s.stride_bytes == 0 {
@@ -171,10 +178,14 @@ impl PrefillGpu {
         };
         let directory = alloc(input.directory.len() * 4)?;
         let spans = alloc(input.spans.len() * 4)?;
-        let mixed = input.directory.chunks_exact(4).any(|s| s[2] != 0 && s[1] == 0);
+        let mixed = input
+            .directory
+            .chunks_exact(4)
+            .any(|s| s[2] != 0 && s[1] == 0);
         let native_candidate = be_.cfg().paging.prefill_gpu_copy_mode
             == infr_core::config::PrefillCopyMode::Auto
-            && owner.native_sdma.is_some() && !mixed
+            && owner.native_sdma.is_some()
+            && !mixed
             && crate::native_sdma::span_certificate(&input.directory, &input.spans);
         let work = Self::metadata(be_, 32 * 4, native_candidate)?;
         let jobs = Self::metadata(be_, 512 * 3 * 32, native_candidate)?;
@@ -237,7 +248,25 @@ impl PrefillGpu {
         } else {
             super::PrefillKhrCopy::new(be_, &input.directory, 512)?
         };
+        let stream = if native_sdma
+            && !mixed
+            && be_.shared.conditional_rendering.is_some()
+            && be_.cfg().paging.prefill_hit_first_stream
+            && be_.cfg().paging.prefill_hit_first_full
+            && be_.cfg().paging.prefill_upload_async
+        {
+            match crate::recorder::prefill_stream::State::new(be_, Default::default()) {
+                Ok(state) => Some(state),
+                Err(error) => {
+                    tracing::debug!(%error, "Prefill waves unavailable; retaining whole-miss schedule");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Some(Self {
+            stream,
             native_sdma,
             khr,
             continuation,

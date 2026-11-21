@@ -636,6 +636,7 @@ pub(super) fn workspace(
 pub(super) enum MmqPart {
     All,
     GpuRoute,
+    GpuReduce,
     GpuArgs,
     GpuHits,
     GpuMisses,
@@ -736,6 +737,19 @@ pub(super) fn record_mmq_part(
     let dsa = scratch.dsa;
     let ye = scratch.ye;
 
+    if matches!(part, MmqPart::GpuReduce) {
+        rec.moe_scatter_reduce(
+            pool[&ye].as_ref(),
+            pool[&bucket_wts].as_ref(),
+            pool[&inv_pos].as_ref(),
+            output,
+            rows,
+            ne,
+            n_used,
+            *weight_before,
+        );
+        return Ok(());
+    }
     let xb = input;
     if !matches!(
         part,
@@ -782,7 +796,7 @@ pub(super) fn record_mmq_part(
         .hit_first
         .map(|keys| keys.map(|key| pool[&key].as_ref()));
     let (phase_experts, phase_counts, phase_offsets, phase_banks) = match part {
-        MmqPart::GpuRoute => unreachable!(),
+        MmqPart::GpuRoute | MmqPart::GpuReduce => unreachable!(),
         MmqPart::GpuArgs
         | MmqPart::GpuHits
         | MmqPart::GpuMisses

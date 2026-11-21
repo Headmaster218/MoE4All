@@ -372,7 +372,9 @@ impl Pool {
         let bank = self.free.lock().unwrap().pop();
         let Some(bank) = bank else {
             if self.max_entries > MAX_ENTRIES {
-                tracing::error!("Exclusive Native SDMA checkout declined: all private banks leased");
+                tracing::error!(
+                    "Exclusive Native SDMA checkout declined: all private banks leased"
+                );
             }
             return None;
         };
@@ -401,7 +403,7 @@ pub(crate) struct Entry {
     root_offset: usize,
     capacity: usize,
     timeout: u32,
-    packet_words: usize,
+    payload_words: usize,
 }
 pub(crate) struct Recording {
     pool: Arc<Pool>,
@@ -450,27 +452,46 @@ impl Recording {
     pub(crate) fn add(&self, capacity: usize) -> Option<Entry> {
         self.add_inner(capacity, 7)
     }
+    pub(crate) fn add_progress(&self, capacity: usize) -> Option<Entry> {
+        self.add_with_extra(capacity, 7, 512 / 4 * 4)
+    }
     pub(crate) fn add_returns(&self, capacity: usize) -> Option<Entry> {
         self.required.store(true, Ordering::Release);
         self.add_inner(capacity, 11)
     }
     fn add_inner(&self, capacity: usize, packet_words: usize) -> Option<Entry> {
+        self.add_with_extra(capacity, packet_words, 0)
+    }
+    fn add_with_extra(
+        &self,
+        capacity: usize,
+        packet_words: usize,
+        extra_words: usize,
+    ) -> Option<Entry> {
         let mut entries = self.entries.lock().unwrap();
         if entries.len() >= self.pool.max_entries || capacity == 0 || capacity > MAX_JOBS {
             if self.pool.max_entries > MAX_ENTRIES {
-                tracing::error!(entries = entries.len(), limit = self.pool.max_entries, capacity,
-                    "Exclusive Native SDMA entry admission declined");
+                tracing::error!(
+                    entries = entries.len(),
+                    limit = self.pool.max_entries,
+                    capacity,
+                    "Exclusive Native SDMA entry admission declined"
+                );
             }
             return None;
         }
         let mut words = self.words.lock().unwrap();
         let start = *words;
-        let footer = start + PAYLOAD + capacity * packet_words;
+        let payload_words = capacity * packet_words + extra_words;
+        let footer = start + PAYLOAD + payload_words;
         let end = (footer + 8 + 7) & !7;
         if end * 4 > self.pool.root_bytes {
             if self.pool.max_entries > MAX_ENTRIES {
-                tracing::error!(end_bytes = end * 4, root_bytes = self.pool.root_bytes,
-                    "Exclusive Native SDMA packet storage exhausted");
+                tracing::error!(
+                    end_bytes = end * 4,
+                    root_bytes = self.pool.root_bytes,
+                    "Exclusive Native SDMA packet storage exhausted"
+                );
             }
             return None;
         }
@@ -485,7 +506,7 @@ impl Recording {
             root_offset: start,
             capacity,
             timeout: self.pool.device.clock.min(u32::MAX as u64) as u32,
-            packet_words,
+            payload_words,
         };
         let write = |index, value| self.bank().write(index * 4, value);
         // This private lease has no GPU readers yet. NOP payload words are not
@@ -646,9 +667,74 @@ impl Recording {
     }
 }
 impl Entry {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_progress(
+        &self,
+        r: &crate::Recorder<'_>,
+        jobs: &dyn Buffer,
+        work: &dyn Buffer,
+        directory: &dyn Buffer,
+        spans: &dyn Buffer,
+        state: &dyn Buffer,
+        bases: [u32; 3],
+        experts: usize,
+        waves: usize,
+    ) {
+        self.prepare_expert_progress(
+            r,
+            jobs,
+            work,
+            Some((directory, spans)),
+            state,
+            bases,
+            experts,
+            waves,
+            4,
+        );
+    }
+    /// Common complete-expert producer. A high notify bit selects one prerecorded
+    /// Decode checkpoint; ordinary positive groups retain the Prefill protocol.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_expert_progress(
+        &self,
+        r: &crate::Recorder<'_>,
+        jobs: &dyn Buffer,
+        work: &dyn Buffer,
+        source_spans: Option<(&dyn Buffer, &dyn Buffer)>,
+        state: &dyn Buffer,
+        bases: [u32; 3],
+        experts: usize,
+        waves: usize,
+        notify: u32,
+    ) {
+        let kernel = r.kernel(
+            "native_sdma_progress",
+            crate::gemm::native_sdma_progress_spv(),
+            0,
+            112,
+        );
+        let pair = |lo: usize, hi: usize| lo as u64 | ((hi as u64) << 32);
+        let pc = [
+            self.root,
+            self.control,
+            jobs.device_addr().unwrap(),
+            work.device_addr().unwrap(),
+            source_spans.and_then(|s| s.0.device_addr()).unwrap_or(0),
+            source_spans.and_then(|s| s.1.device_addr()).unwrap_or(0),
+            self.flag,
+            state.device_addr().unwrap(),
+            pair(self.capacity, PAYLOAD),
+            pair(self.payload_words, self.timeout as usize),
+            pair(bases[0] as usize, bases[1] as usize),
+            pair(bases[2] as usize, experts),
+            pair(notify as usize, 32),
+            pair(64, waves),
+        ];
+        r.dispatch(kernel, &[], 0, bytemuck::cast_slice(&pc), 1);
+    }
     fn nop_payload(&self, bank: &Bank) {
         let mut at = self.root_offset + PAYLOAD;
-        let mut remaining = self.capacity * self.packet_words;
+        let mut remaining = self.payload_words;
         while remaining != 0 {
             let count = remaining.min(16384);
             bank.write(at * 4, ((count - 1) as u32) << 16);

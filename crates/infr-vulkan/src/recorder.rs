@@ -81,6 +81,8 @@ mod expert_address_contract;
 #[cfg(test)]
 #[path = "prefill_hitfirst_contract.rs"]
 mod prefill_hitfirst_contract;
+#[path = "recorder_prefill_stream.rs"]
+pub(crate) mod prefill_stream;
 #[path = "recorder_verify_pair.rs"]
 mod verify_pairs;
 pub(crate) use verify_pairs::baseline_policy as verify_pair_baseline_policy;
@@ -5477,20 +5479,39 @@ impl<'a> Recorder<'a> {
     /// The result is [rows, 2 * out_f], suitable for the common fused Gate/Up activation.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn linear_q8_pair_mrow(
-        &self, a: &dyn Buffer, b: &dyn Buffer, x: &dyn Buffer, y: &dyn Buffer,
-        rows: usize, in_f: usize, out_f: usize,
+        &self,
+        a: &dyn Buffer,
+        b: &dyn Buffer,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        in_f: usize,
+        out_f: usize,
     ) {
         debug_assert!((2..=8).contains(&rows));
         assert_native_k("linear_q8_pair_mrow", in_f);
         let aa = a.device_addr().expect("paired Q8 weight address");
         let ab = b.device_addr().expect("paired Q8 weight address");
-        let pc = [rows as u32, in_f as u32, (2 * out_f) as u32, 0,
-            aa as u32, (aa >> 32) as u32, ab as u32, (ab >> 32) as u32];
+        let pc = [
+            rows as u32,
+            in_f as u32,
+            (2 * out_f) as u32,
+            0,
+            aa as u32,
+            (aa >> 32) as u32,
+            ab as u32,
+            (ab >> 32) as u32,
+        ];
         let (name, spv) = crate::gemm::native_mrow_q8_pair_spv(rows);
         let (name, spv) = self.portable_matrix_kernel(name, spv);
         let k = self.kernel(name, spv, 3, 32);
-        self.dispatch_wide(k, &[Self::vkb(x), Self::vkb(x), Self::vkb(y)], 1,
-            bytemuck::cast_slice(&pc), (2 * out_f) as u32);
+        self.dispatch_wide(
+            k,
+            &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
+            1,
+            bytemuck::cast_slice(&pc),
+            (2 * out_f) as u32,
+        );
     }
 
     /// `-DSTREAMED` twin of [`Self::linear_native_mrow`] (slice A1 build-variant: see

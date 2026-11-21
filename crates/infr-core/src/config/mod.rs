@@ -319,6 +319,9 @@ cfg_struct! {
         /// Other GPU-readable transports retain GU then common Down; false also forces GU
         /// on native SDMA. CPU recovery keeps its complete-hit workspace contract.
         prefill_hit_first_full: bool = true,
+        /// Experimental GPU-only complete-expert waves on qualified native SDMA.
+        /// Decode and whole-layer Prefill lanes are unaffected.
+        prefill_hit_first_stream: bool = false,
         /// Expert copy route; unavailable device capabilities retain the ordinary CU path.
         prefill_gpu_copy_mode: PrefillCopyMode = PrefillCopyMode::Auto,
         /// Keep the streamed-MoE lane pipeline warm across consecutive Prefill chunks. The final

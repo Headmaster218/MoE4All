@@ -1,0 +1,37 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_realtime_clock : require
+layout(local_size_x=64) in;
+layout(buffer_reference,std430,buffer_reference_align=4) coherent volatile buffer W {uint v[];};
+layout(push_constant,std430) uniform P {
+ uint64_t control,flag,state,timeout,work,args;
+ uint wave,min_experts,tail_experts,waves;
+} p;
+uint64_t tick(){uvec2 t=clockRealtime2x32EXT();return uint64_t(t.x)|(uint64_t(t.y)<<32);}
+void main(){
+ if(gl_LocalInvocationIndex!=0u)return;
+ W s=W(p.state),c=W(p.control),f=W(p.flag);for(uint i=16u;i<32u;++i)s.v[i]=0u;
+ uint n=s.v[1],first=s.v[2],end=n;
+ bool bad=s.v[6]!=0u||n>512u||first>n;
+ if(!bad&&f.v[0]==1u){
+  // Reserve enough useful work for each remaining prerecorded wave.
+  // Otherwise a copy-bound stream can spend all early waves on tiny groups
+  // and strand hundreds of experts in the compulsory final wave.
+  uint slots=max(1u,p.waves-p.wave);
+  uint batch=max(max(1u,p.min_experts),(n-first+slots-1u)/slots);
+  uint target=min(n,first+batch);
+  if(n-first<=p.tail_experts||p.wave+1u==p.waves)target=n;
+  uint64_t start=tick();end=atomicAdd(c.v[5],0u);
+  while(end<target){if(c.v[3]!=0u||tick()-start>=p.timeout){bad=true;break;}end=atomicAdd(c.v[5],0u);}
+  if(!bad&&end<=n&&n-end!=0u&&n-end<=p.tail_experts){while(end<n){if(c.v[3]!=0u||tick()-start>=p.timeout){bad=true;break;}end=atomicAdd(c.v[5],0u);}}
+  bad=bad||c.v[3]!=0u||end>n;
+ }
+ if(bad){s.v[0]=0u;s.v[6]=1u;W(p.work).v[0]=3u;atomicOr(f.v[1],0x200u);return;}
+ memoryBarrierBuffer();
+ for(uint m=first;m<end;++m){uint e=s.v[64u+m];if(e>=512u){s.v[0]=0u;s.v[6]=1u;W(p.work).v[0]=3u;atomicOr(f.v[1],0x200u);return;}s.v[16u+e/32u]|=1u<<(e%32u);}
+ // Projection shapes and their indirect X dimensions were prepared once for
+ // the layer. Only the active expert dimension changes between waves.
+ if(p.args!=0ul){W a=W(p.args);for(uint role=0u;role<3u;++role){a.v[15u+role*3u]=end-first;a.v[16u+role*3u]=1u;}}
+ s.v[2]=end;s.v[3]+=uint(end!=first);s.v[4]=end-first;s.v[32u+p.wave+1u]=uint(end<n);
+}

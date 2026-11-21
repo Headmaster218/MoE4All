@@ -4650,6 +4650,31 @@ pub(crate) fn native_sdma_jobs_spv(prefill: bool) -> &'static [u32] {
         LARGE.get_or_init(|| spv_words(bytes))
     }
 }
+pub(crate) fn native_sdma_progress_spv() -> &'static [u32] {
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| {
+        #[cfg(test)]
+        if let Some(root) = std::env::var_os("MOE4ALL_WAVE_SPV_DIR") {
+            return spv_words(
+                &std::fs::read(std::path::PathBuf::from(root).join("native_sdma_progress.spv"))
+                    .expect("explicit wave producer SPV"),
+            );
+        }
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/native_sdma_progress.spv"
+        )))
+    })
+}
+pub(crate) fn prefill_stream_collect_spv() -> &'static [u32] {
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/prefill_stream_collect.spv"
+        )))
+    })
+}
 pub(crate) fn native_sdma_wait_spv() -> &'static [u32] {
     static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
     WORDS.get_or_init(|| {

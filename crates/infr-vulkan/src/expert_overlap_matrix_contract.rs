@@ -772,3 +772,6 @@ fn fair_expert_overlap_matrix() {
         }
     }
 }
+
+#[path = "prefill_stream_contract.rs"]
+mod stream;
