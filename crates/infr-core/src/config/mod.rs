@@ -507,6 +507,10 @@ cfg_struct! {
         f32_mrow: bool = true,
         /// `INFR_NO_F32_V4` (inverted).
         f32_v4: bool = true,
+        /// Long-K narrow-output F32 split count. Zero disables; None uses qualified shapes.
+        f32_narrow_split: Option<u32> = None,
+        /// Independent Decode shared branches join Hit/transfer overlap; false keeps the legacy admission policy.
+        decode_plain_shared: bool = true,
         /// `INFR_MOE_SMALL_M` (`tier::EnvRows`, clamped 0..=64 by the accessor — an unclamped
         /// override trips the amdgpu ring watchdog).
         moe_small_m: usize = 8,

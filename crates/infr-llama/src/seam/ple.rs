@@ -1,4 +1,4 @@
-//! Qwen3.8 PLE host tier: hash a token's short n-gram context and gather the selected rows from
+//! Shared PLE/Engram host tier: hash a token's short n-gram context and gather selected rows from
 //! the mmap-backed GGUF table. The table is intentionally never uploaded or fully materialized.
 
 use crate::Config;
@@ -67,6 +67,8 @@ impl PleTicket {
 pub(super) struct PleRows {
     values: Option<Vec<f32>>,
     pool: Arc<PleOutputPool>,
+    #[cfg(test)]
+    gather_parallel: bool,
 }
 
 impl PleRows {
@@ -76,6 +78,8 @@ impl PleRows {
         Self {
             values: Some(values),
             pool,
+            #[cfg(test)]
+            gather_parallel: false,
         }
     }
 
@@ -185,6 +189,7 @@ impl PleWorker {
                 g,
                 engram.head_dim,
                 engram.required_rows(),
+                single_row_parallel,
             )?));
         }
         if !cfg.qwen4exp || !cfg.ple_layers.iter().any(|&v| v) {
@@ -211,8 +216,13 @@ impl PleWorker {
 
     /// Same bounded worker, source sorting, dequantization and output pool as FlashNext.
     /// Model-specific hashing stays outside the I/O service.
-    pub(super) fn for_rows(g: &Gguf, row_dim: usize, required_rows: u64) -> Result<Self> {
-        Self::for_table(g, row_dim, required_rows, None, false)
+    pub(super) fn for_rows(
+        g: &Gguf,
+        row_dim: usize,
+        required_rows: u64,
+        single_row_parallel: bool,
+    ) -> Result<Self> {
+        Self::for_table(g, row_dim, required_rows, None, single_row_parallel)
     }
 
     fn for_table(
@@ -630,6 +640,10 @@ impl WorkerState {
                     && !independent_batch
                     && !multirow_span
                     && self.groups.len() >= self.gather_threads * 2));
+        #[cfg(test)]
+        {
+            out.gather_parallel = parallel;
+        }
         let residency = (queued_ns.is_some() && rows <= infr_core::backend::MAX_DECODE_ROWS)
             .then(|| probe_source_residency(&self.table, self.row_bytes, &self.groups))
             .flatten();
@@ -977,6 +991,10 @@ fn ple_row_indices(
 }
 
 #[cfg(test)]
+#[path = "ple_lookup_bench.rs"]
+mod lookup_bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1011,7 +1029,7 @@ mod tests {
     #[test]
     fn lookup_row_jobs_share_worker_and_keep_two_site_output_order() {
         let (_file, g) = row_table_fixture();
-        let worker = PleWorker::for_rows(&g, 32, 8).unwrap();
+        let worker = PleWorker::for_rows(&g, 32, 8, true).unwrap();
         // Two tokens, two injection sites each, including duplicate source rows.
         let ids = vec![7, 1, 7, 4, 2, 0, 2, 1];
         let result = worker.submit_rows(ids.clone(), 2).unwrap().wait().unwrap();
@@ -1048,6 +1066,45 @@ mod tests {
                 .unwrap();
             assert!(masked.as_slice()[..32].iter().all(|&v| v == 0.0));
             assert_eq!(masked.as_slice()[32], 192.0);
+        }
+    }
+
+    #[test]
+    fn single_token_lookup_parallel_matches_serial_with_duplicates_and_image_mask() {
+        let (_file, g) = row_table_fixture();
+        let serial = PleWorker::for_rows(&g, 32, 8, false).unwrap();
+        let parallel = PleWorker::for_rows(&g, 32, 8, true).unwrap();
+        // Eight unique rows cross the existing four-thread pool's small-job threshold.
+        // Duplicates and an image row retain their output positions in either mode.
+        let ids = vec![7, 0, 6, 1, 5, 2, 4, 3, 7, 1, 0];
+        let mut live = vec![true; ids.len()];
+        live[10] = false;
+        for _ in 0..4 {
+            let job = || JobInput::Rows {
+                ids: ids.clone(),
+                live: Some(live.clone()),
+                token_rows: 1,
+            };
+            let a = serial.submit_input(job()).unwrap().wait().unwrap();
+            let b = parallel.submit_input(job()).unwrap().wait().unwrap();
+            assert!(!a.gather_parallel);
+            assert_eq!(
+                b.gather_parallel,
+                std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+            );
+            assert_eq!(a.as_slice(), b.as_slice());
+            for (i, &row) in ids.iter().enumerate() {
+                for d in 0..32 {
+                    assert_eq!(
+                        b.as_slice()[i * 32 + d],
+                        if live[i] {
+                            (row * 32 + d as u64) as f32
+                        } else {
+                            0.0
+                        }
+                    );
+                }
+            }
         }
     }
 

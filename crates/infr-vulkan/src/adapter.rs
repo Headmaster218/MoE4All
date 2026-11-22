@@ -1200,6 +1200,7 @@ struct ScratchPool {
     buffers: HashMap<ScratchKey, Box<dyn Buffer>>,
     in_use: HashSet<ScratchKey>,
     needs_compaction: bool,
+    recording_only: bool,
 }
 
 struct PagedMmqScratch {
@@ -1238,6 +1239,26 @@ enum PagedMoeScratch {
 }
 
 impl ScratchPool {
+    /// Borrow existing storage solely for scoped operator lowering. No GPU allocation,
+    /// growth or ownership change is permitted through this view.
+    fn scoped_recording_aliases(&self, tags: &[&'static str]) -> Result<Self> {
+        let mut buffers = HashMap::with_capacity(self.buffers.len());
+        for (&key, buffer) in &self.buffers {
+            if !tags.contains(&key.0) {
+                continue;
+            }
+            // The parent is immutably borrowed through the complete recording scope;
+            // its entries were acquired before recording and outlive GPU submission.
+            let alias = unsafe { crate::as_vk_buf(buffer.as_ref())?.recording_alias() };
+            buffers.insert(key, Box::new(alias) as Box<dyn Buffer>);
+        }
+        Ok(Self {
+            buffers,
+            in_use: self.buffers.keys().copied().collect(),
+            needs_compaction: false,
+            recording_only: true,
+        })
+    }
     /// Start a new recording after the previous execute has fully drained. Compact here as well as
     /// at the success tail so an execute that returned through an error path cannot leave several
     /// capacities resident for the rest of the phase. Unchanged capacities skip the scan.
@@ -1264,6 +1285,11 @@ impl ScratchPool {
             return Ok(key);
         }
 
+        if self.recording_only {
+            return Err(be(format!(
+                "shared operator scratch '{tag}' was not prepared before overlap"
+            )));
+        }
         // Mark before releasing old capacities or attempting an allocation so errors stay dirty.
         self.needs_compaction = true;
         // No command in this execute references this tag yet, so capacities inherited from the
@@ -1326,6 +1352,11 @@ impl ScratchPool {
             let key = if let Some(key) = reusable {
                 key
             } else {
+                if self.recording_only {
+                    return Err(be(format!(
+                        "shared batch scratch '{tag}' was not prepared before overlap"
+                    )));
+                }
                 self.needs_compaction = true;
                 if !self.in_use.iter().any(|(candidate, _)| *candidate == tag) {
                     self.buffers.retain(|(candidate, _), _| *candidate != tag);
@@ -2442,6 +2473,11 @@ fn paged_mmq_scratch_requests(
 fn paged_moe_scratch_requests(be_: &VulkanBackend, graph: &Graph) -> Vec<(&'static str, usize)> {
     let mut maxima = HashMap::<&'static str, usize>::new();
     for (index, shared) in paged_moe_shared_candidates(graph, false).filter(|(_, s)| s.dense) {
+        if (shared.gate.is_none() || shared.work.is_some())
+            && !be_.cfg().kernels.vulkan.decode_plain_shared
+        {
+            continue;
+        }
         let Op::MoeFfn {
             x, ne, n_ff_exp, ..
         } = graph.ops[index]
@@ -2449,7 +2485,8 @@ fn paged_moe_scratch_requests(be_: &VulkanBackend, graph: &Graph) -> Vec<(&'stat
             unreachable!()
         };
         let rows = graph.desc(x).numel() / ne as usize;
-        for (tag, bytes) in moe_compute::DenseShared::requests(rows, ne as usize, n_ff_exp as usize)
+        for (tag, bytes) in
+            moe_compute::DenseShared::requests(graph, shared, rows, ne as usize, n_ff_exp as usize)
         {
             record_scratch_max(&mut maxima, tag, bytes);
         }
@@ -2993,6 +3030,26 @@ fn indexed_cache_scratch_requests(graph: &Graph) -> Result<Vec<(&'static str, us
     Ok(requests)
 }
 
+fn f32_narrow_split_for(
+    be_: &VulkanBackend,
+    dt: infr_core::DType,
+    rows: usize,
+    k: usize,
+    n: usize,
+    offset: usize,
+) -> Option<usize> {
+    if dt != infr_core::DType::F32 || offset != 0 || !be_.cfg().kernels.vulkan.f32_v4 {
+        return None;
+    }
+    crate::recorder::narrow_split::choice(
+        k,
+        n,
+        rows,
+        be_.cfg().kernels.vulkan.f32_narrow_split,
+        be_.measured_decode_kernel_device(),
+    )
+}
+
 fn paged_phase_scratch_requests(
     be_: &VulkanBackend,
     graph: &Graph,
@@ -3021,6 +3078,9 @@ fn paged_phase_scratch_requests(
             }
             let (m, in_f, out_f) = (*m as usize, *in_f as usize, *out_f as usize);
             let dt = graph.desc(*weight).dtype;
+            if let Some(splits) = f32_narrow_split_for(be_, dt, m, in_f, out_f, *w_off as usize) {
+                record_scratch_max(&mut maxima, "f32_narrow_part", splits * out_f * 4);
+            }
             // Fixed projections execute inside the same GPU-owned Prefill as the experts.
             // Reserve their shape-dependent GEMM temporaries before acquiring ownership too;
             // a smaller warmup cannot supply the next block's larger split-K partials.
@@ -4941,6 +5001,13 @@ fn lower_op(
             }
             let (w, xb, y) = (r(*weight)?, r(*x)?, r(*dst)?);
             let dt = graph.desc(*weight).dtype;
+            if wsub.is_none() && !fused_add.contains_key(&op_idx) {
+                if let Some(splits) = f32_narrow_split_for(be_, dt, m, in_f, out_f, w_off) {
+                    let key = pooled(pool, be_, "f32_narrow_part", splits * out_f * 4)?;
+                    rec.linear_f32_split(w, xb, pool[&key].as_ref(), y, in_f, out_f, splits);
+                    return Ok(());
+                }
+            }
             // Dense layer streaming: the weight lives in a `bufferDeviceAddress` arena pool (see
             // the `wsub` param doc). The op reads the arena by 64-bit address (`arena_addr`), with
             // the op's own `w_off` (a fused-qkv slice offset, usually 0) riding on top as a
@@ -12368,6 +12435,11 @@ impl GraphSetupAnalysis {
             && !graph.independent_rows
             && crate::recorder::shared_iq2_verify_fusion_allowed(be_);
         for (op_idx, shared) in self.shared_candidates(shared_slot_disabled, allow_verify_iq2_nr8) {
+            if (shared.gate.is_none() || shared.work.is_some())
+                && !be_.cfg().kernels.vulkan.decode_plain_shared
+            {
+                continue;
+            }
             let Op::MoeFfn {
                 x, ne, gate_exps, ..
             } = &graph.ops[op_idx]
@@ -12381,7 +12453,13 @@ impl GraphSetupAnalysis {
                     crate::pager::buffer_identity(gbuf),
                 )
             });
-            if paged || resident_shared::eligible(be_, graph, op_idx, scratch, bindings) {
+            // New plain/general admission is paged-Decode scheduling only. Keep fully
+            // resident layers on their original graph and qualified Qwen fast paths.
+            if paged
+                || (shared.work.is_none()
+                    && shared.gate.is_some()
+                    && resident_shared::eligible(be_, graph, op_idx, scratch, bindings))
+            {
                 if paged && allow_verify_iq2_nr8 && paged_moe_shared_at(graph, op_idx).is_none() {
                     static VERIFY_SHARED_FUSION_LOGGED: AtomicBool = AtomicBool::new(false);
                     if !VERIFY_SHARED_FUSION_LOGGED.swap(true, Ordering::Relaxed) {
@@ -12397,7 +12475,7 @@ impl GraphSetupAnalysis {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 paged_moe_shared.insert(op_idx, shared);
-                skip.extend(op_idx + 1..op_idx + 7);
+                skip.extend(op_idx + 1..op_idx + 1 + shared.tail_ops);
             }
         }
         Ok(paged_moe_shared)
@@ -19731,17 +19809,29 @@ fn prefetch_next_moe_layer<'a>(
 /// arena+window hop with `out_f = 2*nff` and the activation splits gate|up per row exactly like
 /// the resident fused arms. `rows`/`n_used` are general (not hardcoded to llama4's rows=1/
 /// n_used=1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct PagedMoeShared {
-    gate_inp: TensorId,
-    gate: TensorId,
+    gate_inp: Option<TensorId>,
+    gate: Option<TensorId>,
     wgate: TensorId,
     wup: TensorId,
     wdown: TensorId,
     dst: TensorId,
     // Dense multi-row Q8 retains its weight reuse instead of adding one GEMV per token.
     dense: bool,
+    dtype: infr_core::DType,
+    clamp: Option<f32>,
+    routed_clamp: Option<f32>,
+    tail_ops: usize,
+    work: Option<shared_work::Branch>,
 }
+
+#[path = "adapter_shared_work.rs"]
+mod shared_work;
+
+#[path = "adapter_plain_shared.rs"]
+mod plain_shared;
+use plain_shared::at as paged_moe_plain_shared_at;
 
 fn paged_moe_shared_candidates(
     graph: &Graph,
@@ -19759,21 +19849,33 @@ fn paged_moe_shared_candidates_with_policy(
     if !disabled {
         // Backward value liveness, rather than global reference counts: the runner deliberately
         // reuses logical FFN scratch across layers. A later overwrite ends this value's lifetime.
-        let mut live = HashSet::new();
+        let mut live = graph.outputs.iter().copied().collect::<HashSet<_>>();
         for index in (0..graph.ops.len()).rev() {
-            if index >= 6 && matches!(graph.ops[index], Op::MoeSharedExpertAdd { .. }) {
-                let start = index - 6;
+            let tail_ops = match graph.ops[index] {
+                Op::MoeSharedExpertAdd { .. } => Some(6),
+                Op::Add { .. } => Some(5),
+                _ => None,
+            };
+            let start = tail_ops
+                .and_then(|n| index.checked_sub(n))
+                .filter(|&i| matches!(graph.ops[i], Op::MoeFfn { .. }))
+                .or_else(|| tail_ops.and_then(|_| shared_work::tail_source(graph, index)));
+            if let Some(start) = start {
                 if let Some(shared) =
                     paged_moe_shared_at_with_policy(graph, start, allow_verify_iq2_nr8)
                 {
-                    let private = graph.ops[start..=index]
-                        .iter()
-                        .flat_map(|op| op.io_inline().1)
-                        .filter(|id| *id != shared.gate && *id != shared.dst)
-                        .all(|id| {
-                            graph.tensors[id.0 as usize].kind == TensorKind::Internal
-                                && !live.contains(&id)
-                        });
+                    let private = start + shared.tail_ops == index
+                        && graph.ops[start..=index]
+                            .iter()
+                            .flat_map(|op| op.io_inline().1)
+                            .filter(|id| {
+                                (shared.work.is_some() || Some(*id) != shared.gate)
+                                    && *id != shared.dst
+                            })
+                            .all(|id| {
+                                graph.tensors[id.0 as usize].kind == TensorKind::Internal
+                                    && !live.contains(&id)
+                            });
                     if private {
                         admitted.insert(start);
                     }
@@ -19809,6 +19911,18 @@ fn paged_moe_shared_at_with_policy(
     op_idx: usize,
     allow_verify_iq2_nr8: bool,
 ) -> Option<PagedMoeShared> {
+    paged_moe_shared_legacy_at_with_policy(graph, op_idx, allow_verify_iq2_nr8)
+        .or_else(|| shared_work::at(graph, op_idx))
+}
+
+fn paged_moe_shared_legacy_at_with_policy(
+    graph: &Graph,
+    op_idx: usize,
+    allow_verify_iq2_nr8: bool,
+) -> Option<PagedMoeShared> {
+    if let Some(shared) = paged_moe_plain_shared_at(graph, op_idx) {
+        return Some(shared);
+    }
     let Op::MoeFfn {
         x,
         gate_exps,
@@ -19996,13 +20110,18 @@ fn paged_moe_shared_at_with_policy(
         return None;
     }
     Some(PagedMoeShared {
-        gate_inp: *gate_inp,
-        gate: *gate,
+        gate_inp: Some(*gate_inp),
+        gate: Some(*gate),
         wgate: *wgate,
         wup: *wup,
         wdown: *wdown,
         dst: *dst,
         dense,
+        dtype: infr_core::DType::Q8_0,
+        clamp: None,
+        routed_clamp: None,
+        tail_ops: 6,
+        work: None,
     })
 }
 
@@ -20064,8 +20183,10 @@ fn execute_paged_moe<'a>(
     let n_slots = rows * n_used;
     let dense_shared = shared
         .filter(|s| s.dense)
-        .map(|s| moe_compute::DenseShared::prepare(be_, pool, s, rows, ne, nff))
+        .map(|s| moe_compute::DenseShared::prepare(be_, graph, pool, s, rows, ne, nff))
         .transpose()?;
+    let mut dense_pending = dense_shared.is_some();
+    let decode_shared = shared_work::decode_rows(graph, *x, ne);
     let shared = shared.filter(|s| !s.dense);
     // MoE has no cross-row recurrence. The same per-row hit/miss masks used by parallel decode are
     // therefore valid for a short causal VERIFY batch too; attention and DeltaNet remain on their
@@ -20340,11 +20461,19 @@ fn execute_paged_moe<'a>(
         if let Some(shared) = shared {
             // One scalar raw gate logit per row. It is independent of top-k and remains a tiny
             // dense F32 projection; only the three large shared matrices join the routed slots.
-            rc.linear_f32(r(shared.gate_inp)?, r(*x)?, r(shared.gate)?, rows, ne, 1);
+            rc.linear_f32(
+                r(shared.gate_inp.unwrap())?,
+                r(*x)?,
+                r(shared.gate.unwrap())?,
+                rows,
+                ne,
+                1,
+            );
         }
-        if ps.gpu_route.is_none() {
+        if ps.gpu_route.is_none() && !decode_shared {
             if let Some(dense) = &dense_shared {
                 dense.record(rc, pool, r, r(*x)?)?;
+                dense_pending = false;
             }
         }
     }
@@ -20860,7 +20989,26 @@ fn execute_paged_moe<'a>(
         drop(independent);
         if resume_ids.is_none() {
             if let Some(dense) = &dense_shared {
-                dense.record(rc, pool, r, xb)?;
+                if route.control.len_bytes() == crate::recorder::RESIDENT_CONTROL_BYTES {
+                    rc.end_conditional();
+                    // Ready input is independent of successful cache admission. This
+                    // also computes Shared once before an all-miss CPU recovery, while
+                    // unreached later layers cannot overwrite the private workspace.
+                    let input_ready = if route.ordinal == 0 {
+                        crate::recorder::RESIDENT_SEED_WORD
+                    } else {
+                        5 + (route.ordinal as usize - 1) * 2
+                    };
+                    rc.begin_immutable_conditional_at(route.control.as_ref(), input_ready);
+                    dense.record(rc, pool, r, xb)?;
+                    rc.end_conditional();
+                    rc.begin_immutable_conditional_at(
+                        route.control.as_ref(),
+                        5 + route.ordinal as usize * 2 + usize::from(route.notice.is_some()),
+                    );
+                } else {
+                    dense.record(rc, pool, r, xb)?;
+                }
             }
         }
         if let Some(plan) = &splitk_plan {
@@ -20959,7 +21107,7 @@ fn execute_paged_moe<'a>(
             pool[&wts].as_ref(),
             pool[&ids_key].as_ref(),
             down_scale.map(&r).transpose()?,
-            shared.map(|sh| r(sh.gate)).transpose()?,
+            shared.and_then(|sh| sh.gate).map(&r).transpose()?,
             if let Some(sh) = shared {
                 r(sh.dst)?
             } else {
@@ -21197,8 +21345,8 @@ fn execute_paged_moe<'a>(
         && precomputed_hit_masks.is_none()
         && (rows == 1 || row_hit_masks)
         && matches!(&moe_scratch, PagedMoeScratch::Small(_))
-        && !*fused_gate_up
-        && !*weight_before
+        && (!*fused_gate_up || (decode_shared && dense_shared.is_some()))
+        && (!*weight_before || (decode_shared && dense_shared.is_some()))
         && stage_ids.len() == n_slots
         && n_used <= u32::BITS as usize
         && rows <= MOE_HIT_FIRST_MAX_ROWS
@@ -21221,7 +21369,7 @@ fn execute_paged_moe<'a>(
         let any_miss = miss_masks[..rows].iter().any(|&mask| mask != 0);
         // Without a shared expert, an empty hit set still has no useful first-stage work. With
         // one, shared-only is useful work and overlaps the all-miss host promotion as requested.
-        if any_miss && (any_hit || shared.is_some()) {
+        if any_miss && (any_hit || shared.is_some() || dense_shared.is_some()) {
             let mut hit_ids = [0u32; MOE_HIT_FIRST_MAX_SLOTS];
             let mut miss_ids = [0u32; MOE_HIT_FIRST_MAX_SLOTS];
             let mut hit_count = 0usize;
@@ -21317,13 +21465,19 @@ fn execute_paged_moe<'a>(
                     sess.touch_routed_hits(&[gate_id, up_id, down_id], &hit_ids[..hit_count])?;
                     None
                 } else if role_batches_open && hit_count > 0 {
+                    let roles = [
+                        (gate_id, &hit_ids[..hit_count]),
+                        (up_id, &hit_ids[..hit_count]),
+                        (down_id, &hit_ids[..hit_count]),
+                    ];
+                    let packed_roles = [roles[0], roles[2]];
                     Some(sess.push_roles_cpu(
                         be_,
-                        &[
-                            (gate_id, &hit_ids[..hit_count]),
-                            (up_id, &hit_ids[..hit_count]),
-                            (down_id, &hit_ids[..hit_count]),
-                        ],
+                        if *fused_gate_up {
+                            &packed_roles
+                        } else {
+                            &roles
+                        },
                         false,
                     )?)
                 } else {
@@ -21368,7 +21522,9 @@ fn execute_paged_moe<'a>(
                         true,
                     )?
                 };
-                let up_hit_w = if let Some(windows) = sparse_hit_windows {
+                let up_hit_w = if *fused_gate_up {
+                    gate_hit_w
+                } else if let Some(windows) = sparse_hit_windows {
                     windows[1]
                 } else {
                     stage_and_window(
@@ -21401,22 +21557,20 @@ fn execute_paged_moe<'a>(
                 let PagedMoeScratch::Small(scratch) = &moe_scratch else {
                     unreachable!("hit-first path always uses small-m scratch")
                 };
-                let (gbuf, ubuf, abuf, ybuf) = (
-                    scratch.gbuf,
-                    scratch
-                        .ubuf
-                        .expect("hit-first excludes fused gate/up scratch"),
-                    scratch.abuf,
-                    scratch.ybuf,
-                );
+                let (gbuf, ubuf, abuf, ybuf) =
+                    (scratch.gbuf, scratch.ubuf, scratch.abuf, scratch.ybuf);
                 let rec2 = rec.as_ref().expect("segment always Some between ops");
                 narrow_hit_activation = rows == 1
+                    && !*fused_gate_up
+                    && !*weight_before
                     && miss_count == 1
                     && nff.is_multiple_of(64)
                     && matches!(act, Activation::Silu);
                 if !narrow_hit_activation {
                     rec2.zero(pool[&gbuf].as_ref(), physical_slots * gu_width);
-                    rec2.zero(pool[&ubuf].as_ref(), physical_slots * nff);
+                    if let Some(up) = ubuf {
+                        rec2.zero(pool[&up].as_ref(), physical_slots * nff);
+                    }
                 }
                 // Hit Down and miss Down/result-copy cover every routed/shared output slot.
                 rec2.arena_stream_barrier();
@@ -21438,12 +21592,12 @@ fn execute_paged_moe<'a>(
                     used: n_used,
                     slots: physical_slots,
                     act: *act,
-                    weight_before: false,
+                    weight_before: *weight_before,
                     clamp: *swiglu_clamp,
                 };
                 let buffers = moe_compute::SmallBuffers {
                     gate: pool[&gbuf].as_ref(),
-                    up: Some(pool[&ubuf].as_ref()),
+                    up: ubuf.map(|key| pool[&key].as_ref()),
                     activation: pool[&abuf].as_ref(),
                     output: pool[&ybuf].as_ref(),
                 };
@@ -21502,6 +21656,13 @@ fn execute_paged_moe<'a>(
                     )?;
                     ffn.down(buffers, project)?;
                 }
+                if dense_pending {
+                    dense_shared
+                        .as_ref()
+                        .unwrap()
+                        .record(rec2, pool, r, r(*x)?)?;
+                    dense_pending = false;
+                }
                 promotion_probe = Some(submit_prefill_compute(be_, rec, ps, pool)?);
                 let fresh = be_.recorder()?;
                 fresh.seed_barrier();
@@ -21557,6 +21718,17 @@ fn execute_paged_moe<'a>(
                     != (1u32 << stage_ids.len()) - 1
         };
     let mut pipelined_gate_up = None;
+    if dense_pending && decode_shared {
+        let rc = rec.as_ref().expect("decode shared recorder");
+        dense_shared.as_ref().unwrap().record(rc, pool, r, r(*x)?)?;
+        if !stage_ids.is_empty() {
+            promotion_probe = Some(submit_prefill_compute(be_, rec, ps, pool)?);
+            let fresh = be_.recorder()?;
+            fresh.seed_barrier();
+            fresh.arena_stream_barrier();
+            *rec = Some(fresh);
+        }
+    }
     let roles_batched = if role_batches_preopened {
         true
     } else if down_overlap {
@@ -21597,12 +21769,19 @@ fn execute_paged_moe<'a>(
                 (up_id, stage_ids.as_slice()),
                 (down_id, stage_ids.as_slice()),
             ];
+            let packed_roles = [roles[0], roles[2]];
             guard
                 .as_mut()
                 .expect("paged execution requires a session")
                 .push_roles_cpu(
                     be_,
-                    if down_overlap { &roles[..2] } else { &roles },
+                    if *fused_gate_up {
+                        &packed_roles
+                    } else if down_overlap {
+                        &roles[..2]
+                    } else {
+                        &roles
+                    },
                     touch_all,
                 )?
         };
@@ -22051,7 +22230,7 @@ fn execute_paged_moe<'a>(
         rec2.moe_accumulate_shared_cpu(
             pool[&ybuf].as_ref(),
             pool[&wts].as_ref(),
-            r(shared.gate)?,
+            r(shared.gate.unwrap())?,
             dstb,
             pool[&result].as_ref(),
             ne,
@@ -22065,7 +22244,7 @@ fn execute_paged_moe<'a>(
             pool[&wts].as_ref(),
             pool[&ids_key].as_ref(),
             down_scale.map(&r).transpose()?,
-            shared.map(|sh| r(sh.gate)).transpose()?,
+            shared.and_then(|sh| sh.gate).map(&r).transpose()?,
             dstb,
             ne,
             n_used,

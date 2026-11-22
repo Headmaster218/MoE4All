@@ -2114,6 +2114,7 @@ fn main() {
         // audit by name.
         ("linear_f32r", "linear_f32r", &[]),
         ("linear_f32r", "linear_f32r_v4", &["-DVEC4"]),
+        ("linear_f32_split", "linear_f32_split", &[]),
         ("linear_f32r", "linear_f32r_mrow8", &["-DMROW=8"]),
         (
             "linear_f32r",

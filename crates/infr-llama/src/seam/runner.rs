@@ -9312,6 +9312,7 @@ fn generate_dense_backend_inner(
                     m_post_norm,
                 } => {
                     let mc = c.moe.expect("diffusion-gemma layer without MoeConfig");
+                    let shared_start = g.ops.len();
                     // Dense branch (the "shared expert"): GELU-par gate/up/down on `hn` (already
                     // ffn_norm(attn_out) from above), then its own post-norm. `act` is Gelu here —
                     // gemma implies it (see the `act` computation above). `fused_gu`: one wide
@@ -9385,6 +9386,18 @@ fn generate_dense_backend_inner(
                         dim: ne as u32,
                         eps,
                     });
+                    // Keep the independent dense branch adjacent to its routed sibling.
+                    // The common paged scheduler runs it with hits while misses are moving;
+                    // CPU/non-paged execution retains the same independent mathematical DAG.
+                    let shared_ops = if batch == 1
+                        || (independent_rows
+                            && g.sequence_spans.len() == batch
+                            && g.sequence_spans.iter().all(|span| span.rows == 1))
+                    {
+                        g.ops.split_off(shared_start)
+                    } else {
+                        Vec::new()
+                    };
                     // Router's OWN input: rmsnorm_noscale(attn_out) · 1/√ne · ffn_gate_inp.scale —
                     // reads the UNNORMED post-attention residual `hidden`, NOT `hn` (neither FFN
                     // branch's normed input). `router_ones` is the weightless full-width RMSNorm
@@ -9447,6 +9460,7 @@ fn generate_dense_backend_inner(
                         swiglu_clamp: None,
                         expert_ids: None,
                     });
+                    g.ops.extend(shared_ops);
                     g.push(Op::RmsNorm {
                         x: moe_out,
                         weight: m_post_norm,

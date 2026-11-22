@@ -28,6 +28,13 @@ pub(crate) mod owned_topk;
 #[path = "recorder_expert_groups.rs"]
 pub(crate) mod expert_groups;
 
+#[path = "recorder_narrow_split.rs"]
+pub(crate) mod narrow_split;
+
+#[cfg(test)]
+#[path = "recorder_three_probe_tests.rs"]
+pub(crate) mod three_probe_tests;
+
 #[path = "recorder_owned_role_pipeline.rs"]
 pub(crate) mod owned_role_pipeline;
 
@@ -18039,7 +18046,9 @@ impl<'a> Recorder<'a> {
             && self.be.use_expert_grid_buffer(in_f, out_f, rows))
             || self.be.use_low_bit_expert_grid(dtype, in_f, out_f, rows)
         {
-            let nr = self.be.expert_grid_nr_for(dtype);
+            let nr = self
+                .be
+                .expert_grid_nr_for(dtype, in_f, out_f, rows, x_per_slot);
             if let (Some(grid), Some((name, spv))) = (
                 self.be.expert_grid(dtype),
                 crate::gemm::native_idm_optimized_spv(dtype, nr, true, paged),

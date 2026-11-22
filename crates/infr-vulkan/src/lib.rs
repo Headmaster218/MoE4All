@@ -3869,7 +3869,14 @@ impl VulkanBackend {
             })
     }
 
-    pub(crate) fn expert_grid_nr_for(&self, dtype: infr_core::DType) -> u32 {
+    pub(crate) fn expert_grid_nr_for(
+        &self,
+        dtype: infr_core::DType,
+        k: usize,
+        n: usize,
+        rows: usize,
+        per_slot: bool,
+    ) -> u32 {
         if matches!(
             dtype,
             infr_core::DType::Iq1M | infr_core::DType::Iq2Xxs | infr_core::DType::Iq2Xs
@@ -3879,7 +3886,18 @@ impl VulkanBackend {
                 .vulkan
                 .gemv
                 .id_grid_buffer_nr
-                .unwrap_or(1)
+                .unwrap_or_else(|| {
+                    if self.measured_decode_kernel_device()
+                        && per_slot
+                        && rows == 1
+                        && (k, n) == (2304, 5120)
+                        && matches!(dtype, infr_core::DType::Iq2Xxs | infr_core::DType::Iq2Xs)
+                    {
+                        4
+                    } else {
+                        1
+                    }
+                })
         } else {
             self.expert_grid_buffer_nr()
         }
