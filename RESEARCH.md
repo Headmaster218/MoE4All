@@ -2,24 +2,36 @@
 kind: index
 status: current
 scope: research-and-performance-models
-last_verified: 2026-11-06
+last_verified: 2026-11-18
 ---
 
 # 理论研究与性能方法
 
 这里汇总 MoE4All 开发过程中已在本仓库公开记录的分析模型、实验方法与设计判断。每项保留摘要，并链接到完整推导、数据和实现记录；原文中的日期、模型及硬件条件仍然有效。
 
-## 1. 专家缓存容量与命中率
+## 1. Decode：专家缓存容量与命中率
 
 **问题：多给专家缓存一些显存，能少搬多少专家？**
 
 对真实任务的专家访问序列进行 LRU 离线回放，得到缓存有效容量与 Miss 率之间的非线性关系，再用连续分段指数函数压缩曲线。在这份 FlashNext 序列中，16 GiB 缓存的 Miss 率约为 11.96%，24 GiB 约为 3.86%。这里的容量是专家实际可用空间，不是显卡总容量。
 
+研究对象是普通 Decode：LRU 随访问持续更新，考察缓存容量如何影响逐次访问的命中与缺失。
+
 这份研究适合分析 KV、MTP 和临时工作区挤占缓存的代价，也可作为资源分配模型的输入。它是固定访问序列的容量回放，不是所有模型的通用命中率公式。
 
 [完整曲线、拟合公式与误差](documentation/evidence/benchmarks/2026-10-11-flashnext-expert-cache-capacity.md) · [机器可读参数](documentation/evidence/benchmarks/assets/2026-10-11-flashnext-expert-cache/fit-summary.json)
 
-## 2. 异构设备如何分配模型层
+## 2. Prefill：专家池比例、ubatch 与整块命中率
+
+**问题：池中已经有专家时，开始一个不同长度的 Prefill 块，能覆盖多少权重需求？**
+
+这是一项独立于 Decode 容量曲线的研究：同时改变专家池占总专家权重的比例和 ubatch 长度，统计整个块所需的去重权重字节中，有多少在块开始前已经驻留。块内冻结缓存，不将后来搬入的专家计为初始命中，得到 `H_prefill(池比例, ubatch)` 等高曲面。
+
+多个随机起点的均值、中位数与截尾结果收敛成一张最终共识图。当前使用历史 Decode 路由构造假想 Prefill 块，研究对象是 Prefill，但尚不是实际 Prefill 路由或吞吐测试。结果用于分析整块缓存覆盖与权重搬运摊销。
+
+[Prefill 专家池比例、ubatch 与整块初始命中率](documentation/evidence/benchmarks/2026-11-17-prefill-expert-cache-hit-rate.md)
+
+## 3. 异构设备如何分配模型层
 
 **问题：两张显存或带宽不同的卡，应该各承担多少层？**
 
@@ -29,7 +41,7 @@ last_verified: 2026-11-06
 
 [多卡层数配比公式与算例](documentation/evidence/benchmarks/2026-10-11-flashnext-expert-cache-capacity.md#多卡层数配比)
 
-## 3. 看关键路径，而不是把耗时直接相加
+## 4. 看关键路径，而不是把耗时直接相加
 
 **问题：一个模块更快了，为什么整轮速度没有变？**
 
@@ -39,7 +51,7 @@ last_verified: 2026-11-06
 
 [GPU 驻留与交接专项记录](documentation/evidence/campaigns/qwen38/2026-10-11-gpu-resident-handoff.md) · [计算与传输的条件分析](documentation/evidence/campaigns/qwen38/2026-10-23-cpu-expert-offload.md)
 
-## 4. Prefill 的 ubatch、lane 与传输重叠
+## 5. Prefill 的 ubatch、lane 与传输重叠
 
 **问题：更大的 ubatch、更多的 lane，为什么不总是更快？**
 
@@ -49,7 +61,7 @@ ubatch 影响一次处理的 token 数、激活与运行时空间，以及需要
 
 [Prefill 性能回退专项](documentation/evidence/campaigns/qwen38/2026-09-24-long-prefill-regression.md) · [运行时资源生命周期](documentation/architecture/memory/runtime-resource-lifecycle.md)
 
-## 5. CPU 算专家，还是传给 GPU？
+## 6. CPU 算专家，还是传给 GPU？
 
 **问题：CPU 能否在 GPU 计算命中专家时，把 Miss 专家顺便算完？**
 
@@ -59,7 +71,7 @@ ubatch 影响一次处理的 token 数、激活与运行时空间，以及需要
 
 [CPU 专家计算的模型、历史测试与边界](documentation/evidence/campaigns/qwen38/2026-10-23-cpu-expert-offload.md)
 
-## 6. MTP 的收益来自哪里
+## 7. MTP 的收益来自哪里
 
 **问题：一次预测多个 token，为什么仍可能比普通 Decode 慢？**
 

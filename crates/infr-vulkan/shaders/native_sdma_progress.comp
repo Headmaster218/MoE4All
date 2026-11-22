@@ -1,0 +1,104 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_realtime_clock : require
+// Shared complete-expert producer. Prefill groups or one prerecorded Decode
+// checkpoint; copy operands are transposed from role-major notices.
+layout(local_size_x=64) in;
+layout(buffer_reference,std430,buffer_reference_align=4) coherent volatile buffer W { uint v[]; };
+layout(push_constant,std430) uniform P {
+ uint64_t root,control,jobs,work,directory,spans,flag,state;
+ uint capacity,offset,payload_words,timeout;
+ uint bases[3];uint experts;uint notify_group,flags_base,ids_base,waves;
+} p;
+shared uint indices[1536],starts[512],job_keys[1536],n,error,jobs_count,used;
+uint64_t addr(uint a,uint b){return uint64_t(a)|(uint64_t(b)<<32);}
+uint64_t tick(){uvec2 t=clockRealtime2x32EXT();return addr(t.x,t.y);}
+bool checkpoint(uint done){
+ if((p.notify_group&0x80000000u)==0u)return done%p.notify_group==0u||done==n;
+ uint cut=p.notify_group&0x7fffffffu;
+ return cut>=2u&&n>=cut+2u&&done==cut;
+}
+uint first_job(uint e){return min(indices[e*3u],min(indices[e*3u+1u],indices[e*3u+2u]));}
+uint role_count(uint e){return uint(indices[e*3u]!=0xffffffffu)+uint(indices[e*3u+1u]!=0xffffffffu)+uint(indices[e*3u+2u]!=0xffffffffu);}
+uvec4 source(uint j){
+ W jobs=W(p.jobs);uint b=j*8u;
+ if(p.directory==0ul)return uvec4(jobs.v[b],jobs.v[b+1u],jobs.v[b+4u],0u);
+ W directory=W(p.directory),spans=W(p.spans);uint d=jobs.v[b+5u]*4u;
+ if(directory.v[d+1u]!=1u)return uvec4(0u,0u,0u,1u);
+ uint z=directory.v[d]*4u;return uvec4(spans.v[z],spans.v[z+1u],spans.v[z+2u],spans.v[z+3u]);
+}
+void main(){
+ uint lane=gl_LocalInvocationIndex;W c=W(p.control),s=W(p.state),flags=W(p.flag),root=W(p.root),jobs=W(p.jobs),work=W(p.work);
+ if(lane==0u){
+  error=0u;n=0u;used=0u;jobs_count=work.v[1];
+  if(work.v[0]!=1u||work.v[2]!=0u||p.experts==0u||p.experts>512u||jobs_count>p.capacity||p.notify_group==0u||p.waves==0u||p.waves>16u)error=1u;
+  if(flags.v[0]==1u){uint64_t start=tick();while(c.v[0]!=0u||(c.v[2]!=0u&&c.v[32]!=1u)){if(tick()-start>=p.timeout){error|=2u;break;}}}
+ }
+ for(uint i=lane;i<1536u;i+=64u)indices[i]=0xffffffffu;
+ if((p.notify_group&0x80000000u)!=0u)for(uint e=lane;e<p.experts;e+=64u)starts[e]=0xffffffffu;
+ for(uint i=lane;i<32u;i+=64u)s.v[i]=0u;
+ for(uint i=lane;i<=p.waves;i+=64u)s.v[p.flags_base+i]=0u;
+ barrier();
+ // A previous generation may still be reading this IB. Match the original
+ // producer's timeout contract: report the failure without rewriting its image
+ // or publishing a new ready/generation value over live DMA readers.
+ if((error&2u)!=0u){if(lane==0u){work.v[0]=3u;s.v[0]=0u;s.v[6]=error;atomicOr(flags.v[1],32u);}return;}
+ if(error==0u){
+  for(uint j=lane;j<jobs_count;j+=64u){uint b=j*8u,block=jobs.v[b+5u],r=0xffffffffu,e=0u;
+   for(uint k=0u;k<3u;++k)if(block>=p.bases[k]&&block-p.bases[k]<p.experts){r=k;e=block-p.bases[k];break;}
+   if(r==0xffffffffu){atomicOr(error,4u);continue;}
+   job_keys[j]=e*3u+r;
+   if(atomicCompSwap(indices[e*3u+r],0xffffffffu,j)!=0xffffffffu)atomicOr(error,4u);
+   uvec4 v=source(j);uint64_t src=addr(v.x,v.y),dst=addr(jobs.v[b+2u],jobs.v[b+3u]);uint bytes=v.z;
+   if(src==0ul||dst==0ul||bytes==0u||bytes>0x3ffffcu||bytes!=jobs.v[b+4u]||v.w!=0u||((src|dst|uint64_t(bytes))&3ul)!=0ul)atomicOr(error,8u);
+  }
+ }
+ memoryBarrierBuffer();barrier();
+ if(error==0u&&(p.notify_group&0x80000000u)!=0u){
+  for(uint j=lane;j<jobs_count;j+=64u){uint e=job_keys[j]/3u;if(first_job(e)!=j)continue;
+   uint rank=0u,offset=0u;
+   // Only the tiny Decode union is visited. All dependent reads are LDS;
+   // independent expert starts and packet writes no longer serialize lane0.
+   for(uint k=0u;k<j;++k){uint prev=job_keys[k]/3u;if(first_job(prev)==k){++rank;offset+=7u*role_count(prev);}}
+   uint cut=p.notify_group&0x7fffffffu;
+   if(cut>=2u&&work.v[6]>=cut+2u&&rank>=cut)offset+=4u;
+   s.v[p.ids_base+rank]=e;starts[e]=offset;atomicAdd(n,1u);
+  }
+ }
+ memoryBarrierBuffer();barrier();
+ if(lane==0u&&error==0u){
+  if((p.notify_group&0x80000000u)==0u){
+   for(uint e=0u;e<p.experts;++e)if(indices[e*3u]!=0xffffffffu||indices[e*3u+1u]!=0xffffffffu||indices[e*3u+2u]!=0xffffffffu)s.v[p.ids_base+n++]=e;
+  }
+  if(n!=work.v[6])error|=16u;
+  if((p.notify_group&0x80000000u)==0u){
+   for(uint m=0u;m<n;++m){uint e=s.v[p.ids_base+m];starts[e]=used;used+=7u*role_count(e);if(checkpoint(m+1u))used+=4u;}
+  }else{uint cut=p.notify_group&0x7fffffffu;used=jobs_count*7u+((cut>=2u&&n>=cut+2u)?4u:0u);}
+  if(used>p.payload_words)error|=32u;
+ }
+ barrier();
+ if(flags.v[0]==1u&&error==0u){
+  for(uint j=lane;j<jobs_count;j+=64u){uint key=job_keys[j],e=key/3u,r=key%3u,at=p.offset+starts[e];
+   for(uint k=0u;k<r;++k)at+=indices[e*3u+k]!=0xffffffffu?7u:0u;
+   uint b=j*8u;uvec4 v=source(j);
+    root.v[at]=1u;root.v[at+1u]=v.z-1u;root.v[at+2u]=0u;root.v[at+3u]=v.x;root.v[at+4u]=v.y;root.v[at+5u]=jobs.v[b+2u];root.v[at+6u]=jobs.v[b+3u];at+=7u;
+  }
+  for(uint m=lane;m<n;m+=64u){uint e=s.v[p.ids_base+m],at=p.offset+starts[e]+7u*role_count(e);
+   if(checkpoint(m+1u)){root.v[at]=5u;root.v[at+1u]=uint(p.control+20ul);root.v[at+2u]=uint((p.control+20ul)>>32);root.v[at+3u]=m+1u;}
+  }
+ }
+ memoryBarrierBuffer();barrier();
+ if(lane==0u){
+  if(error!=0u)work.v[0]=3u;
+  s.v[0]=error==0u?1u:0u;s.v[1]=n;s.v[6]=error;s.v[8]=jobs_count;s.v[p.flags_base]=uint(n!=0u&&error==0u);
+  if((p.notify_group&0x80000000u)!=0u){s.v[9]=p.notify_group&0x7fffffffu;s.v[10]=p.timeout;}
+  if(flags.v[0]==1u){
+   c.v[2]+=1u;c.v[32]=0u;c.v[3]=error;c.v[4]=jobs_count;c.v[5]=0u;
+   uint at=p.offset+(error==0u?used:0u),remaining=p.payload_words-(error==0u?used:0u);
+   while(remaining!=0u){uint k=min(remaining,16384u);root.v[at]=(k-1u)<<16;at+=k;remaining-=k;}
+   if(error!=0u)atomicOr(flags.v[1],0x100u);
+   memoryBarrierBuffer();atomicExchange(c.v[0],1u);
+  }
+ }
+}

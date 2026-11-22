@@ -326,6 +326,7 @@ pub(crate) struct Entry {
     control_offset: usize,
     root_offset: usize,
     capacity: usize,
+    payload_words: usize,
     timeout: u32,
 }
 pub(crate) struct Recording {
@@ -372,13 +373,22 @@ impl Recording {
         self.bank().flag()
     }
     pub(crate) fn add(&self, capacity: usize) -> Option<Entry> {
+        self.add_inner(capacity, 0)
+    }
+    pub(crate) fn add_progress(&self, capacity: usize) -> Option<Entry> {
+        // Four DWORDs per complete-expert notification. Keep the existing bank
+        // limit; a full bank declines this optional schedule before recording.
+        self.add_inner(capacity, 512 / 4 * 4)
+    }
+    fn add_inner(&self, capacity: usize, extra_words: usize) -> Option<Entry> {
         let mut entries = self.entries.lock().unwrap();
         if entries.len() >= MAX_ENTRIES || capacity == 0 || capacity > MAX_JOBS {
             return None;
         }
         let mut words = self.words.lock().unwrap();
         let start = *words;
-        let footer = start + PAYLOAD + capacity * 7;
+        let payload_words = capacity * 7 + extra_words;
+        let footer = start + PAYLOAD + payload_words;
         let end = (footer + 8 + 7) & !7;
         if end * 4 > ROOT_BYTES {
             return None;
@@ -393,6 +403,7 @@ impl Recording {
             control_offset,
             root_offset: start,
             capacity,
+            payload_words,
             timeout: self.pool.device.clock.min(u32::MAX as u64) as u32,
         };
         let write = |index, value| self.bank().write(index * 4, value);
@@ -551,9 +562,49 @@ impl Recording {
     }
 }
 impl Entry {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_progress(
+        &self,
+        r: &crate::Recorder<'_>,
+        jobs: &dyn Buffer,
+        work: &dyn Buffer,
+        directory: &dyn Buffer,
+        spans: &dyn Buffer,
+        state: &dyn Buffer,
+        bases: [u32; 3],
+        experts: usize,
+        waves: usize,
+    ) {
+        self.prepare_expert_progress(r, jobs, work, Some((directory, spans)), state, bases, experts, waves, 4);
+    }
+    /// Common complete-expert producer. A high notify bit selects one prerecorded
+    /// Decode checkpoint; ordinary positive groups retain the Prefill protocol.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_expert_progress(
+        &self,
+        r: &crate::Recorder<'_>,
+        jobs: &dyn Buffer,
+        work: &dyn Buffer,
+        source_spans: Option<(&dyn Buffer, &dyn Buffer)>,
+        state: &dyn Buffer,
+        bases: [u32; 3],
+        experts: usize,
+        waves: usize,
+        notify: u32,
+    ) {
+        let kernel = r.kernel("native_sdma_progress", crate::gemm::native_sdma_progress_spv(), 0, 112);
+        let pair = |lo: usize, hi: usize| lo as u64 | ((hi as u64) << 32);
+        let pc = [self.root, self.control, jobs.device_addr().unwrap(), work.device_addr().unwrap(),
+            source_spans.and_then(|s| s.0.device_addr()).unwrap_or(0),
+            source_spans.and_then(|s| s.1.device_addr()).unwrap_or(0), self.flag, state.device_addr().unwrap(),
+            pair(self.capacity, PAYLOAD), pair(self.payload_words, self.timeout as usize),
+            pair(bases[0] as usize, bases[1] as usize), pair(bases[2] as usize, experts),
+            pair(notify as usize, 32), pair(64, waves)];
+        r.dispatch(kernel, &[], 0, bytemuck::cast_slice(&pc), 1);
+    }
     fn nop_payload(&self, bank: &Bank) {
         let mut at = self.root_offset + PAYLOAD;
-        let mut remaining = self.capacity * 7;
+        let mut remaining = self.payload_words;
         while remaining != 0 {
             let count = remaining.min(16384);
             bank.write(at * 4, ((count - 1) as u32) << 16);

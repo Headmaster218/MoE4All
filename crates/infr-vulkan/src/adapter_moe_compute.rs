@@ -290,6 +290,29 @@ pub(super) enum ActivationRows<'a> {
     },
 }
 
+/// Split the sampled FFN completion interval without changing dispatches or dependencies.
+/// The outer phase still identifies Native issue/control work outside the math calls.
+fn small_ffn_trace_phase(part: usize) -> Option<infr_core::timeline::DevicePhaseGuard> {
+    if !infr_core::timeline::device_enabled() {
+        return None;
+    }
+    let labels = match infr_core::timeline::device_phase()? {
+        "resident_hit_FFN" => ["expert_hit_gu", "expert_hit_activation", "expert_hit_down"],
+        "resident_full_hit_FFN" => [
+            "expert_full_gu",
+            "expert_full_activation",
+            "expert_full_down",
+        ],
+        "resident_gpu_copy_miss_FFN" | "resident_miss_resume_FFN" => [
+            "expert_miss_gu",
+            "expert_miss_activation",
+            "expert_miss_down",
+        ],
+        _ => return None,
+    };
+    Some(infr_core::timeline::device_phase_scope(labels[part]))
+}
+
 impl SmallFfn {
     pub fn inputs(
         self,
@@ -304,6 +327,7 @@ impl SmallFfn {
             usize,
         ) -> Result<()>,
     ) -> Result<()> {
+        let _trace = small_ffn_trace_phase(0);
         project(
             ProjectionRole::Gate,
             input,
@@ -329,6 +353,7 @@ impl SmallFfn {
         weights: &dyn Buffer,
         selection: ActivationRows<'_>,
     ) -> Result<()> {
+        let _trace = small_ffn_trace_phase(1);
         if self.weight_before {
             rec.moe_weight_scale(
                 b.gate,
@@ -399,6 +424,7 @@ impl SmallFfn {
             usize,
         ) -> Result<()>,
     ) -> Result<()> {
+        let _trace = small_ffn_trace_phase(2);
         project(
             ProjectionRole::Down,
             b.activation,
@@ -631,6 +657,7 @@ pub(super) fn workspace(
 pub(super) enum MmqPart {
     All,
     GpuRoute,
+    GpuReduce,
     GpuArgs,
     GpuHits,
     GpuMisses,
@@ -731,6 +758,11 @@ pub(super) fn record_mmq_part(
     let dsa = scratch.dsa;
     let ye = scratch.ye;
 
+    if matches!(part, MmqPart::GpuReduce) {
+        rec.moe_scatter_reduce(pool[&ye].as_ref(), pool[&bucket_wts].as_ref(),
+            pool[&inv_pos].as_ref(), output, rows, ne, n_used, *weight_before);
+        return Ok(());
+    }
     let xb = input;
     if !matches!(
         part,
@@ -777,7 +809,7 @@ pub(super) fn record_mmq_part(
         .hit_first
         .map(|keys| keys.map(|key| pool[&key].as_ref()));
     let (phase_experts, phase_counts, phase_offsets, phase_banks) = match part {
-        MmqPart::GpuRoute => unreachable!(),
+        MmqPart::GpuRoute | MmqPart::GpuReduce => unreachable!(),
         MmqPart::GpuArgs
         | MmqPart::GpuHits
         | MmqPart::GpuMisses

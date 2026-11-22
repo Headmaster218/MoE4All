@@ -12,6 +12,7 @@ pub(crate) struct PrefillGpuInput {
 }
 pub(crate) struct PrefillGpu {
     pub(crate) native_sdma: bool,
+    pub(crate) stream: Option<Arc<crate::recorder::prefill_stream::State>>,
     pub(crate) continuation: Option<PrefillContinuation>,
     pub(crate) khr: Option<super::PrefillKhrCopy>,
     pub(crate) owner: Arc<GpuCopyBuffers>,
@@ -237,7 +238,17 @@ impl PrefillGpu {
         } else {
             super::PrefillKhrCopy::new(be_, &input.directory, 512)?
         };
+        let stream = if native_sdma && !mixed && be_.shared.conditional_rendering.is_some()
+            && be_.cfg().paging.prefill_hit_first_stream && be_.cfg().paging.prefill_hit_first_full
+            && be_.cfg().paging.prefill_upload_async
+        {
+            match crate::recorder::prefill_stream::State::new(be_, Default::default()) {
+                Ok(state) => Some(state),
+                Err(error) => { tracing::debug!(%error, "Prefill waves unavailable; retaining whole-miss schedule"); None }
+            }
+        } else { None };
         Ok(Some(Self {
+            stream,
             native_sdma,
             khr,
             continuation,

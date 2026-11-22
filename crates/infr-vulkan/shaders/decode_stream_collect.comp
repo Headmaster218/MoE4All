@@ -1,0 +1,78 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifdef WAIT_CHECKPOINT
+#extension GL_EXT_shader_realtime_clock : require
+uint64_t tick(){uvec2 t=clockRealtime2x32EXT();return uint64_t(t.x)|(uint64_t(t.y)<<32);}
+#endif
+// Exactly one nonblocking snapshot after Hit, then one final tail mask.
+layout(local_size_x=64) in;
+layout(buffer_reference,std430,buffer_reference_align=4) coherent volatile buffer W{uint v[];};
+layout(push_constant,std430) uniform P{
+ uint64_t control,flag,state,ids,groups;
+ uint rows,used,phase,pad;
+}p;
+shared uint end,n,valid;
+shared uint keep[128],m0[128],m1[128],group_count;
+void main(){
+ uint lane=gl_LocalInvocationIndex;W s=W(p.state),c=W(p.control),f=W(p.flag),ids=W(p.ids);
+ if(lane==0u){
+  group_count=0u;
+  n=s.v[1];end=0u;valid=uint((p.phase==2u||(s.v[0]==1u&&s.v[6]==0u&&n<=512u))&&p.rows>0u&&p.rows<=8u&&p.used>0u&&p.used<=16u);
+  if(p.phase==0u){
+   s.v[5]=0u;
+   if(valid!=0u&&f.v[0]==1u){
+    uint ready=atomicAdd(c.v[32],0u)==1u?n:atomicAdd(c.v[5],0u);
+#ifdef WAIT_CHECKPOINT
+    uint cut=s.v[9];uint64_t start=tick();
+    if(cut>=2u&&n>=cut+2u)while(ready<cut){
+     if(c.v[3]!=0u||tick()-start>=s.v[10]){valid=0u;break;}
+     ready=atomicAdd(c.v[32],0u)==1u?n:atomicAdd(c.v[5],0u);
+    }
+#endif
+    s.v[5]=ready;if(ready>=2u&&ready<n)end=ready;
+   }
+   if(end>n){valid=0u;end=0u;}
+   s.v[2]=end;s.v[32]=uint(end!=0u&&valid!=0u);s.v[4]=end;
+  }else if(p.phase==1u){s.v[33]=uint(valid!=0u&&n>s.v[2]);}
+  if(valid==0u){s.v[6]=1u;atomicOr(f.v[1],0x400u);}
+ }
+ for(uint i=lane;i<16u;i+=64u)if(p.phase==0u)s.v[16u+i]=0u;
+ barrier();
+ if(valid==0u)return;
+ if(p.phase==0u)for(uint m=lane;m<end;m+=64u){uint e=s.v[64u+m];if(e<512u)atomicOr(s.v[16u+e/32u],1u<<(e%32u));}
+ memoryBarrierBuffer();barrier();
+ if(lane<p.rows){
+  uint mask=0u,count=p.rows*p.used;
+  uint missing=((1u<<p.used)-1u)^ids.v[count+lane];missing&=(1u<<p.used)-1u;
+  for(uint slot=0u;slot<p.used;++slot){uint e=ids.v[lane*p.used+slot];
+   bool early=e<512u&&(s.v[16u+e/32u]&(1u<<(e%32u)))!=0u;
+   if((missing&(1u<<slot))!=0u&&(p.phase==2u||(p.phase==0u?early:!early)))mask|=1u<<slot;
+  }
+  ids.v[count+p.rows+lane]=mask;
+ }
+ memoryBarrierBuffer();barrier();
+ if(p.groups!=0ul){
+  uint count=p.rows*p.used;
+  for(uint i=lane;i<count;i+=64u){
+   uint rank=0u;for(uint j=0u;j<i;++j)rank+=uint(ids.v[j]==ids.v[i]);
+   keep[i]=0u;m0[i]=0xffffffffu;m1[i]=0xffffffffu;
+   if(rank%2u!=0u)continue;
+   uint seen=0u,members=0u;
+   for(uint j=i;j<count&&seen<2u;++j){if(ids.v[j]!=ids.v[i])continue;++seen;
+    uint mask=ids.v[count+p.rows+j/p.used];if((mask&(1u<<(j%p.used)))==0u)continue;
+    if(members==0u)m0[i]=j;else m1[i]=j;++members;
+   }
+   keep[i]=uint(members!=0u);
+  }
+  barrier();W g=W(p.groups);
+  for(uint i=lane;i<count;i+=64u)if(keep[i]!=0u){
+   uint at=0u;for(uint j=0u;j<i;++j)at+=keep[j];
+   g.v[13u+at*2u]=m0[i];g.v[14u+at*2u]=m1[i];atomicAdd(group_count,1u);
+  }
+  memoryBarrierBuffer();barrier();if(lane==0u){
+   g.v[0]=group_count;
+   for(uint role=0u;role<3u;++role){uint total=group_count*g.v[10u+role];g.v[1u+role*3u]=min(total,65535u);g.v[2u+role*3u]=max(1u,(total+65534u)/65535u);g.v[3u+role*3u]=1u;}
+  }
+ }
+}

@@ -81,6 +81,11 @@ mod expert_address_contract;
 #[cfg(test)]
 #[path = "prefill_hitfirst_contract.rs"]
 mod prefill_hitfirst_contract;
+#[cfg(all(test, target_os = "windows"))]
+#[path = "sdma_expert_unit_common.rs"]
+mod sdma_expert_unit_common;
+#[path = "recorder_prefill_stream.rs"]
+pub(crate) mod prefill_stream;
 #[path = "recorder_verify_pair.rs"]
 mod verify_pairs;
 pub(crate) use verify_pairs::baseline_policy as verify_pair_baseline_policy;

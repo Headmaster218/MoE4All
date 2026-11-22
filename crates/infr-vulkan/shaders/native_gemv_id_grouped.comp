@@ -33,6 +33,9 @@ const uint REDUCE = 64u;
 const uint REDUCE = 8u;
 #endif
 shared float part[NR * MR][REDUCE];
+#ifdef GROUP_MAP
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer GroupMap {uint v[];};
+#endif
 
 bool selected(uint assignment) {
     uint row = assignment / pc.used;
@@ -46,6 +49,16 @@ void main() {
     uint tiles = (pc.out_f + NR - 1u) / NR;
     uint unit = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     uint count = pc.rows * pc.used;
+#ifdef GROUP_MAP
+    if (unit >= count * tiles) return;
+    GroupMap groups=GroupMap(uint64_t(pc.arena_lo)|(uint64_t(pc.arena_hi)<<32));
+    uint group=unit/tiles;
+    if(group>=groups.v[0])return;
+    uint members[MR],member_count=0u;
+    for(uint m=0u;m<MR;++m){uint a=groups.v[13u+group*MR+m];if(a!=0xffffffffu)members[member_count++]=a;}
+    if(member_count==0u)return;
+    uint assignment=members[0];
+#else
     // Pair directly from the tiny routed-ID list. No prepare dispatch, indirect operands or
     // output partition barrier: followers return before touching weights. Pairs bound register
     // pressure independently of the batch size while retaining reuse for ordinary duplicates.
@@ -67,6 +80,7 @@ void main() {
     }
 
     if (member_count == 0u) return;
+#endif
     GRID_INIT;
     w_addr = arena_base(lut[pc.base + ids[assignment]].x, lut[pc.base + ids[assignment]].y);
     uint o0 = (unit % tiles) * NR;

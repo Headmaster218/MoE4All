@@ -1,0 +1,64 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_realtime_clock : require
+#ifndef LOCAL
+#ifdef WAIT_ONLY
+#define LOCAL 32
+#else
+#define LOCAL 256
+#endif
+#endif
+layout(local_size_x=LOCAL) in;
+layout(buffer_reference,std430,buffer_reference_align=4) coherent volatile buffer W {uint v[];};
+layout(push_constant,std430) uniform P {uint64_t root,control,jobs,directory,spans,count;uint maxJobs,offset,kind,slots;} p;
+uint64_t addr(uint lo,uint hi){return uint64_t(lo)|(uint64_t(hi)<<32);}
+#ifdef WAIT_ONLY
+uint64_t tick(){uvec2 x=clockRealtime2x32EXT();return addr(x.x,x.y);}
+void main(){if(gl_LocalInvocationID.x!=0u)return;W c=W(p.control);uint64_t t=tick();uint state=atomicAdd(c.v[32],0u);while(state!=1u&&tick()-t<20000000ul)state=atomicAdd(c.v[32],0u);memoryBarrierBuffer();if(state!=1u)atomicOr(c.v[33],16u);}
+#else
+shared uint totals[LOCAL];
+#ifdef MERGE_PAIRS
+bool singleJob(uint k,out uint64_t src,out uint64_t dst,out uint size){
+ W j=W(p.jobs);dst=addr(j.v[k*8u+2u],j.v[k*8u+3u]);
+ if(p.kind==0u){src=addr(j.v[k*8u],j.v[k*8u+1u]);size=j.v[k*8u+4u];}
+ else{uint d=j.v[k*8u+5u];W dir=W(p.directory);if(dir.v[d*4u+1u]!=1u)return false;uint b=dir.v[d*4u]*4u;W spans=W(p.spans);if(spans.v[b+3u]!=0u)return false;src=addr(spans.v[b],spans.v[b+1u]);size=spans.v[b+2u];}
+ return size!=0u&&size<=0x3ffffcu&&((src|dst|uint64_t(size))&3ul)==0ul;
+}
+bool pairJobs(uint k,uint n){
+ if(k+1u>=n)return false;uint64_t a,b,c,d;uint x,y;
+ return singleJob(k,a,b,x)&&singleJob(k+1u,c,d,y)&&a+uint64_t(x)==c&&b+uint64_t(x)==d&&x+y<=0x3ffffcu;
+}
+#endif
+void main(){
+ uint lane=gl_LocalInvocationID.x,bytes=0u;W c=W(p.control),r=W(p.root),j=W(p.jobs);uint n=W(p.count).v[0];
+ if(n>p.maxJobs){if(lane==0u)atomicOr(c.v[33],1u);n=0u;}
+ for(uint k=lane;k<n;k+=LOCAL){
+  uint spans=0u,first=0u;uint64_t dst=0ul;
+  if(k<n){dst=addr(j.v[k*8u+2u],j.v[k*8u+3u]);if(p.kind==0u)spans=1u;else{uint d=j.v[k*8u+5u];first=W(p.directory).v[d*4u];spans=W(p.directory).v[d*4u+1u];}}
+  bool merge=false;
+#ifdef MERGE_PAIRS
+  if((k&1u)!=0u&&pairJobs(k-1u,n))spans=0u;
+  else if((k&1u)==0u)merge=pairJobs(k,n);
+#endif
+  if(spans>p.slots){atomicOr(c.v[33],2u);spans=0u;}
+  for(uint s=0u;s<spans;++s){uint at=p.offset+(k*p.slots+s)*8u;for(uint i=1u;i<8u;++i)r.v[at+i]=0u;r.v[at]=7u<<16;
+   if(s<spans){uint64_t src;uint size,logical=0u;if(p.kind==0u){src=addr(j.v[k*8u],j.v[k*8u+1u]);size=j.v[k*8u+4u];}else{W a=W(p.spans);uint b=(first+s)*4u;src=addr(a.v[b],a.v[b+1u]);size=a.v[b+2u];logical=a.v[b+3u];}
+#ifdef MERGE_PAIRS
+    if(merge){uint64_t otherSrc,otherDst;uint otherSize;singleJob(k+1u,otherSrc,otherDst,otherSize);size+=otherSize;}
+#endif
+    uint64_t target=dst+uint64_t(logical);if(size==0u||size>0x3ffffcu||((src|target|uint64_t(size))&3ul)!=0ul){atomicOr(c.v[33],4u);}else{r.v[at+1u]=size-1u;r.v[at+3u]=uint(src);r.v[at+4u]=uint(src>>32);r.v[at+5u]=uint(target);r.v[at+6u]=uint(target>>32);r.v[at]=1u;bytes+=size;}
+   }
+  }
+  if(spans<p.slots){uint at=p.offset+(k*p.slots+spans)*8u;r.v[at]=((p.slots-spans)*8u-1u)<<16;}
+ }
+ // The unrequested suffix is a few large NOP packets, not thousands of tiny
+ // packets. Old operands behind these headers are unreachable on this run.
+ if(lane==0u){uint at=p.offset+n*p.slots*8u,remain=(p.maxJobs-n)*p.slots*8u;while(remain!=0u){uint step=min(remain,16384u);r.v[at]=(step-1u)<<16;at+=step;remain-=step;}}
+ // Accumulate in registers/LDS. Per-copy atomics to HOST-coherent control
+ // memory serialize across PCIe and can delay the entire DMA launch.
+ totals[lane]=bytes;memoryBarrierBuffer();barrier();
+ for(uint width=LOCAL/2u;width!=0u;width/=2u){if(lane<width)totals[lane]+=totals[lane+width];barrier();}
+ if(lane==0u){c.v[34]=n;c.v[35]=totals[0];memoryBarrierBuffer();c.v[0]=1u;}
+}
+#endif

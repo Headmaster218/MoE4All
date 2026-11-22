@@ -1,5 +1,12 @@
 //! Prefill-only unit: same MMQ grouping, real host copies, stage-scoped overlap.
 use super::*;
+#[cfg(target_os = "windows")]
+#[path = "sdma_expert_prefill_contract.rs"]
+mod sdma_expert_prefill_contract;
+
+#[cfg(target_os = "windows")]
+#[path = "sdma_paired_prefill_contract.rs"]
+mod sdma_paired_prefill_contract;
 
 struct Graphics {
     shared: Arc<VulkanShared>,

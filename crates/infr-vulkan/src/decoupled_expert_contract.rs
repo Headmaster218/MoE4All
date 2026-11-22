@@ -1,6 +1,21 @@
 //! Unit-only H/Shared and whole-expert-copy task graph. No owner/runtime changes.
 //! Keep parallel GU/activation and Down; never repeat GU or centralize the FFN.
 use super::*;
+#[cfg(target_os = "windows")]
+#[path = "sdma_expert_decode_contract.rs"]
+mod sdma_expert_decode_contract;
+
+#[cfg(target_os = "windows")]
+#[path = "sdma_paired_decode_contract.rs"]
+mod sdma_paired_decode_contract;
+
+#[cfg(target_os = "windows")]
+#[path = "sdma_decode_wave_contract.rs"]
+mod sdma_decode_wave_contract;
+
+#[cfg(target_os = "windows")]
+#[path = "sdma_swap_decode_contract.rs"]
+mod sdma_swap_decode_contract;
 
 #[path = "dual_queue_cost_contract.rs"]
 mod queue_cost;
@@ -221,11 +236,11 @@ impl Payloads {
         let base: &[u32] = bytemuck::cast_slice(&source[..JOBS * 32]);
         for (stage, (b, words)) in self.jobs.iter().zip(&mut self.words).enumerate() {
             *words = base.to_vec();
-            for job in 0..miss * 3 {
+            for job in 0..miss * f.f.cohorts * 3 {
                 let w = &mut words[job * 8..job * 8 + 8];
                 let block = w[5] as usize;
-                let role = block / U;
-                let expert = block % U;
+                let role = block / f.f.experts;
+                let expert = block % f.f.experts;
                 let src = f.f.source
                     + (((frame + stage) % f.f.frames) * f.f.frame
                         + f.f.role_offsets[role]
@@ -241,7 +256,7 @@ impl Payloads {
             let dummy = f.f.dummy.device_addr().unwrap();
             let mut commands = Vec::with_capacity(self.max_copies * 3);
             for j in 0..self.max_copies {
-                if j < miss * 3 {
+                if j < miss * f.f.cohorts * 3 {
                     let w = &words[j * 8..j * 8 + 8];
                     commands.extend([
                         w[0] as u64 | ((w[1] as u64) << 32),
@@ -291,7 +306,7 @@ impl Payloads {
                 .map(|b| region(b.as_ref())),
         );
         for role in 0..3 {
-            for expert in 0..U - a.miss {
+            for expert in (0..a.experts).filter(|e| e % U < U - a.miss) {
                 let start =
                     a.weights[role].device_addr().unwrap() + (expert * a.strides[role]) as u64;
                 protected.push(start..start + a.strides[role] as u64);
@@ -300,13 +315,13 @@ impl Payloads {
         let imported = a.source..a.source + (a.frames * a.frame) as u64;
         for words in &self.words {
             let mut dests = Vec::new();
-            for job in 0..a.miss * 3 {
+            for job in 0..a.miss * a.cohorts * 3 {
                 let w = &words[job * 8..job * 8 + 8];
                 let block = w[5] as usize;
-                assert!(block < 3 * U);
-                let role = block / U;
-                let expert = block % U;
-                assert!(expert >= U - a.miss);
+                assert!(block < 3 * a.experts);
+                let role = block / a.experts;
+                let expert = block % a.experts;
+                assert!(expert % U >= U - a.miss);
                 let src = w[0] as u64 | ((w[1] as u64) << 32);
                 let dst = w[2] as u64 | ((w[3] as u64) << 32);
                 let bytes = w[4] as u64;
@@ -335,7 +350,7 @@ impl Payloads {
             assert_eq!(h | m, 511);
             for slot in 0..U {
                 let e = ids[row * U + slot] as usize;
-                assert_eq!(h & (1 << slot) != 0, e < U - a.miss);
+                assert_eq!(h & (1 << slot) != 0, e % U < U - a.miss);
             }
         }
     }

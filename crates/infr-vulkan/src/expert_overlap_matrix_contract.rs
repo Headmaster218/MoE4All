@@ -2,6 +2,10 @@
 //! CPU waits only once at the end. Rotating imported sources exceed the XTX last-level cache.
 use super::*;
 
+#[cfg(target_os = "windows")]
+#[path = "prefill_stream_contract.rs"]
+mod stream;
+
 #[path = "prefill_stage_copy_contract.rs"]
 mod stage_copy;
 

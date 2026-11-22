@@ -52,7 +52,18 @@ impl<'a> FullLayer<'a> {
         dt: [DType; 3],
         rows: usize,
     ) -> Self {
-        let mut f = Layer::with_rows(be, name, ne, ff, dt, rows);
+        Self::with_cohorts(be, name, ne, ff, dt, rows, 1)
+    }
+    fn with_cohorts(
+        be: &'a VulkanBackend,
+        name: &'static str,
+        ne: usize,
+        ff: usize,
+        dt: [DType; 3],
+        rows: usize,
+        cohorts: usize,
+    ) -> Self {
+        let mut f = Layer::with_cohorts(be, name, ne, ff, dt, rows, cohorts);
         f.gate = raw(be, rows * P * ff * 4);
         f.up = raw(be, rows * P * ff * 4);
         f.act = raw(be, rows * P * ff * 4);
@@ -102,7 +113,8 @@ impl<'a> FullLayer<'a> {
         let mut ids: Vec<u32> = (0..self.f.rows)
             .flat_map(|row| {
                 let shift = (3 * row + self.phase) % U;
-                (0..U).map(move |slot| ((slot + shift) % U) as u32)
+                let base = row % self.f.cohorts * U;
+                (0..U).map(move |slot| (base + (slot + shift) % U) as u32)
             })
             .collect();
         let masks: Vec<u32> = ids
@@ -110,7 +122,7 @@ impl<'a> FullLayer<'a> {
             .map(|row| {
                 row.iter()
                     .enumerate()
-                    .fold(0, |m, (s, &id)| m | (u32::from((id as usize) < hit) << s))
+                    .fold(0, |m, (s, &id)| m | (u32::from((id as usize) % U < hit) << s))
             })
             .collect();
         ids.extend(masks.iter().map(|m| m | (1 << U)));
@@ -144,7 +156,7 @@ impl<'a> FullLayer<'a> {
                 .be
                 .upload(
                     self.f.weights[role].as_ref(),
-                    &b[at..at + U * self.f.strides[role]],
+                    &b[at..at + self.f.experts * self.f.strides[role]],
                 )
                 .unwrap();
         }
@@ -176,7 +188,7 @@ impl<'a> FullLayer<'a> {
             f.lut.as_ref(),
             f.ids.as_ref(),
             U,
-            role * U,
+            role * f.experts,
             self.shared[role].as_ref(),
             x,
             slot,
@@ -251,11 +263,11 @@ impl<'a> FullLayer<'a> {
             f.ff as u32,
             f.rows as u32,
             U as u32,
-            U as u32,
+            f.experts as u32,
             P as u32,
             0,
-            U as u32,
-            (2 * U) as u32,
+            f.experts as u32,
+            (2 * f.experts) as u32,
             param,
             0,
             0,
@@ -364,8 +376,8 @@ impl<'a> FullLayer<'a> {
             let x = fetch(self.f.be, self.f.weights[role].as_ref());
             let at = self.f.role_offsets[role];
             assert_eq!(
-                &x[..self.f.strides[role] * U],
-                &h[at..at + self.f.strides[role] * U]
+                &x[..self.f.strides[role] * self.f.experts],
+                &h[at..at + self.f.strides[role] * self.f.experts]
             );
             assert!(x[x.len() - G..].iter().all(|&x| x == 0xa5));
         }
@@ -432,7 +444,7 @@ impl Down {
             a.ff as u32,
             a.ne as u32,
             P as u32,
-            (2 * U) as u32,
+            (2 * a.experts) as u32,
             1,
             a.rows as u32,
             0,
@@ -608,8 +620,8 @@ impl Tail {
                     a.ff as u32,
                     a.rows as u32,
                     U as u32,
-                    U as u32,
-                    (2 * U) as u32,
+                    a.experts as u32,
+                    (2 * a.experts) as u32,
                 ]),
                 (a.rows * a.ne.div_ceil((self.local / 32 * self.nr) as usize)) as u32,
             );
