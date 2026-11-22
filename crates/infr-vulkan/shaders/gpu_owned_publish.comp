@@ -76,6 +76,11 @@ bool valid_job(uint j) {
         if (root+1u >= uint(nodes.length()) || nodes[root].x!=0x52414d31u) return false;
         if (s!=0x3fffffffu) {
             uvec4 geometry=nodes[root+1u];
+            uint ex=nodes[nodes[root].w+address.z*3u+1u].z;
+            if(ex!=0u){
+                uint at=jobs[ex+1u].z+(p.ordinal*JOB_CAPACITY+j)*2u;
+                if((jobs[at].w&1u)!=0u)return true;
+            }
             if (s>=geometry.z || geometry.x+s>=uint(nodes.length())
                 || geometry.y+b.y>=uint(nodes.length())) return false;
             uvec4 ram_slot=nodes[geometry.x+s], ram_entry=nodes[geometry.y+b.y];
@@ -135,8 +140,12 @@ void main() {
         overlay[b.y].z = 1u;
         if (nodes[0].x==5u && (b.w&0x80000000u)!=0u && (b.w&0x3fffffffu)!=0x3fffffffu) {
             uvec4 ram=nodes[address_base+slot_count+1u];
-            nodes[ram.x+(b.w&0x3fffffffu)].w=1u;
-            nodes[ram.y+b.y].y=1u;
+            uint root=address_base+slot_count;
+            uint pool=nodes[address_base+b.z].z;
+            if(nodes[nodes[root].w+pool*3u+1u].z==0u){
+                nodes[ram.x+(b.w&0x3fffffffu)].w=1u;
+                nodes[ram.y+b.y].y=1u;
+            }
         }
     }
 }

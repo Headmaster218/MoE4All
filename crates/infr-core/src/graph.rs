@@ -113,6 +113,12 @@ pub enum Dsv4CacheFormat {
     Fp8Kv,
     /// 128 values: 64 packed E2M1 bytes and 4 UE8M0 scale bytes.
     Mxfp4,
+    /// Plain 512-wide E4M3 with one UE8M0 scale per 32 values (no BF16 tail).
+    Fp8Block32,
+    /// Plain 128-wide E2M1 with UE8M0 block32 scales (no Hadamard rotation).
+    Mxfp4Block32,
+    /// Plain 512-wide E2M1 with E4M3 block16 scales.
+    Nvfp4Block16,
 }
 
 /// How a tensor handle is provisioned.
@@ -462,6 +468,10 @@ pub enum Op {
     /// CSA/LID). The op always persists the current row and writes `dst[dim]` only when
     /// `(pos + 1) % ratio == 0`.
     Dsv4Compress {
+        /// Consecutive input rows. Batched non-overlapping pooling emits packed complete groups.
+        rows: u32,
+        /// Optional authoritative GPU position for scalar replay; None retains static semantics.
+        positions: Option<TensorId>,
         values: TensorId,
         scores: TensorId,
         ape: TensorId,
@@ -583,6 +593,78 @@ pub enum Op {
         head_dim: u32,
         top_blocks: u32,
         ratio: u32,
+        scale: f32,
+    },
+    /// Shared raw-window plus row-selected compressed-cache attention. K equals V. Raw rows
+    /// are plain E4M3 block32; compressed rows are E2M1/E4M3 block16. The current chunk is
+    /// separate from the old ring so batched Prefill cannot overwrite an earlier query's keys.
+    IndexedCacheAttention {
+        q: TensorId,
+        raw_cache: TensorId,
+        raw_chunk: TensorId,
+        comp_cache: TensorId,
+        indices: Option<TensorId>,
+        sinks: TensorId,
+        positions: TensorId,
+        dst: TensorId,
+        rows: u32,
+        n_head: u32,
+        head_dim: u32,
+        raw_window: u32,
+        top_k: u32,
+        ratio: u32,
+        comp_off: u32,
+        scale: f32,
+    },
+    /// Map an authoritative first token position to regularly spaced positions on-device.
+    /// out[j] = (in[0] / divisor + j) * stride + offset.
+    PositionMap {
+        positions: TensorId,
+        dst: TensorId,
+        rows: u32,
+        divisor: u32,
+        stride: u32,
+        offset: i32,
+    },
+    /// Append only completed groups; cache row/count are derived from the GPU position.
+    PositionedCacheWrite {
+        src: TensorId,
+        cache: TensorId,
+        positions: TensorId,
+        input_rows: u32,
+        ratio: u32,
+        capacity: u32,
+        cache_off: u32,
+        format: Dsv4CacheFormat,
+    },
+    /// Retain the tail of a packed chunk in a GPU-positioned ring after attention reads it.
+    CacheRingCopy {
+        src: TensorId,
+        cache: TensorId,
+        positions: TensorId,
+        rows: u32,
+        row_bytes: u32,
+        window: u32,
+    },
+    /// Shared-key MXFP4 index scoring and exact chronological top-k. Optional candidate
+    /// masks refer to blocks, not individual keys. Candidate output is published only by
+    /// a source; downstream query layers reuse it without host readback.
+    IndexedCacheSelect {
+        q: TensorId,
+        k_cache: TensorId,
+        weights: TensorId,
+        positions: TensorId,
+        candidates: Option<TensorId>,
+        candidate_dst: Option<TensorId>,
+        dst: TensorId,
+        rows: u32,
+        n_head: u32,
+        kv_len: u32,
+        cache_off: u32,
+        ratio: u32,
+        top_k: u32,
+        candidate_block: u32,
+        candidate_top_k: u32,
         scale: f32,
     },
     /// Scaled-dot-product attention. `q` is `rows × n_head × head_dim`; `k_cache`/`v_cache` hold
@@ -1032,6 +1114,8 @@ pub enum Op {
         dst: TensorId,
         rows: u32,
         cols: u32,
+        /// true: established tanh approximation; false: erf GELU (e.g. an exact-GELU aligner).
+        approximate: bool,
     },
     /// Qwen3.8 stream collapse after its low-rank gate projection. `x` and `gate` are
     /// `[rows, hc, n_embd]`; gate contains raw logits. The output is
@@ -1094,6 +1178,24 @@ pub enum Op {
         rows: u32,
         hc: u32,
         n_embd: u32,
+    },
+    /// Inject a lookup value into each residual stream with a weighted normalized-dot gate.
+    /// x/dst=[rows,hc,dim], kv=[rows,hc+1,dim] (keys then one shared value),
+    /// weight=[hc,dim] is the product of the query/key norm weights. Normalize over dim
+    /// independently per stream, then sigmoid(copysign(sqrt(max(abs(dot),1e-6)),dot)).
+    /// token_mask is optional I32 [rows]; zero preserves the residual exactly.
+    NormalizedLookupInject {
+        x: TensorId,
+        kv: TensorId,
+        weight: TensorId,
+        token_mask: Option<TensorId>,
+        /// When true, nonzero mask rows are excluded (e.g. image-row selectors).
+        invert_mask: bool,
+        dst: TensorId,
+        rows: u32,
+        hc: u32,
+        dim: u32,
+        eps: f32,
     },
     /// Broadcast elementwise multiply: `dst[r*n+c] = x[r*n+c] * vec[c]` for `r` in `0..rows`, `c`
     /// in `0..n` — the multiplicative twin of [`Op::AddBias`]. `vec` is a length-`n` weight
@@ -1510,6 +1612,11 @@ impl Op {
             Op::QsaIndexer { .. } => "QsaIndexer",
             Op::QsaGather { .. } => "QsaGather",
             Op::QsaBatchAttention { .. } => "QsaBatchAttention",
+            Op::IndexedCacheAttention { .. } => "IndexedCacheAttention",
+            Op::PositionMap { .. } => "PositionMap",
+            Op::PositionedCacheWrite { .. } => "PositionedCacheWrite",
+            Op::CacheRingCopy { .. } => "CacheRingCopy",
+            Op::IndexedCacheSelect { .. } => "IndexedCacheSelect",
             Op::Attention { .. } => "Attention",
             Op::Mla { .. } => "Mla",
             Op::LightningIndexer { .. } => "LightningIndexer",
@@ -1530,6 +1637,7 @@ impl Op {
             Op::QwenHcInject { .. } => "QwenHcInject",
             Op::QwenHcInjectNorm { .. } => "QwenHcInjectNorm",
             Op::QwenPleGate { .. } => "QwenPleGate",
+            Op::NormalizedLookupInject { .. } => "NormalizedLookupInject",
             Op::MulVec { .. } => "MulVec",
             Op::HeadwiseSigmoidMul { .. } => "HeadwiseSigmoidMul",
             Op::Softcap { .. } => "Softcap",
@@ -1624,6 +1732,51 @@ impl Op {
             Ok(&decl.desc)
         };
         match *self {
+            Op::NormalizedLookupInject {
+                x,
+                kv,
+                weight,
+                token_mask,
+                invert_mask: _,
+                dst,
+                rows,
+                hc,
+                dim,
+                eps,
+            } => {
+                let shape = |copies: u32| {
+                    (rows as usize)
+                        .checked_mul(copies as usize)
+                        .and_then(|n| n.checked_mul(dim as usize))
+                };
+                let wide = shape(hc).ok_or_else(|| invalid("geometry overflow"))?;
+                let keys = hc
+                    .checked_add(1)
+                    .and_then(shape)
+                    .ok_or_else(|| invalid("key geometry overflow"))?;
+                if rows == 0 || hc == 0 || dim == 0 || !eps.is_finite() || eps <= 0.0 {
+                    return Err(invalid(
+                        "positive rows/hc/dim and finite positive epsilon required",
+                    ));
+                }
+                for (id, expected) in [(x, wide), (kv, keys), (weight, hc as usize * dim as usize)]
+                {
+                    let desc = read(id)?;
+                    if desc.dtype != DType::F32 || numel(desc)? != expected {
+                        return Err(invalid("invalid f32 input geometry"));
+                    }
+                }
+                let desc = write(dst)?;
+                if desc.dtype != DType::F32 || numel(desc)? != wide {
+                    return Err(invalid("invalid f32 output geometry"));
+                }
+                if let Some(mask) = token_mask {
+                    let desc = &tensor(mask)?.desc;
+                    if desc.dtype != DType::I32 || numel(desc)? != rows as usize {
+                        return Err(invalid("mask must be I32 [rows]"));
+                    }
+                }
+            }
             Op::Relu { x, dst, n } => {
                 if numel(read(x)?)? != n as usize || numel(write(dst)?)? != n as usize {
                     return Err(invalid("x and dst must each contain exactly n elements"));
@@ -1777,15 +1930,61 @@ impl Op {
                 ape,
                 norm,
                 freq_factors,
+                positions,
                 state,
                 dst,
                 ..
             } => {
                 let mut r: R = vec![values, scores, ape, norm, state];
                 r.extend(freq_factors);
+                r.extend(positions);
                 (r, vec![state, dst])
             }
             Op::Dsv4CacheWrite { src, cache, .. } => (vec![src, cache], vec![cache]),
+            Op::IndexedCacheAttention {
+                q,
+                raw_cache,
+                raw_chunk,
+                comp_cache,
+                indices,
+                sinks,
+                positions,
+                dst,
+                ..
+            } => {
+                let mut reads: R = vec![q, raw_cache, raw_chunk, comp_cache, sinks, positions];
+                reads.extend(indices);
+                (reads, vec![dst])
+            }
+            Op::PositionMap { positions, dst, .. } => (vec![positions], vec![dst]),
+            Op::PositionedCacheWrite {
+                src,
+                cache,
+                positions,
+                ..
+            }
+            | Op::CacheRingCopy {
+                src,
+                cache,
+                positions,
+                ..
+            } => (vec![src, cache, positions], vec![cache]),
+            Op::IndexedCacheSelect {
+                q,
+                k_cache,
+                weights,
+                positions,
+                candidates,
+                candidate_dst,
+                dst,
+                ..
+            } => {
+                let mut reads: R = vec![q, k_cache, weights, positions];
+                reads.extend(candidates);
+                let mut writes: W = vec![dst];
+                writes.extend(candidate_dst);
+                (reads, writes)
+            }
             Op::Dsv4Indexer {
                 q,
                 k_cache,
@@ -1927,6 +2126,18 @@ impl Op {
                 dst,
                 ..
             } => (vec![key, query, value], vec![dst]),
+            Op::NormalizedLookupInject {
+                x,
+                kv,
+                weight,
+                token_mask,
+                dst,
+                ..
+            } => {
+                let mut reads: R = vec![x, kv, weight];
+                reads.extend(token_mask);
+                (reads, vec![dst])
+            }
             Op::MulVec { x, vec: v, dst, .. } => (vec![x, v], vec![dst]),
             Op::HeadwiseSigmoidMul { x, gate, dst, .. } => (vec![x, gate], vec![dst]),
             Op::Softcap { x, dst, .. } => (vec![x], vec![dst]),
@@ -2164,7 +2375,9 @@ impl Graph {
                     Op::Dsv4Compress { state, .. } => {
                         set.insert(*state);
                     }
-                    Op::Dsv4CacheWrite { cache, .. } => {
+                    Op::Dsv4CacheWrite { cache, .. }
+                    | Op::PositionedCacheWrite { cache, .. }
+                    | Op::CacheRingCopy { cache, .. } => {
                         set.insert(*cache);
                     }
                     Op::Dsv4Indexer { k_cache, .. } => {

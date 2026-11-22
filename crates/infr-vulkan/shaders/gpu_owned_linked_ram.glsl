@@ -20,8 +20,15 @@ bool ram_valid_pool(uint role, uint requests) {
     if (root.y!=pool_count || root.z>uint(overlay.length())
         || root.w!=ram_root()+2u || geom.x!=root.w+pool_count*3u
         || geom.y!=geom.x+geom.z || geom.y>uint(nodes.length())
-        || uint(nodes.length())-geom.y!=root.z) return false;
+        || root.z>uint(nodes.length())-geom.y) return false;
+    uint map_end=geom.y+root.z;
+    if (geom.w==0u ? map_end!=uint(nodes.length())
+        : (geom.w!=map_end || uint(nodes.length())-map_end!=geom.z)) return false;
     uvec4 list=nodes[pn], limits=nodes[pn+1u], stats=nodes[pn+2u];
+    if(limits.z!=0u){
+        uvec4 bounds=jobs[jobs[limits.z+1u].x+pool*2u+1u];
+        if(requests>bounds.x || requests>bounds.z)return false;
+    }
     if (list.w!=limits.y || limits.x>geom.z || limits.y>geom.z-limits.x) return false;
     for (uint c=0u;c<3u;++c) {
         uint s=list[c];
@@ -99,4 +106,19 @@ uint ram_assignment(uint block, uint pool, inout uint admission_budget, uint fal
     nodes[map]=uvec4(s,COPYING,0u,0u);
     nodes[pn]=list; nodes[pn+2u]=stats;
     return RAM_JOB|RAM_FILL|s;
+}
+
+// The immutable address table describes RAM slots, not blocks. Only a Ready mapping may
+// select one; file fills and unimported slots retain the existing CPU I/O protocol.
+uvec2 ram_source_address(uint block, uint pool, uint bytes) {
+    if (!ram_enabled()) return uvec2(0u);
+    uvec4 root=nodes[ram_root()], geom=nodes[ram_root()+1u];
+    uint count=uint(nodes.length());
+    if (block>=root.z || geom.y>count || block>=count-geom.y
+        || geom.w==0u || geom.w>count || geom.z>count-geom.w) return uvec2(0u);
+    uvec4 entry=nodes[geom.y+block];
+    if (entry.y!=READY || entry.x>=geom.z) return uvec2(0u);
+    uvec4 source=nodes[geom.w+entry.x];
+    if (source.z!=bytes || source.w!=pool || !valid_span(source.xy,bytes)) return uvec2(0u);
+    return source.xy;
 }

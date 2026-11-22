@@ -1,0 +1,149 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_realtime_clock : require
+// One bounded directory transaction. No CPU policy, payload readback, or model math.
+layout(local_size_x=1) in;
+layout(std430,binding=0) buffer Nodes {uvec4 nodes[];};
+layout(std430,binding=1) coherent volatile buffer Jobs {uvec4 jobs[];};
+layout(std430,binding=2) buffer Overlay {uvec4 overlay[];};
+layout(std430,binding=3) buffer Journal {uint journal[];};
+layout(std430,binding=4) buffer Tape {uvec2 tape[];};
+layout(std430,binding=5) buffer Control {uint control[];};
+layout(push_constant,std430) uniform Params {
+    uint ordinal,mode,count,experts;
+    uint block0,block1,block2,pad;
+    uint tape0,tape1,tape2,pad2;
+    uint64_t jobs_address,timeout;
+} p;
+const uint NONE=0xffffffffu, CAP=INFR_MAX_DECODE_ROWS*16u*3u;
+const uint CW=INFR_MAX_DECODE_ROWS*17u, SW=CW+3u, JW=SW+1u;
+uint root,rs,rm,rp,ra,ex,ep,es,ej,er,sb,ab;
+uint64_t clock_now(){uvec2 t=clockRealtime2x32EXT();return uint64_t(t.x)|(uint64_t(t.y)<<32);}
+void fail(){if(p.pad!=0u){control[0]=0u;control[3]=1u;}journal[p.ordinal*JW+SW]=3u;}
+void runlink(uint s,inout uvec4 list){
+    uvec2 l=nodes[rs+s].xy;
+    if(l.x==NONE)list.x=l.y;else nodes[rs+l.x].y=l.y;
+    if(l.y==NONE)list.y=l.x;else nodes[rs+l.y].x=l.x;
+}
+void rappend(uint s,inout uvec4 list){
+    nodes[rs+s].xy=uvec2(list.y,NONE);
+    if(list.y==NONE)list.x=s;else nodes[rs+list.y].y=s;
+    list.y=s;
+}
+void rfree(uint s,inout uvec4 list){nodes[rs+s]=uvec4(NONE,list.z,NONE,0u);list.z=s;}
+bool mapped(uint s){return s!=NONE && s<nodes[root+1u].z && any(notEqual(nodes[ra+s].xy,uvec2(0u)));}
+void main(){
+    sb=nodes[1].z;ab=nodes[1].w;root=ab+nodes[0].z;
+    if(root+1u>=uint(nodes.length()) || nodes[root].x!=0x52414d31u)return;
+    rp=nodes[root].w;rs=nodes[root+1u].x;rm=nodes[root+1u].y;ra=nodes[root+1u].w;
+    ex=nodes[rp+1u].z;if(ex==0u)return;
+    if(jobs[ex].x!=0x45584331u){fail();return;}
+    ep=jobs[ex+1u].x;es=jobs[ex+1u].y;ej=jobs[ex+1u].z;er=jobs[ex+1u].w;
+    if(p.mode==0u){
+        // A stopped primary chain still records later admissions as NOPs.
+        // Its CPU-source returns are released only by the ACK recorder; do not
+        // wait for them from an unreachable future layer in this primary chain.
+        if(control[0]==0u)return;
+        // A previous return may overlap Miss FFN and the following attention.
+        // Join on device before issuing the next layer's uploads, enforcing half duplex.
+        for(uint pool=0u;pool<nodes[0].y;++pool){
+            uvec4 q=jobs[ep+pool*2u],rlist=nodes[rp+pool*3u];
+            uint s=q.y,visited=0u;
+            while(s!=NONE){
+                if(s>=nodes[0].z || ++visited>jobs[ex].z){fail();return;}
+                uint at=es+s*2u;uint64_t start=clock_now();
+                while(atomicAdd(jobs[at].z,0u)!=1u){if(clock_now()-start>p.timeout){fail();return;}}
+                uvec4 ret=jobs[at];uint next=ret.w,r=ret.y;
+                nodes[rs+r].zw=uvec2(ret.x,1u);rappend(r,rlist);
+                nodes[rm+ret.x]=uvec4(r,1u,0u,0u);
+                nodes[sb+s]=uvec4(NONE,q.x,NONE,5u);q.x=s;
+                s=next;
+            }
+            q.y=NONE;q.z=NONE;jobs[ep+pool*2u]=q;nodes[rp+pool*3u]=rlist;
+        }
+        return;
+    }
+    uint status=journal[p.ordinal*JW+SW],n=journal[p.ordinal*JW+CW];
+    if((status!=4u && status!=5u)||n==0u||n>CAP)return;
+    uint jb=p.ordinal*CAP*2u,meta=ej+jb,outbase=er+jb;
+    if(p.mode==1u){
+        // Protect the entire source union before selecting any mapped RAM victim.
+        for(uint j=0u;j<n;++j){
+            uvec4 b=jobs[jb+j*2u+1u];uint pool=jobs[meta+j*2u+1u].w;
+            uint s=b.w&0x3fffffffu;
+            jobs[meta+j*2u].z=s==0x3fffffffu?NONE:s;
+            if(s!=0x3fffffffu){
+                uvec4 list=nodes[rp+pool*3u];runlink(s,list);nodes[rp+pool*3u]=list;
+                nodes[rs+s].w=2u;nodes[rm+b.y].y=2u;
+            }
+            jobs[outbase+j*2u]=uvec4(0u);jobs[outbase+j*2u+1u]=uvec4(0u);
+        }
+        for(uint j=0u;j<n;++j){
+            uint at=meta+j*2u;uvec4 a=jobs[jb+j*2u],b=jobs[jb+j*2u+1u],m=jobs[at],z=jobs[at+1u];
+            if(m.x==NONE)continue; // ordinary free destination: no eviction to return
+            uint pool=z.w;uvec4 q=jobs[ep+pool*2u];uint t=q.x;
+            if(t==NONE){fail();return;}
+            q.x=nodes[sb+t].y;
+            // Replace the ordinary LRU's selected node without changing its choice/order.
+            uint s=m.y;uvec4 old=nodes[sb+s];uvec4 list=nodes[nodes[1].y+pool*2u];
+            nodes[sb+t]=old;
+            if(old.x==NONE)list.x=t;else nodes[sb+old.x].y=t;
+            if(old.y==NONE)list.y=t;else nodes[sb+old.y].x=t;
+            nodes[nodes[1].y+pool*2u]=list;
+            nodes[sb+s]=uvec4(NONE,NONE,m.x,4u);
+            uvec2 dst=nodes[ab+t].xy;
+            jobs[jb+j*2u].zw=dst;jobs[jb+j*2u+1u].z=t;
+            overlay[b.y]=uvec4(dst,2u,t);z.z=t;
+            uint bb[3]=uint[3](p.block0,p.block1,p.block2),tb[3]=uint[3](p.tape0,p.tape1,p.tape2);
+            for(uint r=0u;r<3u;++r)if(b.y>=bb[r]&&b.y-bb[r]<p.experts)tape[tb[r]+b.y-bb[r]]=dst;
+            uint dest=m.z,moved=NONE;uvec4 rlist=nodes[rp+pool*3u];
+            if(!mapped(dest)){
+                dest=rlist.z;uint previous=NONE;
+                while(dest!=NONE&&!mapped(dest)){previous=dest;dest=nodes[rs+dest].y;}
+                if(dest!=NONE){
+                    if(previous==NONE)rlist.z=nodes[rs+dest].y;else nodes[rs+previous].y=nodes[rs+dest].y;
+                }else{
+                    dest=rlist.x;
+                    while(dest!=NONE&&(!mapped(dest)||nodes[rs+dest].w!=1u))dest=nodes[rs+dest].y;
+                    if(dest==NONE){fail();return;}
+                    moved=nodes[rs+dest].z;runlink(dest,rlist);nodes[rm+moved]=uvec4(NONE,0u,0u,0u);
+                    if(m.z==NONE)moved=NONE; // over-capacity SSD stream drops a cold RAM block
+                }
+                nodes[rp+pool*3u]=rlist;
+            }
+            if(dest!=m.z)nodes[rs+dest].w=4u;
+            z.xy=uvec2(dest,moved);jobs[at+1u]=z;
+            uint slot=es+s*2u;
+            jobs[slot]=uvec4(m.x,dest,0u,NONE);
+            if(q.z==NONE)q.y=s;else jobs[es+q.z*2u].w=s;
+            q.z=s;jobs[ep+pool*2u]=q;
+            uint64_t done=p.jobs_address+uint64_t(slot)*16ul+8ul;
+            jobs[outbase+j*2u]=uvec4(nodes[ab+s].xy,nodes[ra+dest].xy);
+            jobs[outbase+j*2u+1u]=uvec4(b.x,uint(done),uint(done>>32),0u);
+        }
+        memoryBarrierBuffer();
+        return;
+    }
+    // Publish ownership only after each corresponding upload's completion. Recovery
+    // revisits mapped jobs, so committing them twice must be a no-op.
+    for(uint j=0u;j<n;++j){
+        uint at=meta+j*2u;uvec4 a=jobs[jb+j*2u],b=jobs[jb+j*2u+1u],m=jobs[at],z=jobs[at+1u];
+        if((m.w&1u)!=0u || (p.mode==2u&&all(equal(a.xy,uvec2(0u)))))continue;
+        if(overlay[b.y].z!=1u){fail();return;}
+        uvec4 rlist=nodes[rp+z.w*3u];
+        nodes[rm+b.y]=uvec4(NONE,0u,0u,0u);
+        if(m.z!=NONE){
+            if(m.x==NONE || z.x!=m.z){
+                if(z.y!=NONE){nodes[rs+m.z].zw=uvec2(z.y,1u);rappend(m.z,rlist);nodes[rm+z.y]=uvec4(m.z,1u,0u,0u);}
+                else rfree(m.z,rlist);
+            }
+        }
+        if(m.x!=NONE){nodes[rs+z.x].zw=uvec2(m.x,4u);nodes[rm+m.x]=uvec4(z.x,4u,0u,0u);}
+        nodes[rp+z.w*3u]=rlist;
+        jobs[at].w=m.w|1u;
+        atomicAdd(jobs[ex+2u].y,1u);
+        if(m.x!=NONE)atomicAdd(jobs[ex+2u].z,1u);
+        if(z.y!=NONE)atomicAdd(jobs[ex+2u].w,1u);
+        if(all(equal(a.xy,uvec2(0u)))&&(b.w&0x40000000u)!=0u)atomicAdd(jobs[ex+3u].x,1u);
+    }
+}

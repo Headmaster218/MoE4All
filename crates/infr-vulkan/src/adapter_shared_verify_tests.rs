@@ -178,7 +178,14 @@ mod fixtures {
             mutate(&mut graph);
             assert!(paged_moe_shared_at_with_policy(&graph, 0, true).is_none());
         };
-        reject(&|g| g.mtp_verify = false);
+        // Ordinary multi-row shared Q8 now has its own qualified dense branch.
+        let mut ordinary = f.graph.clone();
+        ordinary.mtp_verify = false;
+        assert!(
+            paged_moe_shared_at_with_policy(&ordinary, 0, true)
+                .unwrap()
+                .dense
+        );
         reject(&|g| g.independent_rows = true);
         reject(&|g| {
             if let Op::MoeFfn { n_expert, .. } = &mut g.ops[0] {

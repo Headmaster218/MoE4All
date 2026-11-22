@@ -18,36 +18,45 @@ pub(super) fn eligible(
         down_exps,
         n_expert,
         n_ff_exp,
+        fused_gate_up,
         ..
     } = &graph.ops[index]
     else {
         return false;
     };
     graph.desc(*x).numel() / *ne as usize <= moe_small_m_threshold(be_)
-        && [*gate_exps, *up_exps, *down_exps].into_iter().all(|id| {
-            resolve(scratch, bindings, id).is_ok_and(|b| {
-                if b.device_addr().is_none() {
+        && [*gate_exps, *up_exps, *down_exps]
+            .into_iter()
+            .enumerate()
+            .all(|(role, id)| {
+                if native_idm_paged_kernel_name(graph.desc(id).dtype).is_none() {
                     return false;
                 }
-                if !preparing_commands() {
-                    return true;
-                }
-                // A recording worker may borrow existing buffers, never allocate or upload.
-                // The first main-thread execution warms these immutable per-weight tables.
-                let Some(weight) = b.as_any().downcast_ref::<crate::VkBuffer>() else {
-                    return false;
-                };
-                let stride = crate::recorder::expert_stride_bytes(
-                    graph.desc(id).dtype,
-                    *ne as usize * *n_ff_exp as usize,
-                ) as usize;
-                weight
-                    .expert_addresses
-                    .lock()
-                    .unwrap()
-                    .contains_key(&(*n_expert as usize, stride))
+                resolve(scratch, bindings, id).is_ok_and(|b| {
+                    if b.device_addr().is_none() {
+                        return false;
+                    }
+                    if !preparing_commands() {
+                        return true;
+                    }
+                    // A recording worker may borrow existing buffers, never allocate or upload.
+                    // The first main-thread execution warms these immutable per-weight tables.
+                    let Some(weight) = b.as_any().downcast_ref::<crate::VkBuffer>() else {
+                        return false;
+                    };
+                    let stride = crate::recorder::expert_stride_bytes(
+                        graph.desc(id).dtype,
+                        *ne as usize
+                            * *n_ff_exp as usize
+                            * if *fused_gate_up && role < 2 { 2 } else { 1 },
+                    ) as usize;
+                    weight
+                        .expert_addresses
+                        .lock()
+                        .unwrap()
+                        .contains_key(&(*n_expert as usize, stride))
+                })
             })
-        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -73,6 +82,10 @@ pub(super) fn record(
         n_used,
         n_ff_exp,
         dst,
+        fused_gate_up,
+        act: activation,
+        weight_before,
+        down_scale,
         ..
     } = op
     else {
@@ -87,7 +100,7 @@ pub(super) fn record(
     let rows = graph.desc(*x).numel() / ne;
     let dense = shared
         .dense
-        .then(|| moe_compute::DenseShared::prepare(be_, pool, shared, rows, ne, nff))
+        .then(|| moe_compute::DenseShared::prepare(be_, graph, pool, shared, rows, ne, nff))
         .transpose()?;
     let slots = rows * (used + usize::from(!shared.dense));
     let row_reuse = moe_compute::row_reuse_enabled(be_, graph, op);
@@ -100,7 +113,12 @@ pub(super) fn record(
         BufferUsage::Staging,
     )?;
     let wts = pooled(pool, be_, "moe_paged_wts", rows * used * 4)?;
-    let gate = pooled(pool, be_, "moe_paged_g", slots * nff * 4)?;
+    let gate = pooled(
+        pool,
+        be_,
+        "moe_paged_g",
+        slots * nff * 4 * if *fused_gate_up { 2 } else { 1 },
+    )?;
     let up = pooled(pool, be_, "moe_paged_u", slots * nff * 4)?;
     let act = pooled(pool, be_, "moe_paged_a", slots * nff * 4)?;
     let down = pooled(pool, be_, "moe_paged_y", slots * ne * 4)?;
@@ -117,7 +135,7 @@ pub(super) fn record(
         experts,
         rec,
     );
-    moe_compute::Routing::from_op(op, rows)?.record(
+    moe_compute::Routing::from_op(op, rows, graph)?.record(
         rec,
         pool[&logits].as_ref(),
         pool[&ids].as_ref(),
@@ -129,7 +147,14 @@ pub(super) fn record(
     if let Some(dense) = &dense {
         dense.record(rec, pool, r, r(*x)?)?;
     } else {
-        rec.linear_f32(r(shared.gate_inp)?, r(*x)?, r(shared.gate)?, rows, ne, 1);
+        rec.linear_f32(
+            r(shared.gate_inp.unwrap())?,
+            r(*x)?,
+            r(shared.gate.unwrap())?,
+            rows,
+            ne,
+            1,
+        );
     }
     let ffn = moe_compute::SmallFfn {
         ne,
@@ -137,13 +162,13 @@ pub(super) fn record(
         rows,
         used,
         slots,
-        act: Activation::Silu,
-        weight_before: false,
-        clamp: None,
+        act: *activation,
+        weight_before: *weight_before,
+        clamp: shared.routed_clamp,
     };
     let buffers = moe_compute::SmallBuffers {
         gate: pool[&gate].as_ref(),
-        up: Some(pool[&up].as_ref()),
+        up: (!*fused_gate_up).then(|| pool[&up].as_ref()),
         activation: pool[&act].as_ref(),
         output: pool[&down].as_ref(),
     };
@@ -158,7 +183,7 @@ pub(super) fn record(
             be_,
             r(bank)?,
             experts,
-            crate::recorder::expert_stride_bytes(dtype, ne * nff) as usize,
+            crate::recorder::expert_stride_bytes(dtype, k * n) as usize,
         )?;
         moe_compute::projection(
             false,
@@ -196,13 +221,15 @@ pub(super) fn record(
         pool[&down].as_ref(),
         pool[&wts].as_ref(),
         pool[&ids].as_ref(),
-        None,
-        (!shared.dense).then(|| r(shared.gate)).transpose()?,
+        down_scale.map(&r).transpose()?,
+        (!shared.dense)
+            .then(|| r(shared.gate.unwrap()))
+            .transpose()?,
         r(if shared.dense { *dst } else { shared.dst })?,
         ne,
         used,
         rows,
-        false,
+        *weight_before,
     );
     if let Some(dense) = &dense {
         dense.finish(rec, pool, r, r(*dst)?)?;

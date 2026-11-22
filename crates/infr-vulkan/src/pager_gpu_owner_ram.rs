@@ -22,10 +22,10 @@ pub(super) fn append(
     nodes: &mut Vec<u32>,
     session: &MoePagerSession,
     generation: u64,
-) -> Result<()> {
+) -> Result<Vec<Arc<dyn Buffer>>> {
     let counts = host_counts(session);
     if counts.iter().all(|&n| n == 0) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let slots = counts
         .iter()
@@ -109,7 +109,89 @@ pub(super) fn append(
         nodes[p + 2] = head;
         start += count;
     }
-    Ok(())
+    let mut retained = HashMap::new();
+    if session.ram_gpu_copy {
+        let mut addresses = Vec::with_capacity(slots * 4);
+        for (pool, &count) in counts.iter().enumerate() {
+            let Some(host) = session.pools[pool].host.as_ref() else {
+                continue;
+            };
+            let allocation = host.arena_allocation();
+            let stride = session.pools[pool].slot_bytes;
+            for slot in 0..count {
+                let offset = slot
+                    .checked_mul(stride)
+                    .ok_or_else(|| be("RAM DMA slot offset overflow"))?;
+                if offset
+                    .checked_add(stride)
+                    .is_none_or(|end| end > allocation.len())
+                {
+                    return Err(be("RAM DMA slot exceeds its allocation"));
+                }
+                let imported = session
+                    .transfer_plan
+                    .imported_device_pointer(allocation.as_ptr().wrapping_add(offset), stride);
+                let address = if let Some((owner, address)) = imported {
+                    retained
+                        .entry(Arc::as_ptr(&owner) as *const () as usize)
+                        .or_insert(owner);
+                    address
+                } else {
+                    0
+                };
+                addresses.extend_from_slice(&[
+                    address as u32,
+                    (address >> 32) as u32,
+                    stride as u32,
+                    pool as u32,
+                ]);
+            }
+        }
+        if !retained.is_empty() {
+            nodes[base * 4 + 7] =
+                u32::try_from(end).map_err(|_| be("RAM DMA address directory overflow"))?;
+            nodes.extend_from_slice(&addresses);
+        }
+    }
+    Ok(retained.into_values().collect())
+}
+
+pub(super) fn mapped_sources(nodes: &[u32]) -> Result<&[u32]> {
+    let Some(base) = base(nodes)? else {
+        return Ok(&[]);
+    };
+    let root = nodes
+        .get(base * 4..base * 4 + 8)
+        .ok_or_else(|| be("RAM DMA root truncated"))?;
+    if root[7] == 0 {
+        return Ok(&[]);
+    }
+    let begin = root[7] as usize;
+    let expected = (root[5] as usize)
+        .checked_add(root[2] as usize)
+        .ok_or_else(|| be("RAM DMA map overflow"))?;
+    let end = begin
+        .checked_add(root[6] as usize)
+        .and_then(|end| end.checked_mul(4))
+        .ok_or_else(|| be("RAM DMA table overflow"))?;
+    if begin != expected || end != nodes.len() {
+        return Err(be("RAM DMA directory geometry differs"));
+    }
+    Ok(&nodes[begin * 4..end])
+}
+
+pub(super) fn dma_job_source_matches(words: &[u32], job: &[u32], pool: usize) -> bool {
+    if job.len() != 8 || job[7] & JOB == 0 || job[7] & FILL != 0 {
+        return false;
+    }
+    let slot = (job[7] & SLOT_MASK) as usize;
+    let Some(at) = slot.checked_mul(4) else {
+        return false;
+    };
+    let Some(source) = words.get(at..at.saturating_add(4)) else {
+        return false;
+    };
+    (source[0] != 0 || source[1] != 0) && source == [job[0], job[1], job[4], pool as u32]
 }
 
 pub(super) fn base(nodes: &[u32]) -> Result<Option<usize>> {
@@ -123,7 +205,8 @@ pub(super) fn base(nodes: &[u32]) -> Result<Option<usize>> {
     if nodes.len() == at {
         return Ok(None);
     }
-    if nodes.len() < at + 8 || nodes[at] != MAGIC {
+    let root_end = at.checked_add(8).ok_or_else(|| be("RAM root overflow"))?;
+    if nodes.len() < root_end || nodes[at] != MAGIC {
         return Err(be("RAM owner extension is invalid"));
     }
     Ok(Some(end))
@@ -179,6 +262,7 @@ fn snapshots_impl(
     let slots = pools + counts.len() * 3;
     let map = slots + total;
     let blocks = session.role_stride * 3;
+    let dma = mapped_sources(nodes)?;
     if root
         != [
             MAGIC,
@@ -188,9 +272,13 @@ fn snapshots_impl(
             slots as u32,
             map as u32,
             total as u32,
-            0,
+            if dma.is_empty() {
+                0
+            } else {
+                (map + blocks) as u32
+            },
         ]
-        || nodes.len() != (map + blocks) * 4
+        || nodes.len() != (map + blocks) * 4 + dma.len()
     {
         return Err(be("RAM handoff geometry differs"));
     }
@@ -199,7 +287,12 @@ fn snapshots_impl(
     let mut covered = HashSet::new();
     for (pool, &count) in counts.iter().enumerate() {
         let p = (pools + 3 * pool) * 4;
-        if nodes[p + 3..p + 8] != [count as u32, start as u32, count as u32, 0, 0] {
+        let exchange_base = if session.ram_vram_exclusive {
+            (exclusive::LAYERS * exclusive::JOB_CAP * 2) as u32
+        } else {
+            0
+        };
+        if nodes[p + 3..p + 8] != [count as u32, start as u32, count as u32, exchange_base, 0] {
             return Err(be("RAM handoff pool geometry differs"));
         }
         let mut order = Vec::new();
@@ -338,4 +431,64 @@ pub(super) fn decode_job(
         .filter(|&s| s < count)
         .ok_or_else(|| be("GPU RAM destination is outside its owning pool"))?;
     Ok(Some((local as u32, word & FILL != 0)))
+}
+
+#[cfg(test)]
+mod dma_contract {
+    use super::*;
+
+    fn fixture() -> Vec<u32> {
+        let mut nodes = vec![0; 22 * 4];
+        nodes[2] = 2;
+        nodes[7] = 7;
+        nodes[36..44].copy_from_slice(&[MAGIC, 1, 4, 11, 14, 16, 2, 20]);
+        nodes[80..].copy_from_slice(&[0x1000, 0, 256, 0, 0, 0, 256, 0]);
+        nodes
+    }
+
+    #[test]
+    fn ram_dma_metadata_preserves_legacy_and_checks_all_truncations() {
+        let nodes = fixture();
+        assert_eq!(mapped_sources(&nodes).unwrap(), &nodes[80..]);
+        for len in 0..nodes.len() {
+            if len == 36 {
+                assert!(mapped_sources(&nodes[..len]).unwrap().is_empty());
+            } else {
+                assert!(mapped_sources(&nodes[..len]).is_err(), "truncation {len}");
+            }
+        }
+        let mut bad = nodes.clone();
+        bad[43] = 21;
+        assert!(mapped_sources(&bad).is_err());
+        let mut legacy = nodes[..80].to_vec();
+        legacy[43] = 0;
+        assert!(mapped_sources(&legacy).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ram_dma_mixed_jobs_require_exact_physical_source_and_ready_assignment() {
+        let nodes = fixture();
+        let words = mapped_sources(&nodes).unwrap();
+        let job = [0x1000, 0, 0x8000, 0, 256, 42, 0, JOB];
+        assert!(dma_job_source_matches(words, &job, 0));
+        for (word, value) in [
+            (0, 0x2000),
+            (1, 1),
+            (4, 512),
+            (7, JOB | FILL),
+            (7, JOB | 1),
+            (7, 0),
+            (7, JOB | SLOT_MASK),
+        ] {
+            let mut bad = job;
+            bad[word] = value;
+            assert!(!dma_job_source_matches(words, &bad, 0));
+        }
+        assert!(!dma_job_source_matches(words, &job, 1));
+        assert!(!dma_job_source_matches(words, &job[..7], 0));
+        assert!(crate::native_sdma::source_certificate(words));
+        let mut too_large = words.to_vec();
+        too_large[2] = crate::native_sdma::COPY_LIMIT as u32 + 4;
+        assert!(!crate::native_sdma::source_certificate(&too_large));
+    }
 }

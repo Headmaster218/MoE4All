@@ -10,6 +10,9 @@ use infr_gguf::Gguf;
 /// Vision-tower (mmproj) configuration.
 #[derive(Clone, Debug)]
 pub struct ClipConfig {
+    pub projector: ProjectorKind,
+    /// Minimum input area declared by the model processor (zero leaves it unchanged).
+    pub image_min_pixels: usize,
     /// Number of transformer blocks (`clip.vision.block_count`, 27).
     pub block_count: usize,
     /// Token/embedding width (`clip.vision.embedding_length`, 1152).
@@ -45,6 +48,12 @@ pub struct ClipConfig {
     pub base_grid: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectorKind {
+    Qwen3Vl,
+    DeepSeek41,
+}
+
 impl ClipConfig {
     /// Parse and validate the mmproj metadata. Bails on a non-CLIP file or a projector this
     /// stage does not implement.
@@ -59,6 +68,9 @@ impl ClipConfig {
         let projector = md
             .str("clip.projector_type")
             .context("GGUF missing clip.projector_type")?;
+        if projector == "deepseek41v" {
+            return crate::deepseek41::config(gguf);
+        }
         if projector != "qwen3vl_merger" {
             bail!(
                 "infr-vision V1 supports clip.projector_type=\"qwen3vl_merger\"; got {projector:?}"
@@ -145,6 +157,8 @@ impl ClipConfig {
         }
 
         Ok(Self {
+            projector: ProjectorKind::Qwen3Vl,
+            image_min_pixels: 0,
             block_count,
             embedding_length,
             feed_forward_length: integer("feed_forward_length")?,
@@ -169,10 +183,15 @@ impl ClipConfig {
         self.patch_size * self.spatial_merge_size
     }
 
-    /// LLM tokens produced for an `img_w`×`img_h` (post-resize) image: one per merge block,
-    /// `(img_w/32) * (img_h/32)`.
+    /// Aligner grid rows for a post-resize image, excluding learned boundary/newline rows.
+    /// DeepSeek pads partial merge neighborhoods after the tower, so it uses ceil here.
     pub fn n_tokens(&self, img_w: usize, img_h: usize) -> usize {
-        (img_w / self.merge_factor()) * (img_h / self.merge_factor())
+        if self.projector == ProjectorKind::DeepSeek41 {
+            (img_w / self.patch_size).div_ceil(self.spatial_merge_size)
+                * (img_h / self.patch_size).div_ceil(self.spatial_merge_size)
+        } else {
+            (img_w / self.merge_factor()) * (img_h / self.merge_factor())
+        }
     }
 
     /// Number of 16px patches, `n_tokens * merge²`.

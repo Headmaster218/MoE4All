@@ -1,0 +1,77 @@
+#version 460
+// Non-overlapping gated pooling: one independent workgroup per complete group.
+// A second ordered dispatch retains the last input rows. Separating the state write avoids
+// a race between the first group's read of a previous half-group and the tail overwrite.
+layout(local_size_x=256) in;
+layout(push_constant) uniform PC {
+    uint values_off; uint scores_off; uint pos; uint ratio; uint dim;
+    uint rope_dim; float theta; float eps; uint rows;
+} pc;
+layout(binding=0) readonly buffer VB { float values[]; };
+layout(binding=1) readonly buffer GB { float scores[]; };
+layout(binding=2) readonly buffer AB { float ape[]; };
+layout(binding=3) readonly buffer NB { float norm[]; };
+#ifdef FREQ_FACTORS
+layout(binding=4) readonly buffer FB { float ff[]; };
+layout(binding=5) buffer SB { float state[]; };
+layout(binding=6) writeonly buffer DB { float dst[]; };
+#else
+layout(binding=4) buffer SB { float state[]; };
+layout(binding=5) writeonly buffer DB { float dst[]; };
+#endif
+shared float pooled[512];
+shared float sums[256];
+
+float value_at(uint position, uint d) {
+    return position >= pc.pos ? values[(position-pc.pos)*pc.dim+d]
+        : state[pc.values_off+(position%pc.ratio)*pc.dim+d];
+}
+float score_at(uint position, uint d) {
+    return position >= pc.pos ? scores[(position-pc.pos)*pc.dim+d]+ape[(position%pc.ratio)*pc.dim+d]
+        : state[pc.scores_off+(position%pc.ratio)*pc.dim+d];
+}
+void main() {
+    uint t=gl_LocalInvocationID.x;
+#ifdef UPDATE_STATE
+    uint keep=min(pc.rows,pc.ratio);
+    for (uint i=t;i<keep*pc.dim;i+=256u) {
+        uint r=pc.rows-keep+i/pc.dim, d=i%pc.dim;
+        uint slot=(pc.pos+r)%pc.ratio;
+        state[pc.values_off+slot*pc.dim+d]=values[r*pc.dim+d];
+        state[pc.scores_off+slot*pc.dim+d]=scores[r*pc.dim+d]+ape[slot*pc.dim+d];
+    }
+#else
+    uint group=pc.pos/pc.ratio+gl_WorkGroupID.x;
+    for (uint d=t;d<pc.dim;d+=256u) {
+        float high=-1.0/0.0;
+        for(uint j=0u;j<pc.ratio;++j) high=max(high,score_at(group*pc.ratio+j,d));
+        float den=0.0, acc=0.0;
+        for(uint j=0u;j<pc.ratio;++j) {
+            uint p=group*pc.ratio+j;
+            float w=exp(score_at(p,d)-high);
+            den+=w; acc+=w*value_at(p,d);
+        }
+        pooled[d]=acc/den;
+    }
+    barrier();
+    float ss=0.0;
+    for(uint d=t;d<pc.dim;d+=256u) ss+=pooled[d]*pooled[d];
+    sums[t]=ss; barrier();
+    for(uint s=128u;s>0u;s>>=1u) { if(t<s) sums[t]+=sums[t+s]; barrier(); }
+    float inv=inversesqrt(sums[0]/float(pc.dim)+pc.eps);
+    for(uint d=t;d<pc.dim;d+=256u) pooled[d]*=inv*norm[d];
+    barrier();
+    uint dst_base=gl_WorkGroupID.x*pc.dim, nope=pc.dim-pc.rope_dim;
+    for(uint d=t;d<nope;d+=256u) dst[dst_base+d]=pooled[d];
+    for(uint p=t;p<pc.rope_dim/2u;p+=256u) {
+        uint i=nope+2u*p;
+        float angle=float(group*pc.ratio)*pow(pc.theta,-2.0*float(p)/float(pc.rope_dim));
+#ifdef FREQ_FACTORS
+        angle/=ff[p];
+#endif
+        float sn=sin(angle), cs=cos(angle);
+        dst[dst_base+i]=pooled[i]*cs-pooled[i+1u]*sn;
+        dst[dst_base+i+1u]=pooled[i]*sn+pooled[i+1u]*cs;
+    }
+#endif
+}

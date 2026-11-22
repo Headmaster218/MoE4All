@@ -386,6 +386,23 @@ knobs! {
 /// "someone added a knob and forgot the manifest".
 pub const NOT_MIGRATED: &[(&str, &str)] = &[
     (
+        "INFR_GPU_LRU_LINKED",
+        "backend-private, process-wide directory-ABI A/B escape hatch: explicit zero retains \
+         the previous FIFO owner; cached before ownership, never a per-model replacement policy.",
+    ),
+    (
+        "INFR_LOOKUP_BENCH_MODELS",
+        "test-only model-path JSON for the ignored Engram lookup microbenchmark.",
+    ),
+    (
+        "INFR_LOOKUP_BENCH_OUTPUT",
+        "test-only evidence output path for the ignored Engram lookup microbenchmark.",
+    ),
+    (
+        "INFR_NPU_MODEL_TEST",
+        "test-only model path for ignored Hexagon and Android orchestration qualification.",
+    ),
+    (
         "INFR_DIAGNOSTIC_DIR",
         "diagnostic bootstrap output path: resolved through config/env.rs before runtime Config \
          loading, so configuration failures can be recorded; not an inference setting.",

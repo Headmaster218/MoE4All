@@ -27,13 +27,16 @@ layout(binding = 0) readonly buffer SB { float scores[]; };
 layout(binding = 1) writeonly buffer DB { uint dst[]; };
 
 #define INVALID 0xffffffffu
+#ifndef TOPK_CAP
+#define TOPK_CAP 512u
+#endif
 shared uint bucket[256];
 shared uint selected_digit;
 shared uint remaining_rank;
 #ifndef ORDERED_COLLECT
 shared uint selected_count;
 shared uint tie_prefix[256];
-shared uint chosen[512];
+shared uint chosen[TOPK_CAP];
 #endif
 #ifdef PARALLEL_SCAN
 #include "qsa_prefix_scan.glsl"
@@ -58,7 +61,11 @@ void main() {
 #ifdef INDEPENDENT_ROWS
     uint blocks = pc.visible_blocks[row];
 #else
+#ifdef GENERAL_TOPK
+    uint blocks=pc.max_blocks;
+#else
     uint blocks = (pc.kv_len - pc.rows + row + 1u) / pc.ratio;
+#endif
 #endif
     uint score_base = row * pc.max_blocks;
     uint dst_base = row * pc.top_k;
@@ -67,8 +74,13 @@ void main() {
     // complete block is retained, so preserve chronological order directly and skip a radix
     // selection whose requested rank would exceed the number of candidates.
     if (blocks <= pc.top_k) {
-        for (uint j = t; j < blocks; j += uint(WG_THREADS)) {
+        for (uint j = t; j < pc.top_k; j += uint(WG_THREADS)) {
+#ifdef GENERAL_TOPK
+            dst[dst_base+j]=j<blocks && scores[score_base+j]>uintBitsToFloat(0xff800000u)?j:INVALID;
+#else
+            if(j<blocks)
             dst[dst_base + j] = j;
+#endif
         }
         return;
     }
@@ -167,13 +179,13 @@ void main() {
     }
     barrier();
 
-    for (uint i = t; i < 512u; i += uint(WG_THREADS)) {
+    for (uint i = t; i < TOPK_CAP; i += uint(WG_THREADS)) {
         if (i >= pc.top_k) { chosen[i] = INVALID; }
     }
     barrier();
-    for (uint width = 2u; width <= 512u; width <<= 1u) {
+    for (uint width = 2u; width <= TOPK_CAP; width <<= 1u) {
         for (uint stride = width >> 1u; stride > 0u; stride >>= 1u) {
-            for (uint i = t; i < 512u; i += uint(WG_THREADS)) {
+            for (uint i = t; i < TOPK_CAP; i += uint(WG_THREADS)) {
                 uint j = i ^ stride;
                 if (j > i) {
                     bool ascending = (i & width) == 0u;
@@ -188,6 +200,12 @@ void main() {
             barrier();
         }
     }
-    for (uint i = t; i < pc.top_k; i += uint(WG_THREADS)) { dst[dst_base + i] = chosen[i]; }
+    for (uint i = t; i < pc.top_k; i += uint(WG_THREADS)) {
+#ifdef GENERAL_TOPK
+        uint j=chosen[i];dst[dst_base+i]=j!=INVALID && scores[score_base+j]>uintBitsToFloat(0xff800000u)?j:INVALID;
+#else
+        dst[dst_base + i] = chosen[i];
+#endif
+    }
 #endif
 }

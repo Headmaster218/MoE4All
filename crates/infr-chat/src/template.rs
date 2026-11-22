@@ -314,7 +314,12 @@ pub fn render_chat_oai_with_options(
         cfg,
         options,
     )?;
-    Ok(rendered.replace(IMAGE_PART_PLACEHOLDER, VISION_MARKER))
+    let marker = if gguf.metadata().str("general.architecture") == Some("deepseek41") {
+        "<｜deepseek_image｜>"
+    } else {
+        VISION_MARKER
+    };
+    Ok(rendered.replace(IMAGE_PART_PLACEHOLDER, marker))
 }
 
 /// Build the template's per-message dict, preserving the tool round-trip fields the HF chat templates

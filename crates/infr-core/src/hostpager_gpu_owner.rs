@@ -8,6 +8,84 @@ use crate::pager::PagerSnapshot;
 mod tests;
 
 impl InclusiveHostCache {
+    /// At a drained CPU ownership boundary, discard duplicate GPU copies and fill
+    /// the remaining RAM capacity. No residency decisions are made by CPU service
+    /// workers once the directory has been handed to the device.
+    pub fn prepare_exclusive_gpu_owner(
+        &self,
+        gpu: &std::collections::HashSet<BlockId>,
+    ) -> Result<(usize, usize)> {
+        let wanted = {
+            let mut inner = self.inner.lock().unwrap();
+            Self::require_cpu_owner(&inner)?;
+            if !inner.shadows.is_empty() || inner.state.values().any(|s| *s != SlotState::Ready) {
+                return Err(Error::backend(
+                    "exclusive RAM bootstrap requires drained readers",
+                ));
+            }
+            for &block in gpu {
+                if let Some(pager) = inner.pager.as_mut() {
+                    pager.evict(block);
+                }
+                inner.state.remove(&block);
+            }
+            let mut wanted = inner
+                .descs
+                .keys()
+                .copied()
+                .filter(|b| !gpu.contains(b))
+                .collect::<Vec<_>>();
+            // Keep the already-resident subset if the complete model does not fit.
+            wanted.sort_unstable_by_key(|b| (!inner.state.contains_key(b), *b));
+            wanted.truncate(self.n_slots());
+            wanted
+        };
+        let before = self.stats();
+        let result = self.preload(&wanted)?;
+        let after = self.stats();
+        let (released, retained) = self.prune_phase_blocks(gpu);
+        tracing::info!(
+            released_bytes = released,
+            retained_bytes = retained,
+            ssd_blocks = after.preload_reads.saturating_sub(before.preload_reads),
+            ssd_bytes = after.bytes_preloaded.saturating_sub(before.bytes_preloaded),
+            loan_blocks = after.ram_hits.saturating_sub(before.ram_hits),
+            "[infr] Exclusive bootstrap sources; uncovered Prefill loans remain for async misses"
+        );
+        Ok(result)
+    }
+
+    /// Execute a device-selected RAM relocation after the incoming upload source
+    /// has been detached. Both slots stay unavailable to other readers until ACK.
+    ///
+    /// # Safety
+    /// Caller certifies unique, same-class slots, the current generation, and no
+    /// outstanding DMA reader of `destination`.
+    pub unsafe fn service_gpu_relocation(
+        &self,
+        generation: u64,
+        source: u32,
+        destination: u32,
+        len: usize,
+    ) -> Result<()> {
+        let inner = self.inner.lock().unwrap();
+        if inner.gpu_generation != Some(generation)
+            || source == destination
+            || source as usize >= self.n_slots()
+            || destination as usize >= self.n_slots()
+            || len != self.arena.slot_bytes
+        {
+            return Err(Error::backend("invalid sealed RAM relocation"));
+        }
+        drop(inner);
+        std::ptr::copy_nonoverlapping(
+            self.arena.slot_ptr(source, len),
+            self.arena.slot_ptr(destination, len),
+            len,
+        );
+        Ok(())
+    }
+
     pub(super) fn require_cpu_owner(inner: &InclusiveInner) -> Result<()> {
         if inner.gpu_generation.is_some() {
             return Err(Error::backend(
@@ -100,11 +178,10 @@ impl InclusiveHostCache {
                 .ok_or_else(|| Error::backend("RAM stream block is not registered"))?
         };
         let mut data = vec![0u8; desc.nbytes()];
-        self.io.read_block(&desc, &mut data)?;
-        self.ssd_reads.fetch_add(1, Ordering::Relaxed);
-        self.bytes_read
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        upload(&data)
+        self.read_gpu_phase_or_disk(&desc, &mut data)?;
+        upload(&data)?;
+        self.consume_phase_block(block);
+        Ok(())
     }
 
     /// Validate before either RAM or VRAM state is imported. The caller drains all
@@ -202,14 +279,15 @@ impl InclusiveHostCache {
         let len = desc.nbytes();
         if fill {
             let dst = std::slice::from_raw_parts_mut(self.arena.slot_ptr(slot, len), len);
-            self.io.read_block(&desc, dst)?;
-            self.ssd_reads.fetch_add(1, Ordering::Relaxed);
-            self.bytes_read.fetch_add(len as u64, Ordering::Relaxed);
+            self.read_gpu_phase_or_disk(&desc, dst)?;
         } else {
             self.ram_hits.fetch_add(1, Ordering::Relaxed);
         }
         let src = self.arena.slot_ref(slot, len);
         upload(src)?;
+        if fill {
+            self.consume_phase_block(block);
+        }
         self.bytes_promoted.fetch_add(len as u64, Ordering::Relaxed);
         Ok(())
     }

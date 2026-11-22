@@ -300,3 +300,158 @@ pub(crate) fn encode(path: &Path, image: &PreparedImage) -> Result<Vec<f32>> {
     }
     Ok(output)
 }
+
+/// Independent streaming oracle: original channel-major F.unfold weights, ordinary scalar
+/// linear/norm/softmax math, no production catalog or column permutation.
+pub(crate) fn encode_deepseek41(path: &Path, image: &PreparedImage) -> Result<Vec<f32>> {
+    let gguf = Gguf::open(path).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let cfg = ClipConfig::from_gguf(&gguf)?;
+    let get = |name: &str| -> Result<Vec<f32>> {
+        dequant(
+            &gguf,
+            gguf.tensors()
+                .iter()
+                .find(|t| t.name == name)
+                .with_context(|| format!("missing {name}"))?,
+        )
+    };
+    let (n, d, ff, out, r) = (
+        image.n_patches(),
+        cfg.embedding_length,
+        cfg.feed_forward_length,
+        cfg.projection_dim,
+        cfg.spatial_merge_size,
+    );
+    let (positions, _) = image
+        .spatial
+        .as_ref()
+        .context("row-major processor required")?;
+    let pin = 3 * cfg.patch_size.pow(2);
+    let norm = |x: &[f32], weight: &[f32]| {
+        let mut y = x.to_vec();
+        for row in y.chunks_exact_mut(d) {
+            let inv = (row.iter().map(|v| v * v).sum::<f32>() / d as f32 + cfg.layer_norm_epsilon)
+                .sqrt()
+                .recip();
+            for (v, w) in row.iter_mut().zip(weight) {
+                *v *= inv * w;
+            }
+        }
+        y
+    };
+    let mut state = linear(
+        &image.patches,
+        n,
+        pin,
+        &get("v.patch_embd.weight")?,
+        &get("v.patch_embd.bias")?,
+        d,
+    );
+    for l in 0..cfg.block_count {
+        let key = |s: &str| format!("v.blk.{l}.{s}");
+        let normalized = norm(&state, &get(&key("ln1.weight"))?);
+        let qkv = linear(
+            &normalized,
+            n,
+            d,
+            &get(&key("attn_qkv.weight"))?,
+            &get(&key("attn_qkv.bias"))?,
+            3 * d,
+        );
+        let (mut q, mut k, mut v) = (vec![0.; n * d], vec![0.; n * d], vec![0.; n * d]);
+        for row in 0..n {
+            q[row * d..(row + 1) * d].copy_from_slice(&qkv[row * 3 * d..row * 3 * d + d]);
+            k[row * d..(row + 1) * d].copy_from_slice(&qkv[row * 3 * d + d..row * 3 * d + 2 * d]);
+            v[row * d..(row + 1) * d].copy_from_slice(&qkv[row * 3 * d + 2 * d..(row + 1) * 3 * d]);
+        }
+        rope_2d(&mut q, &mut k, positions, cfg.head_count, cfg.head_dim);
+        round_attention_inputs(&mut q);
+        round_attention_inputs(&mut k);
+        round_attention_inputs(&mut v);
+        let projected = linear(
+            &attention(&q, &k, &v, n, cfg.head_count, cfg.head_dim),
+            n,
+            d,
+            &get(&key("attn_out.weight"))?,
+            &get(&key("attn_out.bias"))?,
+            d,
+        );
+        for (s, p) in state.iter_mut().zip(projected) {
+            *s += p;
+        }
+        let normalized = norm(&state, &get(&key("ln2.weight"))?);
+        let gate = linear(
+            &normalized,
+            n,
+            d,
+            &get(&key("ffn_gate.weight"))?,
+            &vec![0.; ff],
+            ff,
+        );
+        let mut up = linear(
+            &normalized,
+            n,
+            d,
+            &get(&key("ffn_up.weight"))?,
+            &vec![0.; ff],
+            ff,
+        );
+        for (u, g) in up.iter_mut().zip(gate) {
+            *u *= g / (1. + (-g).exp());
+        }
+        let projected = linear(&up, n, ff, &get(&key("ffn_down.weight"))?, &vec![0.; d], d);
+        for (s, p) in state.iter_mut().zip(projected) {
+            *s += p;
+        }
+    }
+    let normalized = norm(&state, &get("v.post_ln.weight")?);
+    let positions: Vec<_> = positions.chunks_exact(2).collect();
+    let nx = positions.iter().map(|p| p[1] as usize).max().unwrap() + 1;
+    let ny = positions.iter().map(|p| p[0] as usize).max().unwrap() + 1;
+    let tokens = image.grid_nx * image.grid_ny;
+    let mut unfolded = vec![0.; tokens * d * r * r];
+    for y in 0..image.grid_ny {
+        for x in 0..image.grid_nx {
+            for c in 0..d {
+                for dy in 0..r {
+                    for dx in 0..r {
+                        let (py, px) = (y * r + dy, x * r + dx);
+                        if py < ny && px < nx {
+                            unfolded[((y * image.grid_nx + x) * d + c) * r * r + dy * r + dx] =
+                                normalized[(py * nx + px) * d + c];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut hidden = linear(
+        &unfolded,
+        tokens,
+        d * r * r,
+        &get("mm.1.weight")?,
+        &get("mm.1.bias")?,
+        out,
+    );
+    for v in &mut hidden {
+        let z = v.abs() * std::f32::consts::FRAC_1_SQRT_2;
+        let t = 1. / (1. + 0.327_591_1 * z);
+        let erfc = ((((1.061_405_4 * t - 1.453_152_1) * t + 1.421_413_8) * t - 0.284_496_72) * t
+            + 0.254_829_6)
+            * t
+            * (-z * z).exp();
+        *v = if *v >= 0. {
+            *v * (1. - 0.5 * erfc)
+        } else {
+            0.5 * *v * erfc
+        };
+    }
+    Ok(linear(
+        &hidden,
+        tokens,
+        out,
+        &get("mm.2.weight")?,
+        &get("mm.2.bias")?,
+        out,
+    ))
+}

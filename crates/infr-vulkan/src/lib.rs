@@ -25,6 +25,7 @@ mod host_ready_combined_test_support;
 pub(crate) mod indirect_copy;
 pub mod linear;
 mod matmul;
+mod memory_recovery;
 mod narrow_projection;
 mod native_sdma;
 mod ops;
@@ -1106,6 +1107,47 @@ impl Drop for VramKeepalive {
 
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 impl VulkanShared {
+    /// Dedicated mapped allocations must use the same Host DMA pressure relief as ordinary
+    /// allocations. Releasing an idle Vulkan alias preserves its RAM payload; captured aliases
+    /// remain protected by transfer keepalives, and subsequent uploads retain their fallback.
+    fn allocate_mapped_memory_recovering(
+        &self,
+        info: &vk::MemoryAllocateInfo<'_>,
+    ) -> std::result::Result<vk::DeviceMemory, vk::Result> {
+        let initial = unsafe { self.device.allocate_memory(info, None) };
+        if initial
+            .as_ref()
+            .err()
+            .is_none_or(|&e| !retryable_queue_submit_error(e))
+        {
+            return initial;
+        }
+        let _queue = self.queue_access.lock().unwrap();
+        memory_recovery::recover(
+            initial,
+            || unsafe { self.device.allocate_memory(info, None) },
+            |delay_ms, shed| {
+                self.drain_queue_for_submit_retry()?;
+                let released = if shed {
+                    self.shed_host_dma_imports(HOST_DMA_SHED_STEP_BYTES)
+                } else {
+                    0
+                };
+                if shed && released == 0 {
+                    return Ok(false);
+                }
+                tracing::warn!(
+                    allocation_bytes = info.allocation_size,
+                    released_host_dma_bytes = released,
+                    delay_ms,
+                    "mapped Vulkan allocation OOM; retaining RAM payload and retrying after queue retirement"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                Ok(true)
+            },
+        )
+    }
+
     fn budget_used(&self) -> u64 {
         self.unified_ram.as_ref().map_or_else(
             || self.device_used.load(Ordering::Relaxed),
@@ -1597,6 +1639,10 @@ impl VulkanShared {
                 return Err(vk::Result::ERROR_DEVICE_LOST);
             }
             self.native_sdma.disable();
+            if self.native_sdma.requires_native(submits) {
+                tracing::error!(%error,"Exclusive expert return aborted before submission; CU fallback cannot preserve RAM ownership");
+                return Err(vk::Result::ERROR_DEVICE_LOST);
+            }
             self.native_sdma.select_fallback(submits);
             tracing::warn!(%error,"Native SDMA prearm failed; retaining the pre-recorded CU copy path");
         }
@@ -1605,10 +1651,8 @@ impl VulkanShared {
             .map(|_| std::time::Instant::now());
         let submit_span = infr_core::timeline::span("mainqueue_vk_submit");
         let result = unsafe { self.device.queue_submit(self.queue, submits, fence) };
-        if result.is_err() {
-            if unsafe { self.device.queue_wait_idle(self.queue) }.is_ok() {
-                let _ = self.native_sdma.complete();
-            }
+        if result.is_err() && unsafe { self.device.queue_wait_idle(self.queue) }.is_ok() {
+            let _ = self.native_sdma.complete();
         }
         drop(submit_span);
         if let (Some(dispatches), Some(t0)) = (profile_dispatches, started) {
@@ -1790,7 +1834,12 @@ impl VulkanShared {
         let result = {
             let _queue = self.queue_access.lock().unwrap();
             let result = unsafe { self.device.queue_wait_idle(self.queue) };
-            if result.is_ok() { self.native_sdma.complete().map_err(|error| { tracing::error!(%error,"Native SDMA completion failed"); vk::Result::ERROR_DEVICE_LOST })?; }
+            if result.is_ok() {
+                self.native_sdma.complete().map_err(|error| {
+                    tracing::error!(%error,"Native SDMA completion failed");
+                    vk::Result::ERROR_DEVICE_LOST
+                })?;
+            }
             result
         };
         if result.is_ok() {
@@ -1803,7 +1852,11 @@ impl VulkanShared {
         let result = {
             let _queue = self.queue_access.lock().unwrap();
             let result = unsafe { self.device.device_wait_idle() };
-            if result.is_ok() { self.native_sdma.complete().map_err(|_|vk::Result::ERROR_DEVICE_LOST)?; }
+            if result.is_ok() {
+                self.native_sdma
+                    .complete()
+                    .map_err(|_| vk::Result::ERROR_DEVICE_LOST)?;
+            }
             result
         };
         if result.is_ok() {
@@ -3188,6 +3241,9 @@ pub struct VulkanBackend {
     bda_weight_arena: Mutex<Option<BdaWeightArena>>,
     iq2s_grid: Option<Arc<dyn Buffer>>,
     iq3s_grid: Option<Arc<dyn Buffer>>,
+    iq1m_grid: Option<Arc<dyn Buffer>>,
+    iq2xxs_grid: Option<Arc<dyn Buffer>>,
+    iq2xs_grid: Option<Arc<dyn Buffer>>,
     /// Service-level elastic VRAM arena. Kept on backend handles rather than `VulkanShared`
     /// because its physical shard buffers retain `Arc<VulkanShared>` and would otherwise form a
     /// device-leaking reference cycle.
@@ -3813,6 +3869,68 @@ impl VulkanBackend {
             })
     }
 
+    pub(crate) fn expert_grid_nr_for(
+        &self,
+        dtype: infr_core::DType,
+        k: usize,
+        n: usize,
+        rows: usize,
+        per_slot: bool,
+    ) -> u32 {
+        if matches!(
+            dtype,
+            infr_core::DType::Iq1M | infr_core::DType::Iq2Xxs | infr_core::DType::Iq2Xs
+        ) {
+            self.cfg()
+                .kernels
+                .vulkan
+                .gemv
+                .id_grid_buffer_nr
+                .unwrap_or_else(|| {
+                    if self.measured_decode_kernel_device()
+                        && per_slot
+                        && rows == 1
+                        && (k, n) == (2304, 5120)
+                        && matches!(dtype, infr_core::DType::Iq2Xxs | infr_core::DType::Iq2Xs)
+                    {
+                        4
+                    } else {
+                        1
+                    }
+                })
+        } else {
+            self.expert_grid_buffer_nr()
+        }
+    }
+
+    pub(crate) fn expert_grid(&self, dtype: infr_core::DType) -> Option<&Arc<dyn Buffer>> {
+        use infr_core::DType::*;
+        match dtype {
+            Iq1M => self.iq1m_grid.as_ref(),
+            Iq2Xxs => self.iq2xxs_grid.as_ref(),
+            Iq2Xs => self.iq2xs_grid.as_ref(),
+            Iq2S => self.iq2s_grid.as_ref(),
+            Iq3S => self.iq3s_grid.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn use_low_bit_expert_grid(
+        &self,
+        dtype: infr_core::DType,
+        k: usize,
+        n: usize,
+        rows: usize,
+    ) -> bool {
+        use infr_core::DType::*;
+        matches!(dtype, Iq1M | Iq2Xxs | Iq2Xs)
+            && self.cfg().kernels.vulkan.gemv.id_grid_buffer.unwrap_or(
+                self.measured_decode_kernel_device()
+                    && rows == 1
+                    && matches!((k, n), (5120, 2304) | (2304, 5120)),
+            )
+    }
+
     pub(crate) fn use_q8_wave32(&self) -> bool {
         self.cfg()
             .kernels
@@ -4397,7 +4515,8 @@ impl VulkanBackend {
             shader_clock_ci.shader_device_clock =
                 u32::from(shader_clock_ci.shader_device_clock != vk::FALSE);
         }
-        let native_clock_enabled = native_clock_requested && shader_clock_ci.shader_device_clock != vk::FALSE;
+        let native_clock_enabled =
+            native_clock_requested && shader_clock_ci.shader_device_clock != vk::FALSE;
         let enable_shader_clock = test_shader_clock || native_clock_enabled;
 
         let has_coop_matrix = has_ext(c"VK_KHR_cooperative_matrix");
@@ -5646,6 +5765,9 @@ impl VulkanBackend {
             bda_weight_arena: Mutex::new(None),
             iq2s_grid: None,
             iq3s_grid: None,
+            iq1m_grid: None,
+            iq2xxs_grid: None,
+            iq2xs_grid: None,
             unified_pool: Arc::new(Mutex::new(None)),
             unified_exec: Arc::new(RwLock::new(())),
             unified_phases,
@@ -5783,6 +5905,38 @@ impl VulkanBackend {
                 bytemuck::cast_slice(&infr_core::iquant_grids::IQ3S_GRID),
             )?;
             backend.iq3s_grid = Some(Arc::new(grid));
+            for (index, (table, signs, name)) in [
+                (&infr_core::iquant_grids::IQ1S_GRID[..], false, "iq1m-grid"),
+                (
+                    &infr_core::iquant_grids::IQ2XXS_GRID[..],
+                    true,
+                    "iq2xxs-grid",
+                ),
+                (&infr_core::iquant_grids::IQ2XS_GRID[..], true, "iq2xs-grid"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut words: Vec<u32> = table
+                    .iter()
+                    .flat_map(|&v| [v as u32, (v >> 32) as u32])
+                    .collect();
+                if signs {
+                    words.extend(
+                        infr_core::iquant_grids::KSIGNS_IQ2XS
+                            .iter()
+                            .map(|&v| v as u32),
+                    );
+                }
+                let grid = backend.make_buf(words.len() * 4, MemoryLocation::GpuOnly, name)?;
+                backend.upload(&grid, bytemuck::cast_slice(&words))?;
+                let target = match index {
+                    0 => &mut backend.iq1m_grid,
+                    1 => &mut backend.iq2xxs_grid,
+                    _ => &mut backend.iq2xs_grid,
+                };
+                *target = Some(Arc::new(grid));
+            }
         }
 
         Ok(backend)
@@ -6664,7 +6818,9 @@ impl VulkanBackend {
         if device_address {
             alloc_info = alloc_info.push_next(&mut flags_info);
         }
-        let memory = unsafe { self.shared.device.allocate_memory(&alloc_info, None) }
+        let memory = self
+            .shared
+            .allocate_mapped_memory_recovering(&alloc_info)
             .map_err(|e| be(format!("rebar allocate_memory({}): {e}", requirements.size)))?;
 
         let ptr = match unsafe {
@@ -7195,6 +7351,9 @@ impl VulkanBackend {
             bda_weight_arena: Mutex::new(None),
             iq2s_grid: self.iq2s_grid.clone(),
             iq3s_grid: self.iq3s_grid.clone(),
+            iq1m_grid: self.iq1m_grid.clone(),
+            iq2xxs_grid: self.iq2xxs_grid.clone(),
+            iq2xs_grid: self.iq2xs_grid.clone(),
             unified_pool: Arc::clone(&self.unified_pool),
             unified_exec: Arc::clone(&self.unified_exec),
             unified_phases: Arc::clone(&self.unified_phases),
@@ -7329,9 +7488,7 @@ impl VulkanBackend {
             };
             let mut plan = self
                 .unified_phases
-                .claim_with_reclaim(self.unified_phase_id, || {
-                    plan_claim(&protected)
-                })?;
+                .claim_with_reclaim(self.unified_phase_id, || plan_claim(&protected))?;
             if !plan.victims().is_empty() && self.quiesce_decode_prefetch_for_vram_claim()? {
                 // The worker may have changed LRU residency before it was stopped. Physical arena
                 // ownership is unchanged, but recomputing keeps relocation/victim choice based on
@@ -7339,9 +7496,7 @@ impl VulkanBackend {
                 let protected = self.protected_unified_experts();
                 plan = self
                     .unified_phases
-                    .claim_with_reclaim(self.unified_phase_id, || {
-                        plan_claim(&protected)
-                    })?;
+                    .claim_with_reclaim(self.unified_phase_id, || plan_claim(&protected))?;
             }
             let mut handles = self.commit_unified_claim_locked(&pool, plan)?;
             let handle = handles
@@ -9996,6 +10151,20 @@ impl Backend for VulkanBackend {
                 self.runtime_phase.lock().unwrap().release_phase();
                 Ok(())
             })?;
+            // Reserve bounded Native IB leases before bulk RAM aliases consume driver
+            // headroom and before Prefill freezes its mapped runtime corridor. Allocation
+            // still uses the shared pool and its ordinary Expert-filler retirement rules.
+            // Never hold the pager mutex across allocation or the functional GPU probe.
+            if self.cfg.paging.ram_gpu_copy
+                && self.cfg.paging.host_dma
+                && self.cfg.kernels.vulkan.decode_gpu_resident_copy_overlap
+                && !self.cfg.spec.mtp
+            {
+                let native = crate::native_sdma::Pool::new(self);
+                if let Some(session) = self.moe_pager.lock().unwrap().as_mut() {
+                    session.native_sdma_pool = native;
+                }
+            }
             let plan = Arc::new(self.build_session_transfer_plan(sources));
             self.moe_pager
                 .lock()

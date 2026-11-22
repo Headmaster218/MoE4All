@@ -187,14 +187,17 @@ fn multimodal_key(plan: Option<&crate::seam::MropePlan>) -> Option<[u8; 32]> {
     use sha2::{Digest, Sha256};
     plan.map(|plan| {
         let mut hash = Sha256::new();
+        hash.update([u8::from(plan.has_linear_positions())]);
         hash.update((plan.spans.len() as u64).to_le_bytes());
         for span in &plan.spans {
             hash.update((span.start as u64).to_le_bytes());
             hash.update((span.n_tokens as u64).to_le_bytes());
             hash.update(bytemuck::cast_slice(span.embeds.as_slice()));
-            hash.update(bytemuck::cast_slice(
-                &plan.prompt_pos4[span.start * 4..(span.start + span.n_tokens) * 4],
-            ));
+            if !plan.has_linear_positions() {
+                hash.update(bytemuck::cast_slice(
+                    &plan.prompt_pos4[span.start * 4..(span.start + span.n_tokens) * 4],
+                ));
+            }
         }
         hash.finalize().into()
     })
@@ -203,6 +206,39 @@ fn multimodal_key(plan: Option<&crate::seam::MropePlan>) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linear_image_session_key_preserves_prefix_reuse_and_distinguishes_positions() {
+        let mut plan = crate::seam::MropePlan {
+            spans: vec![crate::seam::ImageSpanEmbeds {
+                start: 2,
+                n_tokens: 2,
+                embeds: Arc::new(vec![1., 2., 3., 4.]),
+            }],
+            prompt_pos4: vec![],
+            decode_base: 6,
+        };
+        let key = multimodal_key(Some(&plan));
+        assert_eq!(key, multimodal_key(Some(&plan.clone())));
+        let mut cache = SessionCatalog::new(2);
+        cache.park_multimodal(SessionId(0), Arc::new(vec![7; 6]), Some(&plan));
+        // Appending text does not change image-prefix positions and must retain cache reuse.
+        plan.decode_base = 8;
+        assert_eq!(key, multimodal_key(Some(&plan)));
+        let preparation = cache.plan(
+            SessionId(1),
+            Arc::new(vec![7; 8]),
+            0,
+            Some(Arc::new(plan.clone())),
+            [None; 2],
+        );
+        assert_eq!(preparation.source, Some(SessionId(0)));
+        plan.spans[0].embeds = Arc::new(vec![1., 2., 3., 5.]);
+        assert_ne!(key, multimodal_key(Some(&plan)));
+        plan.spans[0].embeds = Arc::new(vec![1., 2., 3., 4.]);
+        plan.prompt_pos4 = (0..6).flat_map(|p| [p, p, p, 0]).collect();
+        assert_ne!(key, multimodal_key(Some(&plan)));
+    }
 
     #[test]
     fn prefix_clones_until_the_last_free_slot_then_moves_source() {

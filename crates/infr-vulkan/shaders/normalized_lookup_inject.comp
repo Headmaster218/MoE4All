@@ -1,0 +1,35 @@
+#version 460
+// Fused per-stream RMS statistics, weighted dot, signed-root gate and residual injection.
+// No state ownership or host decision is hidden in this mathematical operator.
+layout(local_size_x=256) in;
+layout(push_constant) uniform PC { uint rows; uint hc; uint dim; float eps; uint masked; } p;
+layout(binding=0) readonly buffer X { float x[]; };
+layout(binding=1) readonly buffer KV { float kv[]; };
+layout(binding=2) readonly buffer W { float weight[]; };
+layout(binding=3) readonly buffer M { int mask[]; };
+layout(binding=4) writeonly buffer Y { float y[]; };
+shared vec3 sum[256];
+void main() {
+    uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    if (group>=p.rows*p.hc) return;
+    uint t=gl_LocalInvocationIndex, row=group/p.hc, stream=group%p.hc;
+    uint base=group*p.dim, keybase=(row*(p.hc+1u)+stream)*p.dim;
+    bool live=p.masked==0u || (p.masked==1u ? mask[row]!=0 : mask[row]==0);
+    if (!live) {
+        for (uint d=t; d<p.dim; d+=256u) y[base+d]=x[base+d];
+        return;
+    }
+    vec3 local=vec3(0.0);
+    for (uint d=t; d<p.dim; d+=256u) {
+        float a=x[base+d], b=kv[keybase+d];
+        local+=vec3(a*a,b*b,a*b*weight[stream*p.dim+d]);
+    }
+    sum[t]=local;
+    barrier();
+    for (uint s=128u; s>0u; s>>=1u) { if (t<s) sum[t]+=sum[t+s]; barrier(); }
+    float dot=sum[0].z * inversesqrt(sum[0].x/float(p.dim)+p.eps) * inversesqrt(sum[0].y/float(p.dim)+p.eps) * inversesqrt(float(p.dim));
+    // Preserve the sign bit at +/-0; training uses copysign, not a sign() that maps zero to zero.
+    float root=uintBitsToFloat((floatBitsToUint(sqrt(max(abs(dot),1e-6))) & 0x7fffffffu) | (floatBitsToUint(dot)&0x80000000u));
+    float gate=1.0/(1.0+exp(-root));
+    for (uint d=t; d<p.dim; d+=256u) y[base+d]=x[base+d]+gate*kv[(row*(p.hc+1u)+p.hc)*p.dim+d];
+}

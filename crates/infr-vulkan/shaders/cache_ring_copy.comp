@@ -1,0 +1,11 @@
+#version 460
+layout(local_size_x=128) in;
+layout(push_constant) uniform PC {uint rows;uint words;uint window;} pc;
+layout(binding=0) readonly buffer SB {uint src[];};
+layout(binding=1) readonly buffer PB {uint positions[];};
+layout(binding=2) buffer DB {uint dst[];};
+void main(){uint i=gl_GlobalInvocationID.x;uint keep=min(pc.rows,pc.window);
+    if(i>=keep*pc.words)return;
+    uint source=pc.rows-keep+i/pc.words;
+    uint target=(positions[0]+source)%pc.window;
+    dst[target*pc.words+i%pc.words]=src[source*pc.words+i%pc.words];}

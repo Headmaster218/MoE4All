@@ -5857,6 +5857,11 @@ impl MetalBackend {
             Op::Rope2D { .. }
             | Op::QkNormMrope { .. }
             | Op::Dsv4Compress { .. }
+            | Op::IndexedCacheAttention { .. }
+            | Op::IndexedCacheSelect { .. }
+            | Op::PositionMap { .. }
+            | Op::PositionedCacheWrite { .. }
+            | Op::CacheRingCopy { .. }
             | Op::Dsv4CacheWrite { .. }
             | Op::Dsv4Indexer { .. }
             | Op::Dsv4Gather { .. }
@@ -5865,6 +5870,7 @@ impl MetalBackend {
             | Op::QsaGather { .. }
             | Op::QsaBatchAttention { .. }
             | Op::Gelu { .. }
+            | Op::NormalizedLookupInject { .. }
             | Op::HeadwiseSigmoidMul { .. }
             | Op::Kda { .. } => {
                 return Err(Error::Unsupported(format!(

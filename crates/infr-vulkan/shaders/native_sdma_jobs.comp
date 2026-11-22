@@ -25,6 +25,11 @@ void main(){
         }
         count=0u;
         if(p.predicate==0ul || W(p.predicate).v[0]!=0u)count=W(p.count).v[0];
+        if(p.kind==2u && W(p.count).v[3]!=4u && W(p.count).v[3]!=5u)count=0u;
+        // Mixed CPU-source batches enqueue their returns only in the ACK recorder.
+        // Never leave a native root blocked on a future CPU recovery submission.
+        if(p.kind==3u && W(p.count).v[3]!=4u)count=0u;
+        if(p.kind==4u && W(p.count).v[3]!=5u)count=0u;
         error=uint(count>p.capacity);if(error!=0u)count=0u;
         generation=c.v[2]+1u;c.v[2]=generation;c.v[32]=0u;c.v[3]=0u;c.v[4]=count;
     }
@@ -39,15 +44,22 @@ void main(){
             if(parts==1u){uint s=dir.v[d]*4u;W spans=W(p.spans);src=address(spans.v[s],spans.v[s+1u]);bytes=spans.v[s+2u];if(spans.v[s+3u]!=0u)atomicOr(error,2u);}
             else if(parts>1u)atomicOr(error,2u);
         }
-        uint at=p.offset+j*7u;
-        if(src==0ul){root.v[at]=6u<<16;continue;} // CPU-only source: preserve exact host recovery.
-        if(bytes==0u||bytes>0x3ffffcu||((src|dst|uint64_t(bytes))&3ul)!=0ul){atomicOr(error,4u);root.v[at]=6u<<16;continue;}
+        uint stride=p.kind>=3u?11u:7u;
+        uint at=p.offset+j*stride;
+        if(src==0ul){root.v[at]=(stride-1u)<<16;continue;}
+        if(bytes==0u||bytes>0x3ffffcu||((src|dst|uint64_t(bytes))&3ul)!=0ul){atomicOr(error,4u);root.v[at]=(stride-1u)<<16;continue;}
         root.v[at+1u]=bytes-1u;root.v[at+2u]=0u;root.v[at+3u]=uint(src);root.v[at+4u]=uint(src>>32);
         root.v[at+5u]=uint(dst);root.v[at+6u]=uint(dst>>32);root.v[at]=1u;
+        if(p.kind>=3u){
+            uint64_t done=address(jobs.v[b+5u],jobs.v[b+6u]);
+            if(done==0ul||(done&3ul)!=0ul){atomicOr(error,4u);root.v[at]=10u<<16;continue;}
+            root.v[at+7u]=5u;root.v[at+8u]=uint(done);root.v[at+9u]=uint(done>>32);root.v[at+10u]=1u;
+        }
     }
     memoryBarrierBuffer();barrier();
     if(lane==0u){
-        uint used=error==0u?count*7u:0u,at=p.offset+used,remaining=p.capacity*7u-used;
+        uint stride=p.kind>=3u?11u:7u;
+        uint used=error==0u?count*stride:0u,at=p.offset+used,remaining=p.capacity*stride-used;
         while(remaining!=0u){uint step=min(remaining,16384u);root.v[at]=(step-1u)<<16;at+=step;remaining-=step;}
         if(error!=0u){c.v[3]=error;atomicOr(flags.v[1],error);}
         // Optional diagnostic uses the same device clock as the join; it adds no query or wait.

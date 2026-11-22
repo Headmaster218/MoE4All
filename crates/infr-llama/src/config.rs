@@ -227,6 +227,8 @@ pub struct Config {
     /// The seam emits all three V4 attention tiers and keeps their compressed caches in the
     /// architecture-specific mixed-FP8/MXFP4 layout.
     pub deepseek4: bool,
+    /// V4.1 source sharing and Engram semantics. Shared V4 HC/MoE math remains enabled.
+    pub deepseek41: Option<std::sync::Arc<crate::deepseek41::Layout>>,
     /// DeepSeek V4 (`{arch}.attention.compress_ratios`): the per-layer compression ratio, and the
     /// MASTER per-layer switch — which caches a layer keeps and which tensors it carries both hang
     /// off it. Only `{0, 4, 128}` are accepted (`deepseek4.cpp::load_arch_tensors` throws on
@@ -413,6 +415,19 @@ fn positive_array_model_dimension(
 
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 impl Config {
+    /// Existing activation sideband: wide residual followed by lagged HC collapse weights.
+    pub(crate) fn stage_sideband_width(&self) -> usize {
+        if self.stage_has_wide_residual() {
+            self.hc_mult * self.n_embd
+                + if self.deepseek41.is_some() {
+                    self.hc_mult
+                } else {
+                    0
+                }
+        } else {
+            0
+        }
+    }
     /// Whether layer `il` uses sliding-window (vs full) attention. gemma interleaves SWA with full
     /// attention on a fixed period; non-gemma models are always full.
     ///
@@ -634,6 +649,9 @@ impl Config {
             .str("general.architecture")
             .unwrap_or("")
             .to_string();
+        if arch == crate::deepseek41::ARCH {
+            return crate::deepseek41::config(g);
+        }
         let qk_norm = match arch.as_str() {
             // llama4 has no LEARNED q/k-norm weights; its weightless per-head L2-norm on Q/K is
             // applied AFTER rope (see `kq_l2norm` below), not via the qwen3-style QkNormRope.
@@ -1906,6 +1924,7 @@ impl Config {
             deepseek2,
             deepseek32,
             deepseek4,
+            deepseek41: None,
             compress_ratios,
             swiglu_clamp_exp,
             swiglu_clamp_shexp,

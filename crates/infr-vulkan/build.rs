@@ -1179,17 +1179,94 @@ fn main() {
         // expansion of its indices into the additive score mask `Op::Mla` adds (Op::TopkMask).
         ("lightning_indexer", "lightning_indexer", &[]),
         ("topk_mask", "topk_mask", &[]),
+        ("dsv4_compress_batch", "dsv4_compress_batch", &[]),
+        (
+            "dsv4_compress_batch",
+            "dsv4_compress_batch_ff",
+            &["-DFREQ_FACTORS"],
+        ),
+        (
+            "dsv4_compress_batch",
+            "dsv4_compress_batch_state",
+            &["-DUPDATE_STATE"],
+        ),
+        (
+            "dsv4_compress_batch",
+            "dsv4_compress_batch_state_ff",
+            &["-DUPDATE_STATE", "-DFREQ_FACTORS"],
+        ),
         ("dsv4_compress", "dsv4_compress", &[]),
         ("dsv4_compress", "dsv4_compress_ff", &["-DFREQ_FACTORS"]),
+        ("dsv4_compress", "dsv4_compress_pos", &["-DGPU_POSITION"]),
+        (
+            "dsv4_compress",
+            "dsv4_compress_pos_ff",
+            &["-DFREQ_FACTORS", "-DGPU_POSITION"],
+        ),
         ("dsv4_cache_write", "dsv4_cache_write_fp8", &["-DDSV4_FP8"]),
+        ("block_cache_write", "block_cache_write_fp8", &["-DMODE=0"]),
+        (
+            "block_cache_write",
+            "block_cache_write_mxfp4",
+            &["-DMODE=1"],
+        ),
+        (
+            "block_cache_write",
+            "block_cache_write_nvfp4",
+            &["-DMODE=2"],
+        ),
+        (
+            "block_cache_write",
+            "positioned_cache_mxfp4",
+            &["-DMODE=1", "-DPOSITIONED"],
+        ),
+        (
+            "block_cache_write",
+            "positioned_cache_nvfp4",
+            &["-DMODE=2", "-DPOSITIONED"],
+        ),
+        ("cache_ring_copy", "cache_ring_copy", &[]),
         (
             "dsv4_cache_write",
             "dsv4_cache_write_mxfp4",
             &["-DDSV4_MXFP4"],
         ),
         ("dsv4_indexer_score", "dsv4_indexer_score", &[]),
+        (
+            "dsv4_indexer_score",
+            "cache_index_scores",
+            &["-DBATCH_INDEX"],
+        ),
+        ("position_map", "position_map", &[]),
+        ("index_candidates", "index_candidate_scores", &[]),
+        (
+            "index_candidates",
+            "index_candidate_mask",
+            &["-DEXPAND_MASK"],
+        ),
+        (
+            "qsa_indexer_topk",
+            "general_topk_2048",
+            &["-DGENERAL_TOPK", "-DTOPK_CAP=2048u"],
+        ),
         ("dsv4_indexer_topk", "dsv4_indexer_topk", &[]),
         ("dsv4_gather", "dsv4_gather", &[]),
+        (
+            "qsa_attention_batch",
+            "indexed_cache_attention",
+            &["-DCSA_CACHE"],
+        ),
+        (
+            "qsa_attention_batch",
+            "indexed_cache_attention_split8",
+            &["-DCSA_CACHE", "-DCSA_SPLITS=8"],
+        ),
+        (
+            "qsa_attention_batch",
+            "indexed_cache_attention_split8_gqa2",
+            &["-DCSA_CACHE", "-DCSA_SPLITS=8", "-DGQA_HEADS=2"],
+        ),
+        ("indexed_cache_combine", "indexed_cache_combine", &[]),
         ("qsa_prepare", "qsa_prepare", &[]),
         ("qsa_prepare", "qsa_prepare_mrope", &["-DQSA_MROPE"]),
         ("qsa_prepare", "qsa_prepare_seg", &["-DKV_SEGMENTED"]),
@@ -1511,6 +1588,8 @@ fn main() {
         ("hyper_post", "hyper_post", &[]),
         ("silu_scale", "silu_scale", &[]),
         ("gelu", "gelu", &[]),
+        ("gelu", "gelu_erf", &["-DGELU_ERF"]),
+        ("normalized_lookup_inject", "normalized_lookup_inject", &[]),
         ("qk_norm_rope_mrope", "qk_norm_rope_mrope", &[]),
         ("qwen_hc_mix", "qwen_hc_mix", &[]),
         ("qwen_hc_norm", "qwen_hc_norm", &[]),
@@ -1756,16 +1835,33 @@ fn main() {
             &["-DCOPY_OVERLAP"],
         ),
         ("gpu_owned_publish", "gpu_owned_publish", &[]),
-        ("gpu_owned_publish", "native_sdma_publish", &["-DNATIVE_SDMA"]),
+        ("gpu_exclusive", "gpu_exclusive", &[]),
+        (
+            "gpu_owned_publish",
+            "native_sdma_publish",
+            &["-DNATIVE_SDMA"],
+        ),
         ("native_sdma_jobs", "native_sdma_jobs", &[]),
         ("native_sdma_jobs", "native_sdma_jobs64", &["-DLOCAL=64"]),
         ("native_sdma_wait", "native_sdma_wait", &[]),
         ("native_sdma_progress", "native_sdma_progress", &[]),
         ("prefill_stream_collect", "prefill_stream_collect", &[]),
         ("decode_stream_collect", "decode_stream_collect", &[]),
-        ("moe_prefill_copy", "native_sdma_prefill_fallback", &["-DNATIVE_SDMA_FALLBACK"]),
-        ("gpu_resident_copy_payload", "native_sdma_cu_fallback", &["-DNATIVE_SDMA_FALLBACK"]),
-        ("gpu_resident_copy_payload", "native_sdma_cu_fallback1024", &["-DNATIVE_SDMA_FALLBACK", "-DCOPY_LOCAL=1024"]),
+        (
+            "moe_prefill_copy",
+            "native_sdma_prefill_fallback",
+            &["-DNATIVE_SDMA_FALLBACK"],
+        ),
+        (
+            "gpu_resident_copy_payload",
+            "native_sdma_cu_fallback",
+            &["-DNATIVE_SDMA_FALLBACK"],
+        ),
+        (
+            "gpu_resident_copy_payload",
+            "native_sdma_cu_fallback1024",
+            &["-DNATIVE_SDMA_FALLBACK", "-DCOPY_LOCAL=1024"],
+        ),
         ("gpu_owned_copy_publish", "gpu_owned_copy_publish", &[]),
         ("gpu_owned_indirect_jobs", "gpu_owned_indirect_jobs", &[]),
         (
@@ -1965,6 +2061,43 @@ fn main() {
         // backward on the f16/dyn/neox paths.
         ("rope", "rope_back", &["-DBACKWARD"]),
         ("rope", "rope_ff_back", &["-DFREQ_FACTORS", "-DBACKWARD"]),
+        ("rope", "rope_pos", &["-DBUFFER_POSITIONS"]),
+        (
+            "rope",
+            "rope_pos_ff",
+            &["-DBUFFER_POSITIONS", "-DFREQ_FACTORS"],
+        ),
+        (
+            "rope",
+            "rope_pos_back",
+            &["-DBUFFER_POSITIONS", "-DBACKWARD"],
+        ),
+        (
+            "rope",
+            "rope_pos_ff_back",
+            &["-DBUFFER_POSITIONS", "-DFREQ_FACTORS", "-DBACKWARD"],
+        ),
+        ("rope", "rope_pos_neox", &["-DBUFFER_POSITIONS", "-DNEOX"]),
+        (
+            "rope",
+            "rope_pos_ff_neox",
+            &["-DBUFFER_POSITIONS", "-DFREQ_FACTORS", "-DNEOX"],
+        ),
+        (
+            "rope",
+            "rope_pos_neox_back",
+            &["-DBUFFER_POSITIONS", "-DNEOX", "-DBACKWARD"],
+        ),
+        (
+            "rope",
+            "rope_pos_ff_neox_back",
+            &[
+                "-DBUFFER_POSITIONS",
+                "-DFREQ_FACTORS",
+                "-DNEOX",
+                "-DBACKWARD",
+            ],
+        ),
         ("rope", "rope_f16", &["-DOUT_F16"]),
         ("rope", "rope_f16_dyn", &["-DOUT_F16", "-DUSE_PARAMS"]),
         ("rope2d", "rope2d", &[]),
@@ -1982,6 +2115,7 @@ fn main() {
         // audit by name.
         ("linear_f32r", "linear_f32r", &[]),
         ("linear_f32r", "linear_f32r_v4", &["-DVEC4"]),
+        ("linear_f32_split", "linear_f32_split", &[]),
         ("linear_f32r", "linear_f32r_mrow8", &["-DMROW=8"]),
         (
             "linear_f32r",
@@ -4162,6 +4296,46 @@ fn main() {
             "native_gemm_mmq_iq3_s_xpg32",
             &["-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
         ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq2_xxs_xp",
+            &["-DFMT_IQ2XXS", "-DEXPERT_GRID"],
+        ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq2_xxs_xp32",
+            &["-DFMT_IQ2XXS", "-DEXPERT_GRID", "-DBM_TILE=32u"],
+        ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq2_xxs_xpg",
+            &["-DFMT_IQ2XXS", "-DEXPERT_GRID", "-DPAGED"],
+        ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq2_xxs_xpg32",
+            &["-DFMT_IQ2XXS", "-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
+        ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq1_m_xp",
+            &["-DFMT_IQ1M", "-DEXPERT_GRID"],
+        ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq1_m_xp32",
+            &["-DFMT_IQ1M", "-DEXPERT_GRID", "-DBM_TILE=32u"],
+        ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq1_m_xpg",
+            &["-DFMT_IQ1M", "-DEXPERT_GRID", "-DPAGED"],
+        ),
+        (
+            "native_gemm_mmq_iq_xs",
+            "native_gemm_mmq_iq1_m_xpg32",
+            &["-DFMT_IQ1M", "-DEXPERT_GRID", "-DPAGED", "-DBM_TILE=32u"],
+        ),
         // Qwen3.8 Q2_K_XL: IQ2_XS gate/up plus the one IQ3_XXS gate/up pair. These are the
         // All variants share the exact same bucket layout and paged arena/LUT ABI as the existing
         // IQ2_S/IQ3_S family; no ordinary dense projection is opted into this expert-only tier.
@@ -4497,6 +4671,7 @@ fn main() {
         ("embed_gather", "embed_gather_q8_0", &["-DFMT_Q8_0"]),
         ("embed_gather", "embed_gather_bf16", &["-DFMT_BF16"]),
         ("embed_gather", "embed_gather_f16", &["-DFMT_F16"]),
+        ("embed_gather", "embed_gather_f32", &["-DFMT_F32"]),
         ("embed_gather", "embed_gather_q4_0", &["-DFMT_Q4_0"]),
         ("embed_gather", "embed_gather_q4_1", &["-DFMT_Q4_1"]),
         ("embed_gather", "embed_gather_q5_0", &["-DFMT_Q5_0"]),
@@ -5169,22 +5344,42 @@ fn main() {
         builds.push((
             "native_gemv_mrow".to_owned(),
             format!("native_mrow_q8_pair_m{mr}"),
-            vec!["-DFMT_Q8_0".to_owned(), "-DPAIRED".to_owned(), format!("-DMR={mr}")],
+            vec![
+                "-DFMT_Q8_0".to_owned(),
+                "-DPAIRED".to_owned(),
+                format!("-DMR={mr}"),
+            ],
         ));
     }
-    for format in ["q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "q2k", "q3k", "q4k",
-        "q5k", "q6k", "bf16", "iq2s", "iq3s", "iq4nl", "iq4xs"] {
+    for format in [
+        "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "q2k", "q3k", "q4k", "q5k", "q6k", "bf16", "iq2s",
+        "iq3s", "iq4nl", "iq4xs",
+    ] {
         for nr in [1, 2, 4, 8] {
-            let mut defs = vec![format!("-DFMT_{}", format.to_ascii_uppercase()),
-                "-DMR=2".to_owned(), format!("-DNR={nr}")];
-            if matches!(format, "iq2s" | "iq3s") { defs.push("-DUSE_GRID".to_owned()); }
-            builds.push(("native_gemv_id_grouped".to_owned(),
-                format!("native_grouped_{format}_nr{nr}_direct"), defs.clone()));
+            let mut defs = vec![
+                format!("-DFMT_{}", format.to_ascii_uppercase()),
+                "-DMR=2".to_owned(),
+                format!("-DNR={nr}"),
+            ];
+            if matches!(format, "iq2s" | "iq3s") {
+                defs.push("-DUSE_GRID".to_owned());
+            }
+            builds.push((
+                "native_gemv_id_grouped".to_owned(),
+                format!("native_grouped_{format}_nr{nr}_direct"),
+                defs.clone(),
+            ));
             if matches!(format, "iq2s" | "iq3s") {
                 defs.retain(|d| d != "-DUSE_GRID");
-                defs.push(format!("-D{}_GRID_BUFFER", if format == "iq2s" { "IQ2" } else { "IQ3" }));
-                builds.push(("native_gemv_id_grouped".to_owned(),
-                    format!("native_grouped_{format}_buffer_nr{nr}_direct"), defs));
+                defs.push(format!(
+                    "-D{}_GRID_BUFFER",
+                    if format == "iq2s" { "IQ2" } else { "IQ3" }
+                ));
+                builds.push((
+                    "native_gemv_id_grouped".to_owned(),
+                    format!("native_grouped_{format}_buffer_nr{nr}_direct"),
+                    defs,
+                ));
             }
         }
     }
@@ -5260,6 +5455,31 @@ fn main() {
             ));
         }
     }
+    builds.push((
+        "native_gemv".to_owned(),
+        "native_q5k_grouped".to_owned(),
+        vec!["-DFMT_Q5K".to_owned(), "-DGROUPED".to_owned()],
+    ));
+    // The low-bit IQ formats share the same output tiling and read-only codebook ABI.
+    // Keep both address providers on the same kernels; only PAGED's LUT differs.
+    for (format, grid) in [
+        ("iq1m", "IQ1_GRID_BUFFER"),
+        ("iq2xxs", "IQ2XXS_GRID_BUFFER"),
+        ("iq2xs", "IQ2XS_GRID_BUFFER"),
+    ] {
+        for nr in [1, 2, 4, 8] {
+            builds.push((
+                "native_gemv_id_multi".to_owned(),
+                format!("native_idm_{format}_buffer_nr{nr}_paged"),
+                vec![
+                    format!("-DFMT_{}", format.to_ascii_uppercase()),
+                    format!("-D{grid}"),
+                    format!("-DNR={nr}"),
+                    "-DPAGED".to_owned(),
+                ],
+            ));
+        }
+    }
     // Pair compute variants across weight address providers; only their ABI differs.
     let expert_twins: Vec<_> = builds
         .iter()
@@ -5316,8 +5536,7 @@ fn main() {
     let portable_builds: Vec<_> = builds
         .iter()
         .filter(|(src, _, defs)| {
-            portable_sources.contains(&src.as_str())
-                && !defs.iter().any(|d| d == "-DCOMPACT_WG32")
+            portable_sources.contains(&src.as_str()) && !defs.iter().any(|d| d == "-DCOMPACT_WG32")
         })
         .map(|(src, dst, defs)| {
             let mut portable_defs = defs.clone();
@@ -5601,6 +5820,7 @@ fn main() {
             || src_stem == "gpu_owned_prepare_slow"
             || src_stem == "gpu_owned_prepare_reference"
             || src_stem == "gpu_owned_publish"
+            || src_stem == "gpu_exclusive"
             || src_stem == "gpu_owned_copy_publish"
             || src_stem == "gpu_owned_indirect_jobs"
         {
@@ -5646,7 +5866,10 @@ fn main() {
                     .args(args)
                     .status()
                     .expect("failed to run glslc — install shaderc (provides glslc)");
-                assert!(status.success(), "glslc failed for {src}");
+                assert!(
+                    status.success(),
+                    "glslc failed for {src}: status={status}; args={args:?}"
+                );
             });
         }
     });

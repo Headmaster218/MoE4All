@@ -172,7 +172,7 @@ void select_topk(uint t, uint lbase, uint obase) {
 #ifdef CPU_INPUT_TAP
                 ssel_adj[e] = 0.0;
 #else
-                ssel_adj[e] = (pc.has_bias != 0u) ? bias[e] : 0.0;
+                ssel_adj[e] = (pc.has_bias != 0u) ? bias[(pc.has_bias == 2u ? lbase : 0u) + e] : 0.0;
 #endif
             }
             // Group-limited routing.

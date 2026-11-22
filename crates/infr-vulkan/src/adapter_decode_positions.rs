@@ -19,6 +19,37 @@ fn agree<T: Copy + PartialEq>(current: &mut Option<T>, next: T) -> Option<()> {
     Some(())
 }
 
+fn scalar_root(graph: &Graph, id: TensorId) -> Option<TensorId> {
+    if graph.desc(id).dtype != DType::I32 || graph.desc(id).numel() != 1 {
+        return None;
+    }
+    if graph.kind(id) == TensorKind::Input {
+        return Some(id);
+    }
+    if graph.decode_kv_position_offset != 0 {
+        return None;
+    }
+    graph.ops.iter().find_map(|op| match op {
+        Op::PositionMap {
+            positions,
+            dst,
+            rows: 1,
+            divisor,
+            stride,
+            offset: 0,
+        } if *dst == id
+            && *divisor > 0
+            && divisor == stride
+            && graph.kind(*positions) == TensorKind::Input
+            && graph.desc(*positions).dtype == DType::I32
+            && graph.desc(*positions).numel() == 1 =>
+        {
+            Some(*positions)
+        }
+        _ => None,
+    })
+}
+
 /// Prove that every position-sensitive op can share one logical counter and one physical
 /// counter. A failure disables replay at compile time; ordinary execution keeps all coordinates.
 pub(super) fn contract(graph: &Graph) -> Option<PositionContract> {
@@ -41,14 +72,47 @@ pub(super) fn contract(graph: &Graph) -> Option<PositionContract> {
                 rows,
                 ..
             } => {
-                if *rows != 1
-                    || graph.desc(*id).dtype != DType::I32
-                    || graph.desc(*id).numel() != 1
-                    || graph.kind(*id) != TensorKind::Input
-                {
+                if *rows != 1 {
                     return None;
                 }
-                agree(&mut positions, *id)?;
+                agree(&mut positions, scalar_root(graph, *id)?)?;
+            }
+            Op::IndexedCacheAttention {
+                positions: id,
+                rows: 1,
+                ..
+            } => {
+                agree(&mut positions, scalar_root(graph, *id)?)?;
+                agree(&mut physical, graph.retarget_single_decode?)?;
+                has_attention = true;
+            }
+            Op::IndexedCacheAttention { .. } => return None,
+            Op::Dsv4Compress {
+                positions: Some(id),
+                rows: 1,
+                ..
+            }
+            | Op::PositionedCacheWrite {
+                positions: id,
+                input_rows: 1,
+                ..
+            }
+            | Op::CacheRingCopy {
+                positions: id,
+                rows: 1,
+                ..
+            }
+            | Op::PositionMap {
+                positions: id,
+                rows: 1,
+                ..
+            }
+            | Op::IndexedCacheSelect {
+                positions: id,
+                rows: 1,
+                ..
+            } => {
+                agree(&mut positions, scalar_root(graph, *id)?)?;
             }
             Op::WriteKv { rows, pos, .. } => {
                 if *rows != 1 {

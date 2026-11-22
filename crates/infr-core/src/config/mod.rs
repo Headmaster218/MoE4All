@@ -361,6 +361,17 @@ cfg_struct! {
         /// read them from shaders or copy them into VRAM. Does not control the transfer queue.
         /// Unsupported devices transparently keep direct or staged uploads.
         host_dma: bool = true,
+        /// Opt-in GPU copies for mapped hits in a bounded GPU-owned RAM cache. Unmapped hits
+        /// and file misses retain the existing asynchronous CPU I/O service.
+        ram_gpu_copy: bool = false,
+        /// Exchange RAM and VRAM expert ownership using ordered native H2D/D2H copies.
+        /// Requires GPU-owned Decode, imported RAM, and qualified native SDMA.
+        ram_vram_exclusive: bool = false,
+        /// Temporarily retain GPU-only experts retired for Prefill in otherwise available RAM.
+        /// Failure or insufficient headroom keeps the existing SSD source.
+        prefill_ram_loan: bool = true,
+        /// Physical/commit headroom retained while borrowing RAM at a drained phase boundary.
+        prefill_ram_loan_reserve_mib: usize = 3072,
         /// Use a transfer-only Vulkan queue for pager uploads when supported. Independent from
         /// `host_dma`: staging can use this queue without importing the RAM expert cache.
         dedicated_transfer: bool = true,
@@ -496,6 +507,10 @@ cfg_struct! {
         f32_mrow: bool = true,
         /// `INFR_NO_F32_V4` (inverted).
         f32_v4: bool = true,
+        /// Long-K narrow-output F32 split count. Zero disables; None uses qualified shapes.
+        f32_narrow_split: Option<u32> = None,
+        /// Independent Decode shared branches join Hit/transfer overlap; false keeps the legacy admission policy.
+        decode_plain_shared: bool = true,
         /// `INFR_MOE_SMALL_M` (`tier::EnvRows`, clamped 0..=64 by the accessor — an unclamped
         /// override trips the amdgpu ring watchdog).
         moe_small_m: usize = 8,

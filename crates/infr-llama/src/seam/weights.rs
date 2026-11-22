@@ -278,6 +278,15 @@ pub(super) struct Dsv4CompressedW {
     pub(super) indexer: Option<Dsv4IndexerW>,
 }
 
+/// V4.1 changes source ownership and index-key projection, while retaining the common
+/// Q/output projections, HC operators and routed/shared FFN.
+pub(super) struct Dsv41LayerW {
+    pub compressor: Option<(TensorId, Option<TensorId>, TensorId)>,
+    pub index_key: Option<(TensorId, TensorId)>,
+    pub index_query: Option<(TensorId, TensorId)>,
+    pub engram: Option<(TensorId, TensorId)>,
+}
+
 /// One hyper-connection block's `(fn, base, scale)` triple. `w_fn` is the mixing matmul's weight
 /// (`[hc_mult*n_embd, (2+hc_mult)*hc_mult]` wrapping a sublayer, `[hc_mult*n_embd, hc_mult]` at the
 /// model head); `base`/`scale` are the per-chunk affine offsets/slopes `Op::HyperConnectMix` reads.
@@ -343,6 +352,7 @@ pub(super) struct LayerW {
     /// V4 ratio-4/128 compressor handles, declared after the layer's HC weights to mirror GGUF
     /// upload order. `None` for ratio-0 and every non-V4 layer.
     pub(super) dsv4_compressed: Option<Dsv4CompressedW>,
+    pub(super) dsv41: Option<Dsv41LayerW>,
     /// bitnet (BitNet b1.58) SubLN: RMSNorm on the concatenated-heads attention output BEFORE the
     /// o-projection (`AttnW::wo`). `Some` only when `Config::sub_norm` (bitnet); `None` elsewhere.
     pub(super) attn_sub_norm: Option<TensorId>,

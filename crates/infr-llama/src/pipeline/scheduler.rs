@@ -916,9 +916,13 @@ impl PipelineScheduler {
             "logical cache lane is already active"
         );
         if let Some(plan) = &multimodal {
+            plan.validate_embeddings(prompt.len(), None)?;
             anyhow::ensure!(
-                prompt.len().checked_mul(4) == Some(plan.prompt_pos4.len())
-                    && plan.decode_base >= 0
+                (if plan.has_linear_positions() {
+                    usize::try_from(plan.decode_base).ok() == Some(prompt.len())
+                } else {
+                    prompt.len().checked_mul(4) == Some(plan.prompt_pos4.len())
+                }) && plan.decode_base >= 0
                     && plan.spans.iter().all(|span| span.n_tokens > 0
                         && span
                             .start

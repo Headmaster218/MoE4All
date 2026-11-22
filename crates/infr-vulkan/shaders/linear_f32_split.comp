@@ -1,0 +1,21 @@
+#version 460
+// Long-K narrow-N F32 GEMV. Split planes are combined by the common splitk_reduce.
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x=64) in;
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Weight { vec4 v[]; };
+layout(binding=1) readonly buffer Input { vec4 x[]; };
+layout(binding=2) writeonly buffer Output { float part[]; };
+layout(push_constant) uniform Params { uint k,n,splits,lo,hi; } p;
+shared float sum[64];
+void main(){
+    uint unit=gl_WorkGroupID.x, split=unit/p.n, o=unit%p.n;
+    if(split>=p.splits)return;
+    uint t=gl_LocalInvocationID.x,nv=p.k/4u;
+    Weight w=Weight((uint64_t(p.hi)<<32)|uint64_t(p.lo));
+    vec4 acc=vec4(0.0);
+    for(uint i=split*64u+t;i<nv;i+=64u*p.splits)acc+=w.v[o*nv+i]*x[i];
+    sum[t]=(acc.x+acc.y)+(acc.z+acc.w);barrier();
+    for(uint s=32u;s>0u;s>>=1u){if(t<s)sum[t]+=sum[t+s];barrier();}
+    if(t==0u)part[split*p.n+o]=sum[0];
+}

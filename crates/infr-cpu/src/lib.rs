@@ -634,6 +634,46 @@ fn dsv4_e2m1_quantize(x: f32) -> u8 {
     sign | best as u8
 }
 
+fn encode_plain_block_cache(src: &[f32], dst: &mut [u8], format: Dsv4CacheFormat) {
+    let (dim, group, fp8) = match format {
+        Dsv4CacheFormat::Fp8Block32 => (512, 32, true),
+        Dsv4CacheFormat::Mxfp4Block32 => (128, 32, false),
+        Dsv4CacheFormat::Nvfp4Block16 => (512, 16, false),
+        _ => unreachable!("plain cache encoder called for legacy format"),
+    };
+    let data_bytes = if fp8 { dim } else { dim / 2 };
+    for block in 0..dim / group {
+        let values = &src[block * group..(block + 1) * group];
+        let amax = values.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let (code, scale) = if format == Dsv4CacheFormat::Nvfp4Block16 {
+            let code = dsv4_e4m3_quantize(amax.max(6.0 * 2.0f32.powi(-9)) / 6.0);
+            (code, dsv4_e4m3(code))
+        } else {
+            let qmax = if fp8 { 448.0 } else { 6.0 };
+            let min = if fp8 { 1e-4 } else { 6.0 * 2.0f32.powi(-126) };
+            let scaled = amax.max(min) / qmax;
+            let bits = scaled.to_bits();
+            let exponent = (((bits >> 23) & 255) as i32 - 127 + i32::from(bits & 0x7fffff != 0))
+                .clamp(-126, 127);
+            ((exponent + 127) as u8, 2.0f32.powi(exponent))
+        };
+        dst[data_bytes + block] = code;
+        for (d, &x) in values.iter().enumerate() {
+            let i = block * group + d;
+            if fp8 {
+                dst[i] = dsv4_e4m3_quantize(x / scale) | (u8::from(x.is_sign_negative()) * 128);
+            } else {
+                let q = dsv4_e2m1_quantize(x / scale) | (u8::from(x.is_sign_negative()) * 8);
+                if i % 2 == 0 {
+                    dst[i / 2] = q;
+                } else {
+                    dst[i / 2] |= q << 4;
+                }
+            }
+        }
+    }
+}
+
 fn dsv4_encode_mxfp4_row(src: &[f32], dst: &mut [u8]) {
     let mut rotated = [0.0f32; 128];
     rotated.copy_from_slice(&src[..128]);
@@ -954,7 +994,10 @@ impl Backend for CpuBackend {
     fn compile(&self, graph: &Graph) -> Result<Box<dyn Plan>> {
         let mut ops = Vec::new();
         for (i, op) in graph.ops.iter().enumerate() {
-            if matches!(op, Op::Relu { .. } | Op::DepthwiseConv1d { .. }) {
+            if matches!(
+                op,
+                Op::Relu { .. } | Op::DepthwiseConv1d { .. } | Op::NormalizedLookupInject { .. }
+            ) {
                 op.validate(graph)?;
                 ops.push(i);
             }
@@ -2284,6 +2327,8 @@ impl Backend for CpuBackend {
                     vals[q_dst.0 as usize] = out;
                 }
                 Op::Dsv4Compress {
+                    rows,
+                    positions,
                     values,
                     scores,
                     ape,
@@ -2301,6 +2346,7 @@ impl Backend for CpuBackend {
                     eps,
                     overlap,
                 } => {
+                    let pos = positions.map_or(pos, |id| vals[id.0 as usize][0] as u32);
                     let (pos, ratio, dim, rd) = (
                         pos as usize,
                         ratio as usize,
@@ -2321,66 +2367,78 @@ impl Backend for CpuBackend {
                     let sf: &mut [f32] = bytemuck::cast_slice_mut(&mut bytes);
                     let vo = state_values_off as usize / 4;
                     let so = state_scores_off as usize / 4;
-                    let state_row = pos % state_rows;
-                    let ape_row = (pos % ratio) * width;
-                    sf[vo + state_row * width..vo + (state_row + 1) * width]
-                        .copy_from_slice(&value[..width]);
-                    for i in 0..width {
-                        sf[so + state_row * width + i] = score[i] + ape[ape_row + i];
-                    }
+                    let mut packed = Vec::new();
+                    for input_row in 0..rows as usize {
+                        let pos = pos + input_row;
+                        let value = &value[input_row * width..];
+                        let score = &score[input_row * width..];
+                        let state_row = pos % state_rows;
+                        let ape_row = (pos % ratio) * width;
+                        sf[vo + state_row * width..vo + (state_row + 1) * width]
+                            .copy_from_slice(&value[..width]);
+                        for i in 0..width {
+                            sf[so + state_row * width + i] = score[i] + ape[ape_row + i];
+                        }
 
-                    let mut out = vec![0.0f32; dim];
-                    if (pos + 1).is_multiple_of(ratio) {
-                        let count = if overlap { 2 * ratio } else { ratio };
-                        for d in 0..dim {
-                            let mut mx = f32::NEG_INFINITY;
-                            for j in 0..count {
-                                let abs = pos as isize + 1 - count as isize + j as isize;
-                                if abs < 0 {
-                                    continue;
+                        let mut out = vec![0.0f32; dim];
+                        if (pos + 1).is_multiple_of(ratio) {
+                            let count = if overlap { 2 * ratio } else { ratio };
+                            for d in 0..dim {
+                                let mut mx = f32::NEG_INFINITY;
+                                for j in 0..count {
+                                    let abs = pos as isize + 1 - count as isize + j as isize;
+                                    if abs < 0 {
+                                        continue;
+                                    }
+                                    let half = usize::from(overlap && j >= ratio);
+                                    let ix = (abs as usize % state_rows) * width + half * dim + d;
+                                    mx = mx.max(sf[so + ix]);
                                 }
-                                let half = usize::from(overlap && j >= ratio);
-                                let ix = (abs as usize % state_rows) * width + half * dim + d;
-                                mx = mx.max(sf[so + ix]);
-                            }
-                            let mut den = 0.0f32;
-                            let mut acc = 0.0f32;
-                            for j in 0..count {
-                                let abs = pos as isize + 1 - count as isize + j as isize;
-                                if abs < 0 {
-                                    continue;
+                                let mut den = 0.0f32;
+                                let mut acc = 0.0f32;
+                                for j in 0..count {
+                                    let abs = pos as isize + 1 - count as isize + j as isize;
+                                    if abs < 0 {
+                                        continue;
+                                    }
+                                    let half = usize::from(overlap && j >= ratio);
+                                    let ix = (abs as usize % state_rows) * width + half * dim + d;
+                                    let w = (sf[so + ix] - mx).exp();
+                                    den += w;
+                                    acc += w * sf[vo + ix];
                                 }
-                                let half = usize::from(overlap && j >= ratio);
-                                let ix = (abs as usize % state_rows) * width + half * dim + d;
-                                let w = (sf[so + ix] - mx).exp();
-                                den += w;
-                                acc += w * sf[vo + ix];
+                                out[d] = acc / den;
                             }
-                            out[d] = acc / den;
-                        }
-                        let rms = (out.iter().map(|x| x * x).sum::<f32>() / dim as f32 + eps)
-                            .sqrt()
-                            .recip();
-                        for d in 0..dim {
-                            out[d] *= rms * norm[d];
-                        }
-                        let nope = dim - rd;
-                        let rope_pos = (pos + 1 - ratio) as f32;
-                        for p in 0..rd / 2 {
-                            let i0 = nope + 2 * p;
-                            let i1 = i0 + 1;
-                            let mut ang = rope_pos * theta.powf(-2.0 * p as f32 / rd as f32);
-                            if let Some(ff) = ff {
-                                ang /= ff[p];
+                            let rms = (out.iter().map(|x| x * x).sum::<f32>() / dim as f32 + eps)
+                                .sqrt()
+                                .recip();
+                            for d in 0..dim {
+                                out[d] *= rms * norm[d];
                             }
-                            let (sn, cs) = ang.sin_cos();
-                            let a = out[i0];
-                            let b = out[i1];
-                            out[i0] = a * cs - b * sn;
-                            out[i1] = a * sn + b * cs;
+                            let nope = dim - rd;
+                            let rope_pos = (pos + 1 - ratio) as f32;
+                            for p in 0..rd / 2 {
+                                let i0 = nope + 2 * p;
+                                let i1 = i0 + 1;
+                                let mut ang = rope_pos * theta.powf(-2.0 * p as f32 / rd as f32);
+                                if let Some(ff) = ff {
+                                    ang /= ff[p];
+                                }
+                                let (sn, cs) = ang.sin_cos();
+                                let a = out[i0];
+                                let b = out[i1];
+                                out[i0] = a * cs - b * sn;
+                                out[i1] = a * sn + b * cs;
+                            }
+                        }
+                        if (pos + 1).is_multiple_of(ratio) {
+                            packed.extend_from_slice(&out);
                         }
                     }
-                    vals[dst.0 as usize] = out;
+                    if packed.is_empty() {
+                        packed.resize(dim, 0.0);
+                    }
+                    vals[dst.0 as usize] = packed;
                 }
                 Op::Dsv4CacheWrite {
                     src,
@@ -2407,6 +2465,21 @@ impl Backend for CpuBackend {
                                     dsv4_encode_mxfp4_row(
                                         &source[r * 128..r * 128 + 128],
                                         &mut bytes[off..off + DSV4_MXFP4_ROW_BYTES],
+                                    );
+                                }
+                                Dsv4CacheFormat::Fp8Block32
+                                | Dsv4CacheFormat::Mxfp4Block32
+                                | Dsv4CacheFormat::Nvfp4Block16 => {
+                                    let (dim, stride) = match format {
+                                        Dsv4CacheFormat::Fp8Block32 => (512, 528),
+                                        Dsv4CacheFormat::Mxfp4Block32 => (128, 68),
+                                        _ => (512, 288),
+                                    };
+                                    let off = cache_off + (row + r) * stride;
+                                    encode_plain_block_cache(
+                                        &source[r * dim..(r + 1) * dim],
+                                        &mut bytes[off..off + stride],
+                                        format,
                                     );
                                 }
                             }
@@ -2810,6 +2883,32 @@ impl Backend for CpuBackend {
                     });
                     vals[dst.0 as usize] = out;
                 }
+                Op::PositionMap {
+                    positions,
+                    dst,
+                    rows,
+                    divisor,
+                    stride,
+                    offset,
+                } => {
+                    if divisor == 0 {
+                        return Err(Error::Unsupported("zero position divisor".into()));
+                    }
+                    let first = vals[positions.0 as usize][0] as i64 / i64::from(divisor);
+                    vals[dst.0 as usize] = (0..rows)
+                        .map(|j| {
+                            ((first + i64::from(j)) * i64::from(stride) + i64::from(offset)) as f32
+                        })
+                        .collect();
+                }
+                Op::IndexedCacheAttention { .. }
+                | Op::IndexedCacheSelect { .. }
+                | Op::PositionedCacheWrite { .. }
+                | Op::CacheRingCopy { .. } => {
+                    return Err(Error::Unsupported(
+                        "native packed indexed cache attention requires Vulkan".into(),
+                    ));
+                }
                 Op::Attention {
                     q,
                     k_cache,
@@ -3118,7 +3217,13 @@ impl Backend for CpuBackend {
                         "CPU QwenHcDownInject is a Vulkan-only launch fusion".into(),
                     ));
                 }
-                Op::Gelu { x, dst, rows, cols } => {
+                Op::Gelu {
+                    x,
+                    dst,
+                    rows,
+                    cols,
+                    approximate,
+                } => {
                     let n = (rows * cols) as usize;
                     let xs = &vals[x.0 as usize];
                     let c = (2.0 / std::f32::consts::PI).sqrt();
@@ -3129,7 +3234,25 @@ impl Backend for CpuBackend {
                             for (i, value) in dst.iter_mut().enumerate() {
                                 let x = xs[base + i];
                                 let inner = c * (x + 0.044715 * x * x * x);
-                                *value = 0.5 * x * (1.0 + inner.tanh());
+                                *value = if approximate {
+                                    0.5 * x * (1.0 + inner.tanh())
+                                } else {
+                                    let z = x.abs() * std::f32::consts::FRAC_1_SQRT_2;
+                                    let t = 1.0 / (1.0 + 0.327_591_1 * z);
+                                    let polynomial = (((((1.061_405_4 * t - 1.453_152_1) * t)
+                                        + 1.421_413_8)
+                                        * t
+                                        - 0.284_496_72)
+                                        * t
+                                        + 0.254_829_6)
+                                        * t;
+                                    let erfc = polynomial * (-z * z).exp();
+                                    if x >= 0.0 {
+                                        x * (1.0 - 0.5 * erfc)
+                                    } else {
+                                        0.5 * x * erfc
+                                    }
+                                };
                             }
                         });
                     vals[dst.0 as usize] = out;
@@ -3248,6 +3371,52 @@ impl Backend for CpuBackend {
                     }
                     vals[residual_dst.0 as usize] = injected;
                     vals[normed_dst.0 as usize] = normed;
+                }
+                Op::NormalizedLookupInject {
+                    x,
+                    kv,
+                    weight,
+                    token_mask,
+                    invert_mask,
+                    dst,
+                    rows,
+                    hc,
+                    dim,
+                    eps,
+                } => {
+                    let (rows, hc, dim) = (rows as usize, hc as usize, dim as usize);
+                    let xs = dense_cpu_operand(g, bindings, &vals, x)?;
+                    let keys = dense_cpu_operand(g, bindings, &vals, kv)?;
+                    let w = dense_cpu_operand(g, bindings, &vals, weight)?;
+                    let mut output = xs.to_vec();
+                    for row in 0..rows {
+                        for stream in 0..hc {
+                            if token_mask
+                                .is_some_and(|id| (vals[id.0 as usize][row] == 0.) != invert_mask)
+                            {
+                                continue;
+                            }
+                            let base = (row * hc + stream) * dim;
+                            let keybase = (row * (hc + 1) + stream) * dim;
+                            let (mut xx, mut kk, mut dot) = (0f32, 0f32, 0f32);
+                            for i in 0..dim {
+                                let x = xs[base + i];
+                                let k = keys[keybase + i];
+                                xx += x * x;
+                                kk += k * k;
+                                dot += x * k * w[stream * dim + i];
+                            }
+                            dot *= (xx / dim as f32 + eps).sqrt().recip()
+                                * (kk / dim as f32 + eps).sqrt().recip()
+                                * (dim as f32).sqrt().recip();
+                            let root = dot.abs().max(1e-6).sqrt().copysign(dot);
+                            let gate = 1. / (1. + (-root).exp());
+                            for i in 0..dim {
+                                output[base + i] += gate * keys[(row * (hc + 1) + hc) * dim + i];
+                            }
+                        }
+                    }
+                    vals[dst.0 as usize] = output;
                 }
                 Op::QwenPleGate {
                     key,
@@ -3738,6 +3907,16 @@ impl Backend for CpuBackend {
                         );
                         v
                     });
+                    let route_bias = exp_probs_b.map(|id| {
+                        if matches!(g.kind(id), TensorKind::Weight) {
+                            weight(id)
+                        } else {
+                            Arc::new(vals[id.0 as usize].clone())
+                        }
+                    });
+                    let row_bias = exp_probs_b.is_some_and(|id| {
+                        g.desc(id).shape.len() == 2 && g.desc(id).numel() == rows * n_expert
+                    });
                     let routes: Vec<RouteRow> = pool.collect(rows, &|r| {
                         let logits = &logits_all[r * n_expert..r * n_expert + n_expert];
                         // Router probabilities: softmax over all experts (qwen3moe/…) or a per-expert
@@ -3793,12 +3972,12 @@ impl Backend for CpuBackend {
                         } else {
                             // DeepSeek V2+: router bias for SELECTION only — add to a copy used for
                             // top-k selection; original probs still used for per-expert weights.
-                            let mut sel_probs: Vec<f32> = if let Some(epb) = exp_probs_b {
-                                let epb_w = weight(epb);
+                            let mut sel_probs: Vec<f32> = if let Some(epb_w) = &route_bias {
+                                let bias_start = if row_bias { r * n_expert } else { 0 };
                                 probs
                                     .iter()
                                     .enumerate()
-                                    .map(|(e, &p)| p + epb_w[e])
+                                    .map(|(e, &p)| p + epb_w[bias_start + e])
                                     .collect()
                             } else {
                                 probs.clone()

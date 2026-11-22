@@ -40,6 +40,8 @@ mod dense_mmq_fallback_tests;
 #[cfg(test)]
 #[path = "adapter_e2b_fusion_contract.rs"]
 mod e2b_fusion_contract;
+#[path = "adapter_grouped_projection.rs"]
+mod grouped_projection;
 
 #[cfg(test)]
 #[path = "adapter_flat_q8_fusion_contract.rs"]
@@ -240,6 +242,14 @@ fn retarget_independent_delta(graph: &Graph, positions: &[usize]) -> Result<Opti
         graph.sequence_spans[0].start_pos
     };
     let delta = positions[0] as i64 - previous as i64;
+    if graph
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::IndexedCacheAttention { .. }))
+        && (!scalar || decode_positions::contract(graph).is_none())
+    {
+        return Ok(None);
+    }
     let shifted = |p: u32| u32::try_from(p as i64 + delta).ok();
     for op in &graph.ops {
         match op {
@@ -314,6 +324,27 @@ fn retarget_independent_delta(graph: &Graph, positions: &[usize]) -> Result<Opti
                     return Ok(None);
                 }
             }
+            Op::Dsv4Compress {
+                positions: Some(_),
+                rows: 1,
+                ..
+            }
+            | Op::PositionedCacheWrite { input_rows: 1, .. }
+            | Op::CacheRingCopy { rows: 1, .. }
+            | Op::PositionMap { rows: 1, .. }
+            | Op::IndexedCacheAttention { rows: 1, .. }
+            | Op::IndexedCacheSelect { rows: 1, .. } => (),
+            Op::Dsv4CacheWrite {
+                row: 0,
+                format:
+                    Dsv4CacheFormat::Fp8Block32
+                    | Dsv4CacheFormat::Mxfp4Block32
+                    | Dsv4CacheFormat::Nvfp4Block16,
+                ..
+            } => (),
+            Op::HyperConnectMix { .. }
+            | Op::HyperConnectPre { .. }
+            | Op::HyperConnectPost { .. } => (),
             Op::RmsNorm { .. }
             | Op::RmsNormAdd { .. }
             | Op::LayerNorm { .. }
@@ -332,6 +363,7 @@ fn retarget_independent_delta(graph: &Graph, positions: &[usize]) -> Result<Opti
             | Op::Silu { .. }
             | Op::Relu { .. }
             | Op::Gelu { .. }
+            | Op::NormalizedLookupInject { .. }
             | Op::MulVec { .. }
             | Op::Softcap { .. }
             | Op::HeadwiseSigmoidMul { .. }
@@ -674,8 +706,6 @@ fn decode_eligible(be_: &VulkanBackend, graph: &Graph) -> bool {
             // was recorded at.
             Op::Mla { .. }
             | Op::LightningIndexer { .. }
-            | Op::Dsv4Compress { .. }
-            | Op::Dsv4CacheWrite { .. }
             | Op::Dsv4Indexer { .. }
             | Op::Dsv4Gather { .. }
             | Op::QsaPrepare { .. }
@@ -683,6 +713,27 @@ fn decode_eligible(be_: &VulkanBackend, graph: &Graph) -> bool {
             | Op::QsaGather { .. }
             | Op::QsaBatchAttention { .. }
             | Op::QkNormMrope { .. } => return false,
+            Op::Dsv4Compress {
+                positions: Some(_),
+                rows: 1,
+                ..
+            } => (),
+            Op::Dsv4Compress { .. } => return false,
+            Op::Dsv4CacheWrite {
+                row: 0,
+                format:
+                    Dsv4CacheFormat::Fp8Block32
+                    | Dsv4CacheFormat::Mxfp4Block32
+                    | Dsv4CacheFormat::Nvfp4Block16,
+                ..
+            } => (),
+            Op::Dsv4CacheWrite { .. } => return false,
+            Op::IndexedCacheAttention { rows: 1, .. } => has_attn = true,
+            Op::IndexedCacheAttention { .. } => return false,
+            Op::PositionMap { .. }
+            | Op::PositionedCacheWrite { .. }
+            | Op::CacheRingCopy { .. }
+            | Op::IndexedCacheSelect { .. } => (),
             // Any mask (SWA windows ride push constants + the window-aware prologue) and any
             // scale (gemma4 uses 1.0) — both are baked per-layer into the recorded dispatch.
             // hd%4 ≤ 512 keeps every layer on the self-chunking split path or the scalar
@@ -736,8 +787,9 @@ fn decode_eligible(be_: &VulkanBackend, graph: &Graph) -> bool {
             Op::Rope {
                 dst, freq_factors, ..
             } => {
-                if freq_factors.is_some()
-                    || !matches!(graph.desc(*dst).dtype, infr_core::DType::F16)
+                if !matches!(graph.desc(*dst).dtype, infr_core::DType::F32)
+                    && (freq_factors.is_some()
+                        || !matches!(graph.desc(*dst).dtype, infr_core::DType::F16))
                 {
                     return false;
                 }
@@ -1168,6 +1220,7 @@ struct ScratchPool {
     buffers: HashMap<ScratchKey, Box<dyn Buffer>>,
     in_use: HashSet<ScratchKey>,
     needs_compaction: bool,
+    recording_only: bool,
 }
 
 struct PagedMmqScratch {
@@ -1218,6 +1271,27 @@ impl ScratchPool {
             )
         });
     }
+
+    /// Borrow existing storage solely for scoped operator lowering. No GPU allocation,
+    /// growth or ownership change is permitted through this view.
+    fn scoped_recording_aliases(&self, tags: &[&'static str]) -> Result<Self> {
+        let mut buffers = HashMap::with_capacity(self.buffers.len());
+        for (&key, buffer) in &self.buffers {
+            if !tags.contains(&key.0) {
+                continue;
+            }
+            // The parent is immutably borrowed through the complete recording scope;
+            // its entries were acquired before recording and outlive GPU submission.
+            let alias = unsafe { crate::as_vk_buf(buffer.as_ref())?.recording_alias() };
+            buffers.insert(key, Box::new(alias) as Box<dyn Buffer>);
+        }
+        Ok(Self {
+            buffers,
+            in_use: self.buffers.keys().copied().collect(),
+            needs_compaction: false,
+            recording_only: true,
+        })
+    }
     /// Start a new recording after the previous execute has fully drained. Compact here as well as
     /// at the success tail so an execute that returned through an error path cannot leave several
     /// capacities resident for the rest of the phase. Unchanged capacities skip the scan.
@@ -1244,6 +1318,11 @@ impl ScratchPool {
             return Ok(key);
         }
 
+        if self.recording_only {
+            return Err(be(format!(
+                "shared operator scratch '{tag}' was not prepared before overlap"
+            )));
+        }
         // Mark before releasing old capacities or attempting an allocation so errors stay dirty.
         self.needs_compaction = true;
         // No command in this execute references this tag yet, so capacities inherited from the
@@ -1306,6 +1385,11 @@ impl ScratchPool {
             let key = if let Some(key) = reusable {
                 key
             } else {
+                if self.recording_only {
+                    return Err(be(format!(
+                        "shared batch scratch '{tag}' was not prepared before overlap"
+                    )));
+                }
                 self.needs_compaction = true;
                 if !self.in_use.iter().any(|(candidate, _)| *candidate == tag) {
                     self.buffers.retain(|(candidate, _), _| *candidate != tag);
@@ -2422,6 +2506,11 @@ fn paged_mmq_scratch_requests(
 fn paged_moe_scratch_requests(be_: &VulkanBackend, graph: &Graph) -> Vec<(&'static str, usize)> {
     let mut maxima = HashMap::<&'static str, usize>::new();
     for (index, shared) in paged_moe_shared_candidates(graph, false).filter(|(_, s)| s.dense) {
+        if (shared.gate.is_none() || shared.work.is_some())
+            && !be_.cfg().kernels.vulkan.decode_plain_shared
+        {
+            continue;
+        }
         let Op::MoeFfn {
             x, ne, n_ff_exp, ..
         } = graph.ops[index]
@@ -2429,7 +2518,8 @@ fn paged_moe_scratch_requests(be_: &VulkanBackend, graph: &Graph) -> Vec<(&'stat
             unreachable!()
         };
         let rows = graph.desc(x).numel() / ne as usize;
-        for (tag, bytes) in moe_compute::DenseShared::requests(rows, ne as usize, n_ff_exp as usize)
+        for (tag, bytes) in
+            moe_compute::DenseShared::requests(graph, shared, rows, ne as usize, n_ff_exp as usize)
         {
             record_scratch_max(&mut maxima, tag, bytes);
         }
@@ -2928,6 +3018,93 @@ fn paged_tail_scratch_requests(
     Ok(requests)
 }
 
+fn indexed_cache_scratch_requests(graph: &Graph) -> Result<Vec<(&'static str, usize)>> {
+    let mut maxima = HashMap::new();
+    let bytes = |rows: u32, width: u32| {
+        (rows as usize)
+            .checked_mul(width as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| be("index workspace size overflow"))
+    };
+    for op in &graph.ops {
+        match op {
+            Op::IndexedCacheSelect {
+                rows,
+                kv_len,
+                candidate_block,
+                candidate_top_k,
+                candidate_dst,
+                ..
+            } => {
+                if *rows == 0 || *kv_len == 0 || *candidate_block == 0 || *candidate_top_k == 0 {
+                    return Err(be("invalid index workspace geometry"));
+                }
+                record_scratch_max(&mut maxima, "cache_index_scores", bytes(*rows, *kv_len)?);
+                if candidate_dst.is_some() {
+                    let blocks = kv_len.div_ceil(*candidate_block);
+                    record_scratch_max(
+                        &mut maxima,
+                        "index_candidate_scores",
+                        bytes(*rows, blocks)?,
+                    );
+                    record_scratch_max(
+                        &mut maxima,
+                        "index_candidate_indices",
+                        bytes(*rows, blocks.min(*candidate_top_k))?,
+                    );
+                }
+            }
+            Op::Dsv4Indexer { kv_len, .. } => {
+                record_scratch_max(&mut maxima, "dsv4_indexer_scores", bytes(1, *kv_len)?)
+            }
+            Op::IndexedCacheAttention {
+                rows,
+                n_head,
+                head_dim: 512,
+                ..
+            } if *rows <= 3 => {
+                record_scratch_max(
+                    &mut maxima,
+                    "indexed_attention_partials",
+                    bytes(
+                        *rows,
+                        n_head
+                            .checked_mul(8 * 514)
+                            .ok_or_else(|| be("attention workspace size overflow"))?,
+                    )?,
+                );
+            }
+            Op::Dsv4Gather { .. } => {
+                record_scratch_max(&mut maxima, "dsv4_gather_indices_dummy", 4)
+            }
+            _ => (),
+        }
+    }
+    let mut requests: Vec<_> = maxima.into_iter().collect();
+    requests.sort_unstable_by_key(|&(tag, _)| tag);
+    Ok(requests)
+}
+
+fn f32_narrow_split_for(
+    be_: &VulkanBackend,
+    dt: infr_core::DType,
+    rows: usize,
+    k: usize,
+    n: usize,
+    offset: usize,
+) -> Option<usize> {
+    if dt != infr_core::DType::F32 || offset != 0 || !be_.cfg().kernels.vulkan.f32_v4 {
+        return None;
+    }
+    crate::recorder::narrow_split::choice(
+        k,
+        n,
+        rows,
+        be_.cfg().kernels.vulkan.f32_narrow_split,
+        be_.measured_decode_kernel_device(),
+    )
+}
+
 fn paged_phase_scratch_requests(
     be_: &VulkanBackend,
     graph: &Graph,
@@ -2956,6 +3133,9 @@ fn paged_phase_scratch_requests(
             }
             let (m, in_f, out_f) = (*m as usize, *in_f as usize, *out_f as usize);
             let dt = graph.desc(*weight).dtype;
+            if let Some(splits) = f32_narrow_split_for(be_, dt, m, in_f, out_f, *w_off as usize) {
+                record_scratch_max(&mut maxima, "f32_narrow_part", splits * out_f * 4);
+            }
             // Fixed projections execute inside the same GPU-owned Prefill as the experts.
             // Reserve their shape-dependent GEMM temporaries before acquiring ownership too;
             // a smaller warmup cannot supply the next block's larger split-K partials.
@@ -2998,6 +3178,7 @@ fn paged_phase_scratch_requests(
         .chain(owned_splitk_scratch_requests(be_, graph))
         .chain(paged_deltanet_scratch_requests(be_, graph))
         .chain(paged_tail_scratch_requests(be_, graph)?)
+        .chain(indexed_cache_scratch_requests(graph)?)
     {
         maxima
             .entry(tag)
@@ -4538,6 +4719,7 @@ fn lower_op(
     // before the loop).
     wsub: Option<u64>,
     shared: Option<PagedMoeShared>,
+    grouped: Option<grouped_projection::GroupedProjection>,
 ) -> Result<()> {
     let _timeline_lower = infr_core::timeline::span(op.kind());
     let memo_prev = mmv_memo.take();
@@ -4874,6 +5056,13 @@ fn lower_op(
             }
             let (w, xb, y) = (r(*weight)?, r(*x)?, r(*dst)?);
             let dt = graph.desc(*weight).dtype;
+            if wsub.is_none() && !fused_add.contains_key(&op_idx) {
+                if let Some(splits) = f32_narrow_split_for(be_, dt, m, in_f, out_f, w_off) {
+                    let key = pooled(pool, be_, "f32_narrow_part", splits * out_f * 4)?;
+                    rec.linear_f32_split(w, xb, pool[&key].as_ref(), y, in_f, out_f, splits);
+                    return Ok(());
+                }
+            }
             // Dense layer streaming: the weight lives in a `bufferDeviceAddress` arena pool (see
             // the `wsub` param doc). The op reads the arena by 64-bit address (`arena_addr`), with
             // the op's own `w_off` (a fused-qkv slice offset, usually 0) riding on top as a
@@ -5813,13 +6002,19 @@ fn lower_op(
                 op.kind()
             )));
         }
-        Op::Gelu { x, dst, rows, cols } => {
+        Op::Gelu {
+            x,
+            dst,
+            rows,
+            cols,
+            approximate,
+        } => {
             if graph.desc(*x).dtype != infr_core::DType::F32
                 || graph.desc(*dst).dtype != infr_core::DType::F32
             {
                 return Err(be("vulkan adapter: Gelu requires f32 input and output"));
             }
-            rec.gelu(r(*x)?, r(*dst)?, *rows * *cols);
+            rec.gelu_with_approximation(r(*x)?, r(*dst)?, *rows * *cols, *approximate);
         }
         Op::QwenHcMix {
             x,
@@ -5878,6 +6073,30 @@ fn lower_op(
             *n_embd,
             *eps,
         ),
+        Op::NormalizedLookupInject {
+            x,
+            kv,
+            weight,
+            token_mask,
+            invert_mask,
+            dst,
+            rows,
+            hc,
+            dim,
+            eps,
+        } => {
+            op.validate(graph)?;
+            rec.normalized_lookup_inject(
+                r(*x)?,
+                r(*kv)?,
+                r(*weight)?,
+                token_mask.map(&r).transpose()?,
+                r(*dst)?,
+                [*rows, *hc, *dim],
+                *eps,
+                *invert_mask,
+            );
+        }
         Op::QwenPleGate {
             key,
             query,
@@ -5941,6 +6160,17 @@ fn lower_op(
             rows,
             n,
         } => {
+            if let Some(grouped) = grouped {
+                rec.linear_q5_grouped(
+                    r(grouped.weight)?,
+                    r(grouped.x)?,
+                    r(grouped.dst)?,
+                    grouped.input,
+                    grouped.output,
+                    grouped.groups,
+                );
+                return Ok(());
+            }
             let eb = graph.desc(*src).dtype.dense_bytes(1).unwrap_or(4);
             let (rows_, n_) = (*rows as usize, *n as usize);
             let (so, ss, do_, ds) = (
@@ -6331,6 +6561,8 @@ fn lower_op(
             }
         }
         Op::Dsv4Compress {
+            rows,
+            positions,
             values,
             scores,
             ape,
@@ -6352,24 +6584,62 @@ fn lower_op(
                 Some(id) => Some(r(*id)?),
                 None => None,
             };
-            rec.dsv4_compress(
-                r(*values)?,
-                r(*scores)?,
-                r(*ape)?,
-                r(*norm)?,
-                ff,
-                r(*state)?,
-                r(*dst)?,
-                *state_values_off,
-                *state_scores_off,
-                *pos,
-                *ratio,
-                *dim,
-                *rope_dim,
-                *theta,
-                *eps,
-                *overlap,
-            );
+            if *rows > 1 {
+                if *overlap
+                    || *ratio == 0
+                    || *dim > 512
+                    || *dim == 0
+                    || rope_dim % 2 != 0
+                    || rope_dim > dim
+                {
+                    return Err(be("batched gated pooling requires non-overlap, positive ratio, dim<=512 and valid rope width"));
+                }
+                rec.dsv4_compress_batch(
+                    r(*values)?,
+                    r(*scores)?,
+                    r(*ape)?,
+                    r(*norm)?,
+                    ff,
+                    r(*state)?,
+                    r(*dst)?,
+                    *state_values_off,
+                    *state_scores_off,
+                    *pos,
+                    *rows,
+                    *ratio,
+                    *dim,
+                    *rope_dim,
+                    *theta,
+                    *eps,
+                );
+            } else {
+                let position_buffer = match positions {
+                    Some(id) => Some(match mode {
+                        RopeMode::Dynamic(p) => *p,
+                        _ => r(*id)?,
+                    }),
+                    None => None,
+                };
+                rec.dsv4_compress_with_positions(
+                    r(*values)?,
+                    r(*scores)?,
+                    r(*ape)?,
+                    r(*norm)?,
+                    ff,
+                    r(*state)?,
+                    r(*dst)?,
+                    *state_values_off,
+                    *state_scores_off,
+                    *pos,
+                    *ratio,
+                    *dim,
+                    *rope_dim,
+                    *theta,
+                    *eps,
+                    *overlap,
+                    position_buffer,
+                );
+            }
         }
         Op::Dsv4CacheWrite {
             src,
@@ -6379,6 +6649,15 @@ fn lower_op(
             cache_off,
             format,
         } => {
+            if let Some(mode) = match format {
+                Dsv4CacheFormat::Fp8Block32 => Some(0),
+                Dsv4CacheFormat::Mxfp4Block32 => Some(1),
+                Dsv4CacheFormat::Nvfp4Block16 => Some(2),
+                _ => None,
+            } {
+                rec.block_cache_write(r(*src)?, r(*cache)?, *rows, *row, *cache_off, mode);
+                return Ok(());
+            }
             rec.dsv4_cache_write(
                 r(*src)?,
                 r(*cache)?,
@@ -6386,6 +6665,252 @@ fn lower_op(
                 *row,
                 *cache_off,
                 matches!(format, Dsv4CacheFormat::Mxfp4),
+            );
+        }
+        Op::PositionedCacheWrite {
+            src,
+            cache,
+            positions,
+            input_rows,
+            ratio,
+            capacity,
+            cache_off,
+            format,
+        } => {
+            if *input_rows == 0
+                || *ratio == 0
+                || *capacity == 0
+                || cache_off % 4 != 0
+                || !matches!(
+                    format,
+                    Dsv4CacheFormat::Mxfp4Block32 | Dsv4CacheFormat::Nvfp4Block16
+                )
+            {
+                return Err(be("invalid positioned block cache write"));
+            }
+            let nvfp4 = matches!(format, Dsv4CacheFormat::Nvfp4Block16);
+            let (dim, stride) = if nvfp4 {
+                (512usize, 288usize)
+            } else {
+                (128usize, 68usize)
+            };
+            if r(*cache)?.len_bytes() < *cache_off as usize + *capacity as usize * stride
+                || r(*src)?.len_bytes() < input_rows.div_ceil(*ratio) as usize * dim * 4
+            {
+                return Err(be(
+                    "positioned cache buffers do not cover declared geometry",
+                ));
+            }
+            let params = match mode {
+                RopeMode::Dynamic(p) => *p,
+                _ => r(*positions)?,
+            };
+            rec.positioned_cache_write(
+                r(*src)?,
+                r(*cache)?,
+                params,
+                *input_rows,
+                *ratio,
+                *cache_off,
+                *capacity,
+                nvfp4,
+            );
+        }
+        Op::CacheRingCopy {
+            src,
+            cache,
+            positions,
+            rows,
+            row_bytes,
+            window,
+        } => {
+            if *rows == 0 || *window == 0 || *row_bytes == 0 || row_bytes % 4 != 0 {
+                return Err(be("invalid packed ring copy geometry"));
+            }
+            if r(*src)?.len_bytes() < *rows as usize * *row_bytes as usize
+                || r(*cache)?.len_bytes() < *window as usize * *row_bytes as usize
+            {
+                return Err(be("packed ring buffers do not cover declared geometry"));
+            }
+            let params = match mode {
+                RopeMode::Dynamic(p) => *p,
+                _ => r(*positions)?,
+            };
+            rec.cache_ring_copy(r(*src)?, r(*cache)?, params, *rows, *row_bytes, *window);
+        }
+        Op::PositionMap {
+            positions,
+            dst,
+            rows,
+            divisor,
+            stride,
+            offset,
+        } => {
+            if *rows == 0 || *divisor == 0 {
+                return Err(be("invalid position map geometry"));
+            }
+            let params = match mode {
+                RopeMode::Dynamic(p) => *p,
+                _ => r(*positions)?,
+            };
+            rec.position_map(params, r(*dst)?, *rows, *divisor, *stride, *offset);
+        }
+        Op::IndexedCacheSelect {
+            q,
+            k_cache,
+            weights,
+            positions,
+            candidates,
+            candidate_dst,
+            dst,
+            rows,
+            n_head,
+            kv_len,
+            cache_off,
+            ratio,
+            top_k,
+            candidate_block,
+            candidate_top_k,
+            scale,
+        } => {
+            if *rows == 0
+                || *n_head == 0
+                || *n_head > 64
+                || *ratio == 0
+                || *kv_len == 0
+                || *top_k == 0
+                || *top_k > 2048
+                || *candidate_block == 0
+                || *candidate_top_k == 0
+                || *candidate_top_k > 2048
+            {
+                return Err(be("invalid packed index selection geometry"));
+            }
+            let score_key = pooled(
+                pool,
+                be_,
+                "cache_index_scores",
+                *rows as usize * *kv_len as usize * 4,
+            )?;
+            let params = match mode {
+                RopeMode::Dynamic(p) => *p,
+                _ => r(*positions)?,
+            };
+            rec.cache_index_scores(
+                r(*q)?,
+                r(*k_cache)?,
+                r(*weights)?,
+                params,
+                candidates.map(&r).transpose()?,
+                pool[&score_key].as_ref(),
+                *rows,
+                *n_head,
+                *kv_len,
+                *cache_off,
+                *ratio,
+                *candidate_block,
+                *scale,
+            );
+            if let Some(output) = candidate_dst {
+                let blocks = kv_len.div_ceil(*candidate_block);
+                let top = (*candidate_top_k).min(blocks);
+                let bs = pooled(
+                    pool,
+                    be_,
+                    "index_candidate_scores",
+                    *rows as usize * blocks as usize * 4,
+                )?;
+                let bi = pooled(
+                    pool,
+                    be_,
+                    "index_candidate_indices",
+                    *rows as usize * top as usize * 4,
+                )?;
+                rec.index_candidates(
+                    pool[&score_key].as_ref(),
+                    params,
+                    pool[&bs].as_ref(),
+                    *rows,
+                    *kv_len,
+                    *candidate_block,
+                    top,
+                    *ratio,
+                    false,
+                );
+                rec.general_topk(pool[&bs].as_ref(), pool[&bi].as_ref(), *rows, blocks, top);
+                rec.index_candidates(
+                    pool[&bi].as_ref(),
+                    params,
+                    r(*output)?,
+                    *rows,
+                    *kv_len,
+                    *candidate_block,
+                    top,
+                    *ratio,
+                    true,
+                );
+            }
+            rec.general_topk(pool[&score_key].as_ref(), r(*dst)?, *rows, *kv_len, *top_k);
+        }
+        Op::IndexedCacheAttention {
+            q,
+            raw_cache,
+            raw_chunk,
+            comp_cache,
+            indices,
+            sinks,
+            positions,
+            dst,
+            rows,
+            n_head,
+            head_dim,
+            raw_window,
+            top_k,
+            ratio,
+            comp_off,
+            scale,
+        } => {
+            if *rows == 0 || *head_dim != 512 || *raw_window == 0 || *n_head == 0 {
+                return Err(be("indexed cache attention requires rows>0, heads>0, head_dim=512 and a raw window"));
+            }
+            let params = match mode {
+                RopeMode::Dynamic(params) => *params,
+                _ => r(*positions)?,
+            };
+            rec.indexed_cache_attention(
+                r(*q)?,
+                r(*raw_cache)?,
+                r(*comp_cache)?,
+                r(indices.unwrap_or(*positions))?,
+                r(*raw_chunk)?,
+                r(*sinks)?,
+                params,
+                r(*dst)?,
+                *rows,
+                *n_head,
+                *raw_window,
+                *top_k,
+                *ratio,
+                *comp_off,
+                *scale,
+                indices.is_none(),
+                if *rows <= 3
+                    && be_.can_run_subgroup32()
+                    && graph.retarget_single_decode.is_some_and(|pos| pos >= 128)
+                {
+                    let key = pooled(
+                        pool,
+                        be_,
+                        "indexed_attention_partials",
+                        *rows as usize * *n_head as usize * 8 * 514 * 4,
+                    )?;
+                    Some((
+                        pool[&key].as_ref(),
+                        n_head.is_multiple_of(2) && *n_head >= 64,
+                    ))
+                } else {
+                    None
+                },
             );
         }
         Op::Dsv4Indexer {
@@ -7555,6 +8080,31 @@ fn lower_op(
             ..
         } => {
             let f16_out = matches!(graph.desc(*dst).dtype, infr_core::DType::F16);
+            if !f16_out
+                && graph.desc(*positions).dtype == infr_core::DType::I32
+                && graph.desc(*positions).numel() >= *rows as usize
+            {
+                let internal = graph.kind(*positions) == infr_core::graph::TensorKind::Internal;
+                let (position_buffer, offset) = match mode {
+                    RopeMode::Dynamic(params) if !internal => (*params, 2),
+                    _ => (r(*positions)?, 0),
+                };
+                rec.rope_positions(
+                    r(*x)?,
+                    position_buffer,
+                    r(*dst)?,
+                    *rows,
+                    *n_head,
+                    *head_dim,
+                    *rope_dim,
+                    *theta,
+                    offset,
+                    freq_factors.map(&r).transpose()?,
+                    *neox,
+                    *backward,
+                );
+                return Ok(());
+            }
             // YaRN freq_factors (deepseek2 k_pe) are only supported on the STATIC f32 in-place
             // path (`rec.rope` → the `rope_ff` kernel build). The f16-out forms (`rope_f16`,
             // fused KV write) and the record-once `_dyn` variants have no ff kernel — reject
@@ -10027,7 +10577,8 @@ fn lower_op(
             // outputs (`moe_weight_scale`, exact since gate/up are linear — see its shader doc),
             // with the corresponding accumulate/reduce stage told `prescaled` so it doesn't also
             // apply the weight to the (already-weighted) down output.
-            let routing = moe_compute::Routing::from_op(op, graph.desc(*x).numel() / *ne as usize)?;
+            let routing =
+                moe_compute::Routing::from_op(op, graph.desc(*x).numel() / *ne as usize, graph)?;
             let dummy_key = pooled(pool, be_, "moe_dummy", 4)?;
             if swiglu_clamp.is_some() && (matches!(act, Activation::Sigmoid) || *weight_before) {
                 return Err(be(
@@ -10799,7 +11350,7 @@ fn record_decode_replay(
     let mut skip_op = plan.skip;
     skip_op.extend(fused_q8_kv_write.keys().map(|&i| i + 1));
     skip_op.extend(fused_q8_segmented_write.keys().map(|&i| i + 1));
-    analysis.extend_peephole_skips(
+    let grouped = analysis.extend_peephole_skips(
         be_,
         graph,
         &scratch,
@@ -10880,6 +11431,7 @@ fn record_decode_replay(
             &mut mmv_memo,
             None,
             shared_ops.get(&op_idx).copied(),
+            grouped.get(&op_idx).copied(),
         )?;
     }
     for c in dyn_args.drain(..) {
@@ -11736,6 +12288,7 @@ struct GraphSetupAnalysis {
     shared: [Vec<(usize, PagedMoeShared)>; 2],
     hc: Vec<(usize, HcUpMixPair)>,
     e2b: Vec<usize>,
+    grouped: Vec<(usize, grouped_projection::GroupedProjection)>,
     ple: Vec<(usize, PleGateNormPair)>,
     delta: Vec<usize>,
     token_rows_match: bool,
@@ -11751,11 +12304,32 @@ impl GraphSetupAnalysis {
         let mut q8_candidates = Vec::new();
         let mut hc = Vec::new();
         let mut e2b = Vec::new();
+        let mut grouped = Vec::new();
         let mut ple = Vec::new();
         let mut delta = Vec::new();
         for (i, op) in graph.ops.iter().enumerate() {
+            if matches!(
+                op,
+                Op::CopyStrided {
+                    src_off: 0,
+                    rows: 1,
+                    ..
+                }
+            ) {
+                if let Some(pair) = grouped_projection::at(graph, i) {
+                    grouped.push((i, pair));
+                }
+            }
             match op {
                 Op::Rope { positions, .. } | Op::QkNormRope { positions, .. } => {
+                    if let Op::Rope { dst, rows, .. } = op {
+                        if graph.desc(*dst).dtype == infr_core::DType::F32
+                            && graph.desc(*positions).dtype == infr_core::DType::I32
+                            && graph.desc(*positions).numel() >= *rows as usize
+                        {
+                            continue;
+                        }
+                    }
                     rope_ops.push((i, *positions));
                     if seen_rope.insert(*positions) {
                         rope_ids.push(*positions);
@@ -11813,6 +12387,7 @@ impl GraphSetupAnalysis {
             }),
             hc,
             e2b,
+            grouped,
             ple,
             delta,
             token_rows_match,
@@ -11851,7 +12426,17 @@ impl GraphSetupAnalysis {
         bindings: &Bindings,
         skip: &mut HashSet<usize>,
         end: usize,
-    ) {
+    ) -> HashMap<usize, grouped_projection::GroupedProjection> {
+        let mut groups = HashMap::new();
+        for &(i, pair) in &self.grouped {
+            if let Some(grouped) = grouped_projection::candidate(be_, pair, scratch, bindings) {
+                let block_end = i + grouped.groups as usize * 3;
+                if block_end <= end {
+                    skip.extend(i + 1..block_end);
+                    groups.insert(i, grouped);
+                }
+            }
+        }
         skip.extend(
             self.e2b.iter().filter(|&&i| i < end).filter_map(|&i| {
                 e2b_gate_candidate(be_, graph, i, scratch, bindings).map(|_| i + 1)
@@ -11881,6 +12466,7 @@ impl GraphSetupAnalysis {
                     }),
             );
         }
+        groups
     }
 
     fn shared_fusions(
@@ -11899,6 +12485,11 @@ impl GraphSetupAnalysis {
             && !graph.independent_rows
             && crate::recorder::shared_iq2_verify_fusion_allowed(be_);
         for (op_idx, shared) in self.shared_candidates(shared_slot_disabled, allow_verify_iq2_nr8) {
+            if (shared.gate.is_none() || shared.work.is_some())
+                && !be_.cfg().kernels.vulkan.decode_plain_shared
+            {
+                continue;
+            }
             let Op::MoeFfn {
                 x, ne, gate_exps, ..
             } = &graph.ops[op_idx]
@@ -11912,7 +12503,13 @@ impl GraphSetupAnalysis {
                     crate::pager::buffer_identity(gbuf),
                 )
             });
-            if paged || resident_shared::eligible(be_, graph, op_idx, scratch, bindings) {
+            // New plain/general admission is paged-Decode scheduling only. Keep fully
+            // resident layers on their original graph and qualified Qwen fast paths.
+            if paged
+                || (shared.work.is_none()
+                    && shared.gate.is_some()
+                    && resident_shared::eligible(be_, graph, op_idx, scratch, bindings))
+            {
                 if paged && allow_verify_iq2_nr8 && paged_moe_shared_at(graph, op_idx).is_none() {
                     static VERIFY_SHARED_FUSION_LOGGED: AtomicBool = AtomicBool::new(false);
                     if !VERIFY_SHARED_FUSION_LOGGED.swap(true, Ordering::Relaxed) {
@@ -11928,7 +12525,7 @@ impl GraphSetupAnalysis {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 paged_moe_shared.insert(op_idx, shared);
-                skip.extend(op_idx + 1..op_idx + 7);
+                skip.extend(op_idx + 1..op_idx + 1 + shared.tail_ops);
             }
         }
         Ok(paged_moe_shared)
@@ -11975,6 +12572,7 @@ struct StageSetup {
     fused_q8_segmented_write: HashMap<usize, Q8SegmentedWrite>,
     fused_add: HashMap<usize, (TensorId, TensorId)>,
     skip_op: HashSet<usize>,
+    grouped: HashMap<usize, grouped_projection::GroupedProjection>,
     paged_moe_shared: HashMap<usize, PagedMoeShared>,
     token_row_moe: bool,
 }
@@ -12106,7 +12704,7 @@ impl StageSetup {
         // still carry one routed row per draft token and can use the same resident continuation
         // protocol once that exact row count is recognized here.
         let token_row_moe = analysis.token_rows_match;
-        analysis.extend_peephole_skips(
+        let grouped = analysis.extend_peephole_skips(
             be_,
             graph,
             scratch,
@@ -12121,6 +12719,7 @@ impl StageSetup {
             fused_q8_segmented_write,
             fused_add,
             skip_op,
+            grouped,
             paged_moe_shared,
             token_row_moe,
         })
@@ -13242,6 +13841,7 @@ fn execute_static_walk(
         fused_q8_segmented_write,
         fused_add,
         skip_op,
+        grouped,
         paged_moe_shared,
         token_row_moe,
     } = setup;
@@ -14253,6 +14853,7 @@ fn execute_static_walk(
                                                 &mut mmv_memo,
                                                 None,
                                                 paged_moe_shared.get(&tail_index).copied(),
+                                                grouped.get(&tail_index).copied(),
                                             ) {
                                                 return Err(abort_segment(rec.take(), error));
                                             }
@@ -14420,6 +15021,7 @@ fn execute_static_walk(
                                         &mut mmv_memo,
                                         Some(arena_addr),
                                         None,
+                                        None,
                                     ) {
                                         return Err(abort_segment(
                                             rec.take(),
@@ -14452,6 +15054,7 @@ fn execute_static_walk(
                             &mut mmv_memo,
                             None,
                             paged_moe_shared.get(&op_idx).copied(),
+                            grouped.get(&op_idx).copied(),
                         ) {
                             return Err(abort_segment(
                                 rec.take(),
@@ -15068,7 +15671,7 @@ impl ResidentMoeLayout {
             && !*fused_gate_up
             && !*weight_before
             && matches!(act, Activation::Silu)
-            && swiglu_clamp.is_none()
+            && swiglu_clamp.is_none_or(|limit| limit.is_finite() && limit > 0.0)
             && down_scale.is_none()
             && ep_band.is_none()
             && expert_ids.is_none()
@@ -19283,17 +19886,29 @@ fn prefetch_next_moe_layer<'a>(
 /// arena+window hop with `out_f = 2*nff` and the activation splits gate|up per row exactly like
 /// the resident fused arms. `rows`/`n_used` are general (not hardcoded to llama4's rows=1/
 /// n_used=1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct PagedMoeShared {
-    gate_inp: TensorId,
-    gate: TensorId,
+    gate_inp: Option<TensorId>,
+    gate: Option<TensorId>,
     wgate: TensorId,
     wup: TensorId,
     wdown: TensorId,
     dst: TensorId,
     // Dense multi-row Q8 retains its weight reuse instead of adding one GEMV per token.
     dense: bool,
+    dtype: infr_core::DType,
+    clamp: Option<f32>,
+    routed_clamp: Option<f32>,
+    tail_ops: usize,
+    work: Option<shared_work::Branch>,
 }
+
+#[path = "adapter_shared_work.rs"]
+mod shared_work;
+
+#[path = "adapter_plain_shared.rs"]
+mod plain_shared;
+use plain_shared::at as paged_moe_plain_shared_at;
 
 fn paged_moe_shared_candidates(
     graph: &Graph,
@@ -19311,21 +19926,33 @@ fn paged_moe_shared_candidates_with_policy(
     if !disabled {
         // Backward value liveness, rather than global reference counts: the runner deliberately
         // reuses logical FFN scratch across layers. A later overwrite ends this value's lifetime.
-        let mut live = HashSet::new();
+        let mut live = graph.outputs.iter().copied().collect::<HashSet<_>>();
         for index in (0..graph.ops.len()).rev() {
-            if index >= 6 && matches!(graph.ops[index], Op::MoeSharedExpertAdd { .. }) {
-                let start = index - 6;
+            let tail_ops = match graph.ops[index] {
+                Op::MoeSharedExpertAdd { .. } => Some(6),
+                Op::Add { .. } => Some(5),
+                _ => None,
+            };
+            let start = tail_ops
+                .and_then(|n| index.checked_sub(n))
+                .filter(|&i| matches!(graph.ops[i], Op::MoeFfn { .. }))
+                .or_else(|| tail_ops.and_then(|_| shared_work::tail_source(graph, index)));
+            if let Some(start) = start {
                 if let Some(shared) =
                     paged_moe_shared_at_with_policy(graph, start, allow_verify_iq2_nr8)
                 {
-                    let private = graph.ops[start..=index]
-                        .iter()
-                        .flat_map(|op| op.io_inline().1)
-                        .filter(|id| *id != shared.gate && *id != shared.dst)
-                        .all(|id| {
-                            graph.tensors[id.0 as usize].kind == TensorKind::Internal
-                                && !live.contains(&id)
-                        });
+                    let private = start + shared.tail_ops == index
+                        && graph.ops[start..=index]
+                            .iter()
+                            .flat_map(|op| op.io_inline().1)
+                            .filter(|id| {
+                                (shared.work.is_some() || Some(*id) != shared.gate)
+                                    && *id != shared.dst
+                            })
+                            .all(|id| {
+                                graph.tensors[id.0 as usize].kind == TensorKind::Internal
+                                    && !live.contains(&id)
+                            });
                     if private {
                         admitted.insert(start);
                     }
@@ -19361,6 +19988,18 @@ fn paged_moe_shared_at_with_policy(
     op_idx: usize,
     allow_verify_iq2_nr8: bool,
 ) -> Option<PagedMoeShared> {
+    paged_moe_shared_legacy_at_with_policy(graph, op_idx, allow_verify_iq2_nr8)
+        .or_else(|| shared_work::at(graph, op_idx))
+}
+
+fn paged_moe_shared_legacy_at_with_policy(
+    graph: &Graph,
+    op_idx: usize,
+    allow_verify_iq2_nr8: bool,
+) -> Option<PagedMoeShared> {
+    if let Some(shared) = paged_moe_plain_shared_at(graph, op_idx) {
+        return Some(shared);
+    }
     let Op::MoeFfn {
         x,
         gate_exps,
@@ -19548,13 +20187,18 @@ fn paged_moe_shared_at_with_policy(
         return None;
     }
     Some(PagedMoeShared {
-        gate_inp: *gate_inp,
-        gate: *gate,
+        gate_inp: Some(*gate_inp),
+        gate: Some(*gate),
         wgate: *wgate,
         wup: *wup,
         wdown: *wdown,
         dst: *dst,
         dense,
+        dtype: infr_core::DType::Q8_0,
+        clamp: None,
+        routed_clamp: None,
+        tail_ops: 6,
+        work: None,
     })
 }
 
@@ -19616,8 +20260,10 @@ fn execute_paged_moe<'a>(
     let n_slots = rows * n_used;
     let dense_shared = shared
         .filter(|s| s.dense)
-        .map(|s| moe_compute::DenseShared::prepare(be_, pool, s, rows, ne, nff))
+        .map(|s| moe_compute::DenseShared::prepare(be_, graph, pool, s, rows, ne, nff))
         .transpose()?;
+    let mut dense_pending = dense_shared.is_some();
+    let decode_shared = shared_work::decode_rows(graph, *x, ne);
     let shared = shared.filter(|s| !s.dense);
     // MoE has no cross-row recurrence. The same per-row hit/miss masks used by parallel decode are
     // therefore valid for a short causal VERIFY batch too; attention and DeltaNet remain on their
@@ -19647,7 +20293,7 @@ fn execute_paged_moe<'a>(
     // Bias/hash descriptors are ignored when their flags are false, but the binding still has to
     // outlive the recorded command. One pooled dummy serves both absent inputs across every layer
     // and every execute in the current phase.
-    let routing = moe_compute::Routing::from_op(op, rows)?;
+    let routing = moe_compute::Routing::from_op(op, rows, graph)?;
     let has_bias = routing.params.has_bias;
     let hash = routing.params.hash;
     let dummy_key = pooled(pool, be_, "moe_dummy", 4)?;
@@ -19892,7 +20538,20 @@ fn execute_paged_moe<'a>(
         if let Some(shared) = shared {
             // One scalar raw gate logit per row. It is independent of top-k and remains a tiny
             // dense F32 projection; only the three large shared matrices join the routed slots.
-            rc.linear_f32(r(shared.gate_inp)?, r(*x)?, r(shared.gate)?, rows, ne, 1);
+            rc.linear_f32(
+                r(shared.gate_inp.unwrap())?,
+                r(*x)?,
+                r(shared.gate.unwrap())?,
+                rows,
+                ne,
+                1,
+            );
+        }
+        if ps.gpu_route.is_none() && !decode_shared {
+            if let Some(dense) = &dense_shared {
+                dense.record(rc, pool, r, r(*x)?)?;
+                dense_pending = false;
+            }
         }
         if ps.gpu_route.is_none() {
             if let Some(dense) = &dense_shared {
@@ -20412,7 +21071,26 @@ fn execute_paged_moe<'a>(
         drop(independent);
         if resume_ids.is_none() {
             if let Some(dense) = &dense_shared {
-                dense.record(rc, pool, r, xb)?;
+                if route.control.len_bytes() == crate::recorder::RESIDENT_CONTROL_BYTES {
+                    rc.end_conditional();
+                    // Ready input is independent of successful cache admission. This
+                    // also computes Shared once before an all-miss CPU recovery, while
+                    // unreached later layers cannot overwrite the private workspace.
+                    let input_ready = if route.ordinal == 0 {
+                        crate::recorder::RESIDENT_SEED_WORD
+                    } else {
+                        5 + (route.ordinal as usize - 1) * 2
+                    };
+                    rc.begin_immutable_conditional_at(route.control.as_ref(), input_ready);
+                    dense.record(rc, pool, r, xb)?;
+                    rc.end_conditional();
+                    rc.begin_immutable_conditional_at(
+                        route.control.as_ref(),
+                        5 + route.ordinal as usize * 2 + usize::from(route.notice.is_some()),
+                    );
+                } else {
+                    dense.record(rc, pool, r, xb)?;
+                }
             }
         }
         if let Some(plan) = &splitk_plan {
@@ -20511,7 +21189,7 @@ fn execute_paged_moe<'a>(
             pool[&wts].as_ref(),
             pool[&ids_key].as_ref(),
             down_scale.map(&r).transpose()?,
-            shared.map(|sh| r(sh.gate)).transpose()?,
+            shared.and_then(|sh| sh.gate).map(&r).transpose()?,
             if let Some(sh) = shared {
                 r(sh.dst)?
             } else {
@@ -20749,8 +21427,8 @@ fn execute_paged_moe<'a>(
         && precomputed_hit_masks.is_none()
         && (rows == 1 || row_hit_masks)
         && matches!(&moe_scratch, PagedMoeScratch::Small(_))
-        && !*fused_gate_up
-        && !*weight_before
+        && (!*fused_gate_up || (decode_shared && dense_shared.is_some()))
+        && (!*weight_before || (decode_shared && dense_shared.is_some()))
         && stage_ids.len() == n_slots
         && n_used <= u32::BITS as usize
         && rows <= MOE_HIT_FIRST_MAX_ROWS
@@ -20773,7 +21451,7 @@ fn execute_paged_moe<'a>(
         let any_miss = miss_masks[..rows].iter().any(|&mask| mask != 0);
         // Without a shared expert, an empty hit set still has no useful first-stage work. With
         // one, shared-only is useful work and overlaps the all-miss host promotion as requested.
-        if any_miss && (any_hit || shared.is_some()) {
+        if any_miss && (any_hit || shared.is_some() || dense_shared.is_some()) {
             let mut hit_ids = [0u32; MOE_HIT_FIRST_MAX_SLOTS];
             let mut miss_ids = [0u32; MOE_HIT_FIRST_MAX_SLOTS];
             let mut hit_count = 0usize;
@@ -20869,13 +21547,19 @@ fn execute_paged_moe<'a>(
                     sess.touch_routed_hits(&[gate_id, up_id, down_id], &hit_ids[..hit_count])?;
                     None
                 } else if role_batches_open && hit_count > 0 {
+                    let roles = [
+                        (gate_id, &hit_ids[..hit_count]),
+                        (up_id, &hit_ids[..hit_count]),
+                        (down_id, &hit_ids[..hit_count]),
+                    ];
+                    let packed_roles = [roles[0], roles[2]];
                     Some(sess.push_roles_cpu(
                         be_,
-                        &[
-                            (gate_id, &hit_ids[..hit_count]),
-                            (up_id, &hit_ids[..hit_count]),
-                            (down_id, &hit_ids[..hit_count]),
-                        ],
+                        if *fused_gate_up {
+                            &packed_roles
+                        } else {
+                            &roles
+                        },
                         false,
                     )?)
                 } else {
@@ -20920,7 +21604,9 @@ fn execute_paged_moe<'a>(
                         true,
                     )?
                 };
-                let up_hit_w = if let Some(windows) = sparse_hit_windows {
+                let up_hit_w = if *fused_gate_up {
+                    gate_hit_w
+                } else if let Some(windows) = sparse_hit_windows {
                     windows[1]
                 } else {
                     stage_and_window(
@@ -20953,22 +21639,20 @@ fn execute_paged_moe<'a>(
                 let PagedMoeScratch::Small(scratch) = &moe_scratch else {
                     unreachable!("hit-first path always uses small-m scratch")
                 };
-                let (gbuf, ubuf, abuf, ybuf) = (
-                    scratch.gbuf,
-                    scratch
-                        .ubuf
-                        .expect("hit-first excludes fused gate/up scratch"),
-                    scratch.abuf,
-                    scratch.ybuf,
-                );
+                let (gbuf, ubuf, abuf, ybuf) =
+                    (scratch.gbuf, scratch.ubuf, scratch.abuf, scratch.ybuf);
                 let rec2 = rec.as_ref().expect("segment always Some between ops");
                 narrow_hit_activation = rows == 1
+                    && !*fused_gate_up
+                    && !*weight_before
                     && miss_count == 1
                     && nff.is_multiple_of(64)
                     && matches!(act, Activation::Silu);
                 if !narrow_hit_activation {
                     rec2.zero(pool[&gbuf].as_ref(), physical_slots * gu_width);
-                    rec2.zero(pool[&ubuf].as_ref(), physical_slots * nff);
+                    if let Some(up) = ubuf {
+                        rec2.zero(pool[&up].as_ref(), physical_slots * nff);
+                    }
                 }
                 // Hit Down and miss Down/result-copy cover every routed/shared output slot.
                 rec2.arena_stream_barrier();
@@ -20990,12 +21674,12 @@ fn execute_paged_moe<'a>(
                     used: n_used,
                     slots: physical_slots,
                     act: *act,
-                    weight_before: false,
+                    weight_before: *weight_before,
                     clamp: *swiglu_clamp,
                 };
                 let buffers = moe_compute::SmallBuffers {
                     gate: pool[&gbuf].as_ref(),
-                    up: Some(pool[&ubuf].as_ref()),
+                    up: ubuf.map(|key| pool[&key].as_ref()),
                     activation: pool[&abuf].as_ref(),
                     output: pool[&ybuf].as_ref(),
                 };
@@ -21054,6 +21738,13 @@ fn execute_paged_moe<'a>(
                     )?;
                     ffn.down(buffers, project)?;
                 }
+                if dense_pending {
+                    dense_shared
+                        .as_ref()
+                        .unwrap()
+                        .record(rec2, pool, r, r(*x)?)?;
+                    dense_pending = false;
+                }
                 promotion_probe = Some(submit_prefill_compute(be_, rec, ps, pool)?);
                 let fresh = be_.recorder()?;
                 fresh.seed_barrier();
@@ -21109,6 +21800,17 @@ fn execute_paged_moe<'a>(
                     != (1u32 << stage_ids.len()) - 1
         };
     let mut pipelined_gate_up = None;
+    if dense_pending && decode_shared {
+        let rc = rec.as_ref().expect("decode shared recorder");
+        dense_shared.as_ref().unwrap().record(rc, pool, r, r(*x)?)?;
+        if !stage_ids.is_empty() {
+            promotion_probe = Some(submit_prefill_compute(be_, rec, ps, pool)?);
+            let fresh = be_.recorder()?;
+            fresh.seed_barrier();
+            fresh.arena_stream_barrier();
+            *rec = Some(fresh);
+        }
+    }
     let roles_batched = if role_batches_preopened {
         true
     } else if down_overlap {
@@ -21149,12 +21851,19 @@ fn execute_paged_moe<'a>(
                 (up_id, stage_ids.as_slice()),
                 (down_id, stage_ids.as_slice()),
             ];
+            let packed_roles = [roles[0], roles[2]];
             guard
                 .as_mut()
                 .expect("paged execution requires a session")
                 .push_roles_cpu(
                     be_,
-                    if down_overlap { &roles[..2] } else { &roles },
+                    if *fused_gate_up {
+                        &packed_roles
+                    } else if down_overlap {
+                        &roles[..2]
+                    } else {
+                        &roles
+                    },
                     touch_all,
                 )?
         };
@@ -21603,7 +22312,7 @@ fn execute_paged_moe<'a>(
         rec2.moe_accumulate_shared_cpu(
             pool[&ybuf].as_ref(),
             pool[&wts].as_ref(),
-            r(shared.gate)?,
+            r(shared.gate.unwrap())?,
             dstb,
             pool[&result].as_ref(),
             ne,
@@ -21617,7 +22326,7 @@ fn execute_paged_moe<'a>(
             pool[&wts].as_ref(),
             pool[&ids_key].as_ref(),
             down_scale.map(&r).transpose()?,
-            shared.map(|sh| r(sh.gate)).transpose()?,
+            shared.and_then(|sh| sh.gate).map(&r).transpose()?,
             dstb,
             ne,
             n_used,
@@ -22656,6 +23365,29 @@ mod tests {
         ] {
             assert!(ResidentMoeLayout::from_op(&graph, graph.ops.last().unwrap()).is_none());
         }
+    }
+
+    #[test]
+    fn resident_layout_accepts_clamped_mixed_iq_roles_without_relaxing_other_gates() {
+        let mut graph = resident_layout_graph(1, 5120, 2304, 384, 6, DType::Iq1M, false, false);
+        let Op::MoeFfn {
+            up_exps,
+            down_exps,
+            swiglu_clamp,
+            ..
+        } = &mut graph.ops[0]
+        else {
+            unreachable!()
+        };
+        graph.tensors[up_exps.0 as usize].desc.dtype = DType::Iq2Xxs;
+        graph.tensors[down_exps.0 as usize].desc.dtype = DType::Iq2Xs;
+        *swiglu_clamp = Some(10.0);
+        assert!(ResidentMoeLayout::from_op(&graph, &graph.ops[0]).is_some());
+        let Op::MoeFfn { swiglu_clamp, .. } = &mut graph.ops[0] else {
+            unreachable!()
+        };
+        *swiglu_clamp = Some(f32::NAN);
+        assert!(ResidentMoeLayout::from_op(&graph, &graph.ops[0]).is_none());
     }
 
     #[test]
@@ -30431,3 +31163,11 @@ mod tests {
 
 #[path = "adapter_qsa_verify_split.rs"]
 mod qsa_verify_split;
+
+#[cfg(test)]
+#[path = "adapter_clamped_swiglu_tests.rs"]
+mod clamped_swiglu_tests;
+
+#[cfg(test)]
+#[path = "adapter_indexed_cache_tests.rs"]
+mod indexed_cache_tests;

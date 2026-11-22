@@ -531,15 +531,25 @@ impl GpuCopyBuffers {
         let native_sdma = if seed.is_some()
             && be_.cfg().kernels.vulkan.decode_gpu_resident_copy_overlap
             && !be_.cfg().spec.mtp
-            && crate::native_sdma::source_certificate(&inputs.words)
-        {
-            crate::native_sdma::Pool::new(be_)
+            && (crate::native_sdma::source_certificate(&inputs.words)
+                || seed.as_ref().is_some_and(|s| {
+                    crate::native_sdma::source_certificate(&s.state.ram_source_words)
+                })) {
+            seed.as_ref()
+                .and_then(|s| s.native_sdma.clone())
+                .or_else(|| crate::native_sdma::Pool::new(be_))
         } else {
             None
         };
         let alloc = |bytes: usize, host_access_required: bool| -> Result<Arc<dyn Buffer>> {
             if host_access_required && native_sdma.is_some() {
                 if let Ok(buffer) = be_.alloc_unified_mapped_metadata(bytes) {
+                    return Ok(Arc::from(buffer));
+                }
+                // Native preparation needs a BDA for GPU-generated operands. Ordinary
+                // Staging is coherent but deliberately has no device address. Reuse the
+                // same guarded control allocation as resident journals and Native IBs.
+                if let Ok((buffer, _)) = be_.alloc_mapped_arena_bda(bytes) {
                     return Ok(Arc::from(buffer));
                 }
             }
@@ -567,7 +577,11 @@ impl GpuCopyBuffers {
             seed.is_none(),
         )?;
         let overlay = alloc(inputs.words.len() * 4, seed.is_none())?;
-        let jobs = alloc(layers * JOBS_PER_LAYER * JOB_WORDS * 4, true)?;
+        let jobs_bytes = seed
+            .as_ref()
+            .and_then(|s| s.state.exclusive_layout_bytes())
+            .unwrap_or(layers * JOBS_PER_LAYER * JOB_WORDS * 4);
+        let jobs = alloc(jobs_bytes, true)?;
         let miss_predicates = if copy_overlap_predicates_requested(
             be_.cfg().kernels.vulkan.decode_gpu_resident_copy_overlap,
             be_.cfg().spec.mtp,
@@ -583,6 +597,13 @@ impl GpuCopyBuffers {
         } else {
             None
         };
+        if seed
+            .as_ref()
+            .is_some_and(|s| s.state.exclusive_layout().is_some())
+            && (native_sdma.is_none() || jobs.device_addr().is_none() || miss_predicates.is_none())
+        {
+            return Err(be("exclusive expert tiers require qualified native SDMA and mapped GPU job/predicate storage"));
+        }
         let metadata_staging = new_metadata_staging(
             be_,
             &[sources.as_ref(), candidates.as_ref(), overlay.as_ref()],
@@ -593,11 +614,37 @@ impl GpuCopyBuffers {
             uploads.push((overlay.as_ref(), bytemuck::cast_slice(&seed.blocks)));
         }
         upload_metadata_batch(be_, metadata_staging.as_ref(), &uploads)?;
+        if let Some(seed) = &seed {
+            if let Some(layout) = seed.state.exclusive_layout() {
+                let vk = as_vk_buf(jobs.as_ref())?;
+                let ptr = vk
+                    .mapped_ptr()
+                    .ok_or_else(|| be("exclusive jobs require coherent mapping"))?;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        seed.exchange_words.as_ptr().cast::<u8>(),
+                        ptr.add(layout.base * 16),
+                        seed.exchange_words.len() * 4,
+                    );
+                }
+            }
+        }
         let wide_copy = properties.limits.max_compute_work_group_invocations >= 1024
             && properties.limits.max_compute_work_group_size[0] >= 1024;
         let copy_groups = effective_copy_groups(
             be_.cfg().kernels.vulkan.decode_gpu_resident_copy_groups,
             wide_copy,
+        );
+        tracing::info!(
+            native = native_sdma.is_some(),
+            jobs_gpu_address = jobs.device_addr().is_some(),
+            mapped_ram_slots = seed.as_ref().map_or(0, |s| s
+                .state
+                .ram_source_words
+                .chunks_exact(4)
+                .filter(|r| r[0] != 0 || r[1] != 0)
+                .count()),
+            "[infr] GPU Decode copy transport prepared"
         );
         Ok(Some(Arc::new(Self {
             native_sdma,

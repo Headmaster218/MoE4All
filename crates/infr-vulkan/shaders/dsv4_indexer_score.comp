@@ -9,13 +9,24 @@ layout(push_constant) uniform PC {
     uint n_head;
     uint head_dim;
     float scale;
+#ifdef BATCH_INDEX
+    uint rows;uint ratio;uint candidate_block;uint has_candidates;
+#endif
 } pc;
 layout(binding = 0) readonly buffer QB { uint q[]; };
 layout(binding = 1) readonly buffer KB { uint k[]; };
 layout(binding = 2) readonly buffer WB { float weights[]; };
+#ifdef BATCH_INDEX
+layout(binding=5) writeonly buffer SB {float scores[];};
+#else
 layout(binding = 3) writeonly buffer SB { float scores[]; };
+#endif
 
 shared float part[64];
+#ifdef BATCH_INDEX
+layout(binding=3) readonly buffer PB {uint positions[];};
+layout(binding=4) readonly buffer CB {uint candidates[];};
+#endif
 const float E2M1[8] = float[8](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
 
 uint byte_at_q(uint off) { return (q[off >> 2u] >> (8u * (off & 3u))) & 255u; }
@@ -39,12 +50,24 @@ float decode_k(uint row, uint d) {
 
 void main() {
     uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+#ifdef BATCH_INDEX
+    uint query=gl_WorkGroupID.z;
+#endif
     if (row >= pc.kv_len) { return; }
     uint h = gl_LocalInvocationID.x;
+#ifdef BATCH_INDEX
+    bool live=row<(positions[0]+query+1u)/pc.ratio;
+    if(pc.has_candidates!=0u) live=live && candidates[query*((pc.kv_len+pc.candidate_block-1u)/pc.candidate_block)+row/pc.candidate_block]!=0u;
+    if(!live) {if(h==0u)scores[query*pc.kv_len+row]=uintBitsToFloat(0xff800000u);return;}
+#endif
     float dotv = 0.0;
     if (h < pc.n_head) {
-        for (uint d = 0u; d < pc.head_dim; ++d) { dotv += decode_q(h, d) * decode_k(row, d); }
-        part[h] = weights[h] * pc.scale * max(dotv, 0.0);
+        uint qhead=h;
+#ifdef BATCH_INDEX
+        qhead+=query*pc.n_head;
+#endif
+        for (uint d = 0u; d < pc.head_dim; ++d) { dotv += decode_q(qhead, d) * decode_k(row, d); }
+        part[h] = weights[qhead] * pc.scale * max(dotv, 0.0);
     } else {
         part[h] = 0.0;
     }
@@ -53,5 +76,11 @@ void main() {
         if (h < stride) { part[h] += part[h + stride]; }
         barrier();
     }
-    if (h == 0u) { scores[row] = part[0]; }
+    if (h == 0u) {
+#ifdef BATCH_INDEX
+        scores[query*pc.kv_len+row]=part[0];
+#else
+        scores[row] = part[0];
+#endif
+    }
 }

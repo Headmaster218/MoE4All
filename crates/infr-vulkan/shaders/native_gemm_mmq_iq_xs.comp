@@ -1,6 +1,6 @@
 #version 460
-// Batched expert-grid dp4a GEMM for the two compact grid i-quants used by
-// Qwen3.8-Flash-Next's Q2_K_XL expert banks:
+// Batched expert-grid dp4a GEMM for compact grid i-quants. The same
+// staging, tile selection and weight-address ABIs serve every model:
 //
 //   IQ2_XS  [f16 d][u16 qs[32]][u8 scales[8]] = 74 bytes / 256 values
 //   IQ3_XXS [f16 d][u8 qs[64]][u32 aux[8]]    = 98 bytes / 256 values
@@ -16,8 +16,8 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
 
-#if !defined(FMT_IQ2XS) && !defined(FMT_IQ3XXS)
-#error "native_gemm_mmq_iq_xs requires FMT_IQ2XS or FMT_IQ3XXS"
+#if !defined(FMT_IQ2XS) && !defined(FMT_IQ3XXS) && !defined(FMT_IQ2XXS) && !defined(FMT_IQ1M)
+#error "native_gemm_mmq_iq_xs requires a supported grid format"
 #endif
 
 #ifndef BM_TILE
@@ -68,7 +68,7 @@ layout(binding = 3) writeonly buffer CB { float c[]; };
 shared uint As[BM * SP];
 shared uint Bs[BN * SP];
 shared float Bdl[BN];
-#if defined(FMT_IQ2XS)
+#if defined(FMT_IQ2XS) || defined(FMT_IQ1M)
 shared float Bdh[BN];
 #endif
 
@@ -143,6 +143,21 @@ void main() {
             uint sc = rb(bd + 66u + ib32);
             Bdl[cc] = d * (0.5 + float(sc & 0xFu)) * 0.25;
             Bdh[cc] = d * (0.5 + float(sc >> 4u)) * 0.25;
+#elif defined(FMT_IQ1M)
+            uint bd = (gelem / 256u) * 56u;
+            uint s0 = ru16(bd + 48u), s1 = ru16(bd + 50u);
+            uint s2 = ru16(bd + 52u), s3 = ru16(bd + 54u);
+            float d = f16tof32((s0 >> 12u) | ((s1 >> 8u) & 0xf0u) |
+                                ((s2 >> 4u) & 0xf00u) | (s3 & 0xf000u));
+            uint sc = ru16(bd + 48u + 2u * (ib32 / 2u));
+            // Encode 8 * (grid +/- 1/8) as an exact small integer. This absorbs
+            // the delta into dp4a, without a separate activation-sum buffer/pass.
+            Bdl[cc] = d * float(2u * ((sc >> (6u * (ib32 & 1u))) & 7u) + 1u) * 0.125;
+            Bdh[cc] = d * float(2u * ((sc >> (6u * (ib32 & 1u) + 3u)) & 7u) + 1u) * 0.125;
+#elif defined(FMT_IQ2XXS)
+            uint bd = (gelem / 256u) * 66u;
+            uint aux = ru32(bd + 6u + 8u * ib32);
+            Bdl[cc] = f16tof32(ru16(bd)) * (0.5 + float(aux >> 28u)) * 0.25;
 #else
             uint bd = (gelem / 256u) * 98u;
             float d = f16tof32(ru16(bd));
@@ -165,6 +180,21 @@ void main() {
             uint grididx = qs16 & 511u;
             uint signs = KSIGNS[qs16 >> 9u] >> (word_half * 4u);
             int gw = int(G_IQ2XS[2u * grididx + word_half]);
+#elif defined(FMT_IQ1M)
+            uint bd = (gelem / 256u) * 56u;
+            uint l = p >> 1u;
+            uint qh = rb(bd + 32u + ib32 * 2u + l / 2u) >> (4u * (l & 1u));
+            uint grididx = rb(bd + ib32 * 4u + l) | ((qh & 7u) << 8u);
+            int delta = (qh & 8u) != 0u ? -1 : 1;
+            uint signs = 0u;
+            int gw = int(G_IQ1S[2u * grididx + (p & 1u)]);
+#elif defined(FMT_IQ2XXS)
+            uint bd = (gelem / 256u) * 66u;
+            uint l = p >> 1u;
+            uint aux = ru32(bd + 6u + 8u * ib32);
+            uint signs = KSIGNS[(aux >> (7u * l)) & 127u] >> ((p & 1u) * 4u);
+            uint grididx = rb(bd + 2u + 8u * ib32 + l);
+            int gw = int(G_IQ2XXS[2u * grididx + (p & 1u)]);
 #else
             uint bd = (gelem / 256u) * 98u;
             uint l = p >> 1u;
@@ -175,7 +205,11 @@ void main() {
 #endif
             [[unroll]] for (uint b = 0u; b < 4u; ++b) {
                 int qv = bitfieldExtract(gw, int(8u * b), 8);
+#if defined(FMT_IQ1M)
+                qv = 8 * qv + delta;
+#else
                 if (((signs >> b) & 1u) != 0u) { qv = -qv; }
+#endif
                 packed |= (uint(qv) & 0xFFu) << (8u * b);
             }
             Bs[cc * SP + p] = packed;
@@ -183,7 +217,7 @@ void main() {
         barrier();
 
         if (live) {
-#if defined(FMT_IQ2XS)
+#if defined(FMT_IQ2XS) || defined(FMT_IQ1M)
             int qlo[TM][TN];
             int qhi[TM][TN];
             [[unroll]] for (uint i = 0u; i < TM; ++i)
@@ -216,11 +250,11 @@ void main() {
                 dval[i] = float(dact[(wgRow + tr * TM + i) * nblk + blk]);
             [[unroll]] for (uint j = 0u; j < TN; ++j) {
                 float dl = Bdl[tc * TN + j];
-#if defined(FMT_IQ2XS)
+#if defined(FMT_IQ2XS) || defined(FMT_IQ1M)
                 float dh = Bdh[tc * TN + j];
 #endif
                 [[unroll]] for (uint i = 0u; i < TM; ++i) {
-#if defined(FMT_IQ2XS)
+#if defined(FMT_IQ2XS) || defined(FMT_IQ1M)
                     acc[i][j] += dval[i] * dl * float(qlo[i][j]);
                     acc[i][j] += dval[i] * dh * float(qhi[i][j]);
 #else

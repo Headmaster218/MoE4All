@@ -1621,6 +1621,8 @@ fn no_infr_env_reads_outside_the_config_layer() {
         "INFR_EMBEDDING_TEST_VULKAN",
         "INFR_LLAMA_DIFFUSION_CLI",
         "INFR_NO_MOE_SHARED_SLOT",
+        // Process-wide owner ABI validation, not a per-model runtime setting.
+        "INFR_GPU_LRU_LINKED",
         "INFR_IMAGE_CODEC_DIR",
         "INFR_IMAGE_CODEC_FIXTURES",
         // Ignored native Melo reference parity fixtures, not inference settings.
@@ -1643,6 +1645,9 @@ fn no_infr_env_reads_outside_the_config_layer() {
         if DIRECT_ENV_KEYS.contains(&key) {
             return false;
         }
+        if qualification_fixture_env_read(Path::new(path), key) {
+            return false;
+        }
         !build_only_metadata_env_read(Path::new(path), key)
     });
     assert!(
@@ -1651,6 +1656,56 @@ fn no_infr_env_reads_outside_the_config_layer() {
          `config/env.rs` and take the value off the `Config` the caller already owns (R3): \
          {offenders:#?}"
     );
+}
+
+/// Keep ignored test inputs scoped to their owning source files. A matching key
+/// in a production loader or model executor remains an R3 violation.
+fn qualification_fixture_env_read(path: &Path, key: &str) -> bool {
+    let path = path.to_string_lossy().replace('\\', "/");
+    match key {
+        "INFR_LOOKUP_BENCH_MODELS" | "INFR_LOOKUP_BENCH_OUTPUT" => {
+            path.ends_with("crates/infr-llama/src/seam/ple_lookup_bench.rs")
+        }
+        "INFR_NPU_MODEL_TEST" => {
+            path.ends_with("crates/infr-hexagon/src/persistent.rs")
+                || path.ends_with("crates/infr-android/src/app/benchmark.rs")
+        }
+        "INFR_GGML_ABI_TEST_DIR" => {
+            path.ends_with("crates/infr-hexagon/src/lib.rs")
+                || path.ends_with("crates/infr-hexagon/src/persistent.rs")
+        }
+        "INFR_TEST_DEVICE" => path.ends_with("crates/infr-vulkan/src/deltanet_fusion_contract.rs"),
+        _ => false,
+    }
+}
+
+#[test]
+fn qualification_fixture_exceptions_cannot_hide_runtime_reads() {
+    for (file, key) in [
+        (
+            "crates/infr-llama/src/seam/ple_lookup_bench.rs",
+            "INFR_LOOKUP_BENCH_MODELS",
+        ),
+        (
+            "crates/infr-hexagon/src/persistent.rs",
+            "INFR_NPU_MODEL_TEST",
+        ),
+        ("crates/infr-hexagon/src/lib.rs", "INFR_GGML_ABI_TEST_DIR"),
+        (
+            "crates/infr-vulkan/src/deltanet_fusion_contract.rs",
+            "INFR_TEST_DEVICE",
+        ),
+    ] {
+        assert!(qualification_fixture_env_read(Path::new(file), key));
+        assert!(!qualification_fixture_env_read(
+            Path::new("crates/infr-llama/src/seam/runner.rs"),
+            key
+        ));
+        assert!(!qualification_fixture_env_read(
+            Path::new(file),
+            "INFR_NO_COOPMAT"
+        ));
+    }
 }
 
 fn build_only_metadata_env_read(path: &Path, key: &str) -> bool {

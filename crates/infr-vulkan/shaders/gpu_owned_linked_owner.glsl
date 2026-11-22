@@ -191,13 +191,13 @@ void update_pool(uint leader, bool skip_hits) {
         for (uint i = 0u; i < p.count; ++i) {
             uint q = r*p.count+i;
             if (firsts[i] != i || linked_miss[q] == 0u) continue;
-            uint s;
+            uint s, old_block=NONE;
             if (free_head != NONE) {
                 s = free_head;
                 free_head = nodes[slot_base+s].y;
             } else {
                 s = head;
-                uint old_block = nodes[slot_base+s].z;
+                old_block = nodes[slot_base+s].z;
                 unlink_slot(s,head,tail);
                 overlay[old_block] = uvec4(0u,0u,0u,NONE);
                 ++evictions;
@@ -209,8 +209,18 @@ void update_pool(uint leader, bool skip_hits) {
             overlay[block] = uvec4(dst,COPYING,s);
             uint j = (p.ordinal*JOB_CAPACITY+linked_job[q])*2u;
             uvec4 src = sources[block];
+            uint assignment=ram_assignment(block,pool,ram_budget,tape_base(r)+ids[i]);
+            if (!present(src.xy)) src.xy=ram_source_address(block,pool,src.z);
             jobs[j] = uvec4(src.xy,dst);
-            jobs[j+1u] = uvec4(src.z,block,s,ram_assignment(block,pool,ram_budget,tape_base(r)+ids[i]));
+            jobs[j+1u] = uvec4(src.z,block,s,assignment);
+            if (ram_enabled()) {
+                uint exchange=nodes[ram_pool(pool)+1u].z;
+                if (exchange!=0u) {
+                    uint at=jobs[exchange+1u].z+(p.ordinal*JOB_CAPACITY+linked_job[q])*2u;
+                    jobs[at]=uvec4(old_block,s,NONE,0u);
+                    jobs[at+1u]=uvec4(NONE,NONE,s,pool);
+                }
+            }
         }
     }
     nodes[pn] = uvec4(head,tail,free_head,list.w);
@@ -261,7 +271,9 @@ void execute_owner(bool prefix_ready) {
 #if LINKED_VARIANT >= 13
             // The validated source is already in a register in this parallel gather.
             // Keep its CPU-service bit instead of rereading sources serially in lane0.
-            linked_miss[q] = 1u | (present(source.xy) ? 0u : 2u);
+            bool cpu_source = !present(source.xy)
+                && !present(ram_source_address(block,pool_info[r].x,source.z));
+            linked_miss[q] = 1u | (cpu_source ? 2u : 0u);
 #else
             linked_miss[q] = 1u;
 #endif
@@ -323,7 +335,9 @@ void execute_owner(bool prefix_ready) {
 #if LINKED_VARIANT >= 13
                         if ((linked_miss[q] & 2u) != 0u) ++cpu_jobs;
 #else
-                        if (!present(sources[block_base(r)+ids[i]].xy)) ++cpu_jobs;
+                        uvec4 source=sources[block_base(r)+ids[i]];
+                        if (!present(source.xy)
+                            && !present(ram_source_address(block_base(r)+ids[i],pool_info[r].x,source.z))) ++cpu_jobs;
 #endif
                     }
                 }

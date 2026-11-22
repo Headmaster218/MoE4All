@@ -429,6 +429,31 @@ enum ResidentFullGraphModel {
     FlashNextPle,
 }
 
+fn model_lookup_width(c: &Config) -> usize {
+    if let Some(e) = c.deepseek41.as_ref().and_then(|l| l.engram.as_ref()) {
+        e.layers.len() * e.heads_per_layer() * e.head_dim
+    } else if c.qwen4exp {
+        (c.ple_ngram_size - 1) * c.ple_heads_per_ngram * c.ple_head_dim
+    } else {
+        0
+    }
+}
+
+fn submit_model_lookup(
+    worker: &super::ple::PleWorker,
+    c: &Config,
+    tokens: &[u32],
+    start: usize,
+    rows: usize,
+    mm: Option<&super::MropePlan>,
+) -> AResult<super::ple::PleTicket> {
+    if let Some(e) = c.deepseek41.as_ref().and_then(|l| l.engram.as_ref()) {
+        worker.submit_engram(e, tokens, start, rows, mm)
+    } else {
+        worker.submit_range(tokens, start, rows, c.ple_ngram_size)
+    }
+}
+
 fn resident_full_graph_model(c: &Config) -> Option<ResidentFullGraphModel> {
     let moe = c.moe.as_ref()?;
     if c.n_layer <= 1 {
@@ -707,6 +732,10 @@ fn mrope_token_positions4(
     plan: Option<&crate::seam::MropePlan>,
     token: usize,
 ) -> AResult<[i32; 4]> {
+    if plan.is_some_and(|p| p.has_linear_positions()) {
+        let p = i32::try_from(token).map_err(|_| anyhow!("linear position overflow"))?;
+        return Ok([p, p, p, 0]);
+    }
     let Some(plan) = plan else {
         let position = i32::try_from(token).map_err(|_| anyhow!("text position exceeds i32"))?;
         return Ok([position, position, position, 0]);
@@ -1400,6 +1429,8 @@ pub(super) struct DecodeHandles {
     positions: TensorId,
     /// Per-execute `(T,H,W,E)` positions on multimodal builds.
     positions4: Option<TensorId>,
+    image_rows: Option<TensorId>,
+    hc_pre_input: Option<TensorId>,
     /// Full request position table shared by every QSA layer while materializing block keys.
     mrope_history: Option<TensorId>,
     rope_freqs: Option<TensorId>, // gemma4 proportional-RoPE divisors (full-attention layers)
@@ -1709,12 +1740,10 @@ fn allocate_pending_seam_slot(
     let logits_buf = be
         .alloc(cfg.vocab * 4, BufferUsage::Readback)
         .map_err(|e| anyhow!("{e}"))?;
-    let ple_embd_buf = if (0..cfg.n_layer)
-        .any(|l| cfg.is_ple_layer(l) && layers.is_none_or(|layers| layers.contains(&l)))
-    {
-        let heads = (cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram;
+    let ple_embd_buf = if model_lookup_width(cfg) > 0 {
+        let lookup_width = model_lookup_width(cfg);
         Some(
-            be.alloc(heads * cfg.ple_head_dim * 4, BufferUsage::Staging)
+            be.alloc(lookup_width * 4, BufferUsage::Staging)
                 .map_err(|e| anyhow!("{e}"))?,
         )
     } else {
@@ -1962,6 +1991,7 @@ struct StageIo {
     positions4: Box<dyn Buffer>,
     tokens: Box<dyn Buffer>,
     wide: Option<Box<dyn Buffer>>,
+    hc_pre: Option<Box<dyn Buffer>>,
     ple: Option<Box<dyn Buffer>>,
     id_out: Box<dyn Buffer>,
     uniforms: Box<dyn Buffer>,
@@ -1997,7 +2027,11 @@ struct StagePrepared {
 }
 
 fn handles_stage_ple(c: &Config, layers: std::ops::Range<usize>) -> bool {
-    c.qwen4exp && layers.into_iter().any(|l| c.is_ple_layer(l))
+    if let Some(e) = c.deepseek41.as_ref().and_then(|l| l.engram.as_ref()) {
+        e.layers.iter().any(|layer| layers.contains(layer))
+    } else {
+        c.qwen4exp && layers.into_iter().any(|l| c.is_ple_layer(l))
+    }
 }
 
 impl StageSession {
@@ -2007,6 +2041,10 @@ impl StageSession {
         plan: Option<&crate::seam::MropePlan>,
         max_ctx: usize,
     ) -> AResult<()> {
+        if plan.is_some_and(|p| p.has_linear_positions()) {
+            self.mrope_cache = None;
+            return Ok(());
+        }
         let identity = plan.map_or(0, |plan| plan as *const _ as usize);
         if self
             .mrope_cache
@@ -2423,7 +2461,9 @@ pub(crate) fn stage_prefill_rows(
     // Sequence rows and independent conversations have different state semantics. An MLA
     // device can retain batched Prefill even while independent Decode uses ordered rows.
     Ok(
-        if !c.deepseek4 && (c.moe.is_none() || session_stable(be, g, c, ec)?.moe_batched_ok) {
+        if (!c.deepseek4 || c.deepseek41.is_some())
+            && (c.moe.is_none() || session_stable(be, g, c, ec)?.moe_batched_ok)
+        {
             crate::seam::ubatch_rows(ec)
         } else {
             1
@@ -3143,29 +3183,54 @@ pub(super) fn cold_weight_plan(
             // no compressor at all, 4 and 128 carry the attention compressor, and 4 alone adds
             // the lightning indexer with its own compressor. `Config::from_gguf` has already
             // refused any other value, so these two comparisons cover every layer.
-            let ratio = c.layer_compress_ratio(l);
-            if ratio != 0 {
-                for name in [
-                    "attn_compressor_kv.weight",
-                    "attn_compressor_gate.weight",
-                    "attn_compressor_ape.weight",
-                    "attn_compressor_norm.weight",
-                ] {
-                    wload(&[&p(name)])?;
+            if let Some(layout) = &c.deepseek41 {
+                let role = &layout.layers[l];
+                if role.writes_compressed_kv() {
+                    wload(&[&p("attn_compressor_kv.weight")])?;
+                    if role.ratio > 1 {
+                        wload(&[&p("attn_compressor_gate.weight")])?;
+                    }
+                    wload(&[&p("attn_compressor_norm.weight")])?;
+                    wload(&[&p("indexer.attn_k.weight")])?;
+                    wload(&[&p("indexer.k_norm.weight")])?;
                 }
-            }
-            if ratio == 4 {
-                // V4's indexer has no `attn_k` and no `k_norm`, unlike V3.2's: its keys come out
-                // of the compressor below, so `indexer_top_k` counts compressed BLOCKS.
-                for name in [
-                    "indexer.proj.weight",
-                    "indexer.attn_q_b.weight",
-                    "indexer_compressor_kv.weight",
-                    "indexer_compressor_gate.weight",
-                    "indexer_compressor_ape.weight",
-                    "indexer_compressor_norm.weight",
-                ] {
-                    wload(&[&p(name)])?;
+                if role.runs_indexer() {
+                    wload(&[&p("indexer.proj.weight")])?;
+                    wload(&[&p("indexer.attn_q_b.weight")])?;
+                }
+                if layout
+                    .engram
+                    .as_ref()
+                    .is_some_and(|e| e.layers.contains(&l))
+                {
+                    wload(&[&p("engram_kv.weight")])?;
+                    wload(&[&p("engram_gate.weight")])?;
+                }
+            } else {
+                let ratio = c.layer_compress_ratio(l);
+                if ratio != 0 {
+                    for name in [
+                        "attn_compressor_kv.weight",
+                        "attn_compressor_gate.weight",
+                        "attn_compressor_ape.weight",
+                        "attn_compressor_norm.weight",
+                    ] {
+                        wload(&[&p(name)])?;
+                    }
+                }
+                if ratio == 4 {
+                    // V4's indexer has no `attn_k` and no `k_norm`, unlike V3.2's: its keys come out
+                    // of the compressor below, so `indexer_top_k` counts compressed BLOCKS.
+                    for name in [
+                        "indexer.proj.weight",
+                        "indexer.attn_q_b.weight",
+                        "indexer_compressor_kv.weight",
+                        "indexer_compressor_gate.weight",
+                        "indexer_compressor_ape.weight",
+                        "indexer_compressor_norm.weight",
+                    ] {
+                        wload(&[&p(name)])?;
+                    }
                 }
             }
         } else if is_kda {
@@ -3333,7 +3398,11 @@ pub(super) fn cold_weight_plan(
                 if c.is_hash_moe_layer(l) {
                     wload(&[&p("ffn_gate_tid2eid.weight")])?;
                 } else {
-                    wload(&[&p("exp_probs_b.bias")])?;
+                    if c.deepseek41.is_some() {
+                        wload(&[&p("exp_probs_b.bias"), &p("exp_probs_b_vl.bias")])?;
+                    } else {
+                        wload(&[&p("exp_probs_b.bias")])?;
+                    }
                     layer_has_epb[l] = true;
                 }
             }
@@ -3397,7 +3466,7 @@ pub(super) fn cold_weight_plan(
     // parallel residual streams back to one vector before `output_norm`. Model-level, not
     // per-layer (`output_hc_*`, no `blk.` prefix) — same standing as `output_norm`/`output`
     // above, which is why they load here rather than in the layer loop.
-    if c.deepseek4 {
+    if c.deepseek4 && c.deepseek41.is_none() {
         wload(&["output_hc_fn.weight"])?;
         wload(&["output_hc_base.weight"])?;
         wload(&["output_hc_scale.weight"])?;
@@ -3453,6 +3522,11 @@ pub(super) fn cold_weight_plan(
         (c.dual_moe(), "@router_ones", ne),
         (c.kq_l2norm, "@qk_ones", c.head_dim),
         (c.deepseek4, "@hc_ones", c.hc_mult.saturating_mul(ne)),
+        (
+            c.deepseek41.is_some(),
+            "@dsv41_pool_zeros",
+            c.head_dim * c.compress_ratios.iter().copied().max().unwrap_or(1).max(1),
+        ),
     ] {
         if enabled {
             allocation_specs.push(super::WeightUploadSpec {
@@ -4214,6 +4288,20 @@ fn generate_dense_backend_inner(
             wbufs.push(b);
             wspecs.push((DType::F32, c.hc_mult * ne));
         }
+        if c.deepseek41.is_some() {
+            let zeros = vec![
+                0.0f32;
+                c.head_dim
+                    * c.compress_ratios.iter().copied().max().unwrap_or(1).max(1)
+            ];
+            let b = be
+                .alloc(zeros.len() * 4, BufferUsage::Weights)
+                .map_err(|e| anyhow!("{e}"))?;
+            be.upload(b.as_ref(), bytemuck::cast_slice(&zeros))
+                .map_err(|e| anyhow!("{e}"))?;
+            wbufs.push(b);
+            wspecs.push((DType::F32, zeros.len()));
+        }
         if let Some(batch) = allocation_batch.as_mut() {
             batch
                 .finish()
@@ -4484,10 +4572,10 @@ fn generate_dense_backend_inner(
         let logits_buf = be
             .alloc(c.vocab * 4, BufferUsage::Readback)
             .map_err(|e| anyhow!("{e}"))?;
-        let ple_embd_buf = if (0..c.n_layer).any(|l| c.is_ple_layer(l)) {
-            let heads = (c.ple_ngram_size - 1) * c.ple_heads_per_ngram;
+        let ple_embd_buf = if model_lookup_width(c) > 0 {
+            let lookup_width = model_lookup_width(c);
             Some(
-                be.alloc(heads * c.ple_head_dim * 4, BufferUsage::Staging)
+                be.alloc(lookup_width * 4, BufferUsage::Staging)
                     .map_err(|e| anyhow!("{e}"))?,
             )
         } else {
@@ -4563,7 +4651,7 @@ fn generate_dense_backend_inner(
         };
         let ple_worker = if stage_span
             .as_ref()
-            .is_none_or(|s| s.clone().any(|l| c.is_ple_layer(l)))
+            .is_none_or(|s| handles_stage_ple(c, s.clone()))
         {
             super::ple::PleWorker::new(g, c, ec.kernels.ple_single_parallel)?
                 .map(std::sync::Arc::new)
@@ -4832,6 +4920,18 @@ fn generate_dense_backend_inner(
     let staged_mrope = stage_forward.as_ref().and_then(|stage| stage.mrope_cache);
     let (mrope_history_buf, mrope_positions) = if let Some(cache) = staged_mrope {
         (Some(cache.buffer.clone()), Some(cache.positions.clone()))
+    } else if let Some(plan) =
+        mm.filter(|plan| c.deepseek41.is_some() && plan.has_linear_positions())
+    {
+        let plan_tokens = usize::try_from(plan.decode_base)
+            .map_err(|_| anyhow!("negative linear prompt length"))?;
+        plan.validate_embeddings(plan_tokens, Some(ne))?;
+        if plan_tokens > max_ctx {
+            return Err(anyhow!("linear image plan exceeds the context"));
+        }
+        // Keep image embedding replacement, but use the existing plain language RoPE inputs.
+        // No multi-axis history table is allocated or uploaded for a 1D model.
+        (None, None)
     } else if let Some(plan) = mm {
         if !(c.qwen4exp || c.qwen35) {
             return Err(anyhow!(
@@ -5334,7 +5434,12 @@ fn generate_dense_backend_inner(
                 batch,
             ));
         }
-        if stage_decode_template && batch == 1 && !mtp_verify && !h_tap && !c.deepseek4 {
+        if stage_decode_template
+            && batch == 1
+            && !mtp_verify
+            && !h_tap
+            && (!c.deepseek4 || c.deepseek41.is_some())
+        {
             g.retarget_single_decode = Some(start_pos as u32);
         }
         if independent_rows {
@@ -5440,17 +5545,20 @@ fn generate_dense_backend_inner(
                 !mrope_rows_are_plain_rope(table, start_pos, batch, c.rope_sections, max_rope_pairs)
             })
             .then(|| g.input(TensorDesc::new(vec![batch, 4], DType::I32)));
+        let image_rows = (c.deepseek41.is_some() && mm.is_some())
+            .then(|| g.input(TensorDesc::new(vec![batch], DType::I32)));
         let mrope_history = mrope_positions
             .as_ref()
             .map(|_| g.input(TensorDesc::new(vec![max_ctx, 4], DType::I32)));
         let qwen_wide = (c.qwen4exp || (c.deepseek4 && stage_decode_template))
             .then(|| g.input(f32d(batch * c.hc_mult * ne)));
-        let span_has_ple = c.qwen4exp && (l_first..l_end).any(|l| c.is_ple_layer(l));
-        let ple_embd = span_has_ple.then(|| {
-            let heads = (c.ple_ngram_size - 1) * c.ple_heads_per_ngram;
-            g.input(f32d(batch * heads * c.ple_head_dim))
-        });
-        let ple_state = span_has_ple.then(|| {
+        let span_has_ple = (c.qwen4exp && (l_first..l_end).any(|l| c.is_ple_layer(l)))
+            || c.deepseek41
+                .as_ref()
+                .and_then(|l| l.engram.as_ref())
+                .is_some_and(|e| e.layers.iter().any(|l| (l_first..l_end).contains(l)));
+        let ple_embd = span_has_ple.then(|| g.input(f32d(batch * model_lookup_width(c))));
+        let ple_state = (span_has_ple && c.qwen4exp).then(|| {
             let hist = (c.ple_conv_kernel - 1) * c.ple_ngram_size;
             g.input(f32d(hist * c.hc_mult * ne))
         });
@@ -5790,27 +5898,55 @@ fn generate_dense_backend_inner(
                     scale: wpush(&mut g, &mut weights),
                 },
             });
-            let dsv4_compressed = if c.deepseek4 && c.layer_compress_ratio(l) != 0 {
-                let attention = Dsv4CompressorW {
-                    wkv: wpush(&mut g, &mut weights),
-                    wgate: wpush(&mut g, &mut weights),
-                    ape: wpush(&mut g, &mut weights),
-                    norm: wpush(&mut g, &mut weights),
-                };
-                let indexer = (c.layer_compress_ratio(l) == 4).then(|| Dsv4IndexerW {
-                    proj: wpush(&mut g, &mut weights),
-                    q_b: wpush(&mut g, &mut weights),
-                    compressor: Dsv4CompressorW {
+            let dsv4_compressed =
+                if c.deepseek4 && c.deepseek41.is_none() && c.layer_compress_ratio(l) != 0 {
+                    let attention = Dsv4CompressorW {
                         wkv: wpush(&mut g, &mut weights),
                         wgate: wpush(&mut g, &mut weights),
                         ape: wpush(&mut g, &mut weights),
                         norm: wpush(&mut g, &mut weights),
-                    },
+                    };
+                    let indexer = (c.layer_compress_ratio(l) == 4).then(|| Dsv4IndexerW {
+                        proj: wpush(&mut g, &mut weights),
+                        q_b: wpush(&mut g, &mut weights),
+                        compressor: Dsv4CompressorW {
+                            wkv: wpush(&mut g, &mut weights),
+                            wgate: wpush(&mut g, &mut weights),
+                            ape: wpush(&mut g, &mut weights),
+                            norm: wpush(&mut g, &mut weights),
+                        },
+                    });
+                    Some(Dsv4CompressedW { attention, indexer })
+                } else {
+                    None
+                };
+            let dsv41 = c.deepseek41.as_ref().map(|layout| {
+                let role = &layout.layers[l];
+                let compressor = role.writes_compressed_kv().then(|| {
+                    (
+                        wpush(&mut g, &mut weights),
+                        (role.ratio > 1).then(|| wpush(&mut g, &mut weights)),
+                        wpush(&mut g, &mut weights),
+                    )
                 });
-                Some(Dsv4CompressedW { attention, indexer })
-            } else {
-                None
-            };
+                let index_key = role
+                    .writes_compressed_kv()
+                    .then(|| (wpush(&mut g, &mut weights), wpush(&mut g, &mut weights)));
+                let index_query = role
+                    .runs_indexer()
+                    .then(|| (wpush(&mut g, &mut weights), wpush(&mut g, &mut weights)));
+                let engram = layout
+                    .engram
+                    .as_ref()
+                    .is_some_and(|e| e.layers.contains(&l))
+                    .then(|| (wpush(&mut g, &mut weights), wpush(&mut g, &mut weights)));
+                super::weights::Dsv41LayerW {
+                    compressor,
+                    index_key,
+                    index_query,
+                    engram,
+                }
+            });
             let ple = c.is_ple_layer(l).then(|| QwenPleW {
                 key: wpush(&mut g, &mut weights),
                 value: wpush(&mut g, &mut weights),
@@ -5947,6 +6083,7 @@ fn generate_dense_backend_inner(
                 qwen_hc,
                 ple,
                 dsv4_compressed,
+                dsv41,
                 attn_sub_norm,
                 post_attn,
                 ffn_norm,
@@ -5997,7 +6134,7 @@ fn generate_dense_backend_inner(
         // `{hc_dim, hc}` rather than `{hc_dim, (2+hc)*hc}`: the head has no sublayer to wrap, so
         // its `mixes` IS the `pre` chunk and `Op::HyperConnectMix { gates: None }` reads it at the
         // same `scale[0]`/`base[0..hc]` indices.
-        let hc_head = c.deepseek4.then(|| HcTriple {
+        let hc_head = (c.deepseek4 && c.deepseek41.is_none()).then(|| HcTriple {
             w_fn: wpush(&mut g, &mut weights),
             base: wpush(&mut g, &mut weights),
             scale: wpush(&mut g, &mut weights),
@@ -6083,6 +6220,7 @@ fn generate_dense_backend_inner(
         } else {
             None
         };
+        let dsv41_pool_zeros = c.deepseek41.as_ref().map(|_| wpush(&mut g, &mut weights));
         // `logits_rows == 0` (task #27): a HEADLESS graph — the chunked batched-prefill path,
         // whose per-chunk logits nothing ever consumes (the sampler reads the decode loop's own
         // fresh logits for the LAST prompt token; earlier rows' logits were always discarded).
@@ -6192,7 +6330,14 @@ fn generate_dense_backend_inner(
         };
         let hc_mixes = g.internal(f32d(batch * ((2 + c.hc_mult) * c.hc_mult).max(1)));
         let hc_hmixes = g.internal(f32d(batch * c.hc_mult.max(1)));
-        let hc_pre = g.internal(f32d(batch * c.hc_mult.max(1)));
+        let hc_pre_input = (c.deepseek41.is_some() && stage_decode_template)
+            .then(|| g.input(f32d(batch * c.hc_mult)));
+        let hc_pre = hc_pre_input.unwrap_or_else(|| g.internal(f32d(batch * c.hc_mult.max(1))));
+        let hc_lag = g.internal(f32d(if c.deepseek41.is_some() {
+            batch * c.hc_mult
+        } else {
+            1
+        }));
         let hc_post = g.internal(f32d(batch * c.hc_mult.max(1)));
         let hc_comb = g.internal(f32d(batch * (c.hc_mult * c.hc_mult).max(1)));
         //   d4_qa      [batch, q_lora_rank]     the normed low-rank query intermediate
@@ -6390,7 +6535,11 @@ fn generate_dense_backend_inner(
         // `post`/`comb` stay in `hc_post`/`hc_comb` for the matching `Op::HyperConnectPost` that
         // closes this wrap. The two wraps of a layer are strictly sequential (attention's Post runs
         // before the FFN's Mix overwrites them), which is what lets one pair of buffers serve both.
-        let hc_wrap_pre = |g: &mut Graph, t: &HcTriple, res: TensorId, dst: TensorId| {
+        let hc_wrap_pre = |g: &mut Graph,
+                           t: &HcTriple,
+                           res: TensorId,
+                           dst: TensorId,
+                           collapse: Option<TensorId>| {
             let ones = hc_ones.expect("deepseek4 build always declares hc_ones");
             g.push(Op::RmsNorm {
                 x: res,
@@ -6423,14 +6572,16 @@ fn generate_dense_backend_inner(
                 eps: c.hc_eps,
                 n_iter: c.hc_sinkhorn_iters as u32,
             });
-            g.push(Op::HyperConnectPre {
-                x: res,
-                weights: hc_pre,
-                dst,
-                rows: batch as u32,
-                hc: c.hc_mult as u32,
-                n_embd: ne as u32,
-            });
+            if let Some(collapse) = collapse {
+                g.push(Op::HyperConnectPre {
+                    x: res,
+                    weights: collapse,
+                    dst,
+                    rows: batch as u32,
+                    hc: c.hc_mult as u32,
+                    n_embd: ne as u32,
+                });
+            }
         };
         let qwen_hc_mix =
             |g: &mut Graph,
@@ -6781,7 +6932,45 @@ fn generate_dense_backend_inner(
             }
         }
 
+        let mut dsv41_selections = vec![None; c.n_layer];
+        let mut dsv41_candidates = None;
+        let mut dsv41_attention_scratch = super::deepseek41_graph::Scratch::default();
         for (l, lw) in lw.iter().enumerate().take(l_end).skip(l_first) {
+            if let Some((projection, gate)) = lw.dsv41.as_ref().and_then(|w| w.engram) {
+                let e = c.deepseek41.as_ref().unwrap().engram.as_ref().unwrap();
+                let site = e.layers.iter().position(|&site| site == l).unwrap();
+                let width = e.heads_per_layer() * e.head_dim;
+                let input = g.internal(TensorDesc::new(vec![batch, width], DType::F32));
+                g.push(Op::Copy {
+                    src: ple_embd.expect("Engram lookup rows"),
+                    src_off: (site * batch * width) as u32,
+                    dst: input,
+                    dst_off: 0,
+                    n: (batch * width) as u32,
+                });
+                let kv = g.internal(TensorDesc::new(vec![batch, c.hc_mult + 1, ne], DType::F32));
+                g.push(Op::Linear {
+                    x: input,
+                    weight: projection,
+                    dst: kv,
+                    m: batch as u32,
+                    in_f: width as u32,
+                    out_f: ((c.hc_mult + 1) * ne) as u32,
+                    w_off: 0,
+                });
+                g.push(Op::NormalizedLookupInject {
+                    x: hcr[0],
+                    kv,
+                    weight: gate,
+                    token_mask: image_rows,
+                    invert_mask: true,
+                    dst: hcr[0],
+                    rows: batch as u32,
+                    hc: c.hc_mult as u32,
+                    dim: ne as u32,
+                    eps: c.rms_eps,
+                });
+            }
             if let Some(pw) = &lw.ple {
                 let wide = qwen_wide.expect("a qwen4exp PLE layer needs qwen_wide");
                 let embd = ple_embd.expect("a qwen4exp PLE layer needs ple_embd");
@@ -6928,7 +7117,36 @@ fn generate_dense_backend_inner(
                 qwen_hc_mix(&mut g, &hcl.attn, wide, hn, None);
                 hn
             } else if let Some(hcl) = &lw.hc {
-                hc_wrap_pre(&mut g, &hcl.attn, hcr[0], hn);
+                let collapse = if c.deepseek41.is_some() {
+                    if l == 0 {
+                        None
+                    } else {
+                        g.push(Op::Copy {
+                            src: hc_pre,
+                            src_off: 0,
+                            dst: hc_lag,
+                            dst_off: 0,
+                            n: (batch * c.hc_mult) as u32,
+                        });
+                        Some(hc_lag)
+                    }
+                } else {
+                    Some(hc_pre)
+                };
+                hc_wrap_pre(&mut g, &hcl.attn, hcr[0], hn, collapse);
+                if c.deepseek41.is_some() && l == 0 {
+                    // Initial pre is one-hot, selecting stream 0, including any prior lookup injection.
+                    g.push(Op::CopyStrided {
+                        src: hcr[0],
+                        src_off: 0,
+                        src_stride: hcw as u32,
+                        dst: hn,
+                        dst_off: 0,
+                        dst_stride: ne as u32,
+                        rows: batch as u32,
+                        n: ne as u32,
+                    });
+                }
                 hn
             } else {
                 hidden
@@ -7272,427 +7490,454 @@ fn generate_dense_backend_inner(
                     w_off: 0,
                 });
             } else if let MixerW::Dsv4(mw) = &lw.mixer {
-                // DeepSeek V4 raw SWA plus optional ratio-4 CSA/indexer or ratio-128 HCA tier.
-                let hd4 = c.head_dim as u32; // MQA: one KV head of this width serves every q head
-                let rd = c.rope_dim as u32;
-                let qrow4 = (nh as u32) * hd4;
-                let qlr = c.q_lora_rank as u32;
-                let ogc = c.o_group_count as u32;
-                let olr = c.o_lora_rank as u32;
-                let hdg = qrow4 / ogc;
-                let ratio4 = c.layer_compress_ratio(l) as u32;
-                let layout4 = crate::seam::dsv4_layer_layout(c, l, max_ctx);
-                // Ratio-0 layers rope PLAIN: `deepseek4.cpp` passes `freq_scale = 1`,
-                // `ext_factor = 0` and both betas 0 there, so there is no YaRN ramp and no mscale
-                // — only the compressed tiers use `compress_rope_theta` with YaRN. That is also
-                // what makes the `backward` de-rope below an exact inverse of the forward rope
-                // (`Op::Rope::backward`'s doc: ggml's forward-then-back scales by mscale², and V4
-                // cancels mscale to 1 at every one of its rope call sites).
-                let theta4 = if ratio4 == 0 {
-                    c.rope_theta
-                } else {
-                    c.compress_rope_theta
-                };
-                let ff4 = (ratio4 != 0).then_some(yarn_ff).flatten();
-
-                // Q: wq_a → q_a_norm → wq_b, then a WEIGHTLESS per-head RMS norm (bare
-                // `ggml_rms_norm` after the reshape to [head_dim, n_head, n_tokens] — there is no
-                // `attn_q_norm` tensor in a V4 file, which is why `Op::QkNorm` takes `None`).
-                g.push(Op::Linear {
-                    x: hn,
-                    weight: mw.wq_a,
-                    dst: d4_qa,
-                    m: batch as u32,
-                    in_f: ne as u32,
-                    out_f: qlr,
-                    w_off: 0,
-                });
-                g.push(Op::RmsNorm {
-                    x: d4_qa,
-                    weight: mw.q_a_norm,
-                    dst: d4_qa,
-                    rows: batch as u32,
-                    dim: qlr,
-                    eps,
-                });
-                g.push(Op::Linear {
-                    x: d4_qa,
-                    weight: mw.wq_b,
-                    dst: q,
-                    m: batch as u32,
-                    in_f: qlr,
-                    out_f: qrow4,
-                    w_off: 0,
-                });
-                g.push(Op::QkNorm {
-                    x: q,
-                    weight: None,
-                    dst: q,
-                    rows: batch as u32,
-                    n_head: nh as u32,
-                    head_dim: hd4,
-                    eps,
-                    x_stride: 0,
-                });
-                // Rope the head's TAIL. `Op::Rope` rotates `[0, rope_dim)` of each head and passes
-                // the rest through, so the roped slice is extracted, rotated and written back —
-                // the same dance the MLA arm does for `k_pe`, in ONE `CopyStrided` each way: with
-                // `rows = batch*n_head` and `src_stride = head_dim`, row `b*n_head+h` is exactly
-                // head `h` of token `b`, and `src_off = nope` lands on its rope tail. The packed
-                // `[batch, n_head, rope_dim]` result is then a plain `n_head`-head rope row.
-                let rope_tail = |g: &mut Graph,
-                                 x: TensorId,
-                                 pack: TensorId,
-                                 heads: u32,
-                                 head_dim: u32,
-                                 rope_dim: u32,
-                                 theta: f32,
-                                 freq_factors: Option<TensorId>,
-                                 back| {
-                    let nope = head_dim - rope_dim;
-                    g.push(Op::CopyStrided {
-                        src: x,
-                        src_off: nope,
-                        src_stride: head_dim,
-                        dst: pack,
-                        dst_off: 0,
-                        dst_stride: rope_dim,
-                        rows: (batch as u32) * heads,
-                        n: rope_dim,
-                    });
-                    g.push(Op::Rope {
-                        x: pack,
+                if c.deepseek41.is_some() {
+                    super::deepseek41_graph::attention(
+                        &mut g,
+                        c,
+                        l,
+                        mw,
+                        lw.dsv41.as_ref().expect("V4.1 layer weights"),
+                        hn,
+                        sub,
                         positions,
-                        dst: pack,
+                        &k_cache,
+                        &v_cache,
+                        dsv41_pool_zeros.expect("V4.1 pool constants"),
+                        yarn_ff,
+                        batch,
+                        start_pos,
+                        max_ctx,
+                        &mut dsv41_selections,
+                        &mut dsv41_candidates,
+                        &mut dsv41_attention_scratch,
+                    );
+                } else {
+                    // DeepSeek V4 raw SWA plus optional ratio-4 CSA/indexer or ratio-128 HCA tier.
+                    let hd4 = c.head_dim as u32; // MQA: one KV head of this width serves every q head
+                    let rd = c.rope_dim as u32;
+                    let qrow4 = (nh as u32) * hd4;
+                    let qlr = c.q_lora_rank as u32;
+                    let ogc = c.o_group_count as u32;
+                    let olr = c.o_lora_rank as u32;
+                    let hdg = qrow4 / ogc;
+                    let ratio4 = c.layer_compress_ratio(l) as u32;
+                    let layout4 = crate::seam::dsv4_layer_layout(c, l, max_ctx);
+                    // Ratio-0 layers rope PLAIN: `deepseek4.cpp` passes `freq_scale = 1`,
+                    // `ext_factor = 0` and both betas 0 there, so there is no YaRN ramp and no mscale
+                    // — only the compressed tiers use `compress_rope_theta` with YaRN. That is also
+                    // what makes the `backward` de-rope below an exact inverse of the forward rope
+                    // (`Op::Rope::backward`'s doc: ggml's forward-then-back scales by mscale², and V4
+                    // cancels mscale to 1 at every one of its rope call sites).
+                    let theta4 = if ratio4 == 0 {
+                        c.rope_theta
+                    } else {
+                        c.compress_rope_theta
+                    };
+                    let ff4 = (ratio4 != 0).then_some(yarn_ff).flatten();
+
+                    // Q: wq_a → q_a_norm → wq_b, then a WEIGHTLESS per-head RMS norm (bare
+                    // `ggml_rms_norm` after the reshape to [head_dim, n_head, n_tokens] — there is no
+                    // `attn_q_norm` tensor in a V4 file, which is why `Op::QkNorm` takes `None`).
+                    g.push(Op::Linear {
+                        x: hn,
+                        weight: mw.wq_a,
+                        dst: d4_qa,
+                        m: batch as u32,
+                        in_f: ne as u32,
+                        out_f: qlr,
+                        w_off: 0,
+                    });
+                    g.push(Op::RmsNorm {
+                        x: d4_qa,
+                        weight: mw.q_a_norm,
+                        dst: d4_qa,
                         rows: batch as u32,
-                        n_head: heads,
-                        head_dim: rope_dim,
-                        rope_dim,
-                        theta,
-                        freq_factors,
-                        x_stride: 0,
-                        // NORM (interleaved pairs) — `llama_model::rope_type` puts DEEPSEEK4 in
-                        // the NORM group, and V4's indexer does NOT inherit V3.2's NEOX override
-                        // (docs/deepseek.md § Stage 4, "Two corrections").
-                        neox: false,
-                        backward: back,
-                    });
-                    g.push(Op::CopyStrided {
-                        src: pack,
-                        src_off: 0,
-                        src_stride: rope_dim,
-                        dst: x,
-                        dst_off: nope,
-                        dst_stride: head_dim,
-                        rows: (batch as u32) * heads,
-                        n: rope_dim,
-                    });
-                };
-                if rd > 0 {
-                    rope_tail(&mut g, q, d4_rq, nh as u32, hd4, rd, theta4, ff4, false);
-                }
-
-                // KV: ONE head for the whole layer (`attn_kv` is `[n_embd, head_dim]`), RMS-normed
-                // over the full row, then roped on the same tail. Written to BOTH cache sides —
-                // V4's attention is `build_attn_mha(q, k_all, k_all, …)`, so V IS K; see
-                // `crate::seam::kv_row_elems` for why they are two buffers here rather than one.
-                g.push(Op::Linear {
-                    x: hn,
-                    weight: mw.wkv,
-                    dst: d4_kv,
-                    m: batch as u32,
-                    in_f: ne as u32,
-                    out_f: hd4,
-                    w_off: 0,
-                });
-                g.push(Op::RmsNorm {
-                    x: d4_kv,
-                    weight: mw.wkv_norm,
-                    dst: d4_kv,
-                    rows: batch as u32,
-                    dim: hd4,
-                    eps,
-                });
-                if rd > 0 {
-                    rope_tail(&mut g, d4_kv, d4_rkv, 1, hd4, rd, theta4, ff4, false);
-                }
-                debug_assert_eq!(batch, 1, "DeepSeek V4 currently builds scalar forwards");
-                g.push(Op::Dsv4CacheWrite {
-                    src: d4_kv,
-                    cache: k_cache[l],
-                    rows: 1,
-                    row: (start_pos % layout4.raw_rows) as u32,
-                    cache_off: 0,
-                    format: Dsv4CacheFormat::Fp8Kv,
-                });
-
-                let mut compressed_indices = None;
-                let mut compressed_selected = 0usize;
-                if ratio4 != 0 {
-                    let cw = lw
-                        .dsv4_compressed
-                        .as_ref()
-                        .expect("compressed V4 layer without compressor weights");
-                    let overlap = ratio4 == 4;
-                    let comp_width = if overlap { 2 * hd4 } else { hd4 };
-                    g.push(Op::Linear {
-                        x: hn,
-                        weight: cw.attention.wkv,
-                        dst: d4_comp_values,
-                        m: 1,
-                        in_f: ne as u32,
-                        out_f: comp_width,
-                        w_off: 0,
-                    });
-                    g.push(Op::Linear {
-                        x: hn,
-                        weight: cw.attention.wgate,
-                        dst: d4_comp_scores,
-                        m: 1,
-                        in_f: ne as u32,
-                        out_f: comp_width,
-                        w_off: 0,
-                    });
-                    g.push(Op::Dsv4Compress {
-                        values: d4_comp_values,
-                        scores: d4_comp_scores,
-                        ape: cw.attention.ape,
-                        norm: cw.attention.norm,
-                        freq_factors: yarn_ff,
-                        state: v_cache[l],
-                        dst: d4_comp,
-                        state_values_off: layout4.state_values_off as u32,
-                        state_scores_off: layout4.state_scores_off as u32,
-                        pos: start_pos as u32,
-                        ratio: ratio4,
-                        dim: hd4,
-                        rope_dim: rd,
-                        theta: c.compress_rope_theta,
+                        dim: qlr,
                         eps,
-                        overlap,
                     });
-                    if (start_pos + 1).is_multiple_of(ratio4 as usize) {
-                        g.push(Op::Dsv4CacheWrite {
-                            src: d4_comp,
-                            cache: v_cache[l],
-                            rows: 1,
-                            row: (start_pos / ratio4 as usize) as u32,
-                            cache_off: layout4.comp_off as u32,
-                            format: Dsv4CacheFormat::Fp8Kv,
+                    g.push(Op::Linear {
+                        x: d4_qa,
+                        weight: mw.wq_b,
+                        dst: q,
+                        m: batch as u32,
+                        in_f: qlr,
+                        out_f: qrow4,
+                        w_off: 0,
+                    });
+                    g.push(Op::QkNorm {
+                        x: q,
+                        weight: None,
+                        dst: q,
+                        rows: batch as u32,
+                        n_head: nh as u32,
+                        head_dim: hd4,
+                        eps,
+                        x_stride: 0,
+                    });
+                    // Rope the head's TAIL. `Op::Rope` rotates `[0, rope_dim)` of each head and passes
+                    // the rest through, so the roped slice is extracted, rotated and written back —
+                    // the same dance the MLA arm does for `k_pe`, in ONE `CopyStrided` each way: with
+                    // `rows = batch*n_head` and `src_stride = head_dim`, row `b*n_head+h` is exactly
+                    // head `h` of token `b`, and `src_off = nope` lands on its rope tail. The packed
+                    // `[batch, n_head, rope_dim]` result is then a plain `n_head`-head rope row.
+                    let rope_tail = |g: &mut Graph,
+                                     x: TensorId,
+                                     pack: TensorId,
+                                     heads: u32,
+                                     head_dim: u32,
+                                     rope_dim: u32,
+                                     theta: f32,
+                                     freq_factors: Option<TensorId>,
+                                     back| {
+                        let nope = head_dim - rope_dim;
+                        g.push(Op::CopyStrided {
+                            src: x,
+                            src_off: nope,
+                            src_stride: head_dim,
+                            dst: pack,
+                            dst_off: 0,
+                            dst_stride: rope_dim,
+                            rows: (batch as u32) * heads,
+                            n: rope_dim,
                         });
+                        g.push(Op::Rope {
+                            x: pack,
+                            positions,
+                            dst: pack,
+                            rows: batch as u32,
+                            n_head: heads,
+                            head_dim: rope_dim,
+                            rope_dim,
+                            theta,
+                            freq_factors,
+                            x_stride: 0,
+                            // NORM (interleaved pairs) — `llama_model::rope_type` puts DEEPSEEK4 in
+                            // the NORM group, and V4's indexer does NOT inherit V3.2's NEOX override
+                            // (docs/deepseek.md § Stage 4, "Two corrections").
+                            neox: false,
+                            backward: back,
+                        });
+                        g.push(Op::CopyStrided {
+                            src: pack,
+                            src_off: 0,
+                            src_stride: rope_dim,
+                            dst: x,
+                            dst_off: nope,
+                            dst_stride: head_dim,
+                            rows: (batch as u32) * heads,
+                            n: rope_dim,
+                        });
+                    };
+                    if rd > 0 {
+                        rope_tail(&mut g, q, d4_rq, nh as u32, hd4, rd, theta4, ff4, false);
                     }
 
-                    let visible = (start_pos + 1) / ratio4 as usize;
-                    if ratio4 == 4 {
-                        let iw = cw
-                            .indexer
+                    // KV: ONE head for the whole layer (`attn_kv` is `[n_embd, head_dim]`), RMS-normed
+                    // over the full row, then roped on the same tail. Written to BOTH cache sides —
+                    // V4's attention is `build_attn_mha(q, k_all, k_all, …)`, so V IS K; see
+                    // `crate::seam::kv_row_elems` for why they are two buffers here rather than one.
+                    g.push(Op::Linear {
+                        x: hn,
+                        weight: mw.wkv,
+                        dst: d4_kv,
+                        m: batch as u32,
+                        in_f: ne as u32,
+                        out_f: hd4,
+                        w_off: 0,
+                    });
+                    g.push(Op::RmsNorm {
+                        x: d4_kv,
+                        weight: mw.wkv_norm,
+                        dst: d4_kv,
+                        rows: batch as u32,
+                        dim: hd4,
+                        eps,
+                    });
+                    if rd > 0 {
+                        rope_tail(&mut g, d4_kv, d4_rkv, 1, hd4, rd, theta4, ff4, false);
+                    }
+                    debug_assert_eq!(batch, 1, "DeepSeek V4 currently builds scalar forwards");
+                    g.push(Op::Dsv4CacheWrite {
+                        src: d4_kv,
+                        cache: k_cache[l],
+                        rows: 1,
+                        row: (start_pos % layout4.raw_rows) as u32,
+                        cache_off: 0,
+                        format: Dsv4CacheFormat::Fp8Kv,
+                    });
+
+                    let mut compressed_indices = None;
+                    let mut compressed_selected = 0usize;
+                    if ratio4 != 0 {
+                        let cw = lw
+                            .dsv4_compressed
                             .as_ref()
-                            .expect("ratio-4 V4 layer without indexer weights");
-                        let ix_hd = c.indexer_head_size as u32;
-                        let ix_width = 2 * ix_hd;
+                            .expect("compressed V4 layer without compressor weights");
+                        let overlap = ratio4 == 4;
+                        let comp_width = if overlap { 2 * hd4 } else { hd4 };
                         g.push(Op::Linear {
                             x: hn,
-                            weight: iw.compressor.wkv,
-                            dst: d4_lid_values,
+                            weight: cw.attention.wkv,
+                            dst: d4_comp_values,
                             m: 1,
                             in_f: ne as u32,
-                            out_f: ix_width,
+                            out_f: comp_width,
                             w_off: 0,
                         });
                         g.push(Op::Linear {
                             x: hn,
-                            weight: iw.compressor.wgate,
-                            dst: d4_lid_scores,
+                            weight: cw.attention.wgate,
+                            dst: d4_comp_scores,
                             m: 1,
                             in_f: ne as u32,
-                            out_f: ix_width,
+                            out_f: comp_width,
                             w_off: 0,
                         });
                         g.push(Op::Dsv4Compress {
-                            values: d4_lid_values,
-                            scores: d4_lid_scores,
-                            ape: iw.compressor.ape,
-                            norm: iw.compressor.norm,
+                            rows: 1,
+                            positions: None,
+                            values: d4_comp_values,
+                            scores: d4_comp_scores,
+                            ape: cw.attention.ape,
+                            norm: cw.attention.norm,
                             freq_factors: yarn_ff,
                             state: v_cache[l],
-                            dst: d4_lid,
-                            state_values_off: layout4.lid_state_values_off as u32,
-                            state_scores_off: layout4.lid_state_scores_off as u32,
+                            dst: d4_comp,
+                            state_values_off: layout4.state_values_off as u32,
+                            state_scores_off: layout4.state_scores_off as u32,
                             pos: start_pos as u32,
                             ratio: ratio4,
-                            dim: ix_hd,
+                            dim: hd4,
                             rope_dim: rd,
                             theta: c.compress_rope_theta,
                             eps,
-                            overlap: true,
+                            overlap,
                         });
                         if (start_pos + 1).is_multiple_of(ratio4 as usize) {
                             g.push(Op::Dsv4CacheWrite {
-                                src: d4_lid,
+                                src: d4_comp,
                                 cache: v_cache[l],
                                 rows: 1,
                                 row: (start_pos / ratio4 as usize) as u32,
-                                cache_off: layout4.lid_off as u32,
-                                format: Dsv4CacheFormat::Mxfp4,
+                                cache_off: layout4.comp_off as u32,
+                                format: Dsv4CacheFormat::Fp8Kv,
                             });
                         }
-                        compressed_selected = visible.min(c.indexer_top_k);
-                        if visible > c.indexer_top_k {
+
+                        let visible = (start_pos + 1) / ratio4 as usize;
+                        if ratio4 == 4 {
+                            let iw = cw
+                                .indexer
+                                .as_ref()
+                                .expect("ratio-4 V4 layer without indexer weights");
+                            let ix_hd = c.indexer_head_size as u32;
+                            let ix_width = 2 * ix_hd;
                             g.push(Op::Linear {
-                                x: d4_qa,
-                                weight: iw.q_b,
-                                dst: d4_ix_q,
+                                x: hn,
+                                weight: iw.compressor.wkv,
+                                dst: d4_lid_values,
                                 m: 1,
-                                in_f: qlr,
-                                out_f: (c.indexer_n_head * c.indexer_head_size) as u32,
+                                in_f: ne as u32,
+                                out_f: ix_width,
                                 w_off: 0,
-                            });
-                            if rd > 0 {
-                                rope_tail(
-                                    &mut g,
-                                    d4_ix_q,
-                                    d4_rq,
-                                    c.indexer_n_head as u32,
-                                    ix_hd,
-                                    rd,
-                                    c.compress_rope_theta,
-                                    yarn_ff,
-                                    false,
-                                );
-                            }
-                            g.push(Op::Dsv4CacheWrite {
-                                src: d4_ix_q,
-                                cache: d4_ix_q4,
-                                rows: c.indexer_n_head as u32,
-                                row: 0,
-                                cache_off: 0,
-                                format: Dsv4CacheFormat::Mxfp4,
                             });
                             g.push(Op::Linear {
                                 x: hn,
-                                weight: iw.proj,
-                                dst: d4_ix_w,
+                                weight: iw.compressor.wgate,
+                                dst: d4_lid_scores,
                                 m: 1,
                                 in_f: ne as u32,
-                                out_f: c.indexer_n_head as u32,
+                                out_f: ix_width,
                                 w_off: 0,
                             });
-                            g.push(Op::Dsv4Indexer {
-                                q: d4_ix_q4,
-                                k_cache: v_cache[l],
-                                weights: d4_ix_w,
-                                dst: d4_ix_topk,
-                                cache_off: layout4.lid_off as u32,
-                                kv_len: visible as u32,
-                                n_head: c.indexer_n_head as u32,
-                                head_dim: ix_hd,
-                                top_k: compressed_selected as u32,
-                                scale: 1.0
-                                    / ((c.indexer_n_head * c.indexer_head_size) as f32).sqrt(),
+                            g.push(Op::Dsv4Compress {
+                                rows: 1,
+                                positions: None,
+                                values: d4_lid_values,
+                                scores: d4_lid_scores,
+                                ape: iw.compressor.ape,
+                                norm: iw.compressor.norm,
+                                freq_factors: yarn_ff,
+                                state: v_cache[l],
+                                dst: d4_lid,
+                                state_values_off: layout4.lid_state_values_off as u32,
+                                state_scores_off: layout4.lid_state_scores_off as u32,
+                                pos: start_pos as u32,
+                                ratio: ratio4,
+                                dim: ix_hd,
+                                rope_dim: rd,
+                                theta: c.compress_rope_theta,
+                                eps,
+                                overlap: true,
                             });
-                            compressed_indices = Some(d4_ix_topk);
+                            if (start_pos + 1).is_multiple_of(ratio4 as usize) {
+                                g.push(Op::Dsv4CacheWrite {
+                                    src: d4_lid,
+                                    cache: v_cache[l],
+                                    rows: 1,
+                                    row: (start_pos / ratio4 as usize) as u32,
+                                    cache_off: layout4.lid_off as u32,
+                                    format: Dsv4CacheFormat::Mxfp4,
+                                });
+                            }
+                            compressed_selected = visible.min(c.indexer_top_k);
+                            if visible > c.indexer_top_k {
+                                g.push(Op::Linear {
+                                    x: d4_qa,
+                                    weight: iw.q_b,
+                                    dst: d4_ix_q,
+                                    m: 1,
+                                    in_f: qlr,
+                                    out_f: (c.indexer_n_head * c.indexer_head_size) as u32,
+                                    w_off: 0,
+                                });
+                                if rd > 0 {
+                                    rope_tail(
+                                        &mut g,
+                                        d4_ix_q,
+                                        d4_rq,
+                                        c.indexer_n_head as u32,
+                                        ix_hd,
+                                        rd,
+                                        c.compress_rope_theta,
+                                        yarn_ff,
+                                        false,
+                                    );
+                                }
+                                g.push(Op::Dsv4CacheWrite {
+                                    src: d4_ix_q,
+                                    cache: d4_ix_q4,
+                                    rows: c.indexer_n_head as u32,
+                                    row: 0,
+                                    cache_off: 0,
+                                    format: Dsv4CacheFormat::Mxfp4,
+                                });
+                                g.push(Op::Linear {
+                                    x: hn,
+                                    weight: iw.proj,
+                                    dst: d4_ix_w,
+                                    m: 1,
+                                    in_f: ne as u32,
+                                    out_f: c.indexer_n_head as u32,
+                                    w_off: 0,
+                                });
+                                g.push(Op::Dsv4Indexer {
+                                    q: d4_ix_q4,
+                                    k_cache: v_cache[l],
+                                    weights: d4_ix_w,
+                                    dst: d4_ix_topk,
+                                    cache_off: layout4.lid_off as u32,
+                                    kv_len: visible as u32,
+                                    n_head: c.indexer_n_head as u32,
+                                    head_dim: ix_hd,
+                                    top_k: compressed_selected as u32,
+                                    scale: 1.0
+                                        / ((c.indexer_n_head * c.indexer_head_size) as f32).sqrt(),
+                                });
+                                compressed_indices = Some(d4_ix_topk);
+                            }
+                        } else {
+                            compressed_selected = visible;
                         }
-                    } else {
-                        compressed_selected = visible;
                     }
-                }
 
-                let raw_live = (start_pos + 1).min(layout4.raw_rows);
-                let gathered = raw_live + compressed_selected;
-                g.push(Op::Dsv4Gather {
-                    raw_cache: k_cache[l],
-                    comp_cache: v_cache[l],
-                    indices: compressed_indices,
-                    dst: d4_gather,
-                    comp_off: layout4.comp_off as u32,
-                    pos: start_pos as u32,
-                    visible: ((start_pos + 1) / (ratio4 as usize).max(1)) as u32,
-                    selected: compressed_selected as u32,
-                    head_dim: hd4,
-                    raw_window: layout4.raw_rows as u32,
-                });
-                // The attention kernels read an **f16** q (`q16`), so the normed+roped f32 query is
-                // cast into it exactly as llama4's NoPE layer casts its unroped one — `Op::Copy`,
-                // whose lowering does the f32→f16 conversion. The rope itself has to stay on the
-                // f32 buffer: Vulkan's `backward` rope build is f32-out only, and the de-rope reads
-                // the ATTENTION OUTPUT, not this.
-                g.push(Op::Copy {
-                    src: q,
-                    src_off: 0,
-                    dst: q16,
-                    dst_off: 0,
-                    n: (batch as u32) * qrow4,
-                });
-                g.push(Op::Attention {
-                    q: q16,
-                    k_cache: d4_gather,
-                    v_cache: d4_gather,
-                    dst: attn,
-                    rows: batch as u32,
-                    kv_len: gathered as u32,
-                    n_head: nh as u32,
-                    n_kv: 1,
-                    head_dim: hd4,
-                    // Plain 1/√head_dim at all three of V4's attention call sites — none of
-                    // stage 2's mscale² games.
-                    scale: 1.0 / (c.head_dim as f32).sqrt(),
-                    mask: AttnMask::Causal,
-                    pos: gathered.saturating_sub(1) as u32,
-                    sinks: Some(mw.sinks),
-                });
-                // DE-ROPE the attention output's rope slice, per head, by the QUERY position —
-                // `ggml_rope_ext_back` at the same theta and layout as the forward q rope. Nothing
-                // else in the DeepSeek family rotates backwards.
-                if rd > 0 {
-                    rope_tail(&mut g, attn, d4_rq, nh as u32, hd4, rd, theta4, ff4, true);
-                }
-                // Grouped low-rank output projection. `wo_a` read as `{hd_g, o_lora_rank,
-                // o_group_count}`: group `g` takes input columns `[g*hd_g, (g+1)*hd_g)` of the
-                // concatenated heads against weight rows `[g*o_lora_rank, (g+1)*o_lora_rank)`
-                // (`w_off`, which is row-aligned because it is a whole multiple of `hd_g == in_f`)
-                // and lands in output columns `[g*o_lora_rank, …)`. Then one `wo_b` back to n_embd.
-                for grp in 0..ogc {
-                    g.push(Op::CopyStrided {
-                        src: attn,
-                        src_off: grp * hdg,
-                        src_stride: qrow4,
-                        dst: d4_xg,
-                        dst_off: 0,
-                        dst_stride: hdg,
-                        rows: batch as u32,
-                        n: hdg,
+                    let raw_live = (start_pos + 1).min(layout4.raw_rows);
+                    let gathered = raw_live + compressed_selected;
+                    g.push(Op::Dsv4Gather {
+                        raw_cache: k_cache[l],
+                        comp_cache: v_cache[l],
+                        indices: compressed_indices,
+                        dst: d4_gather,
+                        comp_off: layout4.comp_off as u32,
+                        pos: start_pos as u32,
+                        visible: ((start_pos + 1) / (ratio4 as usize).max(1)) as u32,
+                        selected: compressed_selected as u32,
+                        head_dim: hd4,
+                        raw_window: layout4.raw_rows as u32,
                     });
-                    g.push(Op::Linear {
-                        x: d4_xg,
-                        weight: mw.wo_a,
-                        dst: d4_og,
-                        m: batch as u32,
-                        in_f: hdg,
-                        out_f: olr,
-                        w_off: grp * olr * hdg,
-                    });
-                    g.push(Op::CopyStrided {
-                        src: d4_og,
+                    // The attention kernels read an **f16** q (`q16`), so the normed+roped f32 query is
+                    // cast into it exactly as llama4's NoPE layer casts its unroped one — `Op::Copy`,
+                    // whose lowering does the f32→f16 conversion. The rope itself has to stay on the
+                    // f32 buffer: Vulkan's `backward` rope build is f32-out only, and the de-rope reads
+                    // the ATTENTION OUTPUT, not this.
+                    g.push(Op::Copy {
+                        src: q,
                         src_off: 0,
-                        src_stride: olr,
-                        dst: d4_oa,
-                        dst_off: grp * olr,
-                        dst_stride: ogc * olr,
-                        rows: batch as u32,
-                        n: olr,
+                        dst: q16,
+                        dst_off: 0,
+                        n: (batch as u32) * qrow4,
                     });
+                    g.push(Op::Attention {
+                        q: q16,
+                        k_cache: d4_gather,
+                        v_cache: d4_gather,
+                        dst: attn,
+                        rows: batch as u32,
+                        kv_len: gathered as u32,
+                        n_head: nh as u32,
+                        n_kv: 1,
+                        head_dim: hd4,
+                        // Plain 1/√head_dim at all three of V4's attention call sites — none of
+                        // stage 2's mscale² games.
+                        scale: 1.0 / (c.head_dim as f32).sqrt(),
+                        mask: AttnMask::Causal,
+                        pos: gathered.saturating_sub(1) as u32,
+                        sinks: Some(mw.sinks),
+                    });
+                    // DE-ROPE the attention output's rope slice, per head, by the QUERY position —
+                    // `ggml_rope_ext_back` at the same theta and layout as the forward q rope. Nothing
+                    // else in the DeepSeek family rotates backwards.
+                    if rd > 0 {
+                        rope_tail(&mut g, attn, d4_rq, nh as u32, hd4, rd, theta4, ff4, true);
+                    }
+                    // Grouped low-rank output projection. `wo_a` read as `{hd_g, o_lora_rank,
+                    // o_group_count}`: group `g` takes input columns `[g*hd_g, (g+1)*hd_g)` of the
+                    // concatenated heads against weight rows `[g*o_lora_rank, (g+1)*o_lora_rank)`
+                    // (`w_off`, which is row-aligned because it is a whole multiple of `hd_g == in_f`)
+                    // and lands in output columns `[g*o_lora_rank, …)`. Then one `wo_b` back to n_embd.
+                    for grp in 0..ogc {
+                        g.push(Op::CopyStrided {
+                            src: attn,
+                            src_off: grp * hdg,
+                            src_stride: qrow4,
+                            dst: d4_xg,
+                            dst_off: 0,
+                            dst_stride: hdg,
+                            rows: batch as u32,
+                            n: hdg,
+                        });
+                        g.push(Op::Linear {
+                            x: d4_xg,
+                            weight: mw.wo_a,
+                            dst: d4_og,
+                            m: batch as u32,
+                            in_f: hdg,
+                            out_f: olr,
+                            w_off: grp * olr * hdg,
+                        });
+                        g.push(Op::CopyStrided {
+                            src: d4_og,
+                            src_off: 0,
+                            src_stride: olr,
+                            dst: d4_oa,
+                            dst_off: grp * olr,
+                            dst_stride: ogc * olr,
+                            rows: batch as u32,
+                            n: olr,
+                        });
+                    }
+                    g.push(Op::Linear {
+                        x: d4_oa,
+                        weight: mw.wo_b,
+                        dst: sub,
+                        m: batch as u32,
+                        in_f: ogc * olr,
+                        out_f: ne as u32,
+                        w_off: 0,
+                    });
+                    // `sub` is the attention sublayer's output; the hyper-connection POST below closes
+                    // the wrap in place of the usual residual add.
                 }
-                g.push(Op::Linear {
-                    x: d4_oa,
-                    weight: mw.wo_b,
-                    dst: sub,
-                    m: batch as u32,
-                    in_f: ogc * olr,
-                    out_f: ne as u32,
-                    w_off: 0,
-                });
-                // `sub` is the attention sublayer's output; the hyper-connection POST below closes
-                // the wrap in place of the usual residual add.
             } else if let MixerW::Mla(mw) = &lw.mixer {
                 // DeepSeek V2+ MLA — absorbed form. Scratch tensors declared above.
                 let mla_q = mla_q.expect("deepseek2 model without mla_q scratch");
@@ -8726,7 +8971,19 @@ fn generate_dense_backend_inner(
                     hc: c.hc_mult as u32,
                     n_embd: ne as u32,
                 });
-                hc_wrap_pre(&mut g, &hcl.ffn, hcr[1], hn);
+                let collapse = if c.deepseek41.is_some() {
+                    g.push(Op::Copy {
+                        src: hc_pre,
+                        src_off: 0,
+                        dst: hc_lag,
+                        dst_off: 0,
+                        n: (batch * c.hc_mult) as u32,
+                    });
+                    hc_lag
+                } else {
+                    hc_pre
+                };
+                hc_wrap_pre(&mut g, &hcl.ffn, hcr[1], hn, Some(collapse));
                 g.push(Op::RmsNorm {
                     x: hn,
                     weight: lw.ffn_norm,
@@ -8884,6 +9141,21 @@ fn generate_dense_backend_inner(
                         });
                         sel
                     });
+                    let exp_probs_b = if let (Some(bank), Some(ids)) = (exp_probs_b, image_rows) {
+                        let selected =
+                            g.internal(TensorDesc::new(vec![batch, mc.n_expert], DType::F32));
+                        g.push(Op::EmbedGather {
+                            ids,
+                            table: bank,
+                            dst: selected,
+                            rows: batch as u32,
+                            ne: mc.n_expert as u32,
+                            scale: 1.0,
+                        });
+                        Some(selected)
+                    } else {
+                        exp_probs_b
+                    };
                     let source_op = g.ops.len();
                     g.push(Op::MoeFfn {
                         x: hn,
@@ -9040,6 +9312,7 @@ fn generate_dense_backend_inner(
                     m_post_norm,
                 } => {
                     let mc = c.moe.expect("diffusion-gemma layer without MoeConfig");
+                    let shared_start = g.ops.len();
                     // Dense branch (the "shared expert"): GELU-par gate/up/down on `hn` (already
                     // ffn_norm(attn_out) from above), then its own post-norm. `act` is Gelu here —
                     // gemma implies it (see the `act` computation above). `fused_gu`: one wide
@@ -9113,6 +9386,18 @@ fn generate_dense_backend_inner(
                         dim: ne as u32,
                         eps,
                     });
+                    // Keep the independent dense branch adjacent to its routed sibling.
+                    // The common paged scheduler runs it with hits while misses are moving;
+                    // CPU/non-paged execution retains the same independent mathematical DAG.
+                    let shared_ops = if batch == 1
+                        || (independent_rows
+                            && g.sequence_spans.len() == batch
+                            && g.sequence_spans.iter().all(|span| span.rows == 1))
+                    {
+                        g.ops.split_off(shared_start)
+                    } else {
+                        Vec::new()
+                    };
                     // Router's OWN input: rmsnorm_noscale(attn_out) · 1/√ne · ffn_gate_inp.scale —
                     // reads the UNNORMED post-attention residual `hidden`, NOT `hn` (neither FFN
                     // branch's normed input). `router_ones` is the weightless full-width RMSNorm
@@ -9175,6 +9460,7 @@ fn generate_dense_backend_inner(
                         swiglu_clamp: None,
                         expert_ids: None,
                     });
+                    g.ops.extend(shared_ops);
                     g.push(Op::RmsNorm {
                         x: moe_out,
                         weight: m_post_norm,
@@ -9308,6 +9594,16 @@ fn generate_dense_backend_inner(
         // is `Op::HyperConnectMix { gates: None }` + `Op::HyperConnectPre` — its `output_hc_fn` is
         // `{hc_dim, hc}`, so its `mixes` IS the `pre` chunk, read at the same `scale[0]` /
         // `base[0..hc]` indices the wrapping form uses.
+        if c.deepseek41.is_some() && l_end == c.n_layer {
+            g.push(Op::HyperConnectPre {
+                x: hcr[0],
+                weights: hc_pre,
+                dst: hidden,
+                rows: batch as u32,
+                hc: c.hc_mult as u32,
+                n_embd: ne as u32,
+            });
+        }
         if let Some(t) = hc_head.as_ref().filter(|_| l_end == c.n_layer) {
             let ones = hc_ones.expect("deepseek4 build always declares hc_ones");
             g.push(Op::RmsNorm {
@@ -9481,6 +9777,8 @@ fn generate_dense_backend_inner(
                 hidden,
                 positions,
                 positions4,
+                image_rows,
+                hc_pre_input,
                 mrope_history,
                 rope_freqs,
                 yarn_ff,
@@ -9938,6 +10236,7 @@ fn generate_dense_backend_inner(
         let logical_sample = stage.sample;
         let logical_prompt = prompt;
         let tiled = !stage.decode
+            && c.deepseek41.is_none()
             && logical_rows > 1
             && ec.device.resident_prefill_ubatch > 1
             && c.moe.is_some()
@@ -10082,16 +10381,13 @@ fn generate_dense_backend_inner(
                     wide: (c.qwen4exp || c.deepseek4)
                         .then(|| alloc(rows * c.hc_mult * ne * 4, BufferUsage::Activations))
                         .transpose()?,
+                    hc_pre: c
+                        .deepseek41
+                        .as_ref()
+                        .map(|_| alloc(rows * c.hc_mult * 4, BufferUsage::Activations))
+                        .transpose()?,
                     ple: handles_stage_ple(c, stage.first..stage.end)
-                        .then(|| {
-                            alloc(
-                                rows * (c.ple_ngram_size - 1)
-                                    * c.ple_heads_per_ngram
-                                    * c.ple_head_dim
-                                    * 4,
-                                BufferUsage::Staging,
-                            )
-                        })
+                        .then(|| alloc(rows * model_lookup_width(c) * 4, BufferUsage::Staging))
                         .transpose()?,
                     id_out: alloc(lanes * 4, BufferUsage::Readback)?,
                     uniforms: alloc(64.max(lanes) * 4, BufferUsage::Staging)?,
@@ -10133,16 +10429,29 @@ fn generate_dense_backend_inner(
                     mrope_token_position(position_plans[if independent { row } else { 0 }], p)
                 })
                 .collect::<AResult<Vec<_>>>()?;
-            let position4 = row_positions
-                .iter()
-                .enumerate()
-                .map(|(row, &p)| {
-                    mrope_token_positions4(position_plans[if independent { row } else { 0 }], p)
-                })
-                .collect::<AResult<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
+            let position4 = if c.deepseek41.is_some() {
+                row_positions
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &position)| {
+                        position_plans[if independent { row } else { 0 }]
+                            .map(|p| p.image_rows(position, 1).map(|v| i32::from(v[0])))
+                            .transpose()
+                            .map(|v| v.unwrap_or(0))
+                    })
+                    .collect::<AResult<Vec<_>>>()?
+            } else {
+                row_positions
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &p)| {
+                        mrope_token_positions4(position_plans[if independent { row } else { 0 }], p)
+                    })
+                    .collect::<AResult<Vec<_>>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            };
             be.upload(io.positions4.as_ref(), bytemuck::cast_slice(&position4))
                 .map_err(|e| anyhow!("stage MRoPE rows: {e}"))?;
             be.upload(
@@ -10164,16 +10473,25 @@ fn generate_dense_backend_inner(
                     be.upload(io.tokens.as_ref(), bytemuck::cast_slice(&tokens))
                         .map_err(|e| anyhow!("{e}"))?;
                 } else {
-                    let embedding = token_embd.get()?;
                     let scale = if gemma { (ne as f32).sqrt() } else { 1.0 };
-                    let mut hidden = tokens
-                        .iter()
-                        .flat_map(|&token| {
-                            embedding[token as usize * ne..(token as usize + 1) * ne]
-                                .iter()
-                                .map(|&x| x * scale)
-                        })
-                        .collect::<Vec<_>>();
+                    let mut hidden = if mm.is_some() {
+                        token_embd.gather_rows(&tokens, ne)?
+                    } else {
+                        let embedding = token_embd.get()?;
+                        tokens
+                            .iter()
+                            .flat_map(|&token| {
+                                embedding[token as usize * ne..(token as usize + 1) * ne]
+                                    .iter()
+                                    .copied()
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    if scale != 1.0 {
+                        for x in &mut hidden {
+                            *x *= scale;
+                        }
+                    }
                     if let Some(plan) = mm {
                         for span in &plan.spans {
                             let begin = span.start.max(stage.start);
@@ -10216,6 +10534,13 @@ fn generate_dense_backend_inner(
                             ));
                         }
                         let _ = receiver;
+                        if let Some(pre) = &io.hc_pre {
+                            parts.push((
+                                pre.as_ref(),
+                                row * c.hc_mult * 4,
+                                frame.rows() * c.hc_mult * 4,
+                            ));
+                        }
                         activation_imports.push((ticket.clone(), parts));
                     } else {
                         be.upload_range(
@@ -10229,12 +10554,22 @@ fn generate_dense_backend_inner(
                                 wide.as_ref(),
                                 row * c.hc_mult * ne * 4,
                                 bytemuck::cast_slice(
-                                    frame
+                                    &frame
                                         .wide_residual()
-                                        .ok_or_else(|| anyhow!("HC stage input missing"))?,
+                                        .ok_or_else(|| anyhow!("HC stage input missing"))?
+                                        [..frame.rows() * c.hc_mult * ne],
                                 ),
                             )
                             .map_err(|e| anyhow!("{e}"))?;
+                            if let Some(pre) = &io.hc_pre {
+                                let values = frame.wide_residual().unwrap();
+                                be.upload_range(
+                                    pre.as_ref(),
+                                    row * c.hc_mult * 4,
+                                    bytemuck::cast_slice(&values[frame.rows() * c.hc_mult * ne..]),
+                                )
+                                .map_err(|e| anyhow!("stage HC pre input: {e}"))?;
+                            }
                         }
                     }
                     row += frame.rows();
@@ -10249,7 +10584,13 @@ fn generate_dense_backend_inner(
                 // Use the same source-sorted gather as normal Prefill and independent Decode.
                 // Per-token jobs serialize the worker channel before any device work can start,
                 // repeat table reads/dequantization and retain one output allocation per row.
-                Some(if independent {
+                Some(if c.deepseek41.is_some() {
+                    anyhow::ensure!(
+                        lanes == 1,
+                        "V4.1 independent lookup rows are not yet qualified"
+                    );
+                    submit_model_lookup(worker, c, prompt, stage.start, stage.rows, mm)?
+                } else if independent {
                     worker.submit_batch(
                         std::iter::once((prompt, stage.start)).chain(
                             stage
@@ -10494,6 +10835,11 @@ fn generate_dense_backend_inner(
             stage_measure.reused(reusable);
             if !reusable {
                 recycle = io.prepared.take();
+                // A changed packed-cache shape or owner retires obsolete scratch before
+                // replacement; ordinary one-row graphs retarget across group boundaries.
+                if c.deepseek41.is_some() {
+                    drop(recycle.take());
+                }
                 io.prepared = Some(prepare(&positions)?);
             }
             // A future packet only records commands. Slot/position/resource guards still authorize
@@ -10566,6 +10912,12 @@ fn generate_dense_backend_inner(
                 let mut bindings = Bindings::new();
                 bindings.bind(handles.hidden, io.hidden.as_ref());
                 bindings.bind(handles.positions, io.positions.as_ref());
+                if let Some(id) = handles.image_rows {
+                    bindings.bind(id, io.positions4.as_ref());
+                }
+                if let (Some(id), Some(buffer)) = (handles.hc_pre_input, io.hc_pre.as_ref()) {
+                    bindings.bind(id, buffer.as_ref());
+                }
                 if let Some(id) = handles.positions4 {
                     bindings.bind(id, io.positions4.as_ref());
                 }
@@ -10702,8 +11054,7 @@ fn generate_dense_backend_inner(
                     next.first.as_ref().map(|(_, handles)| bind(handles)),
                 )
             });
-            let row_len =
-                c.ple_ngram_size.saturating_sub(1) * c.ple_heads_per_ngram * c.ple_head_dim;
+            let row_len = model_lookup_width(c);
             let mut upload_ple = || -> infr_core::error::Result<()> {
                 if let Some(buffer) = &io.ple {
                     let wait_trace = infr_core::timeline::span("stage_PLE_wait");
@@ -10739,6 +11090,9 @@ fn generate_dense_backend_inner(
                                     lane * c.hc_mult * ne * 4,
                                     c.hc_mult * ne * 4,
                                 ));
+                            }
+                            if let Some(pre) = &io.hc_pre {
+                                parts.push((pre.as_ref(), lane * c.hc_mult * 4, c.hc_mult * 4));
                             }
                             let sequence = transfer
                                 .link
@@ -10945,13 +11299,13 @@ fn generate_dense_backend_inner(
                     outputs.push(StagePayload::Activations(ActivationFrame::from_device(
                         1,
                         ne,
-                        io.wide.as_ref().map(|_| c.hc_mult * ne),
+                        io.wide.as_ref().map(|_| c.stage_sideband_width()),
                         ticket,
                     )?));
                 }
             } else if let Some(ring) = stage.outbound.filter(|_| lanes == 1) {
                 let wide_len = if c.qwen4exp || c.deepseek4 {
-                    output_rows * c.hc_mult * ne
+                    output_rows * c.stage_sideband_width()
                 } else {
                     0
                 };
@@ -10962,11 +11316,23 @@ fn generate_dense_backend_inner(
                 )
                 .map_err(|e| anyhow!("stage residual: {e}"))?;
                 if let Some(wide) = output_wide {
+                    let main_len = output_rows * c.hc_mult * ne;
                     be.download(
                         wide,
-                        bytemuck::cast_slice_mut(frame.wide_residual_mut().unwrap()),
+                        bytemuck::cast_slice_mut(
+                            &mut frame.wide_residual_mut().unwrap()[..main_len],
+                        ),
                     )
                     .map_err(|e| anyhow!("stage HC: {e}"))?;
+                    if let Some(pre) = &io.hc_pre {
+                        be.download(
+                            pre.as_ref(),
+                            bytemuck::cast_slice_mut(
+                                &mut frame.wide_residual_mut().unwrap()[main_len..],
+                            ),
+                        )
+                        .map_err(|e| anyhow!("stage HC pre: {e}"))?;
+                    }
                 }
                 outputs.push(StagePayload::Activations(ActivationFrame::from_host(
                     frame,
@@ -10976,9 +11342,17 @@ fn generate_dense_backend_inner(
                 be.download(output_hidden, bytemuck::cast_slice_mut(&mut residual))
                     .map_err(|e| anyhow!("stage residual: {e}"))?;
                 let wide = if let Some(wide) = output_wide {
-                    let mut values = vec![0f32; output_rows * c.hc_mult * ne];
-                    be.download(wide, bytemuck::cast_slice_mut(&mut values))
+                    let main_len = output_rows * c.hc_mult * ne;
+                    let mut values = vec![0f32; output_rows * c.stage_sideband_width()];
+                    be.download(wide, bytemuck::cast_slice_mut(&mut values[..main_len]))
                         .map_err(|e| anyhow!("stage HC: {e}"))?;
+                    if let Some(pre) = &io.hc_pre {
+                        be.download(
+                            pre.as_ref(),
+                            bytemuck::cast_slice_mut(&mut values[main_len..]),
+                        )
+                        .map_err(|e| anyhow!("stage HC pre: {e}"))?;
+                    }
                     Some(values)
                 } else {
                     None
@@ -10991,7 +11365,15 @@ fn generate_dense_backend_inner(
                     };
                     let hidden = residual[begin * ne..end * ne].to_vec();
                     let hc = wide.as_ref().map(|values| {
-                        values[begin * c.hc_mult * ne..end * c.hc_mult * ne].to_vec()
+                        let mut side =
+                            values[begin * c.hc_mult * ne..end * c.hc_mult * ne].to_vec();
+                        if c.deepseek41.is_some() {
+                            let base = output_rows * c.hc_mult * ne;
+                            side.extend_from_slice(
+                                &values[base + begin * c.hc_mult..base + end * c.hc_mult],
+                            );
+                        }
+                        side
                     });
                     outputs.push(StagePayload::Activations(ActivationFrame::new(
                         end - begin,
@@ -13879,7 +14261,8 @@ fn generate_dense_backend_inner(
             && matches!(v_fmt, DType::F16 | DType::Q8_0)
             && (be.moe_paged() || moe_batched_ok)
     } else {
-        (c.moe.is_none() || moe_batched_ok) && !c.deepseek4
+        (c.moe.is_none() || moe_batched_ok || (be.moe_paged() && c.deepseek41.is_some()))
+            && (!c.deepseek4 || c.deepseek41.is_some())
     };
     let decode_start = if prompt.len() - start > 2 && batched_prefill_ok {
         // Batch-prefill the un-cached suffix, all but the last prompt token (positions
@@ -13991,13 +14374,19 @@ fn generate_dense_backend_inner(
         // boundary. Tickets are consumed before taking the shared GPU gate, so a slow PLE read
         // never stalls another session that is ready to submit compute.
         let mut ple_tickets = (0..chunks.len()).map(|_| None).collect::<Vec<_>>();
-        if c.qwen4exp {
+        if model_lookup_width(c) > 0 {
             let worker = ple_worker
                 .as_ref()
                 .ok_or_else(|| anyhow!("qwen4exp session has no PLE worker"))?;
             if let Some(&(cstart, cend)) = chunks.first() {
-                ple_tickets[0] =
-                    Some(worker.submit_range(prompt, cstart, cend - cstart, c.ple_ngram_size)?);
+                ple_tickets[0] = Some(submit_model_lookup(
+                    worker,
+                    c,
+                    prompt,
+                    cstart,
+                    cend - cstart,
+                    mm,
+                )?);
             }
         }
         for group_start in (0..chunks.len()).step_by(group_chunks) {
@@ -14028,17 +14417,19 @@ fn generate_dense_backend_inner(
                             infr_core::timeline::begin_step(&[cstart])
                         };
                         let timeline_ple_wait = infr_core::timeline::span("prefill_ple_wait");
-                        let ple_rows = if c.qwen4exp && live[ci].is_none() {
+                        let ple_rows = if model_lookup_width(c) > 0 && live[ci].is_none() {
                             let worker = ple_worker
                                 .as_ref()
                                 .ok_or_else(|| anyhow!("qwen4exp session has no PLE worker"))?;
                             let ticket = match ple_tickets[ci].take() {
                                 Some(ticket) => ticket,
-                                None => worker.submit_range(
+                                None => submit_model_lookup(
+                                    worker,
+                                    c,
                                     prompt,
                                     cstart,
                                     cend - cstart,
-                                    c.ple_ngram_size,
+                                    mm,
                                 )?,
                             };
 
@@ -14047,11 +14438,13 @@ fn generate_dense_backend_inner(
                             // overlap window.
                             if let Some(&(next_start, next_end)) = chunks.get(ci + 1) {
                                 if ple_tickets[ci + 1].is_none() {
-                                    ple_tickets[ci + 1] = Some(worker.submit_range(
+                                    ple_tickets[ci + 1] = Some(submit_model_lookup(
+                                        worker,
+                                        c,
                                         prompt,
                                         next_start,
                                         next_end - next_start,
-                                        c.ple_ngram_size,
+                                        mm,
                                     )?);
                                 }
                             }
@@ -14155,14 +14548,19 @@ fn generate_dense_backend_inner(
                             be.upload(pos.as_ref(), bytemuck::cast_slice(&pf_positions))
                                 .map_err(|e| anyhow!("{e}"))?;
                             let pos4 = if let Some(plan) = mm {
+                                let values = if c.deepseek41.is_some() {
+                                    plan.image_rows(cstart, pf_m)?
+                                        .into_iter()
+                                        .map(i32::from)
+                                        .collect::<Vec<_>>()
+                                } else {
+                                    plan.prompt_pos4[cstart * 4..cend * 4].to_vec()
+                                };
                                 let b = be
-                                    .alloc_uninit(pf_m * 4 * 4, BufferUsage::Staging)
+                                    .alloc_uninit(values.len() * 4, BufferUsage::Staging)
                                     .map_err(|e| anyhow!("{e}"))?;
-                                be.upload(
-                                    b.as_ref(),
-                                    bytemuck::cast_slice(&plan.prompt_pos4[cstart * 4..cend * 4]),
-                                )
-                                .map_err(|e| anyhow!("{e}"))?;
+                                be.upload(b.as_ref(), bytemuck::cast_slice(&values))
+                                    .map_err(|e| anyhow!("{e}"))?;
                                 Some(b)
                             } else {
                                 None
@@ -14189,12 +14587,11 @@ fn generate_dense_backend_inner(
                             } else {
                                 None
                             };
-                            let ple_embd = if c.qwen4exp {
+                            let ple_embd = if model_lookup_width(c) > 0 {
                                 let rows = ple_rows.ok_or_else(|| {
                                     anyhow!("qwen4exp prefill chunk has no prefetched PLE rows")
                                 })?;
-                                let heads = (c.ple_ngram_size - 1) * c.ple_heads_per_ngram;
-                                let expected = pf_m * heads * c.ple_head_dim;
+                                let expected = pf_m * model_lookup_width(c);
                                 if rows.len() != expected {
                                     return Err(anyhow!(
                                     "qwen4exp batched PLE produced {} values, expected {expected}",
@@ -14291,6 +14688,9 @@ fn generate_dense_backend_inner(
                             ch.resid.as_deref().unwrap_or(ch.input.as_ref()),
                         );
                         pf_b.bind(pf_h.positions, ch.pos.as_ref());
+                        if let (Some(id), Some(buf)) = (pf_h.image_rows, &ch.pos4) {
+                            pf_b.bind(id, buf.as_ref());
+                        }
                         if let (Some(id), Some(buf)) = (pf_h.positions4, &ch.pos4) {
                             pf_b.bind(id, buf.as_ref());
                         }
@@ -14317,7 +14717,7 @@ fn generate_dense_backend_inner(
                             } else {
                                 qwen_wide_buf
                             },
-                            if c.qwen4exp {
+                            if model_lookup_width(c) > 0 {
                                 &ch.ple_embd
                             } else {
                                 ple_embd_buf
@@ -14714,8 +15114,24 @@ fn generate_dense_backend_inner(
                 // to the longest-waiting sequence. THIS is the token-granularity round-robin: no request
                 // can be head-of-line blocked behind another's whole generation, only behind one step of it.
                 // `req` None (run/bench/tests) constructs nothing.
+                // Never hold the shared GPU gate while a lookup source is still doing I/O.
+                let engram_rows = if c.deepseek41.is_some() {
+                    let worker = ple_worker
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("V4.1 has no lookup worker"))?;
+                    Some(submit_model_lookup(worker, c, &cur, pos, 1, mm)?.wait()?)
+                } else {
+                    None
+                };
                 let _gp = req.and_then(|r| r.gate_pass());
                 ensure_kv_depth!(pos + 1);
+                if let Some(rows) = &engram_rows {
+                    let buffer = ple_embd_buf
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("V4.1 has no lookup staging buffer"))?;
+                    be.upload(buffer.as_ref(), bytemuck::cast_slice(rows.as_slice()))
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
                 if can_chain
                     && pos + 1 >= prompt.len()
                     && pos + 1 == cur.len()
@@ -14867,7 +15283,9 @@ fn generate_dense_backend_inner(
                 be.upload(pos_buf.as_ref(), bytemuck::cast_slice(&[rope_pos]))
                     .map_err(|e| anyhow!("{e}"))?;
                 if let (Some(plan), Some(buffer)) = (mm, &pos4_buf) {
-                    let row: [i32; 4] = if pos < prompt.len() {
+                    let row: [i32; 4] = if c.deepseek41.is_some() {
+                        [i32::from(plan.image_rows(pos, 1)?[0]), 0, 0, 0]
+                    } else if pos < prompt.len() {
                         plan.prompt_pos4[pos * 4..pos * 4 + 4]
                             .try_into()
                             .expect("validated multimodal prompt position row")
@@ -15081,6 +15499,9 @@ fn generate_dense_backend_inner(
                                     bindings.bind(handles.hidden, hidden_buf.as_ref());
                                 }
                                 bindings.bind(handles.positions, pos_buf.as_ref());
+                                if let (Some(id), Some(buf)) = (handles.image_rows, &pos4_buf) {
+                                    bindings.bind(id, buf.as_ref());
+                                }
                                 if let (Some(id), Some(buf)) = (handles.positions4, &pos4_buf) {
                                     bindings.bind(id, buf.as_ref());
                                 }
@@ -15181,6 +15602,9 @@ fn generate_dense_backend_inner(
                     // A partial span exposes hidden as an Input even when EmbedGather writes it.
                     b0.bind(h0.hidden, hidden_buf.as_ref());
                     b0.bind(h0.positions, pos_buf.as_ref());
+                    if let (Some(id), Some(buf)) = (h0.image_rows, &pos4_buf) {
+                        b0.bind(id, buf.as_ref());
+                    }
                     if let (Some(id), Some(buf)) = (h0.positions4, &pos4_buf) {
                         b0.bind(id, buf.as_ref());
                     }
@@ -15212,6 +15636,9 @@ fn generate_dense_backend_inner(
                     let mut b1 = Bindings::new();
                     b1.bind(h1.hidden, hidden_buf.as_ref());
                     b1.bind(h1.positions, pos_buf.as_ref());
+                    if let (Some(id), Some(buf)) = (h1.image_rows, &pos4_buf) {
+                        b1.bind(id, buf.as_ref());
+                    }
                     if let (Some(id), Some(buf)) = (h1.positions4, &pos4_buf) {
                         b1.bind(id, buf.as_ref());
                     }
@@ -15331,6 +15758,9 @@ fn generate_dense_backend_inner(
                         hidden_buf.as_ref(),
                     );
                     b.bind(h.positions, pos_buf.as_ref());
+                    if let (Some(id), Some(buf)) = (h.image_rows, &pos4_buf) {
+                        b.bind(id, buf.as_ref());
+                    }
                     if let (Some(pid), Some(ib)) = (h.pl_tok_in, &ipl_buf) {
                         b.bind(pid, ib.as_ref());
                     }

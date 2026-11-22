@@ -7,11 +7,12 @@ use super::*;
 pub(super) struct Routing {
     pub params: crate::recorder::owned_topk::TopkParams,
     bias: Option<TensorId>,
+    row_bias: bool,
     hash: Option<TensorId>,
 }
 
 impl Routing {
-    pub fn from_op(op: &Op, rows: usize) -> Result<Self> {
+    pub fn from_op(op: &Op, rows: usize, graph: &Graph) -> Result<Self> {
         let Op::MoeFfn {
             n_expert,
             n_used,
@@ -48,6 +49,10 @@ impl Routing {
                 hash: expert_ids.is_some(),
             },
             bias: *exp_probs_b,
+            row_bias: exp_probs_b.is_some_and(|id| {
+                graph.desc(id).shape.len() == 2
+                    && graph.desc(id).numel() == rows * *n_expert as usize
+            }),
             hash: *expert_ids,
         })
     }
@@ -72,7 +77,7 @@ impl Routing {
             Some(id) => resolve(id)?,
             None => dummy,
         };
-        rec.moe_topk_with_tap(
+        rec.moe_topk_with_bias_layout(
             logits,
             ids,
             weights,
@@ -84,6 +89,7 @@ impl Routing {
             p.gating,
             p.norm_w,
             p.has_bias,
+            self.row_bias,
             p.groups,
             p.groups_used,
             hash,
@@ -154,9 +160,79 @@ pub(super) fn reused_projection(
 
 /// Always-ready shared expert, scheduled with Hit but retaining the optimized dense Q8 math.
 /// Private pooled temporaries cannot alias a graph scratch value that still belongs to routed FFN.
-pub(super) struct DenseShared {
+pub(super) enum DenseShared<'be> {
+    Qualified(DenseSharedLegacy),
+    General {
+        work: shared_work::Prepared,
+        backend: &'be VulkanBackend,
+    },
+}
+
+impl<'be> DenseShared<'be> {
+    pub fn requests(
+        graph: &Graph,
+        spec: PagedMoeShared,
+        rows: usize,
+        ne: usize,
+        nff: usize,
+    ) -> Vec<(&'static str, usize)> {
+        match spec.work {
+            Some(work) => work.requests(graph),
+            None => DenseSharedLegacy::requests(rows, ne, nff, spec.dtype),
+        }
+    }
+
+    pub fn prepare(
+        be_: &'be VulkanBackend,
+        graph: &Graph,
+        pool: &mut ScratchPool,
+        spec: PagedMoeShared,
+        rows: usize,
+        ne: usize,
+        nff: usize,
+    ) -> Result<Self> {
+        match spec.work {
+            Some(work) => Ok(Self::General {
+                work: shared_work::Prepared::new(be_, graph, work, pool)?,
+                backend: be_,
+            }),
+            None => Ok(Self::Qualified(DenseSharedLegacy::prepare(
+                be_, pool, spec, rows, ne, nff,
+            )?)),
+        }
+    }
+
+    pub fn record<'a>(
+        &self,
+        rec: &Recorder<'_>,
+        pool: &ScratchPool,
+        r: impl Fn(TensorId) -> Result<&'a dyn Buffer>,
+        input: &dyn Buffer,
+    ) -> Result<()> {
+        match self {
+            Self::Qualified(work) => work.record(rec, pool, r, input),
+            Self::General { work, backend } => work.record(backend, rec, pool, r),
+        }
+    }
+
+    pub fn finish<'a>(
+        &self,
+        rec: &Recorder<'_>,
+        pool: &ScratchPool,
+        r: impl Fn(TensorId) -> Result<&'a dyn Buffer>,
+        routed: &dyn Buffer,
+    ) -> Result<()> {
+        match self {
+            Self::Qualified(work) => work.finish(rec, pool, r, routed),
+            Self::General { work, backend } => work.finish(backend, rec, pool, r, routed),
+        }
+    }
+}
+
+pub(super) struct DenseSharedLegacy {
     spec: PagedMoeShared,
     gu: ScratchKey,
+    up: Option<ScratchKey>,
     activation: ScratchKey,
     output: ScratchKey,
     rows: usize,
@@ -164,13 +240,22 @@ pub(super) struct DenseShared {
     nff: usize,
 }
 
-impl DenseShared {
-    pub fn requests(rows: usize, ne: usize, nff: usize) -> [(&'static str, usize); 3] {
-        [
+impl DenseSharedLegacy {
+    pub fn requests(
+        rows: usize,
+        ne: usize,
+        nff: usize,
+        dtype: infr_core::DType,
+    ) -> Vec<(&'static str, usize)> {
+        let mut requests = vec![
             ("moe_shared_dense_gu", rows * 2 * nff * 4),
             ("moe_shared_dense_a", rows * nff * 4),
             ("moe_shared_dense_y", rows * ne * 4),
-        ]
+        ];
+        if dtype != infr_core::DType::Q8_0 {
+            requests.push(("moe_shared_dense_u", rows * nff * 4));
+        }
+        requests
     }
 
     pub fn prepare(
@@ -184,6 +269,9 @@ impl DenseShared {
         Ok(Self {
             spec,
             gu: pooled(pool, be_, "moe_shared_dense_gu", rows * 2 * nff * 4)?,
+            up: (spec.dtype != infr_core::DType::Q8_0)
+                .then(|| pooled(pool, be_, "moe_shared_dense_u", rows * nff * 4))
+                .transpose()?,
             activation: pooled(pool, be_, "moe_shared_dense_a", rows * nff * 4)?,
             output: pooled(pool, be_, "moe_shared_dense_y", rows * ne * 4)?,
             rows,
@@ -201,40 +289,82 @@ impl DenseShared {
     ) -> Result<()> {
         let _phase = infr_core::timeline::device_enabled()
             .then(|| infr_core::timeline::device_phase_scope("expert_shared_hit_FFN"));
-        rec.linear_f32(
-            r(self.spec.gate_inp)?,
-            input,
-            r(self.spec.gate)?,
-            self.rows,
-            self.ne,
-            1,
-        );
-        rec.linear_q8_pair_mrow(
-            r(self.spec.wgate)?,
-            r(self.spec.wup)?,
-            input,
-            pool[&self.gu].as_ref(),
-            self.rows,
-            self.ne,
-            self.nff,
-        );
-        rec.silu_mul_fused(
-            pool[&self.gu].as_ref(),
-            pool[&self.activation].as_ref(),
-            self.rows,
-            self.nff,
-            None,
-        );
-        rec.linear_native_mrow(
-            infr_core::DType::Q8_0,
-            r(self.spec.wdown)?,
-            0,
-            pool[&self.activation].as_ref(),
-            pool[&self.output].as_ref(),
-            self.rows,
-            self.nff,
-            self.ne,
-        );
+        #[cfg(test)]
+        if self.spec.gate.is_none() {
+            plain_shared::ADMISSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let (Some(gate_inp), Some(gate)) = (self.spec.gate_inp, self.spec.gate) {
+            rec.linear_f32(r(gate_inp)?, input, r(gate)?, self.rows, self.ne, 1);
+        }
+        if let Some(up) = self.up {
+            rec.linear_native(
+                self.spec.dtype,
+                r(self.spec.wgate)?,
+                0,
+                input,
+                pool[&self.gu].as_ref(),
+                self.rows,
+                self.ne,
+                self.nff,
+            );
+            rec.linear_native(
+                self.spec.dtype,
+                r(self.spec.wup)?,
+                0,
+                input,
+                pool[&up].as_ref(),
+                self.rows,
+                self.ne,
+                self.nff,
+            );
+            rec.silu_mul(
+                pool[&self.gu].as_ref(),
+                pool[&up].as_ref(),
+                pool[&self.activation].as_ref(),
+                self.rows * self.nff,
+                self.spec.clamp,
+            );
+        } else {
+            rec.linear_q8_pair_mrow(
+                r(self.spec.wgate)?,
+                r(self.spec.wup)?,
+                input,
+                pool[&self.gu].as_ref(),
+                self.rows,
+                self.ne,
+                self.nff,
+            );
+            rec.silu_mul_fused(
+                pool[&self.gu].as_ref(),
+                pool[&self.activation].as_ref(),
+                self.rows,
+                self.nff,
+                self.spec.clamp,
+            );
+        }
+        if self.spec.dtype != infr_core::DType::Q8_0 && self.rows == 1 {
+            rec.linear_native(
+                self.spec.dtype,
+                r(self.spec.wdown)?,
+                0,
+                pool[&self.activation].as_ref(),
+                pool[&self.output].as_ref(),
+                self.rows,
+                self.nff,
+                self.ne,
+            );
+        } else {
+            rec.linear_native_mrow(
+                self.spec.dtype,
+                r(self.spec.wdown)?,
+                0,
+                pool[&self.activation].as_ref(),
+                pool[&self.output].as_ref(),
+                self.rows,
+                self.nff,
+                self.ne,
+            );
+        }
         Ok(())
     }
 
@@ -245,14 +375,23 @@ impl DenseShared {
         r: impl Fn(TensorId) -> Result<&'a dyn Buffer>,
         routed: &dyn Buffer,
     ) -> Result<()> {
-        rec.moe_shared_expert_add(
-            routed,
-            pool[&self.output].as_ref(),
-            r(self.spec.gate)?,
-            r(self.spec.dst)?,
-            self.rows,
-            self.ne,
-        );
+        if let Some(gate) = self.spec.gate {
+            rec.moe_shared_expert_add(
+                routed,
+                pool[&self.output].as_ref(),
+                r(gate)?,
+                r(self.spec.dst)?,
+                self.rows,
+                self.ne,
+            );
+        } else {
+            rec.add(
+                routed,
+                pool[&self.output].as_ref(),
+                r(self.spec.dst)?,
+                self.rows * self.ne,
+            );
+        }
         Ok(())
     }
 }
@@ -375,12 +514,10 @@ impl SmallFfn {
             misses,
         } = selection
         {
-            if !matches!(self.act, Activation::Silu) || self.clamp.is_some() || b.up.is_none() {
-                return Err(be(
-                    "row-selected expert activation requires split unclamped SwiGLU",
-                ));
+            if !matches!(self.act, Activation::Silu) || b.up.is_none() {
+                return Err(be("row-selected expert activation requires split SwiGLU"));
             }
-            rec.gpu_resident_silu_bank(
+            rec.gpu_resident_silu_bank_clamped(
                 b.gate,
                 b.up.unwrap(),
                 ids,
@@ -392,6 +529,7 @@ impl SmallFfn {
                     self.nff as u32,
                 ],
                 misses,
+                self.clamp,
             );
             Ok(())
         } else {
@@ -759,8 +897,16 @@ pub(super) fn record_mmq_part(
     let ye = scratch.ye;
 
     if matches!(part, MmqPart::GpuReduce) {
-        rec.moe_scatter_reduce(pool[&ye].as_ref(), pool[&bucket_wts].as_ref(),
-            pool[&inv_pos].as_ref(), output, rows, ne, n_used, *weight_before);
+        rec.moe_scatter_reduce(
+            pool[&ye].as_ref(),
+            pool[&bucket_wts].as_ref(),
+            pool[&inv_pos].as_ref(),
+            output,
+            rows,
+            ne,
+            n_used,
+            *weight_before,
+        );
         return Ok(());
     }
     let xb = input;
@@ -1043,7 +1189,7 @@ pub(super) fn record_resident_mmq(
         experts,
         rec,
     );
-    Routing::from_op(op, rows)?.record(
+    Routing::from_op(op, rows, graph)?.record(
         rec,
         pool[&logits].as_ref(),
         pool[&ids].as_ref(),

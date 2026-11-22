@@ -12,6 +12,7 @@ use gpu_allocator::MemoryLocation;
 use infr_core::backend::Buffer;
 use infr_core::error::Result;
 use infr_core::pager_profile;
+use infr_core::Backend;
 
 use crate::{
     as_vk_buf, be, copy_to_mapped, Backing, ImportedHostAllocation, VkBuffer, VulkanBackend,
@@ -467,6 +468,17 @@ fn timestamp_delta_ns(start: u64, end: u64, valid_bits: u32, period_ns: f32) -> 
 /// types or queue choices; a different executor can satisfy the same requests without changing
 /// pager policy.
 pub(crate) trait TransferExecutor: Sync {
+    fn phase_readback_supported(&self) -> bool {
+        false
+    }
+    /// One drained-boundary batch, with consecutive destinations in `dst`.
+    fn read_device_ranges_now(
+        &self,
+        _sources: &[DeviceTransferTarget],
+        _dst: &mut [u8],
+    ) -> Result<bool> {
+        Err(be("transfer executor has no phase readback capability"))
+    }
     fn handoff_gpu_decode(&self, session: &mut crate::pager::MoePagerSession) -> Result<()> {
         if session
             .gpu_decode_owner
@@ -529,6 +541,29 @@ pub(crate) struct SessionTransferPlan {
 }
 
 impl SessionTransferPlan {
+    /// Snapshot a sealed RAM source before an ownership exchange can reuse it.
+    /// In particular, an imported range spanning two aliases must not retain a
+    /// deferred DMA read while CPU relocates the outgoing RAM block into it.
+    pub(crate) fn prepare_detached_upload<E: TransferExecutor>(
+        &self,
+        executor: &E,
+        src: &[u8],
+        target: &DeviceTransferTarget,
+        prepared: &mut PreparedTransfer,
+    ) -> Result<()> {
+        if src.len() != target.len() {
+            return Err(be("detached upload length differs"));
+        }
+        self.prepare_fill(
+            executor,
+            target,
+            |dst| {
+                dst.copy_from_slice(src);
+                Ok(())
+            },
+            prepared,
+        )
+    }
     pub(crate) fn contains_imported_upload(&self, src: &[u8]) -> bool {
         self.imports
             .read()
@@ -702,13 +737,21 @@ impl SessionTransferPlan {
     }
 
     pub(crate) fn imported_ranges(&self, src: &[u8]) -> Option<Vec<crate::ImportedHostRange>> {
+        self.imported_pointer_ranges(src.as_ptr(), src.len())
+    }
+
+    fn imported_pointer_ranges(
+        &self,
+        ptr: *const u8,
+        len: usize,
+    ) -> Option<Vec<crate::ImportedHostRange>> {
         let _lookup = infr_core::timeline::background_span("resident_producer_import_lookup");
         self.imports
             .read()
             .unwrap()
             .iter()
-            .find(|import| import.contains(src.as_ptr(), src.len()))
-            .and_then(|import| import.ranges(src.as_ptr(), src.len()))
+            .find(|import| import.contains(ptr, len))
+            .and_then(|import| import.ranges(ptr, len))
     }
 
     /// Whether an entire source range is covered by the retained imported shards.
@@ -718,7 +761,17 @@ impl SessionTransferPlan {
     }
 
     pub(crate) fn imported_device_source(&self, src: &[u8]) -> Option<(Arc<dyn Buffer>, u64)> {
-        let ranges = self.imported_ranges(src)?;
+        self.imported_device_pointer(src.as_ptr(), src.len())
+    }
+
+    /// Resolve transport coordinates without creating a reference to mutable RAM slot contents.
+    /// Callers retain the returned alias; this routine inspects only pointer/range geometry.
+    pub(crate) fn imported_device_pointer(
+        &self,
+        ptr: *const u8,
+        len: usize,
+    ) -> Option<(Arc<dyn Buffer>, u64)> {
+        let ranges = self.imported_pointer_ranges(ptr, len)?;
         let [range] = ranges.as_slice() else {
             return None;
         };
@@ -726,7 +779,7 @@ impl SessionTransferPlan {
             .buffer
             .device_addr()?
             .checked_add(range.offset as u64)?;
-        (address.is_multiple_of(16) && src.len().is_multiple_of(16))
+        (address.is_multiple_of(16) && len.is_multiple_of(16))
             .then(|| (Arc::clone(&range.buffer), address))
     }
 
@@ -1675,6 +1728,45 @@ impl TransferExecutor for VulkanBackend {
         copies: &[(DeviceTransferTarget, DeviceTransferTarget)],
     ) -> Result<()> {
         VulkanBackend::relocate_device_targets_now(self, copies)
+    }
+
+    fn phase_readback_supported(&self) -> bool {
+        true
+    }
+
+    fn read_device_ranges_now(
+        &self,
+        sources: &[DeviceTransferTarget],
+        dst: &mut [u8],
+    ) -> Result<bool> {
+        let bytes = sources
+            .iter()
+            .try_fold(0usize, |n, s| n.checked_add(s.len()))
+            .ok_or_else(|| be("phase readback size overflow"))?;
+        if bytes != dst.len() || bytes == 0 {
+            return Err(be("phase readback destination size mismatch"));
+        }
+        let readback: Arc<dyn Buffer> =
+            match self.alloc(bytes, infr_core::backend::BufferUsage::Readback) {
+                Ok(buffer) => Arc::from(buffer),
+                Err(error) => {
+                    // No transfer has been submitted; staging pressure retains ordinary SSD reads.
+                    tracing::warn!(%error, "Prefill RAM loan readback allocation declined");
+                    return Ok(false);
+                }
+            };
+        let mut offset = 0;
+        let copies = sources
+            .iter()
+            .map(|src| {
+                let dest = DeviceTransferTarget::new(readback.clone(), offset, src.len())?;
+                offset += src.len();
+                Ok((src.clone(), dest))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.relocate_device_targets_now(&copies)?;
+        self.download(readback.as_ref(), dst)?;
+        Ok(true)
     }
 
     fn fill_target_now(

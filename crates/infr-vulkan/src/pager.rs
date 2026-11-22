@@ -2174,6 +2174,11 @@ pub struct MoePagerSession {
     /// Frozen host-to-device routes for this session. The pager submits opaque source/target
     /// requests through it and never branches on mapped memory, host import or staging details.
     transfer_plan: Arc<SessionTransferPlan>,
+    ram_gpu_copy: bool,
+    ram_vram_exclusive: bool,
+    prefill_ram_loan: bool,
+    prefill_ram_loan_reserve: u64,
+    pub(crate) native_sdma_pool: Option<Arc<crate::native_sdma::Pool>>,
     /// Session-fixed scheduling property for the existing Prefill producer. It is derived from
     /// the transfer endpoints once during model setup, before any layer can enter the pipeline.
     prefill_uploader_ready: bool,
@@ -2235,11 +2240,13 @@ mod gpu_copy;
 mod gpu_owner;
 #[path = "pager_prefill_gpu.rs"]
 mod prefill_gpu;
+#[path = "pager_prefill_ram.rs"]
+mod prefill_ram;
 pub(crate) use crate::recorder::PrefillKhrCopy;
+pub(crate) use gpu_copy::coherent_metadata_mapping;
 #[cfg(test)]
 pub(crate) use gpu_copy::completed_copies;
 pub(crate) use gpu_copy::GpuCopyBuffers;
-pub(crate) use gpu_copy::coherent_metadata_mapping;
 pub(crate) use gpu_owner::seed as owned_seed;
 pub(crate) use gpu_owner::OwnedHostLease;
 pub(crate) use prefill_gpu::{PrefillContinuation, PrefillGpu};
@@ -2588,6 +2595,12 @@ impl MoePagerSession {
             _host_tier: layout.host_tier,
             host_store_io: layout.host_store_io,
             transfer_plan: Arc::new(transfer_plan),
+            ram_gpu_copy: vk.cfg().paging.ram_gpu_copy,
+            ram_vram_exclusive: vk.cfg().paging.ram_vram_exclusive,
+            prefill_ram_loan: vk.cfg().paging.prefill_ram_loan,
+            prefill_ram_loan_reserve: (vk.cfg().paging.prefill_ram_loan_reserve_mib as u64)
+                .saturating_mul(1 << 20),
+            native_sdma_pool: None,
             prefill_uploader_ready,
             pending_transfer_sources: transfer_sources,
             sources: HashMap::new(),
@@ -3004,6 +3017,9 @@ impl MoePagerSession {
 
         // All physical movement succeeds before any size class changes its LRU, LUT or owner
         // metadata. A transfer error therefore leaves every prepared pool untouched.
+        if floor_suspended && self.ram_vram_exclusive && self.prefill_ram_loan {
+            self.preserve_prefill_victims(executor, &loans)?;
+        }
         executor.relocate_device_ranges_now(&copies)?;
         for (pool, loan) in self.pools.iter_mut().zip(loans) {
             let evicted = pool.pager.commit_slot_loan(loan);
@@ -3013,7 +3029,9 @@ impl MoePagerSession {
         }
         match self.unified_pool.commit_claim(plan) {
             Ok(handles) => {
-                self.unified_generation = self.unified_pool.generation();
+                // A claim is not a restoration scan. In particular, an auxiliary
+                // release may precede this claim; consuming its generation here
+                // would leave the released Expert cells disabled indefinitely.
                 if loaned != 0 && tracing::enabled!(tracing::Level::DEBUG) {
                     tracing::debug!(
                         loaned_slots = loaned,
@@ -3026,10 +3044,11 @@ impl MoePagerSession {
             Err(error) => {
                 // The execution gate makes a stale plan unexpected, but restore every now-free
                 // physical cell so a failed allocation cannot permanently shrink the cache.
+                let observed_generation = self.unified_pool.generation();
                 for pool in &mut self.pools {
                     pool.pager.try_restore_loaned_slots();
                 }
-                self.unified_generation = self.unified_pool.generation();
+                self.unified_generation = observed_generation;
                 Err(error)
             }
         }
@@ -3045,7 +3064,8 @@ impl MoePagerSession {
         {
             return 0;
         }
-        if self.unified_pool.generation() == self.unified_generation {
+        let observed_generation = self.unified_pool.generation();
+        if observed_generation == self.unified_generation {
             return 0;
         }
         let restored = self
@@ -3053,7 +3073,9 @@ impl MoePagerSession {
             .iter_mut()
             .map(|pool| pool.pager.try_restore_loaned_slots())
             .sum();
-        self.unified_generation = self.unified_pool.generation();
+        // Retain a concurrent release for the next boundary. The restoration
+        // claims themselves may also advance the arena generation.
+        self.unified_generation = observed_generation;
         // Phase changes and auxiliary clients may release elastic runtime ranges and make their
         // loaned expert slots reclaimable. This is allocator topology detail, not a per-request
         // status event, so keep it out of streamed terminal output unless debug tracing is enabled.
@@ -4853,6 +4875,20 @@ impl MoePagerSession {
         if !self.print_stats {
             return;
         }
+        // End-of-request telemetry distinguishes physical arena capacity from Expert filler
+        // still available after live KV/runtime claims. This is outside the per-token path.
+        let memory = self.unified_pool.stats();
+        tracing::info!(
+            capacity_bytes = memory.capacity_bytes,
+            expert_bytes = memory.class_bytes(UnifiedVramClass::Expert),
+            kv_cache_bytes = memory.class_bytes(UnifiedVramClass::KvCache),
+            llm_runtime_bytes = memory.class_bytes(UnifiedVramClass::LlmRuntime),
+            prefill_bytes = memory.class_bytes(UnifiedVramClass::Prefill),
+            embedding_weight_bytes = memory.class_bytes(UnifiedVramClass::EmbeddingWeights),
+            embedding_runtime_bytes = memory.class_bytes(UnifiedVramClass::EmbeddingRuntime),
+            free_bytes = memory.free_bytes,
+            "[moe pager] unified VRAM class snapshot"
+        );
         let gpu_owned = self
             .gpu_decode_owner
             .as_ref()

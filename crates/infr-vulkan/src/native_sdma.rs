@@ -14,16 +14,21 @@ use std::{
 };
 
 const MAX_JOBS: usize = 512 * 3;
+// Admission reserves at most TopK16 * 3 banks per pool; one layer names at
+// most three pools. Invalid/larger unions are rejected before directory writes.
+pub(crate) const EXCLUSIVE_MAX_JOBS: usize = 16 * 3 * 3;
 const MAX_ENTRIES: usize = crate::recorder::RESIDENT_MAX_LAYERS;
+// The segment window and the stream's compute window may retain independent
+// recordings. Also cover the current encoder and its prepared continuation.
+const EXCLUSIVE_BANKS: usize = 2 * crate::recorder::MAX_COMPUTE_INFLIGHT + 2;
 const GUARD_WORDS: usize = 2048;
 const PAYLOAD: usize = 6 + GUARD_WORDS;
 const ENTRY_WORDS: usize = (PAYLOAD + MAX_JOBS * 7 + 8 + 7) & !7;
 const ROOT_START: usize = 64;
+#[cfg(test)]
 const ROOT_BYTES: usize = (ROOT_START + ENTRY_WORDS * MAX_ENTRIES) * 4;
-const CONTROL_BASE: usize = ROOT_BYTES + 256;
 const CONTROL_STRIDE: usize = 256;
 const DONE_OFFSET: usize = 128;
-const BANK_BYTES: usize = CONTROL_BASE + MAX_ENTRIES * CONTROL_STRIDE;
 pub(crate) const COPY_LIMIT: usize = 0x3ffffc;
 
 pub(crate) fn source_certificate(words: &[u32]) -> bool {
@@ -150,6 +155,11 @@ impl State {
         }
         for recording in recordings {
             if multiplicity[&(Arc::as_ptr(&recording) as usize)] > 1 {
+                if recording.required.load(Ordering::Acquire) {
+                    return Err(
+                        "exclusive return cannot replay a mutable native image concurrently".into(),
+                    );
+                }
                 recording.bank().write(0, 0);
                 continue;
             }
@@ -178,6 +188,20 @@ impl State {
         if let Some(Some(device)) = self.device.get() {
             device.disabled.store(true, Ordering::Release);
         }
+    }
+    pub(crate) fn requires_native(&self, submits: &[vk::SubmitInfo<'_>]) -> bool {
+        let commands = self.commands.lock().unwrap();
+        submits.iter().any(|s| {
+            if s.command_buffer_count == 0 {
+                return false;
+            }
+            unsafe {
+                std::slice::from_raw_parts(s.p_command_buffers, s.command_buffer_count as usize)
+            }
+            .iter()
+            .filter_map(|c| commands.get(c).and_then(Weak::upgrade))
+            .any(|r| r.required.load(Ordering::Acquire))
+        })
     }
     pub(crate) fn select_fallback(&self, submits: &[vk::SubmitInfo<'_>]) {
         let commands = self.commands.lock().unwrap();
@@ -229,16 +253,38 @@ pub(crate) struct Pool {
     device: Arc<driver::Device>,
     free: Mutex<Vec<Arc<Bank>>>,
     profile_join: bool,
+    root_bytes: usize,
+    control_base: usize,
+    max_entries: usize,
 }
 impl Pool {
+    pub(crate) fn timeout_ticks(&self) -> u64 {
+        self.device.clock
+    }
     pub(crate) fn new(backend: &VulkanBackend) -> Option<Arc<Self>> {
         let device = backend.shared.native_sdma.device(backend)?;
         let result = (|| -> Result<Arc<Self>> {
             let mut free = Vec::new();
-            // Prefill encodes a new command while two submitted segments still own their IBs.
-            // Decode retains its original two-bank lookahead budget. Allocate before ownership,
-            // never in a hot recorder or by overwriting an in-flight bank.
-            let banks = if backend.cfg().paging.prefill_hit_first
+            let exclusive = backend.cfg().paging.ram_vram_exclusive;
+            let max_entries = if exclusive {
+                MAX_ENTRIES * 2 + 1 // One CPU ACK return may precede the remaining full chain.
+            } else {
+                MAX_ENTRIES
+            };
+            let entry_words = if exclusive {
+                (PAYLOAD + MAX_JOBS * 11 + 8 + 7) & !7
+            } else {
+                ENTRY_WORDS
+            };
+            let root_bytes = (ROOT_START + entry_words * max_entries) * 4;
+            let control_base = root_bytes + 256;
+            let bank_bytes = control_base + max_entries * CONTROL_STRIDE;
+            // Exclusive recovery must stay native while both existing bounded windows and
+            // their encoders own private IBs. Default Decode retains its two-bank budget.
+            // Allocate before ownership, never in a hot recorder or over an in-flight bank.
+            let banks = if exclusive {
+                EXCLUSIVE_BANKS
+            } else if backend.cfg().paging.prefill_hit_first
                 && backend.cfg().paging.prefill_gpu_copy_mode
                     == infr_core::config::PrefillCopyMode::Auto
             {
@@ -247,8 +293,23 @@ impl Pool {
                 2
             };
             for _ in 0..banks {
-                let buffer: Arc<dyn Buffer> =
-                    Arc::from(backend.alloc_unified_mapped_metadata(BANK_BYTES)?);
+                let buffer: Arc<dyn Buffer> = match backend
+                    .alloc_unified_mapped_metadata(bank_bytes)
+                {
+                    Ok(buffer) => Arc::from(buffer),
+                    Err(unified_error) => {
+                        // A mixed arena may place the entire frozen Runtime corridor in
+                        // private VRAM. IBs are bounded control storage, like mapped
+                        // predicates: use the existing budget-checked ReBAR allocator,
+                        // never a second Expert arena or an overcommit override.
+                        let (buffer, _) = backend.alloc_mapped_arena_bda(bank_bytes).map_err(|error| {
+                            be(format!("SDMA IB allocation: unified={unified_error}; bounded ReBAR={error}"))
+                        })?;
+                        tracing::info!(bytes = bank_bytes, %unified_error,
+                            "Native SDMA control bank uses budget-checked ReBAR storage");
+                        Arc::from(buffer)
+                    }
+                };
                 if !crate::pager::coherent_metadata_mapping(buffer.as_ref())? {
                     return Err(be("SDMA IB requires coherent mapped storage"));
                 }
@@ -259,7 +320,7 @@ impl Pool {
                 let pointer = vk.mapped_ptr().ok_or_else(|| be("SDMA IB mapping"))? as usize;
                 let address = buffer.device_addr().ok_or_else(|| be("SDMA IB BDA"))?;
                 unsafe {
-                    std::ptr::write_bytes(pointer as *mut u8, 0, BANK_BYTES);
+                    std::ptr::write_bytes(pointer as *mut u8, 0, bank_bytes);
                 }
                 free.push(Arc::new(Bank {
                     buffer,
@@ -269,6 +330,9 @@ impl Pool {
             }
             Ok(Arc::new(Self {
                 device,
+                root_bytes,
+                control_base,
+                max_entries,
                 free: Mutex::new(free),
                 profile_join: std::env::var("MOE4ALL_SDMA_JOIN_PROFILE").as_deref() == Ok("1"),
             }))
@@ -300,19 +364,31 @@ impl Pool {
     }
     pub(crate) fn checkout(self: &Arc<Self>) -> Option<Arc<Recording>> {
         if self.device.disabled.load(Ordering::Acquire) {
+            if self.max_entries > MAX_ENTRIES {
+                tracing::error!("Exclusive Native SDMA checkout declined: device disabled");
+            }
             return None;
         }
-        let bank = self.free.lock().unwrap().pop()?;
+        let bank = self.free.lock().unwrap().pop();
+        let Some(bank) = bank else {
+            if self.max_entries > MAX_ENTRIES {
+                tracing::error!(
+                    "Exclusive Native SDMA checkout declined: all private banks leased"
+                );
+            }
+            return None;
+        };
         bank.write(0, 1);
         bank.write(4, 0);
         bank.write(8, u32::from(self.profile_join));
         Some(Arc::new(Recording {
             pool: Arc::clone(self),
             bank: Some(bank),
-            entries: Mutex::new(Vec::with_capacity(MAX_ENTRIES)),
+            entries: Mutex::new(Vec::with_capacity(self.max_entries)),
             words: Mutex::new(ROOT_START),
             ticket: AtomicU64::new(0),
             active: AtomicBool::new(false),
+            required: AtomicBool::new(false),
         }))
     }
 }
@@ -336,6 +412,7 @@ pub(crate) struct Recording {
     words: Mutex<usize>,
     ticket: AtomicU64,
     active: AtomicBool,
+    required: AtomicBool,
 }
 impl Recording {
     pub(crate) fn has_entries(&self) -> bool {
@@ -373,27 +450,52 @@ impl Recording {
         self.bank().flag()
     }
     pub(crate) fn add(&self, capacity: usize) -> Option<Entry> {
-        self.add_inner(capacity, 0)
+        self.add_inner(capacity, 7)
     }
     pub(crate) fn add_progress(&self, capacity: usize) -> Option<Entry> {
-        // Four DWORDs per complete-expert notification. Keep the existing bank
-        // limit; a full bank declines this optional schedule before recording.
-        self.add_inner(capacity, 512 / 4 * 4)
+        self.add_with_extra(capacity, 7, 512 / 4 * 4)
     }
-    fn add_inner(&self, capacity: usize, extra_words: usize) -> Option<Entry> {
+    pub(crate) fn add_returns(&self, capacity: usize) -> Option<Entry> {
+        self.required.store(true, Ordering::Release);
+        self.add_inner(capacity, 11)
+    }
+    fn add_inner(&self, capacity: usize, packet_words: usize) -> Option<Entry> {
+        self.add_with_extra(capacity, packet_words, 0)
+    }
+    fn add_with_extra(
+        &self,
+        capacity: usize,
+        packet_words: usize,
+        extra_words: usize,
+    ) -> Option<Entry> {
         let mut entries = self.entries.lock().unwrap();
-        if entries.len() >= MAX_ENTRIES || capacity == 0 || capacity > MAX_JOBS {
+        if entries.len() >= self.pool.max_entries || capacity == 0 || capacity > MAX_JOBS {
+            if self.pool.max_entries > MAX_ENTRIES {
+                tracing::error!(
+                    entries = entries.len(),
+                    limit = self.pool.max_entries,
+                    capacity,
+                    "Exclusive Native SDMA entry admission declined"
+                );
+            }
             return None;
         }
         let mut words = self.words.lock().unwrap();
         let start = *words;
-        let payload_words = capacity * 7 + extra_words;
+        let payload_words = capacity * packet_words + extra_words;
         let footer = start + PAYLOAD + payload_words;
         let end = (footer + 8 + 7) & !7;
-        if end * 4 > ROOT_BYTES {
+        if end * 4 > self.pool.root_bytes {
+            if self.pool.max_entries > MAX_ENTRIES {
+                tracing::error!(
+                    end_bytes = end * 4,
+                    root_bytes = self.pool.root_bytes,
+                    "Exclusive Native SDMA packet storage exhausted"
+                );
+            }
             return None;
         }
-        let control_offset = CONTROL_BASE + entries.len() * CONTROL_STRIDE;
+        let control_offset = self.pool.control_base + entries.len() * CONTROL_STRIDE;
         let control = self.bank().address + control_offset as u64;
         let entry = Entry {
             root: self.bank().address + (start * 4) as u64,
@@ -457,6 +559,9 @@ impl Recording {
     }
     fn start(&self) -> std::result::Result<(), String> {
         if self.pool.device.disabled.load(Ordering::Acquire) {
+            if self.required.load(Ordering::Acquire) {
+                return Err("exclusive return requires active native SDMA".into());
+            }
             self.bank().write(0, 0);
             return Ok(());
         }
@@ -575,7 +680,17 @@ impl Entry {
         experts: usize,
         waves: usize,
     ) {
-        self.prepare_expert_progress(r, jobs, work, Some((directory, spans)), state, bases, experts, waves, 4);
+        self.prepare_expert_progress(
+            r,
+            jobs,
+            work,
+            Some((directory, spans)),
+            state,
+            bases,
+            experts,
+            waves,
+            4,
+        );
     }
     /// Common complete-expert producer. A high notify bit selects one prerecorded
     /// Decode checkpoint; ordinary positive groups retain the Prefill protocol.
@@ -592,14 +707,29 @@ impl Entry {
         waves: usize,
         notify: u32,
     ) {
-        let kernel = r.kernel("native_sdma_progress", crate::gemm::native_sdma_progress_spv(), 0, 112);
+        let kernel = r.kernel(
+            "native_sdma_progress",
+            crate::gemm::native_sdma_progress_spv(),
+            0,
+            112,
+        );
         let pair = |lo: usize, hi: usize| lo as u64 | ((hi as u64) << 32);
-        let pc = [self.root, self.control, jobs.device_addr().unwrap(), work.device_addr().unwrap(),
+        let pc = [
+            self.root,
+            self.control,
+            jobs.device_addr().unwrap(),
+            work.device_addr().unwrap(),
             source_spans.and_then(|s| s.0.device_addr()).unwrap_or(0),
-            source_spans.and_then(|s| s.1.device_addr()).unwrap_or(0), self.flag, state.device_addr().unwrap(),
-            pair(self.capacity, PAYLOAD), pair(self.payload_words, self.timeout as usize),
-            pair(bases[0] as usize, bases[1] as usize), pair(bases[2] as usize, experts),
-            pair(notify as usize, 32), pair(64, waves)];
+            source_spans.and_then(|s| s.1.device_addr()).unwrap_or(0),
+            self.flag,
+            state.device_addr().unwrap(),
+            pair(self.capacity, PAYLOAD),
+            pair(self.payload_words, self.timeout as usize),
+            pair(bases[0] as usize, bases[1] as usize),
+            pair(bases[2] as usize, experts),
+            pair(notify as usize, 32),
+            pair(64, waves),
+        ];
         r.dispatch(kernel, &[], 0, bytemuck::cast_slice(&pc), 1);
     }
     fn nop_payload(&self, bank: &Bank) {
@@ -839,6 +969,24 @@ mod tests {
         assert!(pool.free.lock().unwrap().iter().all(|bank| {
             crate::pager::coherent_metadata_mapping(bank.buffer.as_ref()).unwrap()
         }));
+        // These features now share one allocator. Their distinct payload sizes must
+        // preserve both the next packet and the footer, even when reserved together.
+        {
+            let mixed = pool.checkout().unwrap();
+            let ordinary = mixed.add(3).unwrap();
+            let returns = mixed.add_returns(5).unwrap();
+            let progress = mixed.add_progress(7).unwrap();
+            let entries = [ordinary, returns, progress];
+            for (entry, words) in entries.iter().zip([3 * 7, 5 * 11, 7 * 7 + 512]) {
+                assert_eq!(entry.payload_words, words);
+                assert_eq!(entry.footer, entry.root_offset + PAYLOAD + words);
+            }
+            for pair in entries.windows(2) {
+                assert!(pair[1].root_offset >= pair[0].footer + 8);
+                assert_ne!(pair[0].control_offset, pair[1].control_offset);
+            }
+            println!("NATIVE_MIXED_LAYOUT ordinary=21 returns=55 progress=561 disjoint=true");
+        }
         let host = crate::AlignedHostBuffer::new(65536).unwrap();
         let imported = backend
             .try_import_host_shard(

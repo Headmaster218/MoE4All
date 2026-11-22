@@ -359,7 +359,8 @@ impl VulkanStageRunner {
                 rows,
                 c.n_embd,
                 vec![0.; rows * c.n_embd],
-                (c.qwen4exp || c.deepseek4).then(|| vec![0.; rows * c.hc_mult * c.n_embd]),
+                c.stage_has_wide_residual()
+                    .then(|| vec![0.; rows * c.stage_sideband_width()]),
             )?)
         };
         self.execute(StageTask {
@@ -399,7 +400,8 @@ impl VulkanStageRunner {
                     1,
                     c.n_embd,
                     vec![0.; c.n_embd],
-                    (c.qwen4exp || c.deepseek4).then(|| vec![0.; c.hc_mult * c.n_embd]),
+                    c.stage_has_wide_residual()
+                        .then(|| vec![0.; c.stage_sideband_width()]),
                 )?)
             };
             self.execute(StageTask {
@@ -439,8 +441,8 @@ impl VulkanStageRunner {
                             rows,
                             c.n_embd,
                             vec![0.; rows * c.n_embd],
-                            (c.qwen4exp || c.deepseek4)
-                                .then(|| vec![0.; rows * c.hc_mult * c.n_embd]),
+                            c.stage_has_wide_residual()
+                                .then(|| vec![0.; rows * c.stage_sideband_width()]),
                         )
                     })
                     .transpose()?;
@@ -467,7 +469,8 @@ impl VulkanStageRunner {
                                 1,
                                 c.n_embd,
                                 vec![0.; c.n_embd],
-                                (c.qwen4exp || c.deepseek4).then(|| vec![0.; c.hc_mult * c.n_embd]),
+                                c.stage_has_wide_residual()
+                                    .then(|| vec![0.; c.stage_sideband_width()]),
                             )
                         })
                         .transpose()?;
@@ -797,6 +800,10 @@ impl StageExecutor for VulkanStageRunner {
     }
 
     fn park_session(&mut self, session: SessionId) -> Result<()> {
+        if self.model.engine_cfg().paging.stats && self.active.contains_key(&session) {
+            tracing::info!(?session, "stage pager counters before session park");
+            self.report_paging_stats();
+        }
         self.active.remove(&session);
         if let Some(mut runtime) = self.runtime.remove(&session) {
             runtime.park_runtime_io();
@@ -872,7 +879,7 @@ impl StageExecutor for VulkanStageRunner {
         if let Some(input) = &task.input {
             anyhow::ensure!(input.hidden() == c.n_embd, "stage hidden width mismatch");
             let wide = if c.qwen4exp || c.deepseek4 {
-                Some(rows * c.hc_mult * c.n_embd)
+                Some(rows * c.stage_sideband_width())
             } else {
                 None
             };
@@ -948,6 +955,10 @@ impl StageExecutor for VulkanStageRunner {
     }
 
     fn release_session(&mut self, session: SessionId) -> Result<()> {
+        if self.model.engine_cfg().paging.stats && self.active.contains_key(&session) {
+            tracing::info!(?session, "stage pager counters before session release");
+            self.report_paging_stats();
+        }
         self.idle_since.remove(&session);
         self.cold_released.remove(&session);
         self.active.remove(&session);
@@ -1051,7 +1062,7 @@ impl StageExecutor for VulkanStageRunner {
                         .model
                         .config()
                         .stage_has_wide_residual()
-                        .then_some(self.model.config().hc_mult * input.hidden());
+                        .then_some(self.model.config().stage_sideband_width());
                     anyhow::ensure!(input.wide_len() == wide, "stage HC sideband shape mismatch");
                 }
             }

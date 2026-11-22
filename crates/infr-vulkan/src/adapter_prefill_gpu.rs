@@ -340,8 +340,12 @@ pub(super) fn record<'a>(
         .flatten();
     let stream = if !cpu_possible && khr.is_none() && hf[6].device_addr().is_some() {
         rc.prefill_progress_payload(&gpu, blocks, experts)
-    } else { None };
-    let native_copy = if stream.is_some() { true } else if let Some(copy) = khr {
+    } else {
+        None
+    };
+    let native_copy = if stream.is_some() {
+        true
+    } else if let Some(copy) = khr {
         copy.record(
             rc,
             gpu.work.as_ref(),
@@ -354,7 +358,14 @@ pub(super) fn record<'a>(
         rc.prefill_owned_payload(&gpu)
     };
     let full_hit = full_hit || (native_copy && be_.cfg().paging.prefill_hit_first_full);
-    tracing::debug!(rows, full_hit, native_copy, cpu_possible, stream = stream.is_some(), "Hit-first Prefill schedule selected");
+    tracing::debug!(
+        rows,
+        full_hit,
+        native_copy,
+        cpu_possible,
+        stream = stream.is_some(),
+        "Hit-first Prefill schedule selected"
+    );
     if !be_.cfg().paging.prefill_upload_async {
         if let Some(copy) = khr {
             copy.join(rc);
@@ -378,11 +389,23 @@ pub(super) fn record<'a>(
         for wave in 0..stream.state.policy.waves {
             // Each predicate is written once by its predecessor, before this scope;
             // never change the current scope's predicate while its readers run.
-            rc.begin_immutable_conditional_at(stream.state.buffer.as_ref(), crate::recorder::prefill_stream::FLAGS + wave);
+            rc.begin_immutable_conditional_at(
+                stream.state.buffer.as_ref(),
+                crate::recorder::prefill_stream::FLAGS + wave,
+            );
             stream.collect(rc, gpu.work.as_ref(), Some(hf[6]), wave);
-            rc.moe_prefill_partition(pool[&scratch.counts].as_ref(), pool[&scratch.offsets].as_ref(),
-                tape.as_ref(), hf, experts, 0, windows.map(|x| x as usize), [0;16], *n_ff_exp as usize,
-                Some(stream.state.buffer.as_ref()));
+            rc.moe_prefill_partition(
+                pool[&scratch.counts].as_ref(),
+                pool[&scratch.offsets].as_ref(),
+                tape.as_ref(),
+                hf,
+                experts,
+                0,
+                windows.map(|x| x as usize),
+                [0; 16],
+                *n_ff_exp as usize,
+                Some(stream.state.buffer.as_ref()),
+            );
             record(rc, moe_compute::MmqPart::GpuHits)?;
             rc.end_conditional();
         }

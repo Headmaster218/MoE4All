@@ -828,6 +828,27 @@ fn supported_op(op: &Op) -> bool {
 
 pub(super) fn supported_op_rows(op: &Op, rows: usize) -> bool {
     match op {
+        Op::Dsv4Compress {
+            rows: 1,
+            positions: Some(_),
+            ..
+        }
+        | Op::PositionedCacheWrite { input_rows: 1, .. }
+        | Op::CacheRingCopy { rows: 1, .. }
+        | Op::PositionMap { rows: 1, .. }
+        | Op::IndexedCacheAttention { rows: 1, .. }
+        | Op::IndexedCacheSelect { rows: 1, .. } => return rows == 1,
+        Op::Dsv4CacheWrite {
+            row: 0,
+            format:
+                infr_core::graph::Dsv4CacheFormat::Fp8Block32
+                | infr_core::graph::Dsv4CacheFormat::Mxfp4Block32
+                | infr_core::graph::Dsv4CacheFormat::Nvfp4Block16,
+            ..
+        } => return rows == 1,
+        Op::HyperConnectMix { rows: n, .. }
+        | Op::HyperConnectPre { rows: n, .. }
+        | Op::HyperConnectPost { rows: n, .. } => return *n as usize == rows,
         Op::Linear { m, .. } | Op::LinearPair { m, .. } => return *m as usize == rows,
         Op::QsaPrepare { rows: n, .. }
         | Op::QsaIndexer { rows: n, .. }
@@ -862,6 +883,7 @@ pub(super) fn supported_op_rows(op: &Op, rows: usize) -> bool {
             | Op::GatedActFused { .. }
             | Op::Silu { .. }
             | Op::Gelu { .. }
+            | Op::NormalizedLookupInject { .. }
             | Op::Add { .. }
             | Op::AddBias { .. }
             | Op::MulVec { .. }
@@ -1765,7 +1787,7 @@ fn record_with_horizon(
     let mut skip = fusions.skip;
     let shared_ops = analysis.shared_fusions(be_, graph, scratch, bindings, &mut skip)?;
     recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
-    analysis.extend_peephole_skips(be_, graph, scratch, bindings, &mut skip, end);
+    let grouped = analysis.extend_peephole_skips(be_, graph, scratch, bindings, &mut skip, end);
     recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
     let mode = RopeMode::Static(&rope_positions);
     let segmented = analysis.segmented_fusions(be_, graph, scratch, bindings, &mode, &skip)?;
@@ -1907,6 +1929,7 @@ fn record_with_horizon(
             &mut memo,
             None,
             shared_ops.get(&index).copied(),
+            grouped.get(&index).copied(),
         )?;
     }
     recording_checkpoint(cancelled, RecordingCheckpoint::Finalize)?;

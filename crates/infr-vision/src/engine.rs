@@ -1,4 +1,4 @@
-//! Lazy, idle-managed Vulkan execution for the Qwen3-VL vision projector.
+//! Lazy, idle-managed Vulkan execution shared by the supported GGUF vision projectors.
 
 #[cfg(test)]
 use crate::prepare_image_bytes;
@@ -29,8 +29,20 @@ const EMBEDDING_CACHE_MAX_IMAGES: usize = 16;
 const VISION_UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 type WeightBuffers = Vec<Box<dyn Buffer>>;
 
+#[path = "deepseek41_engine.rs"]
+mod deepseek41;
+
 #[derive(Clone)]
 enum WeightPayload {
+    Zeros {
+        elements: usize,
+    },
+    UnfoldColumns {
+        channels: usize,
+        merge: usize,
+        elements: usize,
+        element_bytes: usize,
+    },
     Raw {
         source_offset: usize,
         nbytes: usize,
@@ -52,6 +64,12 @@ struct WeightSpec {
 impl WeightSpec {
     fn nbytes(&self) -> usize {
         match self.payload {
+            WeightPayload::Zeros { elements } => elements * 4,
+            WeightPayload::UnfoldColumns {
+                elements,
+                element_bytes,
+                ..
+            } => elements * element_bytes,
             WeightPayload::Raw { nbytes, .. } => nbytes,
             WeightPayload::F32Slice { elements, .. } => elements * size_of::<f32>(),
         }
@@ -78,7 +96,7 @@ struct BlockSpecs {
     down_b: usize,
 }
 
-struct SpecLayout {
+struct QwenSpecLayout {
     patch_embd_w: usize,
     patch_embd_w_temporal: Option<usize>,
     patch_embd_b: usize,
@@ -89,6 +107,11 @@ struct SpecLayout {
     mm0_b: usize,
     mm2_w: usize,
     mm2_b: usize,
+}
+
+enum SpecLayout {
+    Qwen(QwenSpecLayout),
+    DeepSeek41(deepseek41::Layout),
 }
 
 struct VitPlan {
@@ -199,6 +222,12 @@ pub struct NativeVisionEngine {
 
 impl NativeVisionEngine {
     fn build_plan(&self, n: usize, n_tokens: usize) -> Result<VitPlan> {
+        let layout = match &self.layout {
+            SpecLayout::DeepSeek41(layout) => {
+                return deepseek41::build_plan(self, layout, n, n_tokens)
+            }
+            SpecLayout::Qwen(layout) => layout,
+        };
         let cfg = &self.cfg;
         let d = cfg.embedding_length;
         let ff = cfg.feed_forward_length;
@@ -223,7 +252,6 @@ impl NativeVisionEngine {
             })
             .collect::<Vec<_>>();
         let wid = |index: usize| weight_ids[index];
-        let layout = &self.layout;
 
         let patch_embed_first = graph.internal(f32d(n, d));
         let patch_embed_temporal = layout
@@ -414,6 +442,7 @@ impl NativeVisionEngine {
                 dst: activated,
                 rows: n as u32,
                 cols: ff as u32,
+                approximate: true,
             });
             graph.push(Op::Linear {
                 x: activated,
@@ -470,6 +499,7 @@ impl NativeVisionEngine {
             dst: merged_act,
             rows: n_tokens as u32,
             cols: (d * merge2) as u32,
+            approximate: true,
         });
         graph.push(Op::Linear {
             x: merged_act,
@@ -538,17 +568,24 @@ impl NativeVisionEngine {
         if cfg.is_deepstack_layers.iter().any(|&enabled| enabled) {
             bail!("vision projector uses deepstack, which is not implemented yet");
         }
-        if !cfg.use_gelu {
+        if cfg.projector == crate::ProjectorKind::Qwen3Vl && !cfg.use_gelu {
             bail!("vision projector requires an unsupported non-GELU activation");
         }
-        let weights = VisionWeights::load(&gguf)?;
-        let (specs, layout, weight_bytes) = build_weight_catalog(&weights, &cfg)?;
-        let pos_raw = gguf
-            .tensor_bytes(&weights.position_embd_weight.name)
-            .map_err(|error| anyhow!(error.to_string()))?;
-        let pos_table =
-            infr_gguf::dequant::dequant_block(weights.position_embd_weight.dtype, pos_raw)
-                .context("dequantize vision position-embedding table")?;
+        let (specs, layout, weight_bytes, pos_table) =
+            if cfg.projector == crate::ProjectorKind::DeepSeek41 {
+                let (specs, layout, bytes) = deepseek41::catalog(&gguf, &cfg)?;
+                (specs, SpecLayout::DeepSeek41(layout), bytes, Vec::new())
+            } else {
+                let weights = VisionWeights::load(&gguf)?;
+                let (specs, layout, bytes) = build_weight_catalog(&weights, &cfg)?;
+                let pos_raw = gguf
+                    .tensor_bytes(&weights.position_embd_weight.name)
+                    .map_err(|error| anyhow!(error.to_string()))?;
+                let pos_table =
+                    infr_gguf::dequant::dequant_block(weights.position_embd_weight.dtype, pos_raw)
+                        .context("dequantize vision position-embedding table")?;
+                (specs, SpecLayout::Qwen(layout), bytes, pos_table)
+            };
         let expected_pos = cfg
             .embedding_length
             .checked_mul(cfg.base_grid)
@@ -616,6 +653,36 @@ impl NativeVisionEngine {
         &self.cfg
     }
 
+    fn image_token_cost(&self, width: usize, height: usize) -> usize {
+        if self.cfg.projector == crate::ProjectorKind::DeepSeek41 {
+            crate::deepseek41::token_count(height, width).unwrap_or(usize::MAX)
+        } else {
+            width.saturating_mul(height)
+        }
+    }
+
+    /// Expand an aligner grid into the model's boundary/newline span. These positions use
+    /// ordinary language positions; the returned types must also feed Engram/router masking.
+    pub fn image_token_span(
+        &self,
+        image: &VisionEmbedding,
+    ) -> Result<Option<crate::deepseek41::ImageTokenSpan>> {
+        match &self.layout {
+            SpecLayout::Qwen(_) => Ok(None),
+            SpecLayout::DeepSeek41(layout) => crate::deepseek41::expand_span(
+                &image.values,
+                image.grid_ny,
+                image.grid_nx,
+                [
+                    &layout.boundaries[0],
+                    &layout.boundaries[1],
+                    &layout.boundaries[2],
+                ],
+            )
+            .map(Some),
+        }
+    }
+
     /// Set a user-chosen resize budget and the actual LLM context admission limit.
     pub fn with_image_limits(
         mut self,
@@ -670,7 +737,7 @@ impl NativeVisionEngine {
             let count = output
                 .iter()
                 .flatten()
-                .map(|image| image.grid_nx * image.grid_ny)
+                .map(|image| self.image_token_cost(image.grid_nx, image.grid_ny))
                 .sum::<usize>();
             if self
                 .image_options
@@ -704,8 +771,12 @@ impl NativeVisionEngine {
         let total_tokens = output
             .iter()
             .flatten()
-            .map(|image| image.grid_nx * image.grid_ny)
-            .chain(prepared.iter().map(|image| image.grid_nx * image.grid_ny))
+            .map(|image| self.image_token_cost(image.grid_nx, image.grid_ny))
+            .chain(
+                prepared
+                    .iter()
+                    .map(|image| self.image_token_cost(image.grid_nx, image.grid_ny)),
+            )
             .try_fold(0usize, |sum, count| {
                 sum.checked_add(count).context("image token count overflow")
             })?;
@@ -815,12 +886,17 @@ impl NativeVisionEngine {
         let n = image.n_patches();
         let n_tokens = image.grid_nx * image.grid_ny;
         let patch_grid_x = image.grid_nx * self.cfg.spatial_merge_size;
-        let mut pos_hw = vec![0i32; n * 2];
-        for (index, position) in pos_hw.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            let (y, x) = merge_major_pos(index, patch_grid_x, self.cfg.spatial_merge_size);
-            position[0] = y as i32;
-            position[1] = x as i32;
-        }
+        let pos_hw = if let Some((positions, _)) = &image.spatial {
+            positions.clone()
+        } else {
+            let mut positions = vec![0i32; n * 2];
+            for (index, position) in positions.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let (y, x) = merge_major_pos(index, patch_grid_x, self.cfg.spatial_merge_size);
+                position[0] = y as i32;
+                position[1] = x as i32;
+            }
+            positions
+        };
 
         self.backend
             .upload(
@@ -831,7 +907,10 @@ impl NativeVisionEngine {
         self.backend
             .upload(
                 plan.pos_buf.as_ref(),
-                bytemuck::cast_slice(&image.pos_embed),
+                image.spatial.as_ref().map_or_else(
+                    || bytemuck::cast_slice(&image.pos_embed),
+                    |(_, ids)| bytemuck::cast_slice(ids),
+                ),
             )
             .map_err(|error| anyhow!("upload vision position embeddings: {error}"))?;
         self.backend
@@ -969,7 +1048,7 @@ fn push_spec(specs: &mut Vec<WeightSpec>, spec: Result<WeightSpec>) -> Result<us
 fn build_weight_catalog(
     weights: &VisionWeights,
     cfg: &ClipConfig,
-) -> Result<(Vec<WeightSpec>, SpecLayout, u64)> {
+) -> Result<(Vec<WeightSpec>, QwenSpecLayout, u64)> {
     let d = cfg.embedding_length;
     let ff = cfg.feed_forward_length;
     let merge2 = cfg.spatial_merge_size * cfg.spatial_merge_size;
@@ -1041,7 +1120,7 @@ fn build_weight_catalog(
     })?;
     Ok((
         specs,
-        SpecLayout {
+        QwenSpecLayout {
             patch_embd_w,
             patch_embd_w_temporal,
             patch_embd_b,
@@ -1097,10 +1176,34 @@ fn load_weight_buffers(
         .alloc_uninit_batch(&sizes, BufferUsage::Weights)
         .map_err(|error| anyhow!("admit vision weights to unified VRAM: {error}"))?;
     for (spec, buffer) in specs.iter().zip(&buffers) {
+        if let WeightPayload::Zeros { elements } = spec.payload {
+            upload_weight_bytes(
+                backend,
+                buffer.as_ref(),
+                bytemuck::cast_slice(&vec![0f32; elements]),
+            )?;
+            continue;
+        }
         let source = gguf
             .tensor_bytes(&spec.source)
             .map_err(|error| anyhow!("read vision tensor {}: {error}", spec.source))?;
         match spec.payload {
+            WeightPayload::Zeros { .. } => unreachable!("zeros were handled before source lookup"),
+            WeightPayload::UnfoldColumns {
+                channels,
+                merge,
+                elements,
+                element_bytes,
+            } => {
+                let bytes = deepseek41::reorder_unfold_columns(
+                    source,
+                    channels,
+                    merge,
+                    elements,
+                    element_bytes,
+                )?;
+                upload_weight_bytes(backend, buffer.as_ref(), &bytes)?;
+            }
             WeightPayload::Raw {
                 source_offset,
                 nbytes,
@@ -1237,7 +1340,7 @@ mod tests {
                     source_offset,
                     nbytes,
                 } => source_offset..source_offset + nbytes,
-                WeightPayload::F32Slice { .. } => unreachable!(),
+                _ => unreachable!("this test constructs raw matrix slices"),
             })
             .collect::<Vec<_>>();
         assert_eq!(ranges[0].start, 0);
@@ -1289,6 +1392,7 @@ mod tests {
                     let values = infr_gguf::dequant::dequant_block(dtype, source).unwrap();
                     assert!(element_offset + elements <= values.len(), "{}", spec.label);
                 }
+                _ => unreachable!("this fixture uses the Qwen weight catalog"),
             }
         }
     }

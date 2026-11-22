@@ -831,7 +831,11 @@ impl MoERuntime {
         let image_pad = self
             .model
             .tokenizer()
-            .token_to_id("<|image_pad|>")
+            .token_to_id(if self.model.config().deepseek41.is_some() {
+                "<｜deepseek_image｜>"
+            } else {
+                "<|image_pad|>"
+            })
             .ok_or_else(|| anyhow!("model tokenizer has no image marker"))?;
         let raw = self.model.encode(prompt)?;
         let checkpoints = self
@@ -841,12 +845,12 @@ impl MoERuntime {
                 crate::seam::TurnCheckpointPrefixes::edit(stable_prefix),
             )?
             .map_or([None; 2], |checkpoint| checkpoint.boundaries());
-        let (tokens, plan) = crate::parallel::expand_multimodal_prompt(
-            &raw,
-            image_pad,
-            images,
-            self.model.config().n_embd,
-        )?;
+        let expand = if self.model.config().deepseek41.is_some() {
+            crate::parallel::expand_linear_embedding_prompt
+        } else {
+            crate::parallel::expand_multimodal_prompt
+        };
+        let (tokens, plan) = expand(&raw, image_pad, images, self.model.config().n_embd)?;
         let checkpoints = checkpoints.map(|boundary| {
             boundary.map(|boundary| {
                 let mut extra = 0;
