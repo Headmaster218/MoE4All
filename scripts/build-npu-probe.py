@@ -45,7 +45,18 @@ def runtime(cache, platform):
     return archive, url, sha
 
 
-def package(archive, binary, output, ndk, platform):
+def package(archive, binary, output, ndk, platform, htp_runtime=None):
+    overrides = None
+    if htp_runtime is not None:
+        overrides = json.loads((htp_runtime / "manifest.json").read_text(encoding="utf-8"))
+        if overrides.get("source_commit") != "8af68d486" or overrides.get("patch") != "htp-mmap-mask64-v1":
+            raise ValueError("HTP override must be the qualified pinned mapping-mask build")
+        arch = overrides.get("arch")
+        if arch not in ("v73", "v75") or set(overrides.get("files", {})) != {f"libggml-htp-{arch}.so"}:
+            raise ValueError("unexpected HTP override files")
+        name = f"libggml-htp-{arch}.so"
+        if digest(htp_runtime / name) != overrides["files"][name].get("sha256"):
+            raise ValueError("HTP override checksum mismatch")
     (output / "lib").mkdir(parents=True, exist_ok=True)
     old_manifest = output / "manifest.json"
     old = json.loads(old_manifest.read_text(encoding="utf-8")) if old_manifest.exists() else {}
@@ -65,6 +76,9 @@ def package(archive, binary, output, ndk, platform):
                 raise ValueError(f"unexpected non-file runtime member: {name}")
             with tar.extractfile(member) as source, (output / "lib" / name).open("wb") as dest:
                 shutil.copyfileobj(source, dest)
+    if overrides is not None:
+        name = f"libggml-htp-{overrides['arch']}.so"
+        shutil.copy2(htp_runtime / name, output / "lib" / name)
     if platform == "android":
         tools = ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin"
         readelf = tools / "llvm-readelf.exe"
@@ -107,6 +121,7 @@ export ADSP_LIBRARY_PATH="$root/lib;/vendor/lib/rfsa/adsp;/vendor/dsp;/usr/lib/r
 exec "$root/npu-probe" --runtime-dir "$root/lib" "$@"
 '''
     (output / "run.sh").write_text(launcher, encoding="utf-8", newline="\n")
+    return overrides
 
 
 def main():
@@ -116,6 +131,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--ndk", type=Path, required=True)
     parser.add_argument("--rust-sysroot", type=Path, required=True)
+    parser.add_argument("--htp-runtime", type=Path, help="Optional output from build-hexagon-htp.py; other DSP architectures stay pinned")
     args = parser.parse_args()
     root, repo = args.work_root.resolve(), args.repo.resolve()
     for path in (args.output, args.rust_sysroot, args.ndk):
@@ -142,7 +158,7 @@ def main():
     })
     subprocess.run(["cargo", "build", "--offline", "--locked", "--release", "--target", "aarch64-linux-android", "-p", "infr-hexagon", "--example", "npu-probe", "--features", "vulkan"], cwd=repo, env=env, check=True)
     archive, url, sha = runtime(cache, "android")
-    package(archive, target / "aarch64-linux-android/release/examples/npu-probe", args.output, args.ndk, "android")
+    overrides = package(archive, target / "aarch64-linux-android/release/examples/npu-probe", args.output, args.ndk, "android", args.htp_runtime)
     license_path = cache / "LICENSE-llama.cpp"
     if not license_path.exists():
         urllib.request.urlretrieve(f"https://raw.githubusercontent.com/ggml-org/llama.cpp/{TAG}/LICENSE", license_path)
@@ -151,7 +167,7 @@ def main():
     (args.output / "Test-NPU.cmd").write_text('@echo off\r\npowershell.exe -NoLogo -NoProfile -File "%~dp0Test-NPU.ps1"\r\npause\r\n', encoding="ascii")
     (args.output / "README.txt").write_text("MoE4All fixed multi-backend NPU probe\n\nNot hardware-validated yet. Requires working vendor CDSP firmware/FastRPC.\nPush this directory to /data/local/tmp/moe4all-npu-probe, then:\n  chmod +x /data/local/tmp/moe4all-npu-probe/npu-probe\n  sh /data/local/tmp/moe4all-npu-probe/run.sh --mode hexagon --rows 1 --repeat 10\n  sh /data/local/tmp/moe4all-npu-probe/run.sh --mode mixed --rows 4 --repeat 10\nOptional: --model /sdcard/Qwen3.5-2B-Q4_K_M.gguf --layer 0\nModes: cpu reference; hexagon = CPU outer stages + NPU FFN; mixed = Vulkan outer stages + NPU FFN.\nTests a complete FFN block, not text generation. ADB shell success does not establish normal App permissions.\nLibraries v73/v75 are included; IQ9 Linux needs the Linux build of the host program and libraries.\n", encoding="utf-8")
     files = {str(p.relative_to(args.output)): {"sha256": digest(p), "bytes": p.stat().st_size} for p in args.output.rglob("*") if p.is_file() and p.name != "manifest.json"}
-    (args.output / "manifest.json").write_text(json.dumps({"source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(), "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True).strip()), "kernel_runtime_tag": TAG, "kernel_runtime_source": url, "kernel_archive_sha256": sha, "npu_hardware_validated": False, "files": files}, indent=2), encoding="utf-8")
+    (args.output / "manifest.json").write_text(json.dumps({"source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(), "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True).strip()), "kernel_runtime_tag": TAG, "kernel_runtime_source": url, "kernel_archive_sha256": sha, "htp_override": overrides, "npu_hardware_validated": False, "files": files}, indent=2), encoding="utf-8")
     print(f"Prepared Android probe: {args.output}")
 
 

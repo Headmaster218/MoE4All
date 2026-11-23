@@ -456,10 +456,84 @@ fn bias_stability(
     }
     Ok(())
 }
+fn mapping_churn(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // Retain a high mapping slot while introducing a larger workspace. Run with
+    // GGML_HEXAGON_VMEM=64m to exercise native mapping reclamation, not just alloc.
+    let native = infr_hexagon::PersistentHexagonBackend::open(dir, 0)?;
+    native.qualify()?;
+    let small = 256 * 1024;
+    let large = 4 * 1024 * 1024;
+    let mut g = Graph::new();
+    let x = g.input(desc(1, small));
+    let y = g.output(desc(1, small));
+    g.push(Op::Scale {
+        x,
+        dst: y,
+        s: 2.,
+        n: small as u32,
+    });
+    let output = native.alloc(small * 4, BufferUsage::Activations)?;
+    let inputs = (0..56)
+        .map(|_| native.alloc(small * 4, BufferUsage::Activations))
+        .collect::<infr_core::Result<Vec<_>>>()?;
+    let plan = native.compile(&g)?;
+    for (i, input) in inputs.iter().enumerate() {
+        let data = vec![1. + i as f32 / 64.; small];
+        native.upload(input.as_ref(), bytemuck::cast_slice(&data))?;
+        let mut bindings = Bindings::new();
+        bindings.bind(x, input.as_ref());
+        bindings.bind(y, output.as_ref());
+        native.execute(plan.as_ref(), &bindings)?;
+    }
+    let mut g = Graph::new();
+    let x = g.input(desc(1, small));
+    let z = g.input(desc(1, large));
+    let y = g.output(desc(1, small));
+    let w = g.output(desc(1, large));
+    g.push(Op::Scale {
+        x,
+        dst: y,
+        s: 2.,
+        n: small as u32,
+    });
+    g.push(Op::Scale {
+        x: z,
+        dst: w,
+        s: 2.,
+        n: large as u32,
+    });
+    let source = native.alloc(large * 4, BufferUsage::Activations)?;
+    let target = native.alloc(large * 4, BufferUsage::Activations)?;
+    native.upload(source.as_ref(), bytemuck::cast_slice(&vec![3.25f32; large]))?;
+    let plan = native.compile(&g)?;
+    for iteration in 0..3 {
+        let mut bindings = Bindings::new();
+        bindings.bind(x, inputs[55].as_ref());
+        bindings.bind(z, source.as_ref());
+        bindings.bind(y, output.as_ref());
+        bindings.bind(w, target.as_ref());
+        native.execute(plan.as_ref(), &bindings)?;
+        for (buffer, count, expected) in [
+            (output.as_ref(), small, 2. * (1. + 55. / 64.)),
+            (target.as_ref(), large, 6.5),
+        ] {
+            let mut actual = vec![0f32; count];
+            native.download(buffer, bytemuck::cast_slice_mut(&mut actual))?;
+            if actual
+                .iter()
+                .any(|v| !v.is_finite() || (*v - expected).abs() > 1e-5)
+            {
+                return Err("mapping churn corrupted an active allocation".into());
+            }
+        }
+        println!("mapping_churn iteration={iteration} active_buffers_preserved=true");
+    }
+    Ok(())
+}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if args.iter().any(|s| s == "--help") {
-        println!("npu-probe --mode cpu|hexagon|mixed --runtime-dir DIR [--rows 1] [--repeat 10] [--model GGUF --layer 0] [--vulkan-device 0] [--stable-input true]\nMixed mode: this engine's Vulkan RMSNorm -> native Hexagon complete FFN -> same Vulkan residual. No runtime CPU compute fallback. --model validates an actual model FFN, not text generation. Stable input reports repeated-output drift and computes its CPU oracle once.\nOperator checks: --attention-kv N, or --bias-width N [--bias-internal true]. Bias checks allow bounded QFloat rounding against the CPU oracle and separately require repeatable native results.");
+        println!("npu-probe --mode cpu|hexagon|mixed --runtime-dir DIR [--rows 1] [--repeat 10] [--model GGUF --layer 0] [--vulkan-device 0] [--stable-input true]\nMixed mode: this engine's Vulkan RMSNorm -> native Hexagon complete FFN -> same Vulkan residual. No runtime CPU compute fallback. --model validates an actual model FFN, not text generation. Stable input reports repeated-output drift and computes its CPU oracle once.\nOperator checks: --attention-kv N, or --bias-width N [--bias-internal true]. Bias checks allow bounded QFloat rounding against the CPU oracle and separately require repeatable native results.\nMapping check: GGML_HEXAGON_VMEM=64m npu-probe --runtime-dir DIR --mapping-churn true.");
         return Ok(());
     }
     let allowed = [
@@ -474,6 +548,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "--attention-kv",
         "--bias-width",
         "--bias-internal",
+        "--mapping-churn",
     ];
     let mut seen = std::collections::HashSet::new();
     if !(args.len() - 1).is_multiple_of(2)
@@ -506,6 +581,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             kv.parse()?,
             repeat,
         );
+    }
+    if let Some(enabled) = option(&args, "--mapping-churn") {
+        if mode != "hexagon" || enabled != "true" {
+            return Err("mapping churn requires --mode hexagon --mapping-churn true".into());
+        }
+        return mapping_churn(Path::new(
+            &option(&args, "--runtime-dir").ok_or("--runtime-dir required")?,
+        ));
     }
     if let Some(width) = option(&args, "--bias-width") {
         if mode != "hexagon" {

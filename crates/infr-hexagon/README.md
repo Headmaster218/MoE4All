@@ -72,6 +72,22 @@ The ordinary default remains cold and 64 rows; `--warmup` opts into a warmed run
 Use a prompt longer than 1024 tokens to exercise every full chunk size.
 No new default is chosen without device measurements.
 
+`npu-probe --mapping-churn true` with `GGML_HEXAGON_VMEM=64m` exercises live
+buffer preservation while new mappings and a larger workspace are introduced.
+It checks actual output values, not the native slot index or mapping-failure cause.
+
+The optional Linux-hosted `scripts/build-hexagon-htp.py` rebuilds a DSP library
+using an existing SDK 6.7 / tools 21 and a checksum-qualified b12549 source
+snapshot. Its only runtime change widens the 64-slot mapping reuse mask from
+32 to 64 bits. Supply source/archive/SDK paths and explicit work/cache/output
+directories under the shared work root; run under resource admission. It does
+not download an SDK, change the host ABI or enable any tracing. The snapshot is
+restored after building. `build-npu-probe.py --htp-runtime DIR` can package that
+qualified output and records its provenance; unselected DSP architectures keep
+their original libraries. The stock prebuilt runtime remains the default.
+Fixing this confirmed mask boundary does not establish the cause of a device's
+IOVA allocation failure or complete-model numerical variability.
+
 `--profile --json` enables host Compile/Lower/Retarget/Compute-and-wait counters,
 workspace high water and native preparation qualification/decline counts. These
 counts verify that the requested path qualified, not DSP cache hits. Profiling is
