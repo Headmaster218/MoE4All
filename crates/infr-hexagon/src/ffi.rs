@@ -156,6 +156,7 @@ macro_rules! api {
 api! {
     ggml_commit: () -> *const c_char;
     ggml_log_set: (LogCallback, Handle) -> ();
+    ggml_set_output: (Handle) -> ();
     ggml_backend_init: () -> Handle;
     ggml_backend_reg_dev_count: (Handle) -> usize;
     ggml_backend_reg_dev_get: (Handle, usize) -> Handle;

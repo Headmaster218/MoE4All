@@ -143,6 +143,7 @@ struct Executable {
     position_index: Option<Handle>,
     kv_tails: Vec<(Handle, usize)>,
     zero_tail: Vec<u8>,
+    argmax_checks: Vec<(Handle, Handle, usize, usize)>,
 }
 enum PositionView {
     Write {
@@ -1114,6 +1115,21 @@ impl Backend for PersistentHexagonBackend {
                 ffi::native_error()
             )));
         }
+        for &(source, target, width, rows) in &n.argmax_checks {
+            let a = &self.inner.shared.api;
+            let mut logits = vec![0u8; width * rows * 4];
+            let mut tokens = vec![0u8; rows * 4];
+            unsafe {
+                (a.ggml_backend_tensor_get)(source, logits.as_mut_ptr().cast(), 0, logits.len());
+                (a.ggml_backend_tensor_get)(target, tokens.as_mut_ptr().cast(), 0, tokens.len());
+            }
+            for (row, token) in tokens.chunks_exact(4).enumerate() {
+                crate::profile::trace_argmax(
+                    u32::from_ne_bytes(token.try_into().unwrap()),
+                    &logits[row * width * 4..(row + 1) * width * 4],
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -1136,6 +1152,7 @@ struct Lower<'a> {
     preparation: crate::native_cache::Policy,
     position_index: Option<Handle>,
     kv_tails: Vec<(Handle, usize)>,
+    argmax_checks: Vec<(Handle, Handle, usize, usize)>,
 }
 impl Lower<'_> {
     unsafe fn qualify_preparation(&mut self) -> Result<()> {
@@ -1442,6 +1459,7 @@ impl PersistentHexagonBackend {
             preparation,
             position_index: None,
             kv_tails: Vec::new(),
+            argmax_checks: Vec::new(),
         };
         let mut held = Vec::new();
         let mut active = vec![false; g.tensors.len()];
@@ -1659,6 +1677,7 @@ impl PersistentHexagonBackend {
             position_index: l.position_index,
             kv_tails: l.kv_tails,
             zero_tail: vec![0u8; zero_bytes],
+            argmax_checks: l.argmax_checks,
         };
         if positioned {
             executable.retarget(g.retarget_single_decode.unwrap())?;
@@ -1930,7 +1949,8 @@ impl Lower<'_> {
                 )?;
             }
             Op::Argmax { x, dst, n, rows } => {
-                let t = (a.ggml_argmax)(c, self.matrix(x, n, rows)?);
+                let source = self.matrix(x, n, rows)?;
+                let t = (a.ggml_argmax)(c, source);
                 // Engine F32 token slots carry raw u32 bits, not float-converted IDs.
                 // Preserve that representation through an I32 alias of the output.
                 let root = self.leaves[dst.0 as usize];
@@ -1938,6 +1958,13 @@ impl Lower<'_> {
                     return Err(fail("NPU Argmax needs a bound token output"));
                 }
                 let target = (a.ggml_view_1d)(c, root, rows as i64, 0);
+                if tracing::enabled!(target: "infr_hexagon_argmax", tracing::Level::DEBUG) {
+                    // Preserve the exact source consumed by the native reduction; the
+                    // check adds no graph operation and does not select a different token.
+                    (a.ggml_set_output)(source);
+                    self.argmax_checks
+                        .push((source, target, n as usize, rows as usize));
+                }
                 // ggml_cpy converts numeric types. Bind the token output as I32
                 // at allocation instead, and retain the integer result unchanged.
                 self.copy_to(t, target);

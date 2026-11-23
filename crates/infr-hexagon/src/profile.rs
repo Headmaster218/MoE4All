@@ -16,6 +16,13 @@ pub(crate) fn trace_f32_download(buffer: u64, offset: usize, bytes: &[u8]) {
         ?first, ?second, nonfinite, "downloaded F32 candidates");
 }
 
+pub(crate) fn trace_argmax(token: u32, bytes: &[u8]) {
+    let (first, second, nonfinite) = top_two_f32(bytes);
+    let matches = first.is_some_and(|(id, _)| id == token as usize);
+    tracing::debug!(target: "infr_hexagon_argmax", token, ?first, ?second, nonfinite, matches,
+        "native reduction compared with its exact F32 input");
+}
+
 fn top_two_f32(bytes: &[u8]) -> (Option<(usize, f32)>, Option<(usize, f32)>, usize) {
     let mut first: Option<(usize, f32)> = None;
     let mut second: Option<(usize, f32)> = None;

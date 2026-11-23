@@ -2,7 +2,8 @@
 //! segment is explicitly assigned at initialization; the outer device is reused.
 use infr_core::{
     fixed_runtime::{Boundary, DeviceIdentity, ExecutionDevice, FixedRuntime, SegmentSpec},
-    Activation, Backend, DType, Graph, Op, TensorDesc, TensorId, WeightSource,
+    Activation, AttnMask, Backend, Bindings, BufferUsage, DType, Graph, Op, TensorDesc, TensorId,
+    WeightSource,
 };
 use std::{
     path::{Path, PathBuf},
@@ -231,10 +232,124 @@ fn fixture(
 fn option(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
+
+fn attention_stability(
+    dir: &Path,
+    rows: usize,
+    kv: usize,
+    repeat: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if kv < rows || kv > 4096 {
+        return Err("attention KV must cover rows and be at most 4096".into());
+    }
+    let mut g = Graph::new();
+    let q = g.input(TensorDesc::new([rows, 2048], DType::F32));
+    let k = g.input(TensorDesc::new([kv, 512], DType::F16));
+    let v = g.input(TensorDesc::new([kv, 512], DType::F16));
+    let y = g.output(TensorDesc::new([rows, 2048], DType::F32));
+    g.push(Op::Attention {
+        q,
+        k_cache: k,
+        v_cache: v,
+        dst: y,
+        rows: rows as u32,
+        kv_len: kv as u32,
+        n_head: 8,
+        n_kv: 2,
+        head_dim: 256,
+        scale: 1. / 16.,
+        mask: AttnMask::Causal,
+        pos: (kv - rows) as u32,
+        sinks: None,
+    });
+    let inputs: Vec<(TensorId, Vec<u8>)> = [q, k, v]
+        .into_iter()
+        .enumerate()
+        .map(|(j, id)| {
+            let data =
+                (0..g.desc(id).numel()).map(|i| ((i * 17 + j * 13) % 113) as f32 / 113. - 0.5);
+            let bytes = if id == q {
+                data.flat_map(f32::to_le_bytes).collect()
+            } else {
+                data.flat_map(|x| half::f16::from_f32(x).to_le_bytes())
+                    .collect()
+            };
+            (id, bytes)
+        })
+        .collect();
+    let cpu = infr_cpu::CpuBackend::new_with(Arc::new(infr_core::config::Config::default()));
+    let native = infr_hexagon::PersistentHexagonBackend::open(dir, 0)?;
+    native.qualify()?;
+    let mut expected = Vec::new();
+    for (name, be, runs) in [
+        ("cpu", &cpu as &dyn Backend, 1),
+        ("hexagon", &native as &dyn Backend, repeat),
+    ] {
+        let buffers = g
+            .tensors
+            .iter()
+            .map(|t| {
+                be.alloc(
+                    t.desc.dtype.dense_bytes(t.desc.numel()).unwrap(),
+                    BufferUsage::Activations,
+                )
+            })
+            .collect::<infr_core::Result<Vec<_>>>()?;
+        let mut bindings = Bindings::new();
+        for (i, b) in buffers.iter().enumerate() {
+            bindings.bind(TensorId(i as u32), b.as_ref());
+        }
+        for (id, data) in &inputs {
+            be.upload(buffers[id.0 as usize].as_ref(), data)?;
+        }
+        let plan = be.compile(&g)?;
+        let mut first = None::<Vec<f32>>;
+        for iteration in 0..runs {
+            let start = Instant::now();
+            be.execute(plan.as_ref(), &bindings)?;
+            be.sync()?;
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            let mut output = vec![0f32; rows * 2048];
+            be.download(
+                buffers[y.0 as usize].as_ref(),
+                bytemuck::cast_slice_mut(&mut output),
+            )?;
+            if name == "cpu" {
+                expected = output.clone();
+            }
+            let baseline = first.get_or_insert_with(|| output.clone());
+            let drift = output
+                .iter()
+                .zip(baseline.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            let error = output
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            let changed = output
+                .iter()
+                .zip(baseline.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let signature = bytemuck::cast_slice::<f32, u8>(&output)
+                .iter()
+                .fold(0xcbf29ce484222325u64, |h, &v| {
+                    (h ^ v as u64).wrapping_mul(0x100000001b3)
+                });
+            println!("attention backend={name} rows={rows} kv={kv} iteration={iteration} max_error={error:.9} max_drift={drift:.9} changed={changed} signature={signature:016x} ms={ms:.6}");
+            if output.iter().any(|v| !v.is_finite()) {
+                return Err("nonfinite attention output".into());
+            }
+        }
+    }
+    Ok(())
+}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if args.iter().any(|s| s == "--help") {
-        println!("npu-probe --mode cpu|hexagon|mixed --runtime-dir DIR [--rows 1] [--repeat 10] [--model GGUF --layer 0] [--vulkan-device 0]\nMixed mode: this engine's Vulkan RMSNorm -> native Hexagon complete FFN -> same Vulkan residual. No runtime CPU compute fallback. --model validates an actual model FFN, not text generation.");
+        println!("npu-probe --mode cpu|hexagon|mixed --runtime-dir DIR [--rows 1] [--repeat 10] [--model GGUF --layer 0] [--vulkan-device 0] [--stable-input true]\nMixed mode: this engine's Vulkan RMSNorm -> native Hexagon complete FFN -> same Vulkan residual. No runtime CPU compute fallback. --model validates an actual model FFN, not text generation. Stable input reports repeated-output drift and computes its CPU oracle once.");
         return Ok(());
     }
     let allowed = [
@@ -245,6 +360,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "--model",
         "--layer",
         "--vulkan-device",
+        "--stable-input",
+        "--attention-kv",
     ];
     let mut seen = std::collections::HashSet::new();
     if !(args.len() - 1).is_multiple_of(2)
@@ -267,11 +384,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if rows == 0 || rows > 512 || repeat == 0 || repeat > 10000 {
         return Err("rows must be 1..512, repeat 1..10000".into());
     }
+    if let Some(kv) = option(&args, "--attention-kv") {
+        if mode != "hexagon" {
+            return Err("attention stability requires --mode hexagon".into());
+        }
+        return attention_stability(
+            Path::new(&option(&args, "--runtime-dir").ok_or("--runtime-dir required")?),
+            rows,
+            kv.parse()?,
+            repeat,
+        );
+    }
     let model = option(&args, "--model").map(PathBuf::from);
     let layer = option(&args, "--layer")
         .unwrap_or_else(|| "0".into())
         .parse()?;
     let w = weights(model.as_deref(), layer)?;
+    let stable_input = match option(&args, "--stable-input").as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        _ => return Err("--stable-input must be true or false".into()),
+    };
     if rows
         .checked_mul(w.hidden.max(w.ff))
         .is_none_or(|n| n > (16 << 20))
@@ -322,17 +455,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut expected = vec![0f32; rows * w.hidden];
     let mut actual = expected.clone();
     let mut elapsed = 0.;
+    let mut first = None::<Vec<f32>>;
     for iteration in 0..repeat {
         let input: Vec<f32> = (0..rows * w.hidden)
-            .map(|i| ((i * 7 + iteration * 13) % 101) as f32 / 50. - 1.)
+            .map(|i| {
+                let step = if stable_input { 0 } else { iteration };
+                ((i * 7 + step * 13) % 101) as f32 / 50. - 1.
+            })
             .collect();
-        reference
-            .runtime
-            .upload(0, reference.input, bytemuck::cast_slice(&input))?;
-        reference.runtime.execute()?;
-        reference
-            .runtime
-            .download(2, reference.output, bytemuck::cast_slice_mut(&mut expected))?;
+        if !stable_input || iteration == 0 {
+            reference
+                .runtime
+                .upload(0, reference.input, bytemuck::cast_slice(&input))?;
+            reference.runtime.execute()?;
+            reference.runtime.download(
+                2,
+                reference.output,
+                bytemuck::cast_slice_mut(&mut expected),
+            )?;
+        }
         candidate
             .runtime
             .upload(0, candidate.input, bytemuck::cast_slice(&input))?;
@@ -355,6 +496,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let rel = (error / norm.max(1e-20)).sqrt();
         println!("iteration={iteration} max_abs={max:.6} relative_l2={rel:.6}");
+        if stable_input {
+            let baseline = first.get_or_insert_with(|| actual.clone());
+            let changed = actual
+                .iter()
+                .zip(baseline.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let drift = actual
+                .iter()
+                .zip(baseline.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            let signature = bytemuck::cast_slice::<f32, u8>(&actual)
+                .iter()
+                .fold(0xcbf29ce484222325u64, |h, &v| {
+                    (h ^ v as u64).wrapping_mul(0x100000001b3)
+                });
+            println!("stability iteration={iteration} changed={changed} max_drift={drift:.9} signature={signature:016x}");
+        }
         if rel > 0.03 {
             return Err("numeric qualification failed".into());
         }
