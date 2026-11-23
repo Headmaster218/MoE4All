@@ -807,7 +807,11 @@ pub(super) fn prefix_end(graph: &Graph) -> Option<usize> {
     let end = graph
         .ops
         .iter()
-        .position(|op| matches!(op, Op::MoeFfn { .. }))?;
+        .position(|op| matches!(op, Op::MoeFfn { .. }))
+        .or_else(|| {
+            infr_core::ffn::first_dense_region(graph)
+                .map(|r| r.ops.start)
+        })?;
     if graph.ops.iter().any(|op| match op {
         Op::MoeFfn { x, ne, .. } => *ne == 0 || graph.desc(*x).numel() != rows * *ne as usize,
         _ => false,
@@ -1717,6 +1721,17 @@ fn record_with_horizon(
         // future host entry. Its complete physical binding proof belongs to this ACK too.
         ids.extend(schedule.bank_tensors.iter().copied());
     }
+    // A folded residual can live just beyond the packet boundary. Retain and validate its
+    // input/output allocation identities just like the shared-expert lookahead bindings.
+    for (&index, &(residual, output)) in plan.setup_analysis.fusions[1]
+        .linear_add
+        .iter()
+        .chain(plan.setup_analysis.fusions[1].moe_add.iter())
+    {
+        if index < end {
+            ids.extend([residual, output]);
+        }
+    }
     let metadata = plan.static_scratch_metadata()?;
     ids.extend(metadata.reset_indices.iter().map(|&i| TensorId(i as u32)));
     // Fused shared-expert weights/outputs can belong to ops just past the submission boundary.
@@ -1785,7 +1800,12 @@ fn record_with_horizon(
     let analysis = &plan.setup_analysis;
     let fusions = plan.setup_analysis.fusions(linear_add_fusion_enabled(be_));
     let mut skip = fusions.skip;
+    let mut fused_add = fusions.linear_add;
+    fused_add.extend(fusions.moe_add);
     let shared_ops = analysis.shared_fusions(be_, graph, scratch, bindings, &mut skip)?;
+    for index in shared_ops.keys() {
+        fused_add.remove(index);
+    }
     recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
     let grouped = analysis.extend_peephole_skips(be_, graph, scratch, bindings, &mut skip, end);
     recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
@@ -1878,6 +1898,7 @@ fn record_with_horizon(
                 &mut recorder,
                 &mut stream,
                 shared_ops.get(&index).copied(),
+                fused_add.get(&index).copied(),
             )?;
             recording_checkpoint(cancelled, RecordingCheckpoint::Setup)?;
             let chunk = resident.as_ref().unwrap();
@@ -1921,7 +1942,7 @@ fn record_with_horizon(
             &fusions.kv_write,
             &flat_q8,
             &segmented,
-            &fusions.linear_add,
+            &fused_add,
             &mode,
             &mut transient,
             &mut dynamic,
@@ -2034,6 +2055,16 @@ fn immutable_full_forward(
         || graph.mtp_verify
     {
         return false;
+    }
+    // Dense uses the same resource/position witnesses and recording guard. Its complete FFN
+    // region replaces the router boundary; streaming weights keep their existing path.
+    if !graph.ops.iter().any(|op| matches!(op, Op::MoeFfn { .. })) {
+        return !be_.dense_paged()
+            && infr_core::ffn::first_dense_region(graph).is_some()
+            && graph.tensors.iter().enumerate().all(|(i, t)| {
+                t.kind != TensorKind::Weight
+                    || resolve(scratch, bindings, TensorId(i as u32)).is_ok()
+            });
     }
     let pager = be_.moe_pager().lock().unwrap();
     let mut saw = false;
@@ -3085,6 +3116,63 @@ mod tests {
         assert_eq!(prefix_end(&graph), None);
         let mut graph = decode_graph();
         drop(graph.ops.drain(..2));
+        assert_eq!(prefix_end(&graph), None);
+    }
+
+    #[test]
+    fn dense_ffn_uses_the_same_packet_frontend_and_row_guards() {
+        let mut graph = decode_graph();
+        let x = match graph.ops[1] {
+            Op::Linear { dst, .. } => dst,
+            _ => unreachable!(),
+        };
+        graph.ops.truncate(2);
+        let wg = graph.weight(TensorDesc::new([8, 16], DType::F32));
+        let wu = graph.weight(TensorDesc::new([8, 16], DType::F32));
+        let wd = graph.weight(TensorDesc::new([16, 8], DType::F32));
+        let gate = graph.internal(TensorDesc::new([16], DType::F32));
+        let up = graph.internal(TensorDesc::new([16], DType::F32));
+        let act = graph.internal(TensorDesc::new([16], DType::F32));
+        let output = graph.output(TensorDesc::new([8], DType::F32));
+        for (weight, dst) in [(wg, gate), (wu, up)] {
+            graph.push(Op::Linear {
+                x,
+                weight,
+                dst,
+                m: 1,
+                in_f: 8,
+                out_f: 16,
+                w_off: 0,
+            });
+        }
+        graph.push(Op::GatedAct {
+            gate,
+            up,
+            dst: act,
+            rows: 1,
+            nff: 16,
+            act: Activation::Silu,
+            up_off: 0,
+            up_stride: 0,
+            gate_stride: 0,
+            gate_block_width: 0,
+            swiglu_clamp: None,
+        });
+        graph.push(Op::Linear {
+            x: act,
+            weight: wd,
+            dst: output,
+            m: 1,
+            in_f: 16,
+            out_f: 8,
+            w_off: 0,
+        });
+        assert_eq!(prefix_end(&graph), Some(2));
+        assert!(GraphSetupAnalysis::analyze(&graph).token_rows_match);
+        graph.mtp_verify = true;
+        assert_eq!(prefix_end(&graph), None);
+        graph.mtp_verify = false;
+        graph.prefill_target_tokens = Some(1);
         assert_eq!(prefix_end(&graph), None);
     }
 

@@ -136,7 +136,7 @@ impl VkDecodePlan {
         plan.dynamic_positions =
             plan.eligible && be_.unified_client.is_none() && !be_.moe_paged() && !be_.dense_paged();
         plan.static_retarget |= be_.moe_paged();
-        if plan.prepare_enabled && graph.ops.iter().any(|op| matches!(op, Op::MoeFfn { .. })) {
+        if plan.prepare_enabled {
             // A non-paged caller may never need this sizing. Preserve execute-time validation
             // for failed estimates instead of rejecting a graph on an unused paging path.
             plan.phase_requests = stages::compiled_workspace_requests(be_, graph).ok();
@@ -12368,6 +12368,7 @@ impl GraphSetupAnalysis {
             decode_token_rows(graph)
         };
         let mut saw_moe = false;
+        let dense_regions = infr_core::ffn::regions(graph);
         let token_rows_match = token_rows.is_some_and(|rows| {
             graph.ops.iter().all(|op| {
                 let Op::MoeFfn { x, ne, .. } = op else {
@@ -12375,7 +12376,11 @@ impl GraphSetupAnalysis {
                 };
                 saw_moe = true;
                 graph.desc(*x).numel() == rows * *ne as usize
-            }) && saw_moe
+            }) && (saw_moe
+                || (!dense_regions.is_empty()
+                    && dense_regions.iter().all(|r| {
+                        r.kind == infr_core::ffn::Kind::Dense && r.compute.rows as usize == rows
+                    })))
         });
         Self {
             rope_ids,
