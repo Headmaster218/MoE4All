@@ -179,7 +179,7 @@ impl VulkanStageRunner {
 
     fn enable_resident_prefill(&mut self, rows: usize) {
         let configured = self.model.engine_cfg().device.resident_prefill_ubatch;
-        if configured <= 1 || self.model.config().moe.is_none() {
+        if configured <= 1 {
             return;
         }
         if !crate::seam::stage_prefill_rows(
@@ -378,10 +378,7 @@ impl VulkanStageRunner {
         })?;
         // An automatic all-resident load may not have had an explicit layer mask. Confirm
         // the provider before enabling tiling; never shrink a pageable stage's upload block.
-        if self.model.config().moe.is_some()
-            && !self.backend.moe_paged()
-            && !self.backend.dense_paged()
-        {
+        if !self.backend.moe_paged() && !self.backend.dense_paged() {
             self.enable_resident_prefill(crate::seam::ubatch_rows(self.model.engine_cfg()));
         }
         self.max_ctx = self
