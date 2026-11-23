@@ -359,8 +359,8 @@ fn resolved_config(options: &LoadOptions, paths: &RuntimePaths) -> Result<Arc<Co
             "NPU text sessions currently require one slot"
         );
         ensure!(
-            options.ubatch <= 256,
-            "NPU prefill chunks currently support at most 256 tokens"
+            options.ubatch <= 1024,
+            "NPU prefill chunks currently support at most 1024 tokens"
         );
         ensure!(
             options
@@ -370,7 +370,11 @@ fn resolved_config(options: &LoadOptions, paths: &RuntimePaths) -> Result<Arc<Co
             "initial NPU KV requires F16"
         );
         cfg.device.ubatch = Some(if options.ubatch == 0 {
-            64
+            512.min(if options.context == 0 {
+                512
+            } else {
+                options.context
+            })
         } else {
             options.ubatch
         });
@@ -1216,6 +1220,39 @@ mod tests {
             manual.device.ram_budget,
             Some(SizeSpec::Bytes(1073741824))
         ));
+    }
+    #[test]
+    fn npu_prefill_rows_preserve_manual_values_and_bound_automatic_chunks() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(&root.path().join("data"), &root.path().join("cache")).unwrap();
+        let mut options: LoadOptions = serde_json::from_value(json!({
+            "source":{"name":"model.gguf"}, "device":"NPU0", "context":2048
+        }))
+        .unwrap();
+        assert_eq!(
+            resolved_config(&options, &paths).unwrap().device.ubatch,
+            Some(512)
+        );
+        options.context = 128;
+        assert_eq!(
+            resolved_config(&options, &paths).unwrap().device.ubatch,
+            Some(128)
+        );
+        for rows in [64, 128, 256, 512, 1024] {
+            options.ubatch = rows;
+            assert_eq!(
+                resolved_config(&options, &paths).unwrap().device.ubatch,
+                Some(rows)
+            );
+        }
+        options.ubatch = 1025;
+        assert!(resolved_config(&options, &paths).is_err());
+        options.device = "Vulkan0".into();
+        assert_eq!(
+            resolved_config(&options, &paths).unwrap().device.ubatch,
+            Some(1025)
+        );
     }
     #[test]
     fn startup_error_report_retains_model_and_configuration_without_private_paths() {

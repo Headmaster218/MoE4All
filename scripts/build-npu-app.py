@@ -20,6 +20,7 @@ def main():
     for name in ("sdk","jdk","ndk","target-dir","cargo-home","rust-sysroot","work","runtime","keystore","output"):
         parser.add_argument("--"+name,type=Path,required=True)
     parser.add_argument("--skip-native-build",action="store_true")
+    parser.add_argument("--debug",action="store_true",help="Enable WebView diagnostics for a local test APK")
     args=parser.parse_args()
     for name,value in vars(args).items():
         if isinstance(value,Path):setattr(args,name,value.resolve())
@@ -51,9 +52,9 @@ def main():
     android_release.elf_info(binary)
     env=os.environ.copy();env.update(TEMP=str(args.work),TMP=str(args.work),TMPDIR=str(args.work))
     subprocess.run([sys.executable,str(root/"scripts/android_app.py"),"--sdk",str(args.sdk),"--jdk",str(args.jdk),"--ndk",str(args.ndk),
-        "--native-lib",str(binary),"--work",str(args.work/"apk"),"--output",str(args.output),"--keystore",str(args.keystore),"--npu-runtime",str(args.runtime)],check=True,env=env)
+        "--native-lib",str(binary),"--work",str(args.work/"apk"),"--output",str(args.output),"--keystore",str(args.keystore),"--npu-runtime",str(args.runtime)]+(["--debug"] if args.debug else []),check=True,env=env)
     provenance={"commit":subprocess.check_output(["git","rev-parse","HEAD"],cwd=root,text=True).strip(),
-        "source_sha256":source_before,"runtime_manifest":manifest,"hardware_acceptance":"pending actual normal-App FastRPC and full-model test"}
+        "source_sha256":source_before,"runtime_manifest":manifest,"debug":args.debug,"hardware_acceptance":"pending actual normal-App FastRPC and full-model test"}
     args.output.with_suffix(".provenance.json").write_text(json.dumps(provenance,indent=2)+"\n",encoding="utf-8")
 
 
