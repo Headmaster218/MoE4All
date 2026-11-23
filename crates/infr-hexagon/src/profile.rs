@@ -17,6 +17,9 @@ struct Counters {
     retargets: AtomicU64,
     executions: AtomicU64,
     workspace_bytes: AtomicU64,
+    prepared_plans: AtomicU64,
+    prepared_serial_plans: AtomicU64,
+    preparation_declines: AtomicU64,
 }
 #[derive(Clone, Default)]
 pub struct NpuProfiler(Arc<Counters>);
@@ -31,6 +34,9 @@ pub struct NpuExecutionStats {
     pub retargets: u64,
     pub executions: u64,
     pub workspace_bytes: u64,
+    pub prepared_plans: u64,
+    pub prepared_serial_plans: u64,
+    pub preparation_declines: u64,
 }
 pub(crate) enum Phase {
     Compile,
@@ -79,6 +85,9 @@ impl NpuProfiler {
             retargets: load(&c.retargets),
             executions: load(&c.executions),
             workspace_bytes: load(&c.workspace_bytes),
+            prepared_plans: load(&c.prepared_plans),
+            prepared_serial_plans: load(&c.prepared_serial_plans),
+            preparation_declines: load(&c.preparation_declines),
         }
     }
     pub(crate) fn timer(&self, phase: Phase) -> Timer {
@@ -93,6 +102,18 @@ impl NpuProfiler {
             self.0
                 .workspace_bytes
                 .fetch_max(bytes as u64, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn preparation(&self, qualified: bool, serial: bool) {
+        if self.0.enabled.load(Ordering::Relaxed) {
+            if qualified {
+                self.0.prepared_plans.fetch_add(1, Ordering::Relaxed);
+                if serial {
+                    self.0.prepared_serial_plans.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                self.0.preparation_declines.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }

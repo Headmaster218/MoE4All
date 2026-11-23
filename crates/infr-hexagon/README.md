@@ -46,11 +46,13 @@ preparation for the exact pinned runtime only. It is off by default pending HTP
 hardware acceptance. The JSON `native_cache` field records the request, not a
 measured cache-hit counter.
 
-Ordinary F16 scalar KV writes use SET_ROWS with a dynamic index. Attention shapes
+Only graphs certified by the common serial Decode plan can prepare native parameters.
+Ordinary scalar writes to F16 KV use SET_ROWS with a dynamic index; both F32 and
+F16 producer values are supported without discarding prior F16 rounding. Attention shapes
 stay fixed within 32-token buckets; masks hide future/window-excluded positions,
 and invalid future KV tails are cleared before use. A bucket change, rewind,
-rebind or weight update receives a new unique native UID. Static graphs can also
-reuse native parameters. VERIFY, independent-row batches, unsupported geometry
+rebind or weight update receives a new unique native UID. Serial graphs without KV
+may also reuse native parameters. Prefill, VERIFY, independent-row batches, unsupported geometry
 and unknown ABI keep their existing lowering before execution. Runtime errors
 never trigger a token retry or device fallback. The checked private graph layout
 stays in the C++ bridge; Rust continues to hold opaque handles.
@@ -70,8 +72,10 @@ The ordinary default remains cold and 64 rows; `--warmup` opts into a warmed run
 Use a prompt longer than 1024 tokens to exercise every full chunk size.
 No new default is chosen without device measurements.
 
-`--profile --json` enables host Compile/Lower/Retarget/Compute-and-wait counters
-and workspace high water. Profiling is off by default. These counters include
+`--profile --json` enables host Compile/Lower/Retarget/Compute-and-wait counters,
+workspace high water and native preparation qualification/decline counts. These
+counts verify that the requested path qualified, not DSP cache hits. Profiling is
+off by default. These counters include
 native host submission/synchronization and cannot identify pure DSP kernel time.
 Use `GGML_HEXAGON_PROFILE=1` and `RUST_LOG=warn,infr_hexagon=debug` on a separate
 short run for native operator timings,

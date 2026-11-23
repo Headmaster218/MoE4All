@@ -1575,6 +1575,12 @@ impl PersistentHexagonBackend {
             let node = (a.ggml_graph_node)(graph, i);
             if !(a.ggml_backend_dev_supports_op)(self.inner.shared.device, node) {
                 if !matches!(l.preparation, crate::native_cache::Policy::Disabled) {
+                    self.profile
+                        .preparation(false, g.retarget_single_decode.is_some());
+                    tracing::debug!(
+                        node = i,
+                        "native preparation geometry declined before execution"
+                    );
                     // No commands have run and no live KV has been changed. A backend which
                     // rejects the optional prepared geometry retains the original lowering.
                     drop(l);
@@ -1659,6 +1665,14 @@ impl PersistentHexagonBackend {
                 return Err(fail("native graph preparation identity failed"));
             }
             executable.native_uid = uid;
+        }
+        if prepare_native {
+            self.profile.preparation(
+                executable.native_uid != 0,
+                g.retarget_single_decode.is_some(),
+            );
+            tracing::debug!(mode = ?executable.preparation, uid = executable.native_uid,
+                position = ?g.retarget_single_decode, "native preparation eligibility resolved");
         }
         Ok(executable)
     }
@@ -2086,7 +2100,9 @@ impl Lower<'_> {
             } => {
                 if let Some(index) = self.position_index {
                     let capacity = elements(self.ir, cache)? / row_stride as usize;
-                    let source = self.matrix(src, row_stride, 1)?;
+                    // The shared model builder normally supplies F16 RoPE output. SET_ROWS
+                    // requires F32 input on HTP and converts it back to the F16 cache itself.
+                    let source = (a.ggml_cast)(c, self.matrix(src, row_stride, 1)?, 0);
                     let target = self.matrix(cache, row_stride, capacity as u32)?;
                     let update = (a.ggml_set_rows)(c, target, source, index);
                     (a.ggml_build_forward_expand)(self.g, update);
@@ -2744,9 +2760,12 @@ mod tests {
         let mut outputs = Vec::new();
         let native = runtime();
         native.qualify().unwrap();
+        let prepared = runtime().with_native_preparation(true);
+        let preparation_profile = prepared.profiler();
+        preparation_profile.enable(true);
         for be in [
             Box::new(native) as Box<dyn Backend>,
-            Box::new(runtime().with_native_preparation(true)) as Box<dyn Backend>,
+            Box::new(prepared) as Box<dyn Backend>,
             Box::new(infr_cpu::CpuBackend::new_with(cfg.clone())),
         ] {
             let model =
@@ -2769,6 +2788,11 @@ mod tests {
         for output in &outputs[1..] {
             assert_eq!(&outputs[0], output, "full model greedy token mismatch");
         }
+        let prepared = preparation_profile.snapshot();
+        assert!(
+            prepared.prepared_serial_plans > 0,
+            "full model never entered prepared Decode: {prepared:?}"
+        );
     }
     #[test]
     #[ignore = "requires pinned CPU ABI oracle; batched causal attention and GDN qualification"]

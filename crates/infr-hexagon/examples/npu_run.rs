@@ -140,7 +140,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "retarget_ns":phases.retarget_ns,"compute_and_wait_ns":phases.compute_ns,
                 "compiles":phases.compiles,"lowerings":phases.lowerings,
                 "retargets":phases.retargets,"executions":phases.executions,
-                "workspace_peak_bytes":phases.workspace_bytes}
+                "workspace_peak_bytes":phases.workspace_bytes,
+                "prepared_plans":phases.prepared_plans,
+                "prepared_serial_plans":phases.prepared_serial_plans,
+                "preparation_declines":phases.preparation_declines}
         });
         if json {
             println!("{result}");

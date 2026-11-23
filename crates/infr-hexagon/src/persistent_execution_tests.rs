@@ -5,7 +5,6 @@ fn runtime() -> PersistentHexagonBackend {
     super::tests::runtime()
 }
 
-
 #[test]
 #[ignore = "requires pinned CPU ABI oracle; exact and approximate GELU are distinct"]
 fn gelu_preserves_requested_approximation() {
@@ -502,184 +501,193 @@ fn retarget_case(mask: infr_core::AttnMask) {
 #[test]
 #[ignore = "requires pinned CPU ABI oracle; prepared shapes, dynamic indices and bucket boundaries"]
 fn prepared_decode_keeps_native_addresses_and_invalidates_only_at_boundaries() {
-    for mask in [
-        infr_core::AttnMask::Causal,
-        infr_core::AttnMask::SlidingWindow(3),
-    ] {
-        let native = runtime().with_native_preparation(true);
-        let mut g = Graph::new();
-        let f = |n| TensorDesc::new(vec![n], DType::F32);
-        let q = g.input(f(64));
-        let k = g.input(f(32));
-        let v = g.input(f(32));
-        let kc = g.input(TensorDesc::new(vec![70 * 32], DType::F16));
-        let vc = g.input(TensorDesc::new(vec![70 * 32], DType::F16));
-        let out = g.output(f(64));
-        for (src, cache) in [(k, kc), (v, vc)] {
-            g.push(Op::WriteKv {
-                src,
-                cache,
+    for source_type in [DType::F32, DType::F16] {
+        for mask in [
+            infr_core::AttnMask::Causal,
+            infr_core::AttnMask::SlidingWindow(3),
+        ] {
+            let native = runtime().with_native_preparation(true);
+            let mut g = Graph::new();
+            let f = |n| TensorDesc::new(vec![n], DType::F32);
+            let q = g.input(f(64));
+            let k = g.input(TensorDesc::new(vec![32], source_type));
+            let v = g.input(TensorDesc::new(vec![32], source_type));
+            let kc = g.input(TensorDesc::new(vec![70 * 32], DType::F16));
+            let vc = g.input(TensorDesc::new(vec![70 * 32], DType::F16));
+            let out = g.output(f(64));
+            for (src, cache) in [(k, kc), (v, vc)] {
+                g.push(Op::WriteKv {
+                    src,
+                    cache,
+                    rows: 1,
+                    row_stride: 32,
+                    pos: 0,
+                });
+            }
+            g.push(Op::Attention {
+                q,
+                k_cache: kc,
+                v_cache: vc,
+                dst: out,
                 rows: 1,
-                row_stride: 32,
+                kv_len: 1,
+                n_head: 2,
+                n_kv: 1,
+                head_dim: 32,
+                scale: 0.1767767,
+                mask,
                 pos: 0,
+                sinks: None,
             });
-        }
-        g.push(Op::Attention {
-            q,
-            k_cache: kc,
-            v_cache: vc,
-            dst: out,
-            rows: 1,
-            kv_len: 1,
-            n_head: 2,
-            n_kv: 1,
-            head_dim: 32,
-            scale: 0.1767767,
-            mask,
-            pos: 0,
-            sinks: None,
-        });
-        g.retarget_single_decode = Some(0);
-        let buffers = g
-            .tensors
-            .iter()
-            .map(|t| {
+            g.retarget_single_decode = Some(0);
+            let buffers = g
+                .tensors
+                .iter()
+                .map(|t| {
+                    native
+                        .alloc(
+                            storage(t.desc.dtype, t.desc.numel()).unwrap(),
+                            BufferUsage::Activations,
+                        )
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let mut bindings = Bindings::new();
+            for (i, buffer) in buffers.iter().enumerate() {
+                bindings.bind(TensorId(i as u32), buffer.as_ref());
+            }
+            let encode = |id: TensorId, values: &[f32]| -> Vec<u8> {
+                if g.desc(id).dtype == DType::F16 {
+                    values
+                        .iter()
+                        .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                        .collect()
+                } else {
+                    bytemuck::cast_slice(values).to_vec()
+                }
+            };
+            for (id, value, n) in [(q, 0.25f32, 64), (k, 0.5f32, 32)] {
                 native
-                    .alloc(
-                        storage(t.desc.dtype, t.desc.numel()).unwrap(),
-                        BufferUsage::Activations,
+                    .upload(
+                        buffers[id.0 as usize].as_ref(),
+                        &encode(id, &vec![value; n]),
                     )
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
-        let mut bindings = Bindings::new();
-        for (i, buffer) in buffers.iter().enumerate() {
-            bindings.bind(TensorId(i as u32), buffer.as_ref());
-        }
-        for (id, value, n) in [(q, 0.25f32, 64), (k, 0.5f32, 32)] {
-            native
-                .upload(
-                    buffers[id.0 as usize].as_ref(),
-                    bytemuck::cast_slice(&vec![value; n]),
-                )
-                .unwrap();
-        }
-        // Detect accidental reads of future cache and accidental full-cache copies.
-        let nan: Vec<u16> = vec![half::f16::NAN.to_bits(); 70 * 32];
-        for id in [kc, vc] {
-            native
-                .upload(buffers[id.0 as usize].as_ref(), bytemuck::cast_slice(&nan))
-                .unwrap();
-        }
-        let mut plan = native.compile(&g).unwrap();
-        let mut graph_handle = None;
-        let mut previous = None;
-        let mut previous_uid = 0;
-        let mut history = [0f32; 70];
-        let mut keys = [0f32; 70];
-        for (step, pos) in (0usize..70).chain([10, 11, 31, 32, 69]).enumerate() {
-            assert!(plan.retarget_independent_decode(&[pos]).unwrap());
-            let value = step as f32 + 1.;
-            history[pos as usize] = value;
-            keys[pos] = 0.5;
-            native
-                .upload(
-                    buffers[v.0 as usize].as_ref(),
-                    bytemuck::cast_slice(&[value; 32]),
-                )
-                .unwrap();
-            native.execute(plan.as_ref(), &bindings).unwrap();
-            let p = plan.as_any().downcast_ref::<PersistentPlan>().unwrap();
-            let lock = p.native.lock().unwrap();
-            let executable = lock.as_ref().unwrap();
-            assert!(matches!(
-                executable.preparation,
-                crate::native_cache::Policy::Positioned { .. }
-            ));
-            assert_eq!(
-                *graph_handle.get_or_insert(executable.graph as usize),
-                executable.graph as usize
-            );
-            assert!(executable.native_uid != 0);
-            if let Some(old) = previous {
-                let same_bucket = old / 32 == pos / 32;
+                    .unwrap();
+            }
+            // Detect accidental reads of future cache and accidental full-cache copies.
+            let nan: Vec<u16> = vec![half::f16::NAN.to_bits(); 70 * 32];
+            for id in [kc, vc] {
+                native
+                    .upload(buffers[id.0 as usize].as_ref(), bytemuck::cast_slice(&nan))
+                    .unwrap();
+            }
+            let mut plan = native.compile(&g).unwrap();
+            let mut graph_handle = None;
+            let mut previous = None;
+            let mut previous_uid = 0;
+            let mut history = [0f32; 70];
+            let mut keys = [0f32; 70];
+            for (step, pos) in (0usize..70).chain([10, 11, 31, 32, 69]).enumerate() {
+                assert!(plan.retarget_independent_decode(&[pos]).unwrap());
+                let value = step as f32 + 1.;
+                history[pos as usize] = value;
+                keys[pos] = 0.5;
+                native
+                    .upload(buffers[v.0 as usize].as_ref(), &encode(v, &[value; 32]))
+                    .unwrap();
+                native.execute(plan.as_ref(), &bindings).unwrap();
+                let p = plan.as_any().downcast_ref::<PersistentPlan>().unwrap();
+                let lock = p.native.lock().unwrap();
+                let executable = lock.as_ref().unwrap();
+                assert!(matches!(
+                    executable.preparation,
+                    crate::native_cache::Policy::Positioned { .. }
+                ));
                 assert_eq!(
-                    executable.native_uid == previous_uid,
-                    same_bucket && pos >= old
+                    *graph_handle.get_or_insert(executable.graph as usize),
+                    executable.graph as usize
+                );
+                assert!(executable.native_uid != 0);
+                if let Some(old) = previous {
+                    let same_bucket = old / 32 == pos / 32;
+                    assert_eq!(
+                        executable.native_uid == previous_uid,
+                        same_bucket && pos >= old
+                    );
+                }
+                assert!(unsafe {
+                    native.inner.shared.api.graph_uid(
+                        executable.graph,
+                        executable.native_uid,
+                        executable.native_uid,
+                    )
+                });
+                assert!(!unsafe {
+                    native.inner.shared.api.graph_uid(
+                        executable.graph,
+                        executable.native_uid + 1,
+                        0,
+                    )
+                });
+                previous = Some(pos);
+                previous_uid = executable.native_uid;
+                drop(lock);
+                let mut output = [0f32; 64];
+                native
+                    .download(
+                        buffers[out.0 as usize].as_ref(),
+                        bytemuck::cast_slice_mut(&mut output),
+                    )
+                    .unwrap();
+                let begin = match mask {
+                    infr_core::AttnMask::SlidingWindow(w) => (pos as usize + 1).saturating_sub(w),
+                    _ => 0,
+                };
+                let mut weighted = 0.;
+                let mut denominator = 0.;
+                for row in begin..=pos {
+                    let weight = (32. * 0.25 * keys[row] * 0.1767767f32).exp();
+                    weighted += history[row] * weight;
+                    denominator += weight;
+                }
+                let expected = weighted / denominator;
+                // Rewinding clears only invalid future rows inside that bucket; reflect it in the oracle.
+                if step >= 70 && previous.is_some() {
+                    let end = ((pos as usize + 1).next_multiple_of(32)).min(70);
+                    history[pos as usize + 1..end].fill(0.);
+                    keys[pos + 1..end].fill(0.);
+                }
+                assert!(
+                    output.iter().all(|v| (v - expected).abs() < 0.04),
+                    "mask={mask:?} pos={pos} expected={expected} output={output:?}"
                 );
             }
-            assert!(unsafe {
-                native.inner.shared.api.graph_uid(
-                    executable.graph,
-                    executable.native_uid,
-                    executable.native_uid,
-                )
-            });
-            assert!(!unsafe {
-                native
-                    .inner
-                    .shared
-                    .api
-                    .graph_uid(executable.graph, executable.native_uid + 1, 0)
-            });
-            previous = Some(pos);
-            previous_uid = executable.native_uid;
-            drop(lock);
-            let mut output = [0f32; 64];
+            assert!(!plan.retarget_independent_decode(&[70]).unwrap());
+            // A replacement allocation must get a new UID; a stale cached op must never target old KV.
+            let replacement = native.alloc(70 * 32 * 2, BufferUsage::Activations).unwrap();
             native
-                .download(
-                    buffers[out.0 as usize].as_ref(),
-                    bytemuck::cast_slice_mut(&mut output),
-                )
+                .upload(replacement.as_ref(), bytemuck::cast_slice(&nan))
                 .unwrap();
-            let begin = match mask {
-                infr_core::AttnMask::SlidingWindow(w) => (pos as usize + 1).saturating_sub(w),
-                _ => 0,
-            };
-            let mut weighted = 0.;
-            let mut denominator = 0.;
-            for row in begin..=pos {
-                let weight = (32. * 0.25 * keys[row] * 0.1767767f32).exp();
-                weighted += history[row] * weight;
-                denominator += weight;
-            }
-            let expected = weighted / denominator;
-            // Rewinding clears only invalid future rows inside that bucket; reflect it in the oracle.
-            if step >= 70 && previous.is_some() {
-                let end = ((pos as usize + 1).next_multiple_of(32)).min(70);
-                history[pos as usize + 1..end].fill(0.);
-                keys[pos + 1..end].fill(0.);
-            }
-            assert!(
-                output.iter().all(|v| (v - expected).abs() < 0.04),
-                "mask={mask:?} pos={pos} expected={expected} output={output:?}"
+            bindings.bind(vc, replacement.as_ref());
+            assert!(plan.retarget_independent_decode(&[0]).unwrap());
+            native.execute(plan.as_ref(), &bindings).unwrap();
+            let p = plan.as_any().downcast_ref::<PersistentPlan>().unwrap();
+            assert_ne!(
+                p.native.lock().unwrap().as_ref().unwrap().native_uid,
+                previous_uid
             );
+            let mut data = vec![0u16; 70 * 32];
+            native
+                .download(replacement.as_ref(), bytemuck::cast_slice_mut(&mut data))
+                .unwrap();
+            assert!(data[..32]
+                .iter()
+                .all(|&v| half::f16::from_bits(v).to_f32() == 75.));
+            assert!(data[32..32 * 32].iter().all(|&v| v == 0));
+            assert!(data[32 * 32..]
+                .iter()
+                .all(|&v| half::f16::from_bits(v).is_nan()));
         }
-        assert!(!plan.retarget_independent_decode(&[70]).unwrap());
-        // A replacement allocation must get a new UID; a stale cached op must never target old KV.
-        let replacement = native.alloc(70 * 32 * 2, BufferUsage::Activations).unwrap();
-        native
-            .upload(replacement.as_ref(), bytemuck::cast_slice(&nan))
-            .unwrap();
-        bindings.bind(vc, replacement.as_ref());
-        assert!(plan.retarget_independent_decode(&[0]).unwrap());
-        native.execute(plan.as_ref(), &bindings).unwrap();
-        let p = plan.as_any().downcast_ref::<PersistentPlan>().unwrap();
-        assert_ne!(
-            p.native.lock().unwrap().as_ref().unwrap().native_uid,
-            previous_uid
-        );
-        let mut data = vec![0u16; 70 * 32];
-        native
-            .download(replacement.as_ref(), bytemuck::cast_slice_mut(&mut data))
-            .unwrap();
-        assert!(data[..32]
-            .iter()
-            .all(|&v| half::f16::from_bits(v).to_f32() == 75.));
-        assert!(data[32..32 * 32].iter().all(|&v| v == 0));
-        assert!(data[32 * 32..]
-            .iter()
-            .all(|&v| half::f16::from_bits(v).is_nan()));
     }
 }
 

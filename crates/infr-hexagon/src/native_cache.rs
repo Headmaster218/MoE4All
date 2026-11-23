@@ -41,7 +41,9 @@ impl Policy {
             return Self::Disabled;
         }
         let Some(position) = graph.retarget_single_decode else {
-            return Self::Static;
+            // Only the serial-plan protocol certifies immutable native geometry across calls.
+            // Batched Prefill plans retain their original parameter solving.
+            return Self::Disabled;
         };
         if graph.decode_kv_position_offset != 0 {
             return Self::Disabled;
@@ -59,7 +61,7 @@ impl Policy {
                 if rows != 1
                     || pos != position
                     || row_stride == 0
-                    || graph.desc(src).dtype != DType::F32
+                    || !matches!(graph.desc(src).dtype, DType::F32 | DType::F16)
                     || graph.desc(cache).dtype != DType::F16
                     || graph.kind(cache) != TensorKind::Input
                     || !graph
@@ -208,6 +210,25 @@ mod tests {
         });
         g.retarget_single_decode = Some(position);
         g
+    }
+
+    #[test]
+    fn shared_rope_f16_sources_qualify_but_uncertified_prefill_does_not() {
+        let mut g = graph(64, 0);
+        let src = match g.ops[0] {
+            Op::WriteKv { src, .. } => src,
+            _ => unreachable!(),
+        };
+        g.tensors[src.0 as usize].desc.dtype = DType::F16;
+        assert!(matches!(
+            Policy::from_graph(&g, true, PINNED_COMMIT),
+            Policy::Positioned { .. }
+        ));
+        g.retarget_single_decode = None;
+        assert_eq!(
+            Policy::from_graph(&g, true, PINNED_COMMIT),
+            Policy::Disabled
+        );
     }
 
     #[test]
