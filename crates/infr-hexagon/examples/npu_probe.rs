@@ -346,10 +346,120 @@ fn attention_stability(
     }
     Ok(())
 }
+fn bias_stability(
+    dir: &Path,
+    rows: usize,
+    width: usize,
+    repeat: usize,
+    internal: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if width == 0 || width > 4096 {
+        return Err("bias width must be 1..4096".into());
+    }
+    let native = infr_hexagon::PersistentHexagonBackend::open(dir, 0)?;
+    native.qualify()?;
+    let mut g = Graph::new();
+    let x = g.input(desc(rows, width));
+    let bias = g.weight(TensorDesc::new([width], DType::F32));
+    let y = g.output(desc(rows, width));
+    let value = if internal {
+        let value = g.internal(desc(rows, width));
+        g.push(Op::Scale {
+            x,
+            dst: value,
+            s: 1.,
+            n: (rows * width) as u32,
+        });
+        value
+    } else {
+        x
+    };
+    g.push(Op::AddBias {
+        x: value,
+        bias,
+        dst: y,
+        rows: rows as u32,
+        n: width as u32,
+    });
+    let buffers = g
+        .tensors
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            native.alloc(
+                t.desc.numel() * 4,
+                if i == bias.0 as usize {
+                    BufferUsage::Weights
+                } else {
+                    BufferUsage::Activations
+                },
+            )
+        })
+        .collect::<infr_core::Result<Vec<_>>>()?;
+    let mut bindings = Bindings::new();
+    for (i, b) in buffers.iter().enumerate() {
+        bindings.bind(TensorId(i as u32), b.as_ref());
+    }
+    // Binary fractions keep the CPU oracle independent of reduction order.
+    // Pre-v79 HVX QFloat still has different rounding; test its error bound and
+    // repeated bit patterns separately instead of demanding IEEE equality.
+    let input: Vec<f32> = (0..rows * width)
+        .map(|i| ((i * 7 % 101) as f32 - 50.) / 16.)
+        .collect();
+    let bias_data: Vec<f32> = (0..width)
+        .map(|i| ((i * 13 % 43) as f32 - 21.) / 32.)
+        .collect();
+    let expected: Vec<f32> = input
+        .iter()
+        .enumerate()
+        .map(|(i, v)| v + bias_data[i % width])
+        .collect();
+    native.upload(buffers[x.0 as usize].as_ref(), bytemuck::cast_slice(&input))?;
+    native.upload(
+        buffers[bias.0 as usize].as_ref(),
+        bytemuck::cast_slice(&bias_data),
+    )?;
+    let plan = native.compile(&g)?;
+    let mut first = None::<Vec<f32>>;
+    for iteration in 0..repeat {
+        native.execute(plan.as_ref(), &bindings)?;
+        let mut output = vec![0f32; expected.len()];
+        native.download(
+            buffers[y.0 as usize].as_ref(),
+            bytemuck::cast_slice_mut(&mut output),
+        )?;
+        let cpu_changed = output
+            .iter()
+            .zip(&expected)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let baseline = first.get_or_insert_with(|| output.clone());
+        let changed = output
+            .iter()
+            .zip(baseline.iter())
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let max_error = output
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        let signature = bytemuck::cast_slice::<f32, u8>(&output)
+            .iter()
+            .fold(0xcbf29ce484222325u64, |h, &v| {
+                (h ^ v as u64).wrapping_mul(0x100000001b3)
+            });
+        println!("bias width={width} rows={rows} internal={internal} iteration={iteration} changed={changed} cpu_changed={cpu_changed} max_error={max_error:.9} signature={signature:016x}");
+        if changed != 0 || max_error > 1e-5 || output.iter().any(|x| !x.is_finite()) {
+            return Err("broadcast bias numeric qualification failed".into());
+        }
+    }
+    Ok(())
+}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if args.iter().any(|s| s == "--help") {
-        println!("npu-probe --mode cpu|hexagon|mixed --runtime-dir DIR [--rows 1] [--repeat 10] [--model GGUF --layer 0] [--vulkan-device 0] [--stable-input true]\nMixed mode: this engine's Vulkan RMSNorm -> native Hexagon complete FFN -> same Vulkan residual. No runtime CPU compute fallback. --model validates an actual model FFN, not text generation. Stable input reports repeated-output drift and computes its CPU oracle once.");
+        println!("npu-probe --mode cpu|hexagon|mixed --runtime-dir DIR [--rows 1] [--repeat 10] [--model GGUF --layer 0] [--vulkan-device 0] [--stable-input true]\nMixed mode: this engine's Vulkan RMSNorm -> native Hexagon complete FFN -> same Vulkan residual. No runtime CPU compute fallback. --model validates an actual model FFN, not text generation. Stable input reports repeated-output drift and computes its CPU oracle once.\nOperator checks: --attention-kv N, or --bias-width N [--bias-internal true]. Bias checks allow bounded QFloat rounding against the CPU oracle and separately require repeatable native results.");
         return Ok(());
     }
     let allowed = [
@@ -362,6 +472,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "--vulkan-device",
         "--stable-input",
         "--attention-kv",
+        "--bias-width",
+        "--bias-internal",
     ];
     let mut seen = std::collections::HashSet::new();
     if !(args.len() - 1).is_multiple_of(2)
@@ -393,6 +505,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rows,
             kv.parse()?,
             repeat,
+        );
+    }
+    if let Some(width) = option(&args, "--bias-width") {
+        if mode != "hexagon" {
+            return Err("bias stability requires --mode hexagon".into());
+        }
+        return bias_stability(
+            Path::new(&option(&args, "--runtime-dir").ok_or("--runtime-dir required")?),
+            rows,
+            width.parse()?,
+            repeat,
+            match option(&args, "--bias-internal").as_deref() {
+                None | Some("false") => false,
+                Some("true") => true,
+                _ => return Err("--bias-internal must be true or false".into()),
+            },
         );
     }
     let model = option(&args, "--model").map(PathBuf::from);
