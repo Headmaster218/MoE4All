@@ -83,6 +83,12 @@ then compare final speed with profiling disabled and identical model/input.
 `GGML_HEXAGON_PROFILE=3` additionally traces DSP buffer preparation; its large
 logs perturb wall speed. Compare DSP batch, buffer-preparation and operator
 times separately. Thread events overlap and cannot all be added as latency.
+`RUST_LOG=warn,infr_hexagon_logits=debug` records the top two candidates and
+nonfinite count of large F32 outputs already downloaded by the runner. For
+`npu-run`, add `--host-logits` to download the full logits rather than a compact
+native Argmax ID. This diagnostic uses the host sampler and extra readback;
+compare its output, not its wall speed, with ordinary inference. Both controls
+are off by default.
 JSON results include actual generated token IDs and decoded text. The first
 sweep case has no previous output to compare, so its comparison field is null.
 

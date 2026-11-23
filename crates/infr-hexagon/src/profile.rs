@@ -5,6 +5,50 @@ use std::sync::{
 };
 use std::time::Instant;
 
+/// Read-only diagnostics for an already downloaded F32 output. A separate tracing target keeps
+/// this scan out of ordinary profiling and inference; it does not download additional data.
+pub(crate) fn trace_f32_download(buffer: u64, offset: usize, bytes: &[u8]) {
+    if !tracing::enabled!(target: "infr_hexagon_logits", tracing::Level::DEBUG) {
+        return;
+    }
+    let (first, second, nonfinite) = top_two_f32(bytes);
+    tracing::debug!(target: "infr_hexagon_logits", buffer, offset, elements = bytes.len() / 4,
+        ?first, ?second, nonfinite, "downloaded F32 candidates");
+}
+
+fn top_two_f32(bytes: &[u8]) -> (Option<(usize, f32)>, Option<(usize, f32)>, usize) {
+    let mut first: Option<(usize, f32)> = None;
+    let mut second: Option<(usize, f32)> = None;
+    let mut nonfinite = 0;
+    for (id, value) in bytes.chunks_exact(4).enumerate() {
+        let score = f32::from_ne_bytes(value.try_into().unwrap());
+        nonfinite += usize::from(!score.is_finite());
+        if score.is_nan() {
+            continue;
+        }
+        if first.is_none_or(|(_, best)| score > best) {
+            second = first;
+            first = Some((id, score));
+        } else if second.is_none_or(|(_, best)| score > best) {
+            second = Some((id, score));
+        }
+    }
+    (first, second, nonfinite)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn output_candidates_keep_first_ties_and_report_nonfinite_values() {
+        let values = [f32::NAN, 3., 3., -2., f32::NEG_INFINITY];
+        assert_eq!(
+            super::top_two_f32(bytemuck::cast_slice(&values)),
+            (Some((1, 3.)), Some((2, 3.)), 2)
+        );
+        assert_eq!(super::top_two_f32(&[]), (None, None, 0));
+    }
+}
+
 #[derive(Default)]
 struct Counters {
     enabled: AtomicBool,

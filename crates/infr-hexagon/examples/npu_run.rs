@@ -20,6 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "         --warmup / --no-warmup (sweep defaults to warmup)\n",
             "         --no-ffn-regions (same-device unfused semantic-region control)\n",
             "         --native-cache (experimental pinned-runtime command preparation)\n",
+            "         --host-logits (diagnostic: download logits and sample on the host)\n",
             "Dense text models; fixed NPU placement; F16 KV; no runtime CPU fallback."
         ));
         return Ok(());
@@ -50,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse::<usize>()?;
     let ffn_regions = !args.iter().any(|arg| arg == "--no-ffn-regions");
     let native_cache = args.iter().any(|arg| arg == "--native-cache");
+    let host_logits = args.iter().any(|arg| arg == "--host-logits");
     let backend = PersistentHexagonBackend::open(Path::new(&directory), index)?
         .with_ffn_regions(ffn_regions)
         .with_native_preparation(native_cache);
@@ -105,6 +107,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.device.ubatch = Some(rows);
         cfg.device.ubatch_specified = true;
         cfg.sampling.temp = 0.;
+        if host_logits {
+            cfg.spec.gpu_argmax = false;
+            cfg.spec.gpu_sample = false;
+        }
         cfg.kv.type_k = Some(infr_core::DType::F16);
         cfg.kv.type_v = Some(infr_core::DType::F16);
         let model = infr_llama::SeamModel::load_with(Path::new(&path), None, Arc::new(cfg))?;
@@ -127,6 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "prefill_rows": rows, "prompt_tokens": stats.n_prompt,
             "ffn_regions": ffn_regions,
             "native_cache": native_cache,
+            "host_logits": host_logits,
             "prefill_seconds": stats.prompt_secs,
             "prefill_tok_s": stats.n_prompt as f64 / stats.prompt_secs.max(1e-9),
             "decode_tokens": stats.n_gen, "decode_seconds": stats.decode_secs,

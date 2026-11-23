@@ -997,6 +997,9 @@ impl Backend for PersistentHexagonBackend {
         } else {
             dst.copy_from_slice(&data.pending[off..off + dst.len()]);
         }
+        if dst.len() >= 4096 && data.native.as_ref().is_some_and(|n| n.format == DType::F32) {
+            crate::profile::trace_f32_download(b.id, off, dst);
+        }
         Ok(())
     }
     fn sync(&self) -> Result<()> {
