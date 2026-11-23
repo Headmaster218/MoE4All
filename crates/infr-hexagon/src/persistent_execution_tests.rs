@@ -6,6 +6,25 @@ fn runtime() -> PersistentHexagonBackend {
 }
 
 #[test]
+#[ignore = "requires pinned CPU ABI oracle; exact and approximate GELU are distinct"]
+fn gelu_preserves_requested_approximation() {
+    for approximate in [false, true] {
+        let mut g = Graph::new();
+        let x = g.input(TensorDesc::new(vec![32], DType::F32));
+        let y = g.output(TensorDesc::new(vec![32], DType::F32));
+        g.push(Op::Gelu {
+            x,
+            dst: y,
+            rows: 1,
+            cols: 32,
+            approximate,
+        });
+        let values = (0..32).map(|i| (i as f32 - 16.) * 0.25).collect();
+        super::tests::compare(&g, &[(x, values)], 2);
+    }
+}
+
+#[test]
 fn weight_banks_bound_normal_groups_and_isolate_oversized_tensors() {
     assert!(weight_bank_counts(&[], 128).is_empty());
     assert_eq!(

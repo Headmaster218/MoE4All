@@ -1674,8 +1674,22 @@ impl Lower<'_> {
                     (a.ggml_silu)(c, (a.ggml_scale)(c, self.flat(x, n as usize, 0)?, scale)),
                 )?;
             }
-            Op::Gelu { x, dst, rows, cols } => {
-                self.value(dst, (a.ggml_gelu)(c, self.matrix(x, cols, rows)?))?;
+            Op::Gelu {
+                x,
+                dst,
+                rows,
+                cols,
+                approximate,
+            } => {
+                let input = self.matrix(x, cols, rows)?;
+                self.value(
+                    dst,
+                    if approximate {
+                        (a.ggml_gelu)(c, input)
+                    } else {
+                        (a.ggml_gelu_erf)(c, input)
+                    },
+                )?;
             }
             Op::Softmax {
                 x,

@@ -192,6 +192,7 @@ api! {
     ggml_sigmoid: (Handle, Handle) -> Handle;
     ggml_softplus: (Handle, Handle) -> Handle;
     ggml_gelu: (Handle, Handle) -> Handle;
+    ggml_gelu_erf: (Handle, Handle) -> Handle;
     ggml_clamp: (Handle, Handle, f32, f32) -> Handle;
     ggml_norm: (Handle, Handle, f32) -> Handle;
     ggml_soft_max: (Handle, Handle) -> Handle;
