@@ -109,8 +109,6 @@ pub(super) enum ProjectionRole {
 
 pub(super) fn row_reuse_enabled(be_: &VulkanBackend, graph: &Graph, op: &Op) -> bool {
     let Op::MoeFfn {
-        x,
-        ne,
         gate_exps,
         up_exps,
         down_exps,
@@ -119,7 +117,10 @@ pub(super) fn row_reuse_enabled(be_: &VulkanBackend, graph: &Graph, op: &Op) -> 
     else {
         return false;
     };
-    let rows = graph.desc(*x).numel() / *ne as usize;
+    let Some(compute) = infr_core::ffn::routed_compute(graph, op) else {
+        return false;
+    };
+    let rows = compute.rows as usize;
     be_.cfg().kernels.vulkan.gemv.id_grouped
         && !graph.mtp_verify
         && (2..=8).contains(&rows)

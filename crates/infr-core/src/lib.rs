@@ -15,6 +15,8 @@ pub mod exec;
 pub mod expert_cache;
 /// Fixed device placement and bounded host-mediated boundaries between compute backends.
 pub mod fixed_runtime;
+/// Backend-independent gated-FFN geometry and safe whole-region recognition.
+pub mod ffn;
 pub mod fusion;
 /// llama.cpp's `gguf-split` filename convention — shared by the hub (is the set complete?) and the
 /// GGUF loader (which files make up this model?).

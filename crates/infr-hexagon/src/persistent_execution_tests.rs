@@ -25,6 +25,104 @@ fn gelu_preserves_requested_approximation() {
 }
 
 #[test]
+#[ignore = "requires pinned CPU ABI oracle; complete dense FFN versus engine arithmetic"]
+fn complete_ffn_regions_preserve_clamp_and_combined_weight_semantics() {
+    for rows in [1, 2, 4] {
+        for combined in [false, true] {
+            for act in [Activation::Silu, Activation::Gelu] {
+                let mut g = Graph::new();
+                let f = |n| TensorDesc::new(vec![n], DType::F32);
+                let x = g.input(f(rows * 32));
+                let gate = g.internal(f(rows * if combined { 128 } else { 64 }));
+                let up = g.internal(f(rows * 64));
+                let activated = g.internal(f(rows * 64));
+                let y = g.output(f(rows * 32));
+                let wg = g.weight(f(32 * if combined { 128 } else { 64 }));
+                let wd = g.weight(f(64 * 32));
+                let mut initial = vec![
+                    (
+                        x,
+                        (0..rows * 32)
+                            .map(|i| (i % 13) as f32 * 0.1 - 0.6)
+                            .collect(),
+                    ),
+                    (
+                        wg,
+                        (0..g.desc(wg).numel())
+                            .map(|i| (i % 19) as f32 * 0.01 - 0.09)
+                            .collect(),
+                    ),
+                    (
+                        wd,
+                        (0..64 * 32)
+                            .map(|i| (i % 11) as f32 * 0.01 - 0.05)
+                            .collect(),
+                    ),
+                ];
+                g.push(Op::Linear {
+                    x,
+                    weight: wg,
+                    dst: gate,
+                    m: rows as u32,
+                    in_f: 32,
+                    out_f: if combined { 128 } else { 64 },
+                    w_off: 0,
+                });
+                if combined {
+                    g.push(Op::GatedActFused {
+                        gu: gate,
+                        dst: activated,
+                        rows: rows as u32,
+                        nff: 64,
+                        act,
+                        swiglu_clamp: Some(0.4),
+                    });
+                } else {
+                    let wu = g.weight(f(32 * 64));
+                    initial.push((
+                        wu,
+                        (0..32 * 64).map(|i| (i % 7) as f32 * 0.02 - 0.06).collect(),
+                    ));
+                    g.push(Op::Linear {
+                        x,
+                        weight: wu,
+                        dst: up,
+                        m: rows as u32,
+                        in_f: 32,
+                        out_f: 64,
+                        w_off: 0,
+                    });
+                    g.push(Op::GatedAct {
+                        gate,
+                        up,
+                        dst: activated,
+                        rows: rows as u32,
+                        nff: 64,
+                        act,
+                        up_off: 0,
+                        up_stride: 0,
+                        gate_stride: 0,
+                        gate_block_width: 0,
+                        swiglu_clamp: Some(0.4),
+                    });
+                }
+                g.push(Op::Linear {
+                    x: activated,
+                    weight: wd,
+                    dst: y,
+                    m: rows as u32,
+                    in_f: 64,
+                    out_f: 32,
+                    w_off: 0,
+                });
+                assert_eq!(infr_core::ffn::regions(&g).len(), 1);
+                super::tests::compare(&g, &initial, 2);
+            }
+        }
+    }
+}
+
+#[test]
 fn weight_banks_bound_normal_groups_and_isolate_oversized_tensors() {
     assert!(weight_bank_counts(&[], 128).is_empty());
     assert_eq!(

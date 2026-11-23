@@ -18,6 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "         --device 0 --help --version\n",
             "         --profile --json --prefill-sweep (64/128/256, identical prompt)\n",
             "         --warmup / --no-warmup (sweep defaults to warmup)\n",
+            "         --no-ffn-regions (same-device unfused semantic-region control)\n",
             "Dense text models; fixed NPU placement; F16 KV; no runtime CPU fallback."
         ));
         return Ok(());
@@ -46,7 +47,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let index = option(&args, "--device")
         .unwrap_or_else(|| "0".into())
         .parse::<usize>()?;
-    let backend = PersistentHexagonBackend::open(Path::new(&directory), index)?;
+    let ffn_regions = !args.iter().any(|arg| arg == "--no-ffn-regions");
+    let backend =
+        PersistentHexagonBackend::open(Path::new(&directory), index)?.with_ffn_regions(ffn_regions);
     eprintln!(
         "NPU={} kernel_runtime={} fixed_placement=true runtime_cpu_fallback=false",
         backend.device_name(),
@@ -89,7 +92,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Timings exclude model loading. Never retry a partially executed graph.
         let backend = match first_backend.take() {
             Some(backend) => backend,
-            None => PersistentHexagonBackend::open(Path::new(&directory), index)?,
+            None => PersistentHexagonBackend::open(Path::new(&directory), index)?
+                .with_ffn_regions(ffn_regions),
         };
         let profiler = backend.profiler();
         let mut cfg = Config::default();
@@ -117,6 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let phases = profiler.snapshot();
         let result = serde_json::json!({
             "prefill_rows": rows, "prompt_tokens": stats.n_prompt,
+            "ffn_regions": ffn_regions,
             "prefill_seconds": stats.prompt_secs,
             "prefill_tok_s": stats.n_prompt as f64 / stats.prompt_secs.max(1e-9),
             "decode_tokens": stats.n_gen, "decode_seconds": stats.decode_secs,

@@ -170,6 +170,8 @@ api! {
     ggml_mul: (Handle, Handle, Handle) -> Handle;
     ggml_add: (Handle, Handle, Handle) -> Handle;
     ggml_silu: (Handle, Handle) -> Handle;
+    ggml_swiglu_split: (Handle, Handle, Handle) -> Handle;
+    ggml_geglu_split: (Handle, Handle, Handle) -> Handle;
     ggml_rms_norm: (Handle, Handle, f32) -> Handle;
     ggml_nbytes: (Handle) -> usize;
     ggml_element_size: (Handle) -> usize;

@@ -263,6 +263,7 @@ unsafe impl Send for Executable {}
 struct PersistentPlan {
     owner: Arc<Shared>,
     graph: Graph,
+    ffn_regions: Vec<infr_core::ffn::Region>,
     native: Mutex<Option<Executable>>,
 }
 impl Plan for PersistentPlan {
@@ -359,6 +360,7 @@ pub struct PersistentHexagonBackend {
     workspace: Arc<WorkspacePool>,
     profile: NpuProfiler,
     inner: HexagonBackend,
+    recognize_ffn: bool,
 }
 impl PersistentHexagonBackend {
     /// Small known-answer operator execution, distinct from device discovery and
@@ -445,7 +447,14 @@ impl PersistentHexagonBackend {
             workspace: Arc::default(),
             profile: NpuProfiler::default(),
             inner: HexagonBackend::open(directory, index)?,
+            recognize_ffn: true,
         })
+    }
+    /// Initialization-time diagnostic control. Disabling regions retains the original operator
+    /// lowering on this same device; it does not introduce runtime device fallback.
+    pub fn with_ffn_regions(mut self, enabled: bool) -> Self {
+        self.recognize_ffn = enabled;
+        self
     }
     pub fn device_name(&self) -> &str {
         &self.inner.name
@@ -461,6 +470,7 @@ impl PersistentHexagonBackend {
         Ok(Self {
             workspace: Arc::default(),
             profile: NpuProfiler::default(),
+            recognize_ffn: true,
             inner: HexagonBackend::open_plugin(
                 directory,
                 0,
@@ -748,6 +758,7 @@ fn supported(op: &Op) -> bool {
             | Op::QkNormRope { .. }
             | Op::QkNormMrope { .. }
             | Op::GatedAct { .. }
+            | Op::GatedActFused { .. }
             | Op::Add { .. }
             | Op::AddBias { .. }
             | Op::Scale { .. }
@@ -945,6 +956,11 @@ impl Backend for PersistentHexagonBackend {
         Ok(Box::new(PersistentPlan {
             owner: self.inner.shared.clone(),
             graph: g.clone(),
+            ffn_regions: if self.recognize_ffn {
+                infr_core::ffn::regions(g)
+            } else {
+                Vec::new()
+            },
             native: Mutex::new(None),
         }))
     }
@@ -993,7 +1009,7 @@ impl Backend for PersistentHexagonBackend {
             .collect::<Result<Vec<_>>>()?;
         if native.as_ref().is_none_or(|n| n.ids != ids) {
             *native = None;
-            *native = Some(unsafe { self.lower(&p.graph, b, ids)? });
+            *native = Some(unsafe { self.lower(&p.graph, b, ids, &p.ffn_regions)? });
         }
         let n = native.as_mut().unwrap();
         if let Some(position) = p.graph.retarget_single_decode {
@@ -1025,6 +1041,7 @@ impl Backend for PersistentHexagonBackend {
 
 struct Lower<'a> {
     a: &'a Api,
+    device: Handle,
     c: Handle,
     g: Handle,
     ir: &'a Graph,
@@ -1036,6 +1053,7 @@ struct Lower<'a> {
     views: Vec<PositionView>,
     layouts: Vec<StateLayout>,
     aliasable: Vec<bool>,
+    ffn_activation: bool,
 }
 impl Lower<'_> {
     fn get(&self, id: TensorId) -> Result<Handle> {
@@ -1137,6 +1155,24 @@ impl Lower<'_> {
             Activation::Sigmoid => (self.a.ggml_sigmoid)(self.c, x),
         }
     }
+    unsafe fn gated_product(&self, gate: Handle, up: Handle, act: Activation) -> Handle {
+        // Choose the implementation once at lowering. In particular, preserve a split
+        // implementation if the native device cannot execute this shape as a GLU.
+        let fused = if self.ffn_activation {
+            match act {
+                Activation::Silu => (self.a.ggml_swiglu_split)(self.c, gate, up),
+                Activation::Gelu => (self.a.ggml_geglu_split)(self.c, gate, up),
+                Activation::Sigmoid => null_mut(),
+            }
+        } else {
+            null_mut()
+        };
+        if !fused.is_null() && (self.a.ggml_backend_dev_supports_op)(self.device, fused) {
+            fused
+        } else {
+            (self.a.ggml_mul)(self.c, self.activation(gate, act), up)
+        }
+    }
     #[allow(clippy::too_many_arguments)] // Mirrors the semantic IR operation.
     unsafe fn norm(
         &self,
@@ -1231,7 +1267,13 @@ impl Lower<'_> {
     }
 }
 impl PersistentHexagonBackend {
-    unsafe fn lower(&self, g: &Graph, b: &Bindings, ids: Vec<(u64, u64)>) -> Result<Executable> {
+    unsafe fn lower(
+        &self,
+        g: &Graph,
+        b: &Bindings,
+        ids: Vec<(u64, u64)>,
+        ffn: &[infr_core::ffn::Region],
+    ) -> Result<Executable> {
         let _timer = self.profile.timer(Phase::Lower);
         let a = &self.inner.shared.api;
         let capacity = g.ops.len() * 48 + g.tensors.len() * 3 + 256;
@@ -1260,6 +1302,7 @@ impl PersistentHexagonBackend {
         )?;
         let mut l = Lower {
             a,
+            device: self.inner.shared.device,
             c,
             g: graph,
             ir: g,
@@ -1275,6 +1318,7 @@ impl PersistentHexagonBackend {
                 .iter()
                 .map(|t| t.kind == TensorKind::Internal)
                 .collect(),
+            ffn_activation: false,
         };
         let mut held = Vec::new();
         let mut active = vec![false; g.tensors.len()];
@@ -1392,7 +1436,10 @@ impl PersistentHexagonBackend {
             l.leaves[i] = l.values[i];
             held.push(allocation);
         }
-        for op in &g.ops {
+        let ffn_activations: std::collections::HashSet<_> =
+            ffn.iter().filter_map(|r| r.activation_op).collect();
+        for (index, op) in g.ops.iter().enumerate() {
+            l.ffn_activation = ffn_activations.contains(&index);
             l.op(op)?;
         }
         for (i, t) in g.tensors.iter().enumerate() {
@@ -1768,7 +1815,29 @@ impl Lower<'_> {
                     ga = (a.ggml_clamp)(c, ga, f32::NEG_INFINITY, limit);
                     u = (a.ggml_clamp)(c, u, -limit, limit);
                 }
-                self.value(dst, (a.ggml_mul)(c, self.activation(ga, act), u))?;
+                self.value(dst, self.gated_product(ga, u, act))?;
+            }
+            Op::GatedActFused {
+                gu,
+                dst,
+                rows,
+                nff,
+                act,
+                swiglu_clamp,
+            } => {
+                let input = self.matrix(gu, 2 * nff, rows)?;
+                let stride = 2 * nff as usize * 4;
+                let mut gate = (a.ggml_view_2d)(c, input, nff as i64, rows as i64, stride, 0);
+                let mut up =
+                    (a.ggml_view_2d)(c, input, nff as i64, rows as i64, stride, nff as usize * 4);
+                if let Some(limit) = swiglu_clamp {
+                    if matches!(act, Activation::Sigmoid) {
+                        return Err(fail("invalid sigmoid clamp"));
+                    }
+                    gate = (a.ggml_clamp)(c, gate, f32::NEG_INFINITY, limit);
+                    up = (a.ggml_clamp)(c, up, -limit, limit);
+                }
+                self.value(dst, self.gated_product(gate, up, act))?;
             }
             Op::HeadwiseSigmoidMul {
                 x,
@@ -1856,8 +1925,15 @@ impl Lower<'_> {
             } => {
                 let count = rows as usize * row_stride as usize;
                 let off = pos as usize * row_stride as usize;
-                let source = self.flat(src, count, 0)?;
-                let target = self.flat(cache, count, off)?;
+                let source = self.matrix(src, row_stride, rows)?;
+                let flat_target = self.flat(cache, count, off)?;
+                // Preserve row geometry for the native copy planner. Flattening a large
+                // Prefill block into one row exceeds HTP VTCM despite each KV row fitting.
+                let target = if rows > 1 {
+                    (a.ggml_reshape_2d)(c, flat_target, row_stride as i64, rows as i64)
+                } else {
+                    flat_target
+                };
                 let copy = self.copy_to(source, target);
                 if self.ir.retarget_single_decode.is_some() {
                     self.views.push(PositionView::Write {
