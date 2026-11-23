@@ -1,0 +1,457 @@
+//! Backend-neutral expert supply and ordered execution across routed FFN boundaries.
+//! Uses the existing HostPager/BlockIo; RAM capacity changes neither model semantics
+//! nor the compute backend. A file-backed weight is metadata, never a whole-bank alloc.
+use crate::{
+    backend::Bindings,
+    blockio::{BlockDesc, BlockExtent, BlockIo},
+    hostpager::HostPager,
+    Backend, Buffer, BufferUsage, DType, Error, Graph, Op, Plan, Result, TensorId, TensorKind,
+};
+use std::{
+    any::Any,
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
+
+#[derive(Clone, Debug)]
+pub struct ExpertSource {
+    pub name: String,
+    pub dtype: DType,
+    /// GGUF inner-first matrix dimensions, excluding the expert dimension.
+    pub input: usize,
+    pub output: usize,
+    pub experts: usize,
+    pub extents: Vec<BlockExtent>,
+}
+impl ExpertSource {
+    pub fn bytes(&self) -> usize {
+        self.extents.iter().map(|e| e.len).sum()
+    }
+    pub fn expert_bytes(&self) -> usize {
+        self.bytes() / self.experts
+    }
+    /// Tensor roles, not model or vendor names. Shared experts are ordinary fixed weights.
+    pub fn is_routed(name: &str) -> bool {
+        [
+            "ffn_gate_exps.weight",
+            "ffn_up_exps.weight",
+            "ffn_gate_up_exps.weight",
+            "ffn_down_exps.weight",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+    }
+}
+struct Entry {
+    source: ExpertSource,
+    pool: usize,
+    first: u32,
+}
+struct Pool {
+    pager: HostPager,
+    count: usize,
+}
+pub struct ExpertStore {
+    entries: Vec<Entry>,
+    names: HashMap<String, usize>,
+    pools: Vec<Pool>,
+}
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct ExpertStoreStats {
+    pub cache_bytes: u64,
+    pub payload_bytes: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub reads: u64,
+    pub bytes_read: u64,
+}
+impl ExpertStore {
+    pub fn new(sources: Vec<ExpertSource>, io: Arc<dyn BlockIo>, budget: u64) -> Result<Arc<Self>> {
+        let mut classes = BTreeMap::<usize, usize>::new();
+        let mut total = 0u64;
+        for source in &sources {
+            if source.experts == 0
+                || source.bytes() == 0
+                || !source.bytes().is_multiple_of(source.experts)
+            {
+                return Err(Error::backend("invalid expert source geometry"));
+            }
+            let (block, bytes) = crate::decode_spec::block_layout(source.dtype);
+            let elements = source
+                .input
+                .checked_mul(source.output)
+                .ok_or_else(|| Error::backend("expert geometry overflow"))?;
+            if !elements.is_multiple_of(block) || elements / block * bytes != source.expert_bytes()
+            {
+                return Err(Error::backend(
+                    "expert source does not match quantized matrix size",
+                ));
+            }
+            *classes.entry(source.expert_bytes()).or_default() += source.experts;
+            total = total
+                .checked_add(source.bytes() as u64)
+                .ok_or_else(|| Error::backend("expert payload overflow"))?;
+        }
+        let budget = budget.min(total);
+        let mut slots = BTreeMap::new();
+        let mut remaining = budget;
+        for (&size, &count) in &classes {
+            let share = if total == 0 {
+                0
+            } else {
+                (budget as u128 * size as u128 * count as u128 / total as u128) as u64
+            };
+            let n = (share / size as u64).min(count as u64) as usize;
+            slots.insert(size, n);
+            remaining -= n as u64 * size as u64;
+        }
+        for (&size, &count) in &classes {
+            let n = slots.get_mut(&size).unwrap();
+            let extra = (remaining / size as u64).min((count - *n) as u64) as usize;
+            *n += extra;
+            remaining -= extra as u64 * size as u64;
+        }
+        let mut pools = Vec::new();
+        let mut indices = BTreeMap::new();
+        for (&size, &count) in &classes {
+            let n = slots[&size];
+            indices.insert(size, pools.len());
+            pools.push(Pool {
+                pager: if n == 0 {
+                    HostPager::stream_only(size, io.clone())?
+                } else {
+                    HostPager::new(n, size, io.clone())?
+                },
+                count,
+            });
+        }
+        let mut entries = Vec::new();
+        let mut names = HashMap::new();
+        let mut next = 0u32;
+        for source in sources {
+            if names.insert(source.name.clone(), entries.len()).is_some() {
+                return Err(Error::backend("duplicate expert source"));
+            }
+            let size = source.expert_bytes();
+            let pool = indices[&size];
+            let first = next;
+            for expert in 0..source.experts {
+                let begin = expert * size;
+                let end = begin + size;
+                let mut cursor = 0usize;
+                let mut extents = Vec::new();
+                for extent in &source.extents {
+                    let lo = begin.max(cursor);
+                    let hi = end.min(cursor + extent.len);
+                    if lo < hi {
+                        extents.push(BlockExtent {
+                            offset: extent
+                                .offset
+                                .checked_add((lo - cursor) as u64)
+                                .ok_or_else(|| Error::backend("expert file offset overflow"))?,
+                            len: hi - lo,
+                        });
+                    }
+                    cursor += extent.len;
+                }
+                pools[pool]
+                    .pager
+                    .register(BlockDesc { id: next, extents })?;
+                next = next
+                    .checked_add(1)
+                    .filter(|n| *n != u32::MAX)
+                    .ok_or_else(|| Error::backend("too many expert blocks"))?;
+            }
+            entries.push(Entry {
+                source,
+                pool,
+                first,
+            });
+        }
+        // Fully cached classes are loaded once. Partial classes remain demand-driven;
+        // do not sweep the model just to warm the OS page cache.
+        for entry in &entries {
+            let pool = &pools[entry.pool];
+            if pool.pager.n_slots() == pool.count {
+                for e in 0..entry.source.experts {
+                    drop(
+                        pool.pager
+                            .pin(entry.first + e as u32, crate::pager::Insert::Mru)?,
+                    );
+                }
+            }
+        }
+        Ok(Arc::new(Self {
+            entries,
+            names,
+            pools,
+        }))
+    }
+    pub fn buffer(self: &Arc<Self>, name: &str, owner: u64) -> Option<Box<dyn Buffer>> {
+        let index = *self.names.get(name)?;
+        Some(Box::new(ExpertBuffer {
+            store: self.clone(),
+            index,
+            owner,
+        }))
+    }
+    pub fn stats(&self) -> ExpertStoreStats {
+        let mut s = ExpertStoreStats::default();
+        for p in &self.pools {
+            let n = p.pager.stats();
+            s.cache_bytes += p.pager.arena_bytes() as u64;
+            s.hits += n.pager.hits;
+            s.misses += n.pager.misses;
+            s.reads += n.reads;
+            s.bytes_read += n.bytes_read;
+        }
+        s.payload_bytes = self.entries.iter().map(|e| e.source.bytes() as u64).sum();
+        s
+    }
+}
+pub struct ExpertBuffer {
+    store: Arc<ExpertStore>,
+    index: usize,
+    pub owner: u64,
+}
+impl ExpertBuffer {
+    pub fn source(&self) -> &ExpertSource {
+        &self.store.entries[self.index].source
+    }
+    pub fn read(&self, expert: usize) -> Result<Vec<u8>> {
+        let e = &self.store.entries[self.index];
+        if expert >= e.source.experts {
+            return Err(Error::backend("expert index exceeds source"));
+        }
+        let mut bytes = vec![0; e.source.expert_bytes()];
+        self.store.pools[e.pool]
+            .pager
+            .fill(e.first + expert as u32, &mut bytes)?;
+        Ok(bytes)
+    }
+}
+impl Buffer for ExpertBuffer {
+    fn len_bytes(&self) -> usize {
+        self.source().bytes()
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub enum RoutedPart {
+    Graph(Box<dyn Plan>),
+    Expert(Op),
+}
+pub struct RoutedPlan {
+    pub owner: u64,
+    pub graph: Graph,
+    parts: Vec<RoutedPart>,
+    cross: Vec<(TensorId, Box<dyn Buffer>)>,
+    /// Internal cross-stage storage belongs to this plan, not to bindings.
+    /// Preserve the ordinary plan's atomic execution when callers share it.
+    serial: std::sync::Mutex<()>,
+}
+impl Plan for RoutedPlan {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+impl RoutedPlan {
+    pub fn compile(backend: &dyn Backend, graph: &Graph, owner: u64) -> Result<Self> {
+        let mut sections = Vec::new();
+        let mut begin = 0;
+        for (i, op) in graph.ops.iter().enumerate() {
+            if matches!(op, Op::MoeFfn { .. }) {
+                if begin < i {
+                    sections.push(begin..i);
+                }
+                sections.push(i..i + 1);
+                begin = i + 1;
+            }
+        }
+        if begin < graph.ops.len() {
+            sections.push(begin..graph.ops.len());
+        }
+        let mut uses = vec![None; graph.tensors.len()];
+        let mut shared = vec![false; graph.tensors.len()];
+        for (section, range) in sections.iter().enumerate() {
+            for op in &graph.ops[range.clone()] {
+                let (read, write) = op.io();
+                for id in read.iter().chain(&write) {
+                    let i = id.0 as usize;
+                    if i >= uses.len() {
+                        return Err(Error::backend("routed graph tensor outside declarations"));
+                    }
+                    if uses[i].is_some_and(|old| old != section) {
+                        shared[i] = true;
+                    }
+                    uses[i] = Some(section);
+                }
+            }
+        }
+        let mut base = graph.with_ops(Vec::new());
+        let mut cross = Vec::new();
+        for (i, t) in base.tensors.iter_mut().enumerate() {
+            if t.kind == TensorKind::Internal && shared[i] {
+                let (block, bytes) = crate::decode_spec::block_layout(t.desc.dtype);
+                let count = t.desc.numel();
+                if !count.is_multiple_of(block) {
+                    return Err(Error::backend("cross-stage tensor block shape"));
+                }
+                let b = backend.alloc(count / block * bytes, BufferUsage::Activations)?;
+                t.kind = TensorKind::Input;
+                base.inputs.push(TensorId(i as u32));
+                cross.push((TensorId(i as u32), b));
+            }
+        }
+        let mut parts = Vec::new();
+        for range in sections {
+            let ops = graph.ops[range].to_vec();
+            if ops.len() == 1 && matches!(ops[0], Op::MoeFfn { .. }) {
+                parts.push(RoutedPart::Expert(ops[0].clone()));
+            } else {
+                parts.push(RoutedPart::Graph(backend.compile(&base.with_ops(ops))?));
+            }
+        }
+        Ok(Self {
+            owner,
+            graph: graph.clone(),
+            parts,
+            cross,
+            serial: std::sync::Mutex::new(()),
+        })
+    }
+    pub fn execute(
+        &self,
+        backend: &dyn Backend,
+        bindings: &Bindings,
+        mut expert: impl FnMut(&Op, &Bindings) -> Result<()>,
+    ) -> Result<()> {
+        let _serial = self
+            .serial
+            .lock()
+            .map_err(|_| Error::backend("routed plan execution poisoned"))?;
+        let mut all = bindings.clone();
+        for (id, b) in &self.cross {
+            all.bind(*id, b.as_ref());
+        }
+        for part in &self.parts {
+            match part {
+                RoutedPart::Graph(p) => backend.execute(p.as_ref(), &all)?,
+                RoutedPart::Expert(op) => expert(op, &all)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    struct Io {
+        bytes: Vec<u8>,
+        calls: AtomicU64,
+        fail: AtomicBool,
+    }
+    impl BlockIo for Io {
+        fn read_block(&self, d: &BlockDesc, out: &mut [u8]) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(Error::backend("injected read failure"));
+            }
+            let mut at = 0;
+            for e in &d.extents {
+                out[at..at + e.len]
+                    .copy_from_slice(&self.bytes[e.offset as usize..e.offset as usize + e.len]);
+                at += e.len;
+            }
+            Ok(())
+        }
+    }
+    fn source() -> ExpertSource {
+        ExpertSource {
+            name: "blk.0.ffn_gate_exps.weight".into(),
+            dtype: DType::F32,
+            input: 4,
+            output: 2,
+            experts: 4,
+            extents: vec![
+                BlockExtent { offset: 0, len: 45 },
+                BlockExtent {
+                    offset: 45,
+                    len: 83,
+                },
+            ],
+        }
+    }
+    fn io() -> Arc<Io> {
+        Arc::new(Io {
+            bytes: (0..128).collect(),
+            calls: AtomicU64::new(0),
+            fail: AtomicBool::new(false),
+        })
+    }
+    #[test]
+    fn full_partial_and_stream_only_supply_identical_bytes() {
+        for budget in [0, 32, 64, 127, 128, 1024] {
+            let io = io();
+            let store = ExpertStore::new(vec![source()], io.clone(), budget).unwrap();
+            assert!(store.stats().cache_bytes <= budget.min(128));
+            let before = store.stats().reads;
+            let b = store.buffer("blk.0.ffn_gate_exps.weight", 7).unwrap();
+            let b = b.as_any().downcast_ref::<ExpertBuffer>().unwrap();
+            for _ in 0..3 {
+                for e in [3, 0, 1, 2, 1, 0] {
+                    assert_eq!(b.read(e).unwrap(), io.bytes[e * 32..(e + 1) * 32]);
+                }
+            }
+            assert!(b.read(4).is_err());
+            if budget >= 128 {
+                assert_eq!(before, 4);
+                assert_eq!(store.stats().reads, before);
+            }
+            if budget == 0 {
+                assert_eq!(before, 0);
+                assert_eq!(store.stats().reads, 18);
+            }
+        }
+    }
+    #[test]
+    fn failed_supply_is_not_admitted_and_retries_read() {
+        let io = io();
+        let store = ExpertStore::new(vec![source()], io.clone(), 64).unwrap();
+        let b = store.buffer("blk.0.ffn_gate_exps.weight", 1).unwrap();
+        let b = b.as_any().downcast_ref::<ExpertBuffer>().unwrap();
+        io.fail.store(true, Ordering::Relaxed);
+        assert!(b.read(0).is_err());
+        assert!(b.read(0).is_err());
+        io.fail.store(false, Ordering::Relaxed);
+        assert_eq!(b.read(0).unwrap(), io.bytes[..32]);
+        assert_eq!(b.read(0).unwrap(), io.bytes[..32]);
+    }
+    #[test]
+    fn invalid_sources_are_rejected_before_io() {
+        let io = io();
+        let mut bad = source();
+        bad.output = 3;
+        assert!(ExpertStore::new(vec![bad], io.clone(), 128).is_err());
+        assert!(ExpertStore::new(vec![source(), source()], io.clone(), 128).is_err());
+        assert_eq!(io.calls.load(Ordering::Relaxed), 0);
+    }
+    #[test]
+    fn graph_slice_does_not_retain_old_mutation_summary() {
+        let mut g = Graph::new();
+        let x = g.input(crate::TensorDesc::new(vec![4], DType::F32));
+        g.push(Op::WriteKv {
+            src: x,
+            cache: x,
+            rows: 1,
+            row_stride: 4,
+            pos: 0,
+        });
+        assert!(g.in_place_inputs().contains(&x));
+        assert!(g.with_ops(Vec::new()).in_place_inputs().is_empty());
+    }
+}

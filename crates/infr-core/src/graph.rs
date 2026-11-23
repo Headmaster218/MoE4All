@@ -2352,6 +2352,15 @@ impl Graph {
         Self::default()
     }
 
+    /// Preserve tensor identities and phase metadata while replacing the operation walk.
+    /// Derived liveness must be recomputed; a filled cache cannot describe a sliced graph.
+    pub fn with_ops(&self, ops: Vec<Op>) -> Self {
+        let mut graph = self.clone();
+        graph.ops = ops;
+        graph.in_place_cache = Default::default();
+        graph
+    }
+
     /// The `Input` tensors written IN PLACE by the graph's ops (the KV cache: `WriteKv`'s `cache` and
     /// `Attention`'s `k_cache`/`v_cache`). This is pure graph semantics, so it lives here rather than
     /// being rediscovered per backend: an eager-load backend (like the CPU interpreter) skips loading

@@ -641,6 +641,25 @@ pub trait IdleResourceReclaimer: Send + Sync {
 
 /// A compute device. Implementations: `infr-vulkan`, `infr-cpu`, `infr-metal`.
 pub trait Backend: Send + Sync {
+    /// Opt into the common file-backed expert-source contract. Compute and routing
+    /// remain on this backend; CPU assistance only supplies requested weight bytes.
+    fn accepts_expert_sources(&self) -> bool {
+        false
+    }
+    fn set_expert_sources(
+        &self,
+        _sources: std::sync::Arc<crate::routed_experts::ExpertStore>,
+    ) -> Result<()> {
+        Err(Error::backend(
+            "backend does not accept deferred expert sources",
+        ))
+    }
+    fn bind_expert_source(&self, _name: &str) -> Result<Option<Box<dyn Buffer>>> {
+        Ok(None)
+    }
+    fn expert_source_stats(&self) -> Option<crate::routed_experts::ExpertStoreStats> {
+        None
+    }
     fn name(&self) -> &str;
     fn capabilities(&self) -> Capabilities;
 

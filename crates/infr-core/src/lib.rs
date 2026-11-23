@@ -13,10 +13,10 @@ pub mod decode_spec;
 pub mod error;
 pub mod exec;
 pub mod expert_cache;
-/// Fixed device placement and bounded host-mediated boundaries between compute backends.
-pub mod fixed_runtime;
 /// Backend-independent gated-FFN geometry and safe whole-region recognition.
 pub mod ffn;
+/// Fixed device placement and bounded host-mediated boundaries between compute backends.
+pub mod fixed_runtime;
 pub mod fusion;
 /// llama.cpp's `gguf-split` filename convention — shared by the hub (is the set complete?) and the
 /// GGUF loader (which files make up this model?).
@@ -38,6 +38,8 @@ pub mod platform;
 pub mod prof;
 pub mod progress;
 pub mod resource;
+/// Common routed-expert sources and ordered composite execution for compute backends.
+pub mod routed_experts;
 pub mod shutdown;
 pub mod step_pipeline;
 pub mod tensor;
