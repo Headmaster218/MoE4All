@@ -1085,10 +1085,13 @@ fn prefill_64_128_256_then_decode_preserves_recurrent_sequence() {
 #[ignore = "requires pinned CPU ABI oracle; row-preserving F32 to F16 Prefill KV copies"]
 fn prefill_kv_copy_keeps_rows_and_preserves_unwritten_cache() {
     let native = runtime();
-    for rows in [1usize, 64, 128, 256, 512, 1024] {
+    for (rows, source_dtype) in [1usize, 64, 128, 256, 512, 1024]
+        .into_iter()
+        .flat_map(|rows| [DType::F32, DType::F16].map(|dtype| (rows, dtype)))
+    {
         let width = 64;
         let mut g = Graph::new();
-        let x = g.input(TensorDesc::new(vec![rows * width], DType::F32));
+        let x = g.input(TensorDesc::new(vec![rows * width], source_dtype));
         let cache = g.input(TensorDesc::new(vec![(rows + 5) * width], DType::F16));
         g.push(Op::WriteKv {
             src: x,
@@ -1100,15 +1103,19 @@ fn prefill_kv_copy_keeps_rows_and_preserves_unwritten_cache() {
         let values: Vec<f32> = (0..rows * width)
             .map(|i| (i % 101) as f32 * 0.01 - 0.4)
             .collect();
-        let source = native
-            .alloc(values.len() * 4, BufferUsage::Activations)
-            .unwrap();
+        let input: Vec<u8> = if source_dtype == DType::F16 {
+            values
+                .iter()
+                .flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes())
+                .collect()
+        } else {
+            bytemuck::cast_slice(&values).to_vec()
+        };
+        let source = native.alloc(input.len(), BufferUsage::Activations).unwrap();
         let target = native
             .alloc((rows + 5) * width * 2, BufferUsage::Activations)
             .unwrap();
-        native
-            .upload(source.as_ref(), bytemuck::cast_slice(&values))
-            .unwrap();
+        native.upload(source.as_ref(), &input).unwrap();
         native
             .upload(target.as_ref(), &vec![0u8; target.len_bytes()])
             .unwrap();
@@ -1118,6 +1125,21 @@ fn prefill_kv_copy_keeps_rows_and_preserves_unwritten_cache() {
         let plan = native.compile(&g).unwrap();
         for _ in 0..2 {
             native.execute(plan.as_ref(), &bindings).unwrap();
+            if rows > 1 {
+                let plan = plan.as_any().downcast_ref::<PersistentPlan>().unwrap();
+                let exec = plan.native.lock().unwrap();
+                let exec = exec.as_ref().unwrap();
+                let api = &native.inner.shared.api;
+                let has_update = unsafe {
+                    (0..(api.ggml_graph_n_nodes)(exec.graph)).any(|i| {
+                        let node = (api.ggml_graph_node)(exec.graph, i);
+                        CStr::from_ptr((api.ggml_op_desc)(node))
+                            .to_string_lossy()
+                            .contains("SET_ROWS")
+                    })
+                };
+                assert!(has_update, "Prefill must expose the whole-cache producer");
+            }
             let mut bytes = vec![0u8; target.len_bytes()];
             native.download(target.as_ref(), &mut bytes).unwrap();
             assert!(bytes[..2 * width * 2].iter().all(|&b| b == 0));

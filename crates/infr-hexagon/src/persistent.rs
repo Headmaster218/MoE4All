@@ -2101,8 +2101,41 @@ impl Lower<'_> {
                 row_stride,
                 pos,
             } => {
+                if rows == 0 || row_stride == 0 {
+                    return Err(fail("empty NPU KV write"));
+                }
+                let cache_elements = elements(self.ir, cache)?;
+                let capacity = cache_elements / row_stride as usize;
+                let end = pos
+                    .checked_add(rows)
+                    .ok_or_else(|| fail("KV index overflow"))?;
+                if !cache_elements.is_multiple_of(row_stride as usize)
+                    || capacity > i32::MAX as usize
+                    || end as usize > capacity
+                {
+                    return Err(fail("NPU KV write exceeds cache rows"));
+                }
+                if rows > 1 {
+                    // A row update returns the WHOLE cache with a producer dependency. A
+                    // standalone partial CPY root does not make Attention depend on the
+                    // write: its input is still the original leaf and native scheduling
+                    // may reuse intermediates before all asynchronous consumers drain.
+                    let source = (a.ggml_cast)(c, self.matrix(src, row_stride, rows)?, 0);
+                    let target = self.matrix(cache, row_stride, capacity as u32)?;
+                    let index = (a.ggml_new_tensor)(
+                        c,
+                        native_dtype(DType::I32)?,
+                        1,
+                        [rows as i64].as_ptr(),
+                    );
+                    let indices = (pos..end).flat_map(|p| (p as i32).to_le_bytes()).collect();
+                    self.constants.push((index, indices));
+                    let update = (a.ggml_set_rows)(c, target, source, index);
+                    (a.ggml_build_forward_expand)(self.g, update);
+                    self.values[cache.0 as usize] = update;
+                    return Ok(());
+                }
                 if let Some(index) = self.position_index {
-                    let capacity = elements(self.ir, cache)? / row_stride as usize;
                     // The shared model builder normally supplies F16 RoPE output. SET_ROWS
                     // requires F32 input on HTP and converts it back to the F16 cache itself.
                     let source = (a.ggml_cast)(c, self.matrix(src, row_stride, 1)?, 0);
@@ -2115,14 +2148,7 @@ impl Lower<'_> {
                 let count = rows as usize * row_stride as usize;
                 let off = pos as usize * row_stride as usize;
                 let source = self.matrix(src, row_stride, rows)?;
-                let flat_target = self.flat(cache, count, off)?;
-                // Preserve row geometry for the native copy planner. Flattening a large
-                // Prefill block into one row exceeds HTP VTCM despite each KV row fitting.
-                let target = if rows > 1 {
-                    (a.ggml_reshape_2d)(c, flat_target, row_stride as i64, rows as i64)
-                } else {
-                    flat_target
-                };
+                let target = self.flat(cache, count, off)?;
                 let copy = self.copy_to(source, target);
                 if self.ir.retarget_single_decode.is_some() {
                     self.views.push(PositionView::Write {
