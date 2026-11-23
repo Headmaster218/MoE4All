@@ -125,6 +125,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         profiler.enable(profile);
         let ids = model.encode(&prompt)?;
+        let prompt_token_hash = ids
+            .iter()
+            .flat_map(|id| id.to_le_bytes())
+            .fold(0xcbf29ce484222325u64, |h, byte| {
+                (h ^ byte as u64).wrapping_mul(0x100000001b3)
+            });
         let (generated, stats) =
             model.generate_backend_ids(&mut session, &ids, tokens, None, |_| {})?;
         let text = model.decode(&generated)?;
@@ -135,9 +141,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let phases = profiler.snapshot();
         let result = serde_json::json!({
             "prefill_rows": rows, "prompt_tokens": stats.n_prompt,
+            "prompt_token_hash": format!("{prompt_token_hash:016x}"),
             "ffn_regions": ffn_regions,
             "native_cache": native_cache,
             "host_logits": host_logits,
+            "argmax_verification": verify_argmax,
             "prefill_seconds": stats.prompt_secs,
             "prefill_tok_s": stats.n_prompt as f64 / stats.prompt_secs.max(1e-9),
             "decode_tokens": stats.n_gen, "decode_seconds": stats.decode_secs,
