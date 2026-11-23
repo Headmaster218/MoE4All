@@ -194,6 +194,11 @@ api! {
     ggml_graph_nodes: (Handle) -> *mut Handle;
     ggml_graph_node: (Handle, c_int) -> Handle;
     ggml_mul_mat: (Handle, Handle, Handle) -> Handle;
+    ggml_get_rows: (Handle, Handle, Handle) -> Handle;
+    ggml_argsort_top_k: (Handle, Handle, c_int) -> Handle;
+    ggml_sum_rows: (Handle, Handle) -> Handle;
+    ggml_div: (Handle, Handle, Handle) -> Handle;
+    ggml_sqrt: (Handle, Handle) -> Handle;
     ggml_mul: (Handle, Handle, Handle) -> Handle;
     ggml_add: (Handle, Handle, Handle) -> Handle;
     ggml_silu: (Handle, Handle) -> Handle;

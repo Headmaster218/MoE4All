@@ -1155,3 +1155,137 @@ fn prefill_kv_copy_keeps_rows_and_preserves_unwritten_cache() {
         }
     }
 }
+#[test]
+#[ignore = "requires pinned CPU ABI oracle; routed FFN is not a hardware performance test"]
+fn routed_ffn_grouping_and_order_match_common_cpu_semantics() {
+    use infr_core::{graph::MoeGating, Activation, DType, Graph, Op, TensorDesc};
+    for rows in [1, 3] {
+        for (gating, before, fused) in [
+            (MoeGating::Softmax, false, false),
+            (MoeGating::Sigmoid, true, false),
+            (MoeGating::SqrtSoftplus, false, true),
+        ] {
+            let mut g = Graph::new();
+            let f = |n| TensorDesc::new(vec![n], DType::F32);
+            let x = g.input(f(rows * 32));
+            let router = g.weight(f(32 * 4));
+            let scratch = g.internal(f(rows * 32));
+            let y = g.output(f(rows * 32));
+            let gate = g.weight(f(4 * 32 * 64 * if fused { 2 } else { 1 }));
+            let up = if fused {
+                gate
+            } else {
+                g.weight(f(4 * 32 * 64))
+            };
+            let down = g.weight(f(4 * 64 * 32));
+            g.push(Op::Scale {
+                x,
+                dst: scratch,
+                s: 0.9,
+                n: (rows * 32) as u32,
+            });
+            g.push(Op::MoeFfn {
+                x: scratch,
+                router_x: scratch,
+                router,
+                gate_exps: gate,
+                up_exps: up,
+                down_exps: down,
+                down_scale: None,
+                fused_gate_up: fused,
+                dst: scratch,
+                ne: 32,
+                n_expert: 4,
+                n_used: 2,
+                n_ff_exp: 64,
+                scale: 0.8,
+                act: Activation::Silu,
+                swiglu_clamp: (!before).then_some(0.4),
+                gating,
+                norm_w: !before,
+                weight_before: before,
+                ep_band: None,
+                exp_probs_b: None,
+                n_expert_groups: 0,
+                n_expert_groups_used: 0,
+                expert_ids: None,
+            });
+            g.push(Op::Add {
+                a: scratch,
+                b: x,
+                dst: y,
+                n: (rows * 32) as u32,
+            });
+            let mut init = Vec::new();
+            for (id, seed) in [(x, 3), (router, 7), (gate, 11), (up, 13), (down, 17)] {
+                if init.iter().any(|(old, _)| *old == id) {
+                    continue;
+                }
+                init.push((
+                    id,
+                    (0..g.desc(id).numel())
+                        .map(|i| ((i * seed % 29) as f32 - 14.) * 0.01)
+                        .collect(),
+                ));
+            }
+            super::tests::compare(&g, &init, 2);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires explicit MoE GGUF and pinned CPU ABI oracle"]
+fn full_moe_cached_and_streamed_sessions_match_shared_cpu_runner() {
+    let path = std::env::var_os("INFR_NPU_MOE_MODEL_TEST").expect("explicit MoE model path");
+    let mut results = Vec::new();
+    for cache in [Some(1024u64), Some(0), None] {
+        let mut cfg = infr_core::config::Config::default();
+        cfg.device.ubatch = Some(8);
+        cfg.device.ubatch_specified = true;
+        cfg.device.threads = Some(4);
+        cfg.sampling.temp = 0.;
+        cfg.paging.dram = cache.map(|n| infr_core::SizeSpec::Bytes(n * 1024 * 1024));
+        cfg.kv.type_k = Some(DType::F16);
+        cfg.kv.type_v = Some(DType::F16);
+        let cfg = Arc::new(cfg);
+        let backend: Box<dyn Backend> = if cache.is_some() {
+            Box::new(runtime())
+        } else {
+            Box::new(infr_cpu::CpuBackend::new_with(cfg.clone()))
+        };
+        let model = infr_llama::SeamModel::load_with(Path::new(&path), None, cfg).unwrap();
+        let mut session = model.backend_session(backend, 128).unwrap();
+        let before = session.expert_source_stats();
+        let mut runs = Vec::new();
+        for prompt in [
+            "The capital of France is",
+            "Hello",
+            "The capital of France is",
+        ] {
+            let ids = model.encode(prompt).unwrap();
+            let (out, _) = model
+                .generate_backend_ids(&mut session, &ids, 3, None, |_| {})
+                .unwrap();
+            runs.push(out);
+        }
+        if let Some(before) = before {
+            let after = session.expert_source_stats().unwrap();
+            if cache == Some(0) {
+                assert_eq!(after.cache_bytes, 0);
+                assert!(after.reads > before.reads);
+            } else {
+                assert_eq!(after.cache_bytes, after.payload_bytes);
+                assert_eq!(before.reads, after.reads);
+            }
+        }
+        results.push(runs);
+    }
+    assert_eq!(
+        results[0], results[1],
+        "changing supply tiers changed greedy tokens"
+    );
+    assert_eq!(
+        results[0], results[2],
+        "MoE backend model semantics differ from common CPU runner"
+    );
+}

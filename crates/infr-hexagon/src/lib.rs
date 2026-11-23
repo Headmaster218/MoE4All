@@ -1,12 +1,13 @@
 //! Native Hexagon execution via the upstream FastRPC/HVX/HMX kernel runtime.
 //! No QNN conversion, CPU compute fallback, or runtime device reassignment.
-//! Initial coverage is dense FFN segments; unsupported semantics fail at compile.
+//! Dense and routed FFN semantics share the engine model/session infrastructure.
+//! Unsupported semantics fail explicitly, without runtime device reassignment.
 mod ffi;
 mod native_cache;
 mod persistent;
 mod profile;
-pub use profile::{NpuExecutionStats, NpuProfiler};
 pub use persistent::PersistentHexagonBackend;
+pub use profile::{NpuExecutionStats, NpuProfiler};
 
 use ffi::{Api, Handle, InitParams};
 use infr_core::{

@@ -3,6 +3,8 @@
 use super::*;
 use crate::profile::Phase;
 use std::ptr::null_mut;
+#[path = "moe.rs"]
+mod moe;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum StateLayout {
@@ -392,7 +394,7 @@ impl Plan for PersistentPlan {
                 | Op::DeltaNet { rows: m, .. }
                     if m != 1 =>
                 {
-                    return Ok(false)
+                    return Ok(false);
                 }
                 _ => {}
             }
@@ -425,6 +427,7 @@ pub struct PersistentHexagonBackend {
     workspace: Arc<WorkspacePool>,
     profile: NpuProfiler,
     inner: HexagonBackend,
+    expert_sources: Mutex<Option<Arc<infr_core::routed_experts::ExpertStore>>>,
     recognize_ffn: bool,
     prepare_native: bool,
     verify_argmax: bool,
@@ -514,6 +517,7 @@ impl PersistentHexagonBackend {
             workspace: Arc::default(),
             profile: NpuProfiler::default(),
             inner: HexagonBackend::open(directory, index)?,
+            expert_sources: Mutex::new(None),
             recognize_ffn: true,
             prepare_native: false,
             verify_argmax: false,
@@ -564,6 +568,7 @@ impl PersistentHexagonBackend {
                 },
                 "CPU",
             )?,
+            expert_sources: Mutex::new(None),
         })
     }
     fn own<'a>(&self, b: &'a dyn Buffer) -> Result<&'a PersistentBuffer> {
@@ -842,6 +847,7 @@ fn supported(op: &Op) -> bool {
             | Op::QkNormMrope { .. }
             | Op::GatedAct { .. }
             | Op::GatedActFused { .. }
+            | Op::MoeSharedExpertAdd { .. }
             | Op::Add { .. }
             | Op::AddBias { .. }
             | Op::Scale { .. }
@@ -869,6 +875,34 @@ fn supported(op: &Op) -> bool {
     )
 }
 impl Backend for PersistentHexagonBackend {
+    fn accepts_expert_sources(&self) -> bool {
+        true
+    }
+    fn set_expert_sources(
+        &self,
+        sources: Arc<infr_core::routed_experts::ExpertStore>,
+    ) -> Result<()> {
+        let mut current = self
+            .expert_sources
+            .lock()
+            .map_err(|_| fail("expert source lock poisoned"))?;
+        if current.is_some() {
+            return Err(fail("expert sources already configured"));
+        }
+        *current = Some(sources);
+        Ok(())
+    }
+    fn bind_expert_source(&self, name: &str) -> Result<Option<Box<dyn Buffer>>> {
+        Ok(self
+            .expert_sources
+            .lock()
+            .map_err(|_| fail("expert source lock poisoned"))?
+            .as_ref()
+            .and_then(|s| s.buffer(name, self.inner.shared.id)))
+    }
+    fn expert_source_stats(&self) -> Option<infr_core::routed_experts::ExpertStoreStats> {
+        self.expert_sources.lock().ok()?.as_ref().map(|s| s.stats())
+    }
     fn release_transient_runtime(&self) {
         let _gate = self
             .inner
@@ -1031,13 +1065,22 @@ impl Backend for PersistentHexagonBackend {
             storage(t.desc.dtype, elements(g, TensorId(i as u32))?)?;
         }
         for op in &g.ops {
-            if !supported(op) {
+            if let Op::MoeFfn { .. } = op {
+                moe::validate(op)?;
+            } else if !supported(op) {
                 return Err(fail(format!("NPU operator not implemented: {op:?}")));
             }
             let (read, write) = op.io();
             for id in read.iter().chain(&write) {
                 elements(g, *id)?;
             }
+        }
+        if g.ops.iter().any(|op| matches!(op, Op::MoeFfn { .. })) {
+            return Ok(Box::new(infr_core::routed_experts::RoutedPlan::compile(
+                self,
+                g,
+                self.inner.shared.id,
+            )?));
         }
         Ok(Box::new(PersistentPlan {
             owner: self.inner.shared.clone(),
@@ -1052,6 +1095,24 @@ impl Backend for PersistentHexagonBackend {
         }))
     }
     fn execute(&self, p: &dyn Plan, b: &Bindings) -> Result<()> {
+        if let Some(p) = p
+            .as_any()
+            .downcast_ref::<infr_core::routed_experts::RoutedPlan>()
+        {
+            if p.owner != self.inner.shared.id {
+                return Err(fail("foreign routed plan"));
+            }
+            self.healthy()?;
+            let result = p.execute(self, b, |op, bindings| {
+                self.execute_moe(op, &p.graph, bindings)
+            });
+            // Prefixes may already have updated KV/recurrent state. A supply
+            // or native error cannot authorize replay of that partial forward.
+            if result.is_err() {
+                self.inner.shared.failed.store(true, Ordering::Release);
+            }
+            return result;
+        }
         let p = p
             .as_any()
             .downcast_ref::<PersistentPlan>()
@@ -1068,13 +1129,20 @@ impl Backend for PersistentHexagonBackend {
             .native
             .lock()
             .map_err(|_| fail("NPU plan lock poisoned"))?;
+        let mut active = vec![false; p.graph.tensors.len()];
+        for op in &p.graph.ops {
+            let (read, write) = op.io();
+            for id in read.iter().chain(&write) {
+                active[id.0 as usize] = true;
+            }
+        }
         let ids = p
             .graph
             .tensors
             .iter()
             .enumerate()
             .map(|(i, t)| {
-                if t.kind == TensorKind::Internal {
+                if t.kind == TensorKind::Internal || !active[i] {
                     Ok((0, 0))
                 } else {
                     b.get(TensorId(i as u32))
@@ -1907,6 +1975,21 @@ impl Lower<'_> {
                     dst,
                     (a.ggml_add)(c, self.matrix(x, n, rows)?, self.flat(bias, n as usize, 0)?),
                 )?;
+            }
+            Op::MoeSharedExpertAdd {
+                moe,
+                shexp,
+                gate,
+                dst,
+                rows,
+                n,
+            } => {
+                let shared = (a.ggml_mul)(
+                    c,
+                    self.matrix(shexp, n, rows)?,
+                    (a.ggml_sigmoid)(c, self.matrix(gate, 1, rows)?),
+                );
+                self.value(dst, (a.ggml_add)(c, self.matrix(moe, n, rows)?, shared))?;
             }
             Op::MulVec {
                 x,
