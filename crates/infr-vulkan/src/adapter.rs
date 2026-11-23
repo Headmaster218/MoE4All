@@ -3286,11 +3286,10 @@ fn graph_fusion_cfg(fuse_add: bool) -> infr_core::fusion::FusionCfg<'static> {
             enabled: fuse_add,
         }),
         rmsnorm_linear: None,
-        // F1c's `MoeFfn → Add` fold is un-planned on every live backend: this adapter's MoE lowering accumulates
-        // the experts through its own `moe_accumulate`, which has no residual epilogue, so the
-        // pattern stays un-planned here and Vulkan dispatches the standalone `Add` exactly as
-        // before.
-        moe_add: None,
+        moe_add: Some(infr_core::fusion::MoeAddCfg {
+            experts_ok: &|_, _, _| true,
+            enabled: fuse_add,
+        }),
         kv_write: true,
     }
 }
@@ -10660,9 +10659,11 @@ fn lower_op(
             // correct for any `rows`, just without the batched path's cross-token weight-bank
             // reuse (a real perf cost for large-batch MoE prefill on such hardware).
             if paged_mmq_selected(graph, op, moe_small_m_threshold(be_), be_.caps().i8_dot) {
-                return moe_compute::record_resident_mmq(
-                    be_, graph, op, rec, scratch, bindings, pool,
-                );
+                moe_compute::record_resident_mmq(be_, graph, op, rec, scratch, bindings, pool)?;
+                if let Some(&(residual, output)) = fused_add.get(&op_idx) {
+                    rec.add(r(residual)?, r(*dst)?, r(output)?, rows * ne);
+                }
+                return Ok(());
             }
             // ── SMALL-m fast path (`rows` ≤ `moe_small_m_threshold()`, covering decode's rows==1
             // AND tiny prefill chunks like `pp4`): the batched path above pays a near-fixed
@@ -10887,6 +10888,7 @@ fn lower_op(
                 )?;
             }
             ffn.down(buffers, project)?;
+            let epilogue = fused_add.get(&op_idx).copied();
             moe_compute::accumulate(
                 rec,
                 ybuf.get(pool),
@@ -10894,7 +10896,8 @@ fn lower_op(
                 ids.get(pool),
                 down_scale.map(&r).transpose()?,
                 None,
-                r(*dst)?,
+                r(epilogue.map_or(*dst, |(_, output)| output))?,
+                epilogue.map(|(residual, _)| r(residual)).transpose()?,
                 ne,
                 n_used,
                 rows,
@@ -11346,7 +11349,8 @@ fn record_decode_replay(
         &plan.skip,
     )?;
     let fused_kv_write = plan.kv_write;
-    let fused_add = plan.linear_add;
+    let mut fused_add = plan.linear_add;
+    fused_add.extend(plan.moe_add);
     let mut skip_op = plan.skip;
     skip_op.extend(fused_q8_kv_write.keys().map(|&i| i + 1));
     skip_op.extend(fused_q8_segmented_write.keys().map(|&i| i + 1));
@@ -11360,6 +11364,9 @@ fn record_decode_replay(
     );
 
     let shared_ops = analysis.shared_fusions(be_, graph, &scratch, bindings, &mut skip_op)?;
+    for index in shared_ops.keys() {
+        fused_add.remove(index);
+    }
 
     let mut transient: Vec<Box<dyn Buffer>> = Vec::new();
     let mut dyn_args: Vec<DynAttnCtx> = Vec::new();
@@ -12398,6 +12405,14 @@ impl GraphSetupAnalysis {
             token_rows_match,
             fusions: std::array::from_fn(|add| {
                 let mut plan = infr_core::fusion::plan_fusions(graph, &graph_fusion_cfg(add != 0));
+                // Larger Prefill uses bucket/scatter reduction, not the small-row epilogue.
+                // Keep its original Add instead of skipping an unsupported producer's consumer.
+                plan.moe_add.retain(|&index, _| {
+                    let small = matches!(&graph.ops[index], Op::MoeFfn { x, ne, .. }
+                        if *ne > 0 && graph.desc(*x).numel() / *ne as usize <= MOE_HIT_FIRST_MAX_ROWS);
+                    if !small { plan.skip.remove(&(index + 1)); }
+                    small
+                });
                 // Independent sequences have separate cache bindings. This is a graph fact,
                 // shared by ordinary, prepared and replay analysis rather than reinterpreted.
                 if graph.independent_rows {
@@ -12683,7 +12698,8 @@ impl StageSetup {
             &RopeMode::Static(&rope_pos),
             &plan.skip,
         )?;
-        let fused_add = plan.linear_add;
+        let mut fused_add = plan.linear_add;
+        fused_add.extend(plan.moe_add);
         let mut skip_op = plan.skip;
         skip_op.extend(fused_q8_kv_write.keys().map(|&i| i + 1));
         skip_op.extend(fused_q8_segmented_write.keys().map(|&i| i + 1));
@@ -12695,6 +12711,9 @@ impl StageSetup {
         let setup_part_t0 = infr_core::pager_profile::start();
         let paged_moe_shared =
             analysis.shared_fusions(be_, graph, scratch, bindings, &mut skip_op)?;
+        for index in paged_moe_shared.keys() {
+            fused_add.remove(index);
+        }
         if let Some(elapsed) = infr_core::pager_profile::elapsed(setup_part_t0) {
             infr_core::pager_profile::record_backend_setup_part(
                 infr_core::pager_profile::BackendSetupKind::PagedMoeScan,
@@ -14780,6 +14799,7 @@ fn execute_static_walk(
                                     &mut rec,
                                     pstream,
                                     paged_moe_shared.get(&op_idx).copied(),
+                                    fused_add.get(&op_idx).copied(),
                                 )?;
                                 if pstream.guarded_retire_after_submit.is_none() {
                                     if let Some(chunk) = resident_chunk
@@ -20220,6 +20240,7 @@ fn execute_paged_moe<'a>(
     rec: &mut Option<Recorder<'a>>,
     ps: &mut PagedStream,
     shared: Option<PagedMoeShared>,
+    epilogue: Option<(TensorId, TensorId)>,
 ) -> Result<u32> {
     use crate::pager::buffer_identity;
     let Op::MoeFfn {
@@ -20291,6 +20312,12 @@ fn execute_paged_moe<'a>(
     let shared_mask = shared.map_or(0, |_| 1u32 << n_used);
     let all_active_mask = routed_mask | shared_mask;
     let r = |id: TensorId| resolve(scratch, bindings, id);
+    let final_dst = epilogue.map_or(*dst, |(_, output)| output);
+    let residual_buffer = epilogue.map(|(residual, _)| r(residual)).transpose()?;
+    if shared.is_some() && epilogue.is_some() {
+        return Err(be("shared expert and residual epilogues overlap"));
+    }
+
     let shared_wgate = shared.map(|s| r(s.wgate)).transpose()?;
     let shared_wup = shared.map(|s| r(s.wup)).transpose()?;
     let shared_wdown = shared.map(|s| r(s.wdown)).transpose()?;
@@ -21198,8 +21225,9 @@ fn execute_paged_moe<'a>(
             if let Some(sh) = shared {
                 r(sh.dst)?
             } else {
-                r(*dst)?
+                r(final_dst)?
             },
+            residual_buffer,
             ne,
             n_used,
             rows,
@@ -21359,6 +21387,11 @@ fn execute_paged_moe<'a>(
             pool[&wts].as_ref(),
             down_scale.map(&r).transpose()?,
         )? {
+            if let Some((residual, output)) = epilogue {
+                rec.as_ref()
+                    .unwrap()
+                    .add(r(residual)?, r(*dst)?, r(output)?, rows * ne);
+            }
             return Ok(current_layer);
         }
     }
@@ -22108,6 +22141,11 @@ fn execute_paged_moe<'a>(
             n_expert,
         )?;
         drop(guard);
+        if let Some((residual, output)) = epilogue {
+            rec.as_ref()
+                .unwrap()
+                .add(r(residual)?, r(*dst)?, r(output)?, rows * ne);
+        }
         if layer_stream {
             prefetch_next_moe_layer(be_, rec, ps, pool, gate_id, graph.prefill_next_chunk)?;
         }
@@ -22311,7 +22349,7 @@ fn execute_paged_moe<'a>(
     let rec2 = rec.as_ref().expect("segment always Some between ops");
     let dstb = match shared {
         Some(shared) => r(shared.dst)?,
-        None => r(*dst)?,
+        None => r(final_dst)?,
     };
     if let (Some(shared), Some((result, slot))) = (shared, host_cpu_result) {
         rec2.moe_accumulate_shared_cpu(
@@ -22333,6 +22371,7 @@ fn execute_paged_moe<'a>(
             down_scale.map(&r).transpose()?,
             shared.and_then(|sh| sh.gate).map(&r).transpose()?,
             dstb,
+            residual_buffer,
             ne,
             n_used,
             rows,
@@ -22392,6 +22431,157 @@ mod retarget_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "manual paired GPU module timing; not an assertion about end-to-end throughput"]
+    fn moe_residual_epilogue_paired_timing() {
+        use super::*;
+        let backend = VulkanBackend::new().unwrap();
+        for ne in [2048, 5120] {
+            for rows in [1, 2, 4, 8] {
+                let used = 8;
+                let alloc = |n| {
+                    let b = backend.alloc(n * 4, BufferUsage::Activations).unwrap();
+                    backend
+                        .upload(b.as_ref(), &0.125f32.to_le_bytes().repeat(n))
+                        .unwrap();
+                    b
+                };
+                let down = alloc(rows * used * ne);
+                let weights = alloc(rows * used);
+                let ids = alloc(rows * used);
+                let residual = alloc(rows * ne);
+                let output = alloc(rows * ne);
+                let temporary = alloc(rows * ne);
+                let bench = |fused: bool| {
+                    let rec = backend.recorder().unwrap();
+                    let repeats = 128;
+                    for _ in 0..repeats {
+                        if fused {
+                            rec.moe_accumulate_epilogue(
+                                down.as_ref(),
+                                weights.as_ref(),
+                                ids.as_ref(),
+                                None,
+                                Some(residual.as_ref()),
+                                output.as_ref(),
+                                ne,
+                                used,
+                                rows,
+                                false,
+                            );
+                        } else {
+                            rec.zero(temporary.as_ref(), rows * ne);
+                            rec.moe_accumulate(
+                                down.as_ref(),
+                                weights.as_ref(),
+                                temporary.as_ref(),
+                                ne,
+                                used,
+                                rows,
+                                false,
+                            );
+                            rec.add(
+                                temporary.as_ref(),
+                                residual.as_ref(),
+                                output.as_ref(),
+                                rows * ne,
+                            );
+                        }
+                    }
+                    let start = std::time::Instant::now();
+                    rec.finish().unwrap();
+                    start.elapsed().as_secs_f64() * 1e6 / repeats as f64
+                };
+                let _ = (bench(false), bench(true));
+                let mut samples = [Vec::new(), Vec::new()];
+                for fused in [false, true, true, false, false, true] {
+                    samples[usize::from(fused)].push(bench(fused));
+                }
+                for sample in &mut samples {
+                    sample.sort_by(f64::total_cmp);
+                }
+                println!(
+                    "moe_residual_epilogue,ne={ne},rows={rows},split_us={:.3},fused_us={:.3}",
+                    samples[0][1], samples[1][1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU; ordered reduction, residual, scale and tail coverage"]
+    fn moe_epilogue_matches_ordered_host_reduction() {
+        use super::*;
+        let backend = VulkanBackend::new().unwrap();
+        for rows in [1, 2, 4, 8] {
+            let (ne, used) = (257, 4);
+            let down: Vec<f32> = (0..rows * used * ne)
+                .map(|i| (i as f32 * 0.07).sin())
+                .collect();
+            let weights: Vec<f32> = (0..rows * used)
+                .map(|i| 0.1 + (i % 4) as f32 * 0.05)
+                .collect();
+            let ids: Vec<u32> = (0..rows * used).map(|i| (i % 4) as u32).collect();
+            let scales = [0.5f32, 1.2, -0.7, 0.9];
+            let residual: Vec<f32> = (0..rows * ne)
+                .map(|i| (i % 19) as f32 * 0.02 - 0.1)
+                .collect();
+            let input = |data: &[u8]| {
+                let b = backend.alloc(data.len(), BufferUsage::Activations).unwrap();
+                backend.upload(b.as_ref(), data).unwrap();
+                b
+            };
+            let db = input(bytemuck::cast_slice(&down));
+            let wb = input(bytemuck::cast_slice(&weights));
+            let ib = input(bytemuck::cast_slice(&ids));
+            let sb = input(bytemuck::cast_slice(&scales));
+            let rb = input(bytemuck::cast_slice(&residual));
+            let output = backend
+                .alloc(rows * ne * 4, BufferUsage::Activations)
+                .unwrap();
+            for flags in 0..8u32 {
+                let rec = backend.recorder().unwrap();
+                rec.moe_accumulate_epilogue(
+                    db.as_ref(),
+                    wb.as_ref(),
+                    ib.as_ref(),
+                    (flags & 2 != 0).then_some(sb.as_ref()),
+                    (flags & 4 != 0).then_some(rb.as_ref()),
+                    output.as_ref(),
+                    ne,
+                    used,
+                    rows,
+                    flags & 1 != 0,
+                );
+                rec.finish().unwrap();
+                let mut got = vec![0f32; rows * ne];
+                backend
+                    .download(output.as_ref(), bytemuck::cast_slice_mut(&mut got))
+                    .unwrap();
+                for row in 0..rows {
+                    for i in 0..ne {
+                        let mut want = 0f32;
+                        for slot in 0..used {
+                            let at = row * used + slot;
+                            let mut weight = if flags & 1 != 0 { 1. } else { weights[at] };
+                            if flags & 2 != 0 {
+                                weight *= scales[ids[at] as usize];
+                            }
+                            want += weight * down[at * ne + i];
+                        }
+                        if flags & 4 != 0 {
+                            want += residual[row * ne + i];
+                        }
+                        assert!(
+                            (got[row * ne + i] - want).abs() < 0.00001,
+                            "rows={rows} flags={flags} i={i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The router's tiled-GEMM tier stores whole 64-row C tiles (the padded-dst convention every
     /// prefill GEMM follows), so the logits buffer has to grow with it — but ONLY then; the GEMV
     /// tiers must keep the exact row count they always had.
@@ -28969,6 +29159,16 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan-capable GPU"]
     fn moe_ffn_graph_matches_host() {
+        moe_ffn_graph_check(false);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU; complete MoE residual epilogue"]
+    fn moe_ffn_residual_graph_matches_host() {
+        moe_ffn_graph_check(true);
+    }
+
+    fn moe_ffn_graph_check(residual: bool) {
         let Ok(be_) = VulkanBackend::new() else {
             return; // no GPU — self-skip
         };
@@ -28993,7 +29193,7 @@ mod tests {
         let dot = |w: &[f32], v: &[f32]| w.iter().zip(v).map(|(a, b)| a * b).sum::<f32>();
         let silu = |z: f32| z / (1.0 + (-z).exp());
 
-        for &rows in &[1usize, 4usize] {
+        for &rows in &[1usize, 2usize, 4usize, 8usize] {
             let x: Vec<f32> = (0..rows * ne).map(|i| f(i, 0.11) + 0.05).collect();
             let mut want = vec![0f32; rows * ne];
             for t in 0..rows {
@@ -29033,7 +29233,11 @@ mod tests {
             let gi = g.weight(TensorDesc::new(vec![n_expert, nff, ne], DType::Q8_0));
             let ui = g.weight(TensorDesc::new(vec![n_expert, nff, ne], DType::Q8_0));
             let di = g.weight(TensorDesc::new(vec![n_expert, ne, nff], DType::Q8_0));
-            let yi = g.output(TensorDesc::new(vec![rows, ne], DType::F32));
+            let yi = if residual {
+                g.internal(TensorDesc::new(vec![rows, ne], DType::F32))
+            } else {
+                g.output(TensorDesc::new(vec![rows, ne], DType::F32))
+            };
             g.push(Op::MoeFfn {
                 x: xi,
                 router_x: xi,
@@ -29060,6 +29264,25 @@ mod tests {
                 swiglu_clamp: None,
                 expert_ids: None,
             });
+            let final_y = if residual {
+                let out = g.output(TensorDesc::new(vec![rows * ne], DType::F32));
+                g.push(Op::Add {
+                    a: yi,
+                    b: xi,
+                    dst: out,
+                    n: (rows * ne) as u32,
+                });
+                for (expected, value) in want.iter_mut().zip(&x) {
+                    *expected += value;
+                }
+                assert_eq!(
+                    GraphSetupAnalysis::analyze(&g).fusions(true).moe_add.len(),
+                    1
+                );
+                out
+            } else {
+                yi
+            };
             let mk = |bytes: &[u8], usage| {
                 let b = be_.alloc(bytes.len(), usage).unwrap();
                 be_.upload(b.as_ref(), bytes).unwrap();
@@ -29078,7 +29301,7 @@ mod tests {
             bind.bind(gi, gb.as_ref());
             bind.bind(ui, ub.as_ref());
             bind.bind(di, db.as_ref());
-            bind.bind(yi, yb.as_ref());
+            bind.bind(final_y, yb.as_ref());
             be_.execute(plan.as_ref(), &bind).unwrap();
             let mut got = vec![0f32; rows * ne];
             be_.download(yb.as_ref(), bytemuck::cast_slice_mut(&mut got))

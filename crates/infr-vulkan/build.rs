@@ -3392,6 +3392,7 @@ fn main() {
             &["-DNR=8"],
         ),
         ("moe_accumulate", "moe_accumulate", &[]),
+        ("moe_accumulate_epilogue", "moe_accumulate_epilogue", &[]),
         ("moe_accumulate_scaled", "moe_accumulate_scaled", &[]),
         ("moe_accumulate_shared", "moe_accumulate_shared", &[]),
         (

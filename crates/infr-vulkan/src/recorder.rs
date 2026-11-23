@@ -18517,6 +18517,52 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Write a complete routed result, optionally with its residual, without an initial clear.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_accumulate_epilogue(
+        &self,
+        down: &dyn Buffer,
+        wts: &dyn Buffer,
+        ids: &dyn Buffer,
+        scale: Option<&dyn Buffer>,
+        residual: Option<&dyn Buffer>,
+        output: &dyn Buffer,
+        ne: usize,
+        used: usize,
+        rows: usize,
+        prescaled: bool,
+    ) {
+        let kernel = self.kernel(
+            "moe_accumulate_epilogue",
+            crate::gemm::moe_accumulate_epilogue_spv(),
+            6,
+            12,
+        );
+        let flags = u32::from(prescaled)
+            | (u32::from(scale.is_some()) << 1)
+            | (u32::from(residual.is_some()) << 2);
+        let mut push = [0u8; 12];
+        for (i, value) in [ne as u32, used as u32, flags].into_iter().enumerate() {
+            push[i * 4..i * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        self.dispatch3(
+            kernel,
+            &[
+                Self::vkb(down),
+                Self::vkb(wts),
+                Self::vkb(ids),
+                Self::vkb(scale.unwrap_or(output)),
+                Self::vkb(residual.unwrap_or(output)),
+                Self::vkb(output),
+            ],
+            1,
+            &push,
+            (ne as u32).div_ceil(64),
+            rows as u32,
+            1,
+        );
+    }
+
     /// Reduce routed slots in their original order, then add the sigmoid-gated final shared slot.
     /// Unlike the old `moe_accumulate` + `moe_shared_expert_add` pair, this writes `hidden` once.
     #[allow(clippy::too_many_arguments)]

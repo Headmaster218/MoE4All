@@ -620,20 +620,19 @@ pub(super) fn accumulate(
     down_scale: Option<&dyn Buffer>,
     shared_gate: Option<&dyn Buffer>,
     output: &dyn Buffer,
+    residual: Option<&dyn Buffer>,
     ne: usize,
     used: usize,
     rows: usize,
     prescaled: bool,
 ) {
     if let Some(gate) = shared_gate {
+        debug_assert!(residual.is_none());
         rec.moe_accumulate_shared(projected, weights, gate, output, ne, used, rows);
     } else {
-        rec.zero(output, rows * ne);
-        if let Some(scale) = down_scale {
-            rec.moe_accumulate_scaled(projected, weights, ids, scale, output, ne, used, rows);
-        } else {
-            rec.moe_accumulate(projected, weights, output, ne, used, rows, prescaled);
-        }
+        rec.moe_accumulate_epilogue(
+            projected, weights, ids, down_scale, residual, output, ne, used, rows, prescaled,
+        );
     }
 }
 

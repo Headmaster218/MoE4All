@@ -1,0 +1,25 @@
+#version 460
+// One ordered reduction, optionally followed by the model residual. Assignment eliminates the
+// separate zero dispatch; the old additive recorder entry remains available to legacy callers.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform PC { uint ne; uint n_used; uint flags; } pc;
+layout(binding = 0) readonly buffer DB { float down[]; };
+layout(binding = 1) readonly buffer WB { float wts[]; };
+layout(binding = 2) readonly buffer IB { uint ids[]; };
+layout(binding = 3) readonly buffer SB { float scale[]; };
+layout(binding = 4) readonly buffer RB { float residual[]; };
+layout(binding = 5) writeonly buffer HB { float hidden[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.ne) return;
+    uint row = gl_WorkGroupID.y;
+    uint base = row * pc.n_used;
+    float acc = 0.0;
+    for (uint slot = 0u; slot < pc.n_used; slot++) {
+        float weight = (pc.flags & 1u) != 0u ? 1.0 : wts[base + slot];
+        if ((pc.flags & 2u) != 0u) weight *= scale[ids[base + slot]];
+        acc += weight * down[(base + slot) * pc.ne + i];
+    }
+    uint at = row * pc.ne + i;
+    hidden[at] = (pc.flags & 4u) != 0u ? residual[at] + acc : acc;
+}

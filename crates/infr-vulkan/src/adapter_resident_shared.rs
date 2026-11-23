@@ -226,6 +226,7 @@ pub(super) fn record(
             .then(|| r(shared.gate.unwrap()))
             .transpose()?,
         r(if shared.dense { *dst } else { shared.dst })?,
+        None,
         ne,
         used,
         rows,
