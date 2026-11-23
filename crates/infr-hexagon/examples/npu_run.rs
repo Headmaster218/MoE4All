@@ -6,6 +6,57 @@ use std::{path::Path, sync::Arc};
 fn option(args: &[String], key: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == key).map(|w| w[1].clone())
 }
+fn process_io() -> serde_json::Value {
+    let text = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let values = text
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            Some((
+                key.to_owned(),
+                serde_json::Value::from(value.trim().parse::<u64>().ok()?),
+            ))
+        })
+        .collect::<serde_json::Map<_, _>>();
+    serde_json::Value::Object(values)
+}
+fn process_memory() -> serde_json::Value {
+    let text = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let values = text
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            if !["VmRSS", "VmHWM", "VmSize", "VmPeak"].contains(&key) {
+                return None;
+            }
+            Some((
+                format!("{key}_kib"),
+                serde_json::Value::from(value.split_whitespace().next()?.parse::<u64>().ok()?),
+            ))
+        })
+        .collect::<serde_json::Map<_, _>>();
+    serde_json::Value::Object(values)
+}
+fn cold_file(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        let file = std::fs::File::open(path)?;
+        let status = unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, 4) };
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status).into());
+        }
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = path;
+        Err("cold-file advice is supported only on Linux/Android".into())
+    }
+}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") || args.len() == 1 {
@@ -22,7 +73,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "         --native-cache (experimental pinned-runtime command preparation)\n",
             "         --host-logits (diagnostic: download logits and sample on the host)\n",
             "         --check-argmax (diagnostic: preserve and verify the native Argmax input)\n",
-            "Dense text models; fixed NPU placement; F16 KV; no runtime CPU fallback."
+            "         --expert-cache-mib N (MoE host cache; 0 streams selected experts)\n",
+            "         --cold-file (diagnostic: discard reclaimable cache for this model only)\n",
+            "Dense and routed MoE text models; fixed NPU placement; F16 KV; no runtime CPU fallback."
         ));
         return Ok(());
     }
@@ -110,6 +163,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.device.dev = Some(format!("NPU{index}"));
         cfg.device.ubatch = Some(rows);
         cfg.device.ubatch_specified = true;
+        if let Some(bytes) = option(&args, "--expert-cache-mib") {
+            let mib = bytes.parse::<u64>()?;
+            cfg.paging.dram = Some(infr_core::SizeSpec::Bytes(
+                mib.checked_mul(1024 * 1024)
+                    .ok_or("expert cache size overflow")?,
+            ));
+        }
         cfg.sampling.temp = 0.;
         if host_logits {
             cfg.spec.gpu_argmax = false;
@@ -117,8 +177,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         cfg.kv.type_k = Some(infr_core::DType::F16);
         cfg.kv.type_v = Some(infr_core::DType::F16);
+        if args.iter().any(|arg| arg == "--cold-file") {
+            cold_file(Path::new(&path))?;
+        }
         let model = infr_llama::SeamModel::load_with(Path::new(&path), None, Arc::new(cfg))?;
         let mut session = model.backend_session(Box::new(backend), context)?;
+        let expert_sources_after_load = session.expert_source_stats();
         if warmup {
             let warm = model.encode("Hello")?;
             model.generate_backend_ids(&mut session, &warm, 1, None, |_| {})?;
@@ -131,6 +195,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .fold(0xcbf29ce484222325u64, |h, byte| {
                 (h ^ byte as u64).wrapping_mul(0x100000001b3)
             });
+        let io_before = process_io();
         let (generated, stats) =
             model.generate_backend_ids(&mut session, &ids, tokens, None, |_| {})?;
         let text = model.decode(&generated)?;
@@ -146,6 +211,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "native_cache": native_cache,
             "host_logits": host_logits,
             "argmax_verification": verify_argmax,
+            "expert_sources": session.expert_source_stats(),
+            "expert_sources_after_load": expert_sources_after_load,
+            "process_io_before_inference": io_before,
+            "process_io_after_inference": process_io(),
+            "process_memory_after_inference": process_memory(),
             "prefill_seconds": stats.prompt_secs,
             "prefill_tok_s": stats.n_prompt as f64 / stats.prompt_secs.max(1e-9),
             "decode_tokens": stats.n_gen, "decode_seconds": stats.decode_secs,

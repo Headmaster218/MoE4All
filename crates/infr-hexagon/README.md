@@ -5,6 +5,38 @@ The optional b12549 (`8af68d486`) GGML libraries supply native HVX/HMX operators
 They must match the pinned public tensor header used by the checked C++ bridge.
 There is no runtime CPU compute fallback.
 
+## Routed MoE
+
+MoE uses the same model graph, session, KV handling and sampler as dense text.
+The backend lowers `MoeFfn`; it does not load a second model or run a vendor
+model runner. Routing, Gate/Up/activation/Down and weighted accumulation execute
+on the selected NPU. The host reads compact routing assignments, supplies the
+requested expert bytes, and groups assignments to reuse each selected weight.
+Top-k accumulation order is preserved after grouping.
+
+Routed expert banks use the common `infr-core::routed_experts` source contract
+and existing HostPager/BlockIo. A fully cached size class is read once; partial
+classes are demand filled, and a zero-byte cache streams selected experts from
+the model file. Fixed/shared weights stay resident. Native expert allocations
+cover the current routed operation, not a duplicate of every expert bank.
+The same execution path is used at every cache capacity. Ordinary backends which
+do not opt into deferred sources retain their existing storage planning.
+
+The initial lowering covers ordinary top-k, selection-only bias, externally
+selected IDs, all three router gating functions, fused or separate Gate/Up,
+input-weighted routing and shared-expert addition. Group-limited routing is
+explicitly rejected before the routed operation; it never falls back to CPU.
+Other model operators and quantization formats must also be supported by the
+backend. Supporting MoE semantics does not imply support for every model family.
+
+For bounded-cache diagnostics use `npu-run --expert-cache-mib N`; zero selects
+file streaming. JSON includes cache capacity, source hits/misses and file-read
+bytes. These are logical file reads, not proof of physical storage traffic;
+Linux/Android process I/O counters are included separately. `--cold-file`
+requests eviction of reclaimable cache for this model only, without clearing
+global OS caches. Native runtime errors end the session; no partial forward is
+retried.
+
 ## Execution and memory
 
 - Single-row Decode plans opt into the common serial-plan retarget interface.

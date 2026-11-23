@@ -23,7 +23,8 @@ pub(crate) fn trace_argmax(token: u32, bytes: &[u8]) {
         "native reduction compared with its exact F32 input");
 }
 
-fn top_two_f32(bytes: &[u8]) -> (Option<(usize, f32)>, Option<(usize, f32)>, usize) {
+type ScoredIndex = Option<(usize, f32)>;
+fn top_two_f32(bytes: &[u8]) -> (ScoredIndex, ScoredIndex, usize) {
     let mut first: Option<(usize, f32)> = None;
     let mut second: Option<(usize, f32)> = None;
     let mut nonfinite = 0;
