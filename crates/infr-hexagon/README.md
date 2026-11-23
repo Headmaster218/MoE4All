@@ -89,6 +89,11 @@ nonfinite count of large F32 outputs already downloaded by the runner. For
 native Argmax ID. This diagnostic uses the host sampler and extra readback;
 compare its output, not its wall speed, with ordinary inference. Both controls
 are off by default.
+`npu-run --check-argmax` explicitly preserves and reads the F32 input consumed by
+native Argmax. Add `RUST_LOG=warn,infr_hexagon_argmax=debug` to print the comparison.
+Ordinary debug logging and native operator profiling do not enable this check or
+change graph lifetimes. It is separate from `--host-logits`, which selects tokens
+on the host instead.
 JSON results include actual generated token IDs and decoded text. The first
 sweep case has no previous output to compare, so its comparison field is null.
 

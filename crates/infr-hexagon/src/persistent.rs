@@ -427,6 +427,7 @@ pub struct PersistentHexagonBackend {
     inner: HexagonBackend,
     recognize_ffn: bool,
     prepare_native: bool,
+    verify_argmax: bool,
 }
 impl PersistentHexagonBackend {
     /// Small known-answer operator execution, distinct from device discovery and
@@ -515,6 +516,7 @@ impl PersistentHexagonBackend {
             inner: HexagonBackend::open(directory, index)?,
             recognize_ffn: true,
             prepare_native: false,
+            verify_argmax: false,
         })
     }
     /// Initialization-time diagnostic control. Disabling regions retains the original operator
@@ -527,6 +529,12 @@ impl PersistentHexagonBackend {
     /// qualify their complete KV/update geometry before using cached native parameters.
     pub fn with_native_preparation(mut self, enabled: bool) -> Self {
         self.prepare_native = enabled;
+        self
+    }
+    /// Explicit diagnostic opt-in: preserve and download the native Argmax input.
+    /// Ordinary debug logging must not change graph lifetimes or readback work.
+    pub fn with_argmax_verification(mut self, enabled: bool) -> Self {
+        self.verify_argmax = enabled;
         self
     }
     pub fn device_name(&self) -> &str {
@@ -545,6 +553,7 @@ impl PersistentHexagonBackend {
             profile: NpuProfiler::default(),
             recognize_ffn: true,
             prepare_native: false,
+            verify_argmax: false,
             inner: HexagonBackend::open_plugin(
                 directory,
                 0,
@@ -1153,6 +1162,7 @@ struct Lower<'a> {
     position_index: Option<Handle>,
     kv_tails: Vec<(Handle, usize)>,
     argmax_checks: Vec<(Handle, Handle, usize, usize)>,
+    verify_argmax: bool,
 }
 impl Lower<'_> {
     unsafe fn qualify_preparation(&mut self) -> Result<()> {
@@ -1460,6 +1470,7 @@ impl PersistentHexagonBackend {
             position_index: None,
             kv_tails: Vec::new(),
             argmax_checks: Vec::new(),
+            verify_argmax: self.verify_argmax,
         };
         let mut held = Vec::new();
         let mut active = vec![false; g.tensors.len()];
@@ -1958,7 +1969,7 @@ impl Lower<'_> {
                     return Err(fail("NPU Argmax needs a bound token output"));
                 }
                 let target = (a.ggml_view_1d)(c, root, rows as i64, 0);
-                if tracing::enabled!(target: "infr_hexagon_argmax", tracing::Level::DEBUG) {
+                if self.verify_argmax {
                     // Preserve the exact source consumed by the native reduction; the
                     // check adds no graph operation and does not select a different token.
                     (a.ggml_set_output)(source);
