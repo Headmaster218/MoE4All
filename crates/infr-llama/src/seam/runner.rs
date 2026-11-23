@@ -161,50 +161,45 @@ fn prefill_uses_layer_ring(c: &Config, remaining: usize, ubatch: usize) -> bool 
     })
 }
 
-/// Combined gate+up FFN upload decision (one GEMV/GEMM + GatedActFused instead of two Linears +
-/// GatedAct). Requires the backend to opt in (`Capabilities::combined_gu` — Vulkan; the CPU keeps
-/// zero-copy separate tensors) AND every dense layer's gate/up to share a dtype (the concat is
-/// one [2*nff, ne] tensor). Extracted from the runner's inline form so the seam's dense
-/// layer-streaming plan enumerates blocks EXACTLY as `wload` uploads them (a drift between the
-/// two would register a block whose bytes don't match the graph's handle — caught loudly at pool
-/// registration, but the shared decision removes the drift class entirely). NOT gated on
-/// `c.moe.is_none()`: a pure MoE arch has no `ffn_gate.weight` at all, so the `.all()` is false
-/// for it regardless; see the original comment block at the call site for the DiffusionGemma
-/// rationale.
-pub(crate) fn fuse_gu_decision(combined_gu: bool, g: &Gguf, c: &Config) -> bool {
-    combined_gu
-        && (0..c.n_layer).all(|l| {
+/// One immutable decision per layer, shared by upload, streaming groups and graph handles.
+/// Mixed quantization or a routed-only layer must not disable another layer's legal fusion.
+pub(crate) fn fuse_gu_decision(combined_gu: bool, g: &Gguf, c: &Config) -> Vec<bool> {
+    (0..c.n_layer)
+        .map(|l| {
             let dt = |s: &str| {
                 let name = format!("blk.{l}.{s}");
                 g.tensors().iter().find(|t| t.name == name).map(|t| t.dtype)
             };
-            dt("ffn_gate.weight").is_some() && dt("ffn_gate.weight") == dt("ffn_up.weight")
+            combined_gu && matching_projection_dtypes(&[dt("ffn_gate.weight"), dt("ffn_up.weight")])
         })
+        .collect()
 }
 
-/// Combined QKV upload decision (one wide prefill GEMM; decode keeps three offset GEMVs via
-/// `Op::Linear.w_off`). Needs every layer to own all three projections in ONE native-supported
-/// dtype, uniform dims, and a backend that opted into combined weights — mixed-precision GGUFs
-/// (llama.cpp's Q4_K_M bumps attn_v to Q6_K on alternating layers) fail the uniform-dtype gate
-/// and keep the split form. `kernels.qkv_fuse` (`INFR_NO_QKV_FUSE`, inverted) forces the split form
-/// for A/B. Shared with the seam's dense-streaming plan — see [`fuse_gu_decision`].
+fn matching_projection_dtypes(dtypes: &[Option<DType>]) -> bool {
+    dtypes
+        .first()
+        .is_some_and(|first| first.is_some() && dtypes.iter().all(|d| d == first))
+}
+
+/// Combined QKV per layer. Interleaved query/output-gate layouts keep their dedicated path.
+/// Decode retains offset GEMVs; only Prefill uses the wide projection and split copies.
 pub(crate) fn fuse_qkv_decision(
     combined_gu: bool,
     g: &Gguf,
     c: &Config,
     ec: &EngineConfig,
-) -> bool {
-    combined_gu
-        && ec.kernels.qkv_fuse
-        && (0..c.n_layer).all(|l| {
+) -> Vec<bool> {
+    (0..c.n_layer)
+        .map(|l| {
             let dt = |s: &str| {
                 let name = format!("blk.{l}.{s}");
                 g.tensors().iter().find(|t| t.name == name).map(|t| t.dtype)
             };
             let q = dt("attn_q.weight");
-            q.is_some()
-                && q == dt("attn_k.weight")
-                && q == dt("attn_v.weight")
+            combined_gu
+                && ec.kernels.qkv_fuse
+                && !c.attn_out_gate
+                && matching_projection_dtypes(&[q, dt("attn_k.weight"), dt("attn_v.weight")])
                 && q.is_some_and(|d| {
                     infr_vulkan::linear::native_dense_supported(d) && d != DType::F16
                 })
@@ -212,6 +207,7 @@ pub(crate) fn fuse_qkv_decision(
                 && c.layer_n_kv(l) == c.n_kv
                 && c.has_own_kv(l)
         })
+        .collect()
 }
 
 /// Qwen3.8 QSA prepare fusion eligibility. The query and raw-key projections share one native
@@ -1337,27 +1333,9 @@ fn session_stable(
     } else {
         None
     };
-    // Combined gate+up FFN weights (one GEMV/GEMM + GatedActFused instead of two Linears +
-    // GatedAct — the bespoke path's fused-gu shape, ~1 dispatch/layer off the decode hot loop).
-    // Requires the backend to opt in (Vulkan; the CPU keeps zero-copy separate tensors) AND every
-    // dense layer's gate/up to share a dtype (the concat is one [2*nff, ne] tensor). The decision
-    // is global so the upload order and `build`'s handle declarations always agree. NOT gated on
-    // `c.moe.is_none()`: a pure MoE arch (qwen3moe) has no `ffn_gate.weight`/`ffn_up.weight` tensors
-    // at all, so the `.all()` below is false for it regardless; diffusion-gemma DOES carry both (its
-    // dense "shared expert" branch, separate from the MoE bank) and its dense n_ff=2112 out_f clears
-    // neither warp-tile gate on its own (%256 nor %128) so it fell to the slower mmq path — fused
-    // out_f=2*2112=4224 clears %128. See `FfnW::DiffusionMoe::fused_gu`.
+    // Shared per-layer decisions: upload, handle declaration and streaming use the same plan.
+    // Separate quantized layers retain their own dtypes; eligible neighbors still fuse.
     let fuse_gu = fuse_gu_decision(caps.combined_gu, g, c);
-    // Combined QKV: one [qrow+2·kvrow, ne] weight → prefill runs ONE wide GEMM (the separate
-    // q/k/v GEMMs are narrow-n and underfill a big GPU — the pp512 sweep's dominant cost), and
-    // decode keeps three offset GEMVs into the same buffer (`Op::Linear.w_off`), so its dispatch
-    // count is unchanged. Needs every layer to own all three projections in ONE native-supported
-    // dtype (gemma4's V-less full layers keep the split form), uniform dims (the offsets are
-    // baked once), and a backend that opted into combined weights.
-    // NOTE: llama.cpp's Q4_K_M etc. bump attn_v to Q6_K on alternating layers, so mixed-precision
-    // GGUFs (e.g. Qwen3-8B Q4_K_M: v = 18×Q4K + 18×Q6K) fail the uniform-dtype gate and keep the
-    // split form. INFR_NO_QKV_FUSE forces the split form for A/B (default unset = fuse; the split
-    // form is bit-identical — same dots, same fixed-order sums).
     let fuse_qkv = fuse_qkv_decision(caps.combined_gu, g, c, ec);
     let fuse_qsa_prepare = fuse_qsa_prepare_decision(caps.qsa_prepare, g, c, ec);
     let fuse_delta_ab = fuse_delta_ab_decision(&caps, g, c, ec);
@@ -3094,6 +3072,8 @@ pub(super) fn cold_weight_plan(
     };
     for l in 0..c.n_layer {
         let p = |s: &str| format!("blk.{l}.{s}");
+        let fuse_gu = fuse_gu[l];
+        let fuse_qkv = fuse_qkv[l];
         // qwen35 gated-DeltaNet linear-attention layer (see docs/qwen35.md): a wholly different
         // mixer, no q/k/v/qk_norm/attn_output/bias at all. `false` for every non-qwen35 model.
         let is_delta = (c.qwen35 || c.qwen4exp) && !c.is_qwen_hybrid_attn_layer(l);
@@ -3859,8 +3839,8 @@ fn generate_dense_backend_inner(
     let has_wv = &stable.has_wv;
     let out_scale = &stable.out_scale;
     let dec_out_scale = &stable.dec_out_scale;
-    let fuse_gu = stable.fuse_gu;
-    let fuse_qkv = stable.fuse_qkv;
+    let fuse_gu = &stable.fuse_gu;
+    let fuse_qkv = &stable.fuse_qkv;
     let fuse_qsa_prepare = stable.fuse_qsa_prepare;
     let fuse_delta_ab = stable.fuse_delta_ab;
     let fuse_qwen_hc_down_inject = stable.fuse_qwen_hc_down_inject;
@@ -5690,6 +5670,8 @@ fn generate_dense_backend_inner(
         };
         let mut lw: Vec<LayerW> = Vec::new();
         for l in 0..c.n_layer {
+            let fuse_gu = fuse_gu[l];
+            let fuse_qkv = fuse_qkv[l];
             // Qwen3.8 stores both gated-residual mixers before the layer's token-mixer weights.
             // Their norm tensors also serve as harmless placeholders for LayerW's generic norm
             // fields; the qwen4 graph branch performs grouped normalization itself.
@@ -6421,22 +6403,25 @@ fn generate_dense_backend_inner(
         };
         // Fused-QKV prefill staging: the wide GEMM writes [batch, qrow+2·kvrow] here, then three
         // CopyStrided ops split it into q/k/v. Decode (batch==1) skips it (offset GEMVs).
-        let qkvbuf = if fuse_qkv && batch > 1 {
+        let qkvbuf = if fuse_qkv[l_first..l_end].iter().any(|&v| v) && batch > 1 {
             Some(g.internal(f32d(batch * (max_qrow + 2 * max_kvrow))))
         } else {
             None
         };
-        // Separate gate/up scratch, or one combined [batch, 2*nff] gu buffer when fused — declare
-        // only the shape in use (Internal buffers are allocated by the backend even if never read).
-        let (gbuf, ubuf, gubuf) = if fuse_gu {
+        // Mixed layers reuse GU's prefix as gate and activate the separate up in place.
+        // GatedAct reads/writes the same up element, so all plans retain three-nff total scratch
+        // (including actbuf), matching dense_act_reserve_at rather than adding a fourth buffer.
+        let any_gu = fuse_gu[l_first..l_end].iter().any(|&v| v);
+        let all_gu = fuse_gu[l_first..l_end].iter().all(|&v| v);
+        let actbuf = g.internal(f32d(batch * nff));
+        let (gbuf, ubuf, gubuf) = if any_gu {
             let gu = g.internal(f32d(batch * 2 * nff));
-            (gu, gu, gu)
+            (gu, if all_gu { gu } else { actbuf }, gu)
         } else {
             let gb = g.internal(f32d(batch * nff));
             let ub = g.internal(f32d(batch * nff));
             (gb, ub, gb)
         };
-        let actbuf = g.internal(f32d(batch * nff));
         let sub = g.internal(f32d(batch * ne));
         // E2B per-layer embed scratch: gate `[npl]` and projected `[ne]`.
         let (plg, plp) = if e2b {
@@ -6936,6 +6921,7 @@ fn generate_dense_backend_inner(
         let mut dsv41_candidates = None;
         let mut dsv41_attention_scratch = super::deepseek41_graph::Scratch::default();
         for (l, lw) in lw.iter().enumerate().take(l_end).skip(l_first) {
+            let fuse_qkv = fuse_qkv[l];
             if let Some((projection, gate)) = lw.dsv41.as_ref().and_then(|w| w.engram) {
                 let e = c.deepseek41.as_ref().unwrap().engram.as_ref().unwrap();
                 let site = e.layers.iter().position(|&site| site == l).unwrap();
@@ -8337,7 +8323,7 @@ fn generate_dense_backend_inner(
                 let MixerW::Attn(aw) = &lw.mixer else {
                     unreachable!("qwen35 DeltaNet handled above")
                 };
-                if let Some(qkv) = qkvbuf {
+                if let Some(qkv) = qkvbuf.filter(|_| fuse_qkv) {
                     // Fused QKV (prefill): ONE wide GEMM over the concatenated weight — the separate
                     // q/k/v GEMMs are narrow-n and underfill the GPU — then split rows into q/k/v.
                     let stride = (qrow + 2 * kvrow) as u32;

@@ -385,10 +385,10 @@ pub(crate) struct SessionStable {
     /// DeepSeek V2+ YaRN per-pair frequency divisors (`qk_rope_dim/2` floats), computed from
     /// `rope_scaling_factor`/`n_ctx_train`/`rope_theta` — see `runner::session_stable`.
     pub(super) yarn_ff: Option<Vec<f32>>,
-    /// Combined gate+up FFN upload decision.
-    pub(super) fuse_gu: bool,
-    /// Combined QKV upload decision.
-    pub(super) fuse_qkv: bool,
+    /// Per-layer combined gate+up decisions, shared by upload and graph construction.
+    pub(super) fuse_gu: Vec<bool>,
+    /// Per-layer combined QKV decisions.
+    pub(super) fuse_qkv: Vec<bool>,
     /// Experimental combined QSA query/key projection and prepare decision.
     pub(super) fuse_qsa_prepare: bool,
     /// Adjacent F32 DeltaNet alpha/beta projections execute as one backend dispatch.
@@ -2569,8 +2569,8 @@ mod tests {
                 dec_out_scale: Vec::new(),
                 rope_freqs: None,
                 yarn_ff: None,
-                fuse_gu: false,
-                fuse_qkv: false,
+                fuse_gu: Vec::new(),
+                fuse_qkv: Vec::new(),
                 fuse_qsa_prepare: false,
                 fuse_delta_ab: false,
                 fuse_qwen_hc_down_inject: false,

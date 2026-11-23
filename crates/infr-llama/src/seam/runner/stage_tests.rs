@@ -4,6 +4,86 @@ use std::sync::{Arc, OnceLock};
 use super::*;
 use infr_cpu::CpuBackend;
 
+#[test]
+fn projection_fusion_keeps_each_layers_dtype_boundary() {
+    let layers = [
+        [Some(DType::Q4K), Some(DType::Q4K), Some(DType::Q4K)],
+        [Some(DType::Q4K), Some(DType::Q4K), Some(DType::Q6K)],
+        [None, None, None],
+        [Some(DType::Q6K), Some(DType::Q6K), Some(DType::Q6K)],
+    ];
+    let qkv: Vec<_> = layers
+        .iter()
+        .map(|d| matching_projection_dtypes(d))
+        .collect();
+    let gu: Vec<_> = layers
+        .iter()
+        .map(|d| matching_projection_dtypes(&d[..2]))
+        .collect();
+    assert_eq!(qkv, [true, false, false, true]);
+    assert_eq!(gu, [true, true, false, true]);
+    assert!(!matching_projection_dtypes(&[]));
+}
+
+#[test]
+fn mixed_layer_upload_and_graph_fusions_match_split_runner() -> AResult<()> {
+    let (file, c) = fixture_layout(false, false, 32, false, true);
+    let g = Gguf::open(file.path())?;
+    let embedding = OnceLock::new();
+    let mut outputs = Vec::new();
+    for fuse_weights in [false, true] {
+        let backend = PreparingCpu {
+            inner: CpuBackend::new(),
+            next_calls: Default::default(),
+            compile_calls: Default::default(),
+            fail_after_execute: Default::default(),
+            dynamic: false,
+            fuse_weights,
+        };
+        let mut ec = EngineConfig::default();
+        ec.device.ubatch = Some(3);
+        ec.kv.dynamic = false;
+        ec.kv.type_k = Some(DType::F16);
+        ec.kv.type_v = Some(DType::F16);
+        ec.sampling.temp = 0.;
+        ec.sampling.ignore_eos = true;
+        let stable = session_stable(&backend, &g, &c, &ec)?;
+        assert_eq!(stable.fuse_gu, [fuse_weights, false]);
+        assert_eq!(stable.fuse_qkv, [fuse_weights, false]);
+        let bind = crate::seam::cpu_upload_bind(&backend.inner);
+        let (tokens, _) = generate_dense_backend(
+            &backend,
+            &bind,
+            &g,
+            &c,
+            &ec,
+            TokenEmbd::new(&embedding, &g),
+            None,
+            &[2, 7, 11, 19, 23, 31, 37],
+            4,
+            |_| {},
+            &mut None,
+            64,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        outputs.push(tokens);
+    }
+    assert_eq!(
+        outputs[0], outputs[1],
+        "mixed GU/QKV upload layout changed greedy output"
+    );
+    Ok(())
+}
+
 /// Exercise shared command-preparation policy with a CPU numerical oracle. Future plans are
 /// inspected, never executed; the real Vulkan recording/resource guards have separate tests.
 struct PreparingCpu {
@@ -12,6 +92,7 @@ struct PreparingCpu {
     compile_calls: std::sync::atomic::AtomicUsize,
     fail_after_execute: std::sync::atomic::AtomicBool,
     dynamic: bool,
+    fuse_weights: bool,
 }
 
 // Expose the CPU graph to its executor while exercising the device runner's record-once
@@ -33,7 +114,9 @@ impl Backend for PreparingCpu {
         self.inner.name()
     }
     fn capabilities(&self) -> infr_core::backend::Capabilities {
-        self.inner.capabilities()
+        let mut caps = self.inner.capabilities();
+        caps.combined_gu = self.fuse_weights;
+        caps
     }
     fn alloc(&self, bytes: usize, usage: BufferUsage) -> infr_core::error::Result<Box<dyn Buffer>> {
         self.inner.alloc(bytes, usage)
@@ -150,6 +233,7 @@ fn local_session_device_adapter_matches_existing_token_policy() -> AResult<()> {
             compile_calls: Default::default(),
             fail_after_execute: Default::default(),
             dynamic: false,
+            fuse_weights: false,
         };
         let bind = BindWeight::new(|_name, bytes, dtype, _numel| {
             let bytes = bytes.materialize();
@@ -517,6 +601,7 @@ fn failed_device_forward_invalidates_kv_and_can_prefill_again() -> AResult<()> {
         compile_calls: Default::default(),
         fail_after_execute: Default::default(),
         dynamic: false,
+        fuse_weights: false,
     };
     let bind = crate::seam::cpu_upload_bind(&backend.inner);
     let mut ec = EngineConfig::default();
@@ -586,6 +671,7 @@ fn dynamic_device_recording_rebuilds_after_bound_buffer_replacement() -> AResult
         compile_calls: Default::default(),
         fail_after_execute: Default::default(),
         dynamic: true,
+        fuse_weights: false,
     };
     let bind = BindWeight::new(|_name, bytes, dtype, _numel| {
         let bytes = bytes.materialize();
@@ -1204,6 +1290,16 @@ fn fixture_moe_width(
     ne: usize,
     moe: bool,
 ) -> (tempfile::NamedTempFile, Config) {
+    fixture_layout(qwen35, flashnext, ne, moe, false)
+}
+
+fn fixture_layout(
+    qwen35: bool,
+    flashnext: bool,
+    ne: usize,
+    moe: bool,
+    mixed: bool,
+) -> (tempfile::NamedTempFile, Config) {
     let nff = ne * 2;
     let hc = ne * 4;
     let c = Config {
@@ -1410,7 +1506,13 @@ fn fixture_moe_width(
     let stored = tensors
         .into_iter()
         .map(|(name, dims, values)| {
-            let quantized = name.contains("_exps.weight");
+            let f16 = mixed && (name == "blk.1.ffn_up.weight" || name == "blk.1.attn_v.weight");
+            let quantized = name.contains("_exps.weight")
+                || (mixed
+                    && !f16
+                    && ["attn_q.weight", "attn_k.weight", "attn_v.weight"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix)));
             let data = if quantized {
                 values
                     .chunks_exact(32)
@@ -1428,10 +1530,26 @@ fn fixture_moe_width(
                         data
                     })
                     .collect::<Vec<_>>()
+            } else if f16 {
+                values
+                    .iter()
+                    .flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes())
+                    .collect()
             } else {
                 bytemuck::cast_slice(&values).to_vec()
             };
-            (name, dims, if quantized { 8u32 } else { 0 }, data)
+            (
+                name,
+                dims,
+                if quantized {
+                    8u32
+                } else if f16 {
+                    1
+                } else {
+                    0
+                },
+                data,
+            )
         })
         .collect::<Vec<_>>();
     let mut bytes = b"GGUF".to_vec();

@@ -5372,6 +5372,8 @@ pub(crate) fn vulkan_moe_binder_scoped<'a>(
             (0..cfg.n_layer).filter(|l| scope.as_ref().is_none_or(|scope| scope.layers.contains(l)))
         {
             let p = |s: &str| format!("blk.{l}.{s}");
+            let fuse_gu = fuse_gu[l];
+            let fuse_qkv = fuse_qkv[l];
             if !cfg.permute_qk_neox {
                 if fuse_qkv {
                     groups.push(vec![
