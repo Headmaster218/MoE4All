@@ -69,6 +69,16 @@ def package(archive, binary, output, ndk, platform):
         tools = ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin"
         readelf = tools / "llvm-readelf.exe"
         nm = tools / "llvm-nm.exe"
+        # The pinned GGML host libraries are self-contained, but the checked
+        # C++ bridge in a newly built Rust probe may require the NDK runtime.
+        # Package that exact dependency when needed, rather than relying on a
+        # vendor copy already present on the test phone.
+        host_elfs = [output / "npu-probe", output / "lib/libggml-base.so", output / "lib/libggml-hexagon.so"]
+        if any("[libc++_shared.so]" in subprocess.check_output(
+                [str(readelf), "-d", str(elf)], text=True) for elf in host_elfs):
+            cxx = tools.parent / "sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+            shutil.copy2(cxx, output / "lib/libc++_shared.so")
+            shutil.copy2(tools.parent / "NOTICE", output / "NOTICE.ndk-toolchain.txt")
         exported = set()
         for name in ("libggml-base.so", "libggml-hexagon.so"):
             symbols = subprocess.check_output([str(nm), "-D", "--defined-only", str(output / "lib" / name)], text=True)
