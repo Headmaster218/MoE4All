@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "  npu-run --runtime-dir DIR --diagnose [--device INDEX]\n\n",
             "Options: --prompt TEXT --tokens 32 --context 2048 --prefill-rows 64\n",
             "         --device 0 --help --version\n",
-            "         --profile --json --prefill-sweep (64/128/256, identical prompt)\n",
+            "         --profile --json --prefill-sweep (64/128/256/512/1024, identical prompt)\n",
             "         --warmup / --no-warmup (sweep defaults to warmup)\n",
             "         --no-ffn-regions (same-device unfused semantic-region control)\n",
             "Dense text models; fixed NPU placement; F16 KV; no runtime CPU fallback."
@@ -72,8 +72,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rows = option(&args, "--prefill-rows")
         .unwrap_or_else(|| "64".into())
         .parse::<usize>()?;
-    if !(1..=256).contains(&rows) {
-        return Err("prefill rows must be 1..256".into());
+    if !(1..=1024).contains(&rows) {
+        return Err("prefill rows must be 1..1024".into());
     }
     let sweep = args.iter().any(|a| a == "--prefill-sweep");
     let json = sweep || args.iter().any(|a| a == "--json");
@@ -81,7 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let warmup =
         args.iter().any(|a| a == "--warmup") || (sweep && !args.iter().any(|a| a == "--no-warmup"));
     let choices = if sweep {
-        vec![64, 128, 256]
+        vec![64, 128, 256, 512, 1024]
     } else {
         vec![rows]
     };

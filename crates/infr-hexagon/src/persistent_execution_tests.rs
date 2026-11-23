@@ -887,3 +887,56 @@ fn prefill_64_128_256_then_decode_preserves_recurrent_sequence() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires pinned CPU ABI oracle; row-preserving F32 to F16 Prefill KV copies"]
+fn prefill_kv_copy_keeps_rows_and_preserves_unwritten_cache() {
+    let native = runtime();
+    for rows in [1usize, 64, 128, 256, 512, 1024] {
+        let width = 64;
+        let mut g = Graph::new();
+        let x = g.input(TensorDesc::new(vec![rows * width], DType::F32));
+        let cache = g.input(TensorDesc::new(vec![(rows + 5) * width], DType::F16));
+        g.push(Op::WriteKv {
+            src: x,
+            cache,
+            rows: rows as u32,
+            row_stride: width as u32,
+            pos: 2,
+        });
+        let values: Vec<f32> = (0..rows * width)
+            .map(|i| (i % 101) as f32 * 0.01 - 0.4)
+            .collect();
+        let source = native
+            .alloc(values.len() * 4, BufferUsage::Activations)
+            .unwrap();
+        let target = native
+            .alloc((rows + 5) * width * 2, BufferUsage::Activations)
+            .unwrap();
+        native
+            .upload(source.as_ref(), bytemuck::cast_slice(&values))
+            .unwrap();
+        native
+            .upload(target.as_ref(), &vec![0u8; target.len_bytes()])
+            .unwrap();
+        let mut bindings = Bindings::new();
+        bindings.bind(x, source.as_ref());
+        bindings.bind(cache, target.as_ref());
+        let plan = native.compile(&g).unwrap();
+        for _ in 0..2 {
+            native.execute(plan.as_ref(), &bindings).unwrap();
+            let mut bytes = vec![0u8; target.len_bytes()];
+            native.download(target.as_ref(), &mut bytes).unwrap();
+            assert!(bytes[..2 * width * 2].iter().all(|&b| b == 0));
+            assert!(bytes[(rows + 2) * width * 2..].iter().all(|&b| b == 0));
+            for (i, &value) in values.iter().enumerate() {
+                let at = (2 * width + i) * 2;
+                assert_eq!(
+                    u16::from_le_bytes([bytes[at], bytes[at + 1]]),
+                    half::f16::from_f32(value).to_bits(),
+                    "rows={rows} i={i}"
+                );
+            }
+        }
+    }
+}
