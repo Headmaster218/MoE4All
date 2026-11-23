@@ -6,9 +6,50 @@
 #include <stdexcept>
 #include <cstring>
 #include "../native/ggml-b12549.h"
+#include "../native/ggml-b12549-graph.h"
+
+// Validate both the pinned commit and independently queried public graph fields before touching
+// its optional cache key. Cache geometry/address stability is separately proved by the lowerer.
+extern "C" bool m4a_npu_graph_uid(void *value, void *size_fn, void *count_fn, void *nodes_fn,
+                                    const char *commit, uint64_t expected, uint64_t next) noexcept {
+    if (!value || !size_fn || !count_fn || !nodes_fn || !commit ||
+        std::strncmp(commit, "8af68d486", 9) != 0) return false;
+    auto *g = static_cast<ggml_cgraph *>(value);
+    const auto size = reinterpret_cast<int (*)(ggml_cgraph *)>(size_fn)(g);
+    const auto count = reinterpret_cast<int (*)(ggml_cgraph *)>(count_fn)(g);
+    const auto nodes = reinterpret_cast<ggml_tensor **(*)(ggml_cgraph *)>(nodes_fn)(g);
+    if (size <= 0 || count < 0 || count > size || g->size != size || g->n_nodes != count ||
+        g->nodes != nodes || g->n_leafs < 0 || g->n_leafs > size ||
+        g->uid != expected) return false;
+    g->uid = next;
+    return true;
+}
+
+extern "C" bool m4a_npu_aliases_whole_tensor(void *value, void *destination) noexcept {
+    const auto *a = static_cast<const ggml_tensor *>(value);
+    const auto *b = static_cast<const ggml_tensor *>(destination);
+    if (!a || !b || a->type != b->type) return false;
+    const size_t element = a->type == GGML_TYPE_F16 ? 2 :
+        (a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_I32 ? 4 : 0);
+    if (!element) return false;
+    uint64_t an = 1, bn = 1;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (a->ne[i] <= 0 || b->ne[i] <= 0 ||
+            uint64_t(a->ne[i]) > UINT64_MAX/an || uint64_t(b->ne[i]) > UINT64_MAX/bn) return false;
+        if (an > SIZE_MAX/element || bn > SIZE_MAX/element) return false;
+        if ((a->ne[i] > 1 && a->nb[i] != element * an) ||
+            (b->ne[i] > 1 && b->nb[i] != element * bn)) return false;
+        an *= uint64_t(a->ne[i]); bn *= uint64_t(b->ne[i]);
+    }
+    if (an != bn) return false;
+    size_t ao = 0, bo = 0;
+    while (a->view_src) { if (a->view_offs > SIZE_MAX-ao) return false; ao += a->view_offs; a = a->view_src; }
+    while (b->view_src) { if (b->view_offs > SIZE_MAX-bo) return false; bo += b->view_offs; b = b->view_src; }
+    return a == b && ao == bo;
+}
 
 // Only public ggml_tensor metadata is touched, on the host, after synchronize.
-// No graph-private or DSP structures cross the Rust ABI. The header is pinned
+// No graph-private or DSP structures cross this view-retarget ABI. The header is pinned
 // alongside the runtime; all shape/offset bounds are checked before mutation.
 extern "C" bool m4a_npu_retarget_view(void *value, size_t bytes, size_t offset,
                                       int axis, int64_t extent) noexcept {

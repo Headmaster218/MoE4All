@@ -1,5 +1,5 @@
 //! Opaque-pointer bindings to the pinned GGML kernel runtime. No ggml_tensor layout
-//! is copied into Rust; the public C ABI is the only dependency.
+//! is copied into Rust. Optional pinned-runtime preparation is confined to the checked C++ shim.
 use infr_core::{Error, Result};
 use std::{
     ffi::{c_char, c_int, c_void},
@@ -50,12 +50,36 @@ unsafe extern "C" {
         extent: i64,
     ) -> bool;
     pub fn m4a_npu_same_shape(value: Handle, x: i64, y: i64) -> bool;
+    pub fn m4a_npu_graph_uid(
+        value: Handle,
+        size_fn: Handle,
+        count_fn: Handle,
+        nodes_fn: Handle,
+        commit: *const c_char,
+        expected: u64,
+        next: u64,
+    ) -> bool;
+    pub fn m4a_npu_aliases_whole_tensor(value: Handle, destination: Handle) -> bool;
 }
 pub fn native_error() -> String {
     unsafe {
         std::ffi::CStr::from_ptr(m4a_npu_last_error())
             .to_string_lossy()
             .into_owned()
+    }
+}
+
+impl Api {
+    pub unsafe fn graph_uid(&self, graph: Handle, expected: u64, next: u64) -> bool {
+        m4a_npu_graph_uid(
+            graph,
+            self.ggml_graph_size as Handle,
+            self.ggml_graph_n_nodes as Handle,
+            self.ggml_graph_nodes as Handle,
+            (self.ggml_commit)(),
+            expected,
+            next,
+        )
     }
 }
 #[repr(C)]
@@ -165,12 +189,15 @@ api! {
     ggml_new_graph_custom: (Handle, usize, bool) -> Handle;
     ggml_build_forward_expand: (Handle, Handle) -> ();
     ggml_graph_n_nodes: (Handle) -> c_int;
+    ggml_graph_size: (Handle) -> c_int;
+    ggml_graph_nodes: (Handle) -> *mut Handle;
     ggml_graph_node: (Handle, c_int) -> Handle;
     ggml_mul_mat: (Handle, Handle, Handle) -> Handle;
     ggml_mul: (Handle, Handle, Handle) -> Handle;
     ggml_add: (Handle, Handle, Handle) -> Handle;
     ggml_silu: (Handle, Handle) -> Handle;
     ggml_swiglu_split: (Handle, Handle, Handle) -> Handle;
+    ggml_set_rows: (Handle, Handle, Handle, Handle) -> Handle;
     ggml_geglu_split: (Handle, Handle, Handle) -> Handle;
     ggml_rms_norm: (Handle, Handle, f32) -> Handle;
     ggml_nbytes: (Handle) -> usize;

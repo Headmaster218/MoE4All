@@ -11,7 +11,7 @@ There is no runtime CPU compute fallback.
   The plan retains its IR, native graph and external allocation leases. After
   the previous execution drains, KV write offsets, actual attention length and
   sliding-window masks are updated. Rebinding storage rebuilds native pointers.
-- Direct graph execution resolves native command parameters on each call. It
+- By default, direct graph execution resolves native command parameters on each call. It
   does **not** replay a cached command using stale KV geometry. Graph metadata
   and allocated intermediate storage remain reusable across Decode positions.
 - A single-device graph allocator allocates intermediates by liveness. New
@@ -36,8 +36,24 @@ There is no runtime CPU compute fallback.
   is adjacent to the producing operation to expose native fusion opportunities.
 - Linear roots are recorded in engine order to keep independent Q/K/V and
   Gate/Up projections adjacent with identical input tensors. Native compute
-  still performs operator fusion; the scheduler-only graph reorder pass and
-  scheduler UID command cache are not used.
+  still performs operator fusion; the multi-backend scheduler and its graph
+  reorder pass are not used.
+
+### Experimental native preparation
+
+`with_native_preparation(true)` or diagnostic `npu-run --native-cache` enables
+preparation for the exact pinned runtime only. It is off by default pending HTP
+hardware acceptance. The JSON `native_cache` field records the request, not a
+measured cache-hit counter.
+
+Ordinary F16 scalar KV writes use SET_ROWS with a dynamic index. Attention shapes
+stay fixed within 32-token buckets; masks hide future/window-excluded positions,
+and invalid future KV tails are cleared before use. A bucket change, rewind,
+rebind or weight update receives a new unique native UID. Static graphs can also
+reuse native parameters. VERIFY, independent-row batches, unsupported geometry
+and unknown ABI keep their existing lowering before execution. Runtime errors
+never trigger a token retry or device fallback. The checked private graph layout
+stays in the C++ bridge; Rust continues to hold opaque handles.
 
 ## Tests and measurement
 
@@ -48,10 +64,10 @@ by Decode, and complete Qwen3.5-2B greedy output against the shared CPU runner
 when `INFR_NPU_MODEL_TEST` names that model. These are CPU ABI oracle tests,
 not NPU hardware measurements.
 
-`npu-run --prefill-sweep` measures 64/128/256 rows with the same prompt and fresh
+`npu-run --prefill-sweep` measures 64/128/256/512/1024 rows with the same prompt and fresh
 sequence state. It warms native weights first; `--no-warmup` requests cold cases.
 The ordinary default remains cold and 64 rows; `--warmup` opts into a warmed run.
-Use a prompt longer than 256 tokens to exercise all three full chunk sizes.
+Use a prompt longer than 1024 tokens to exercise every full chunk size.
 No new default is chosen without device measurements.
 
 `--profile --json` enables host Compile/Lower/Retarget/Compute-and-wait counters

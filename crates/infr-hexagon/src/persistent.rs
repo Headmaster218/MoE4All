@@ -138,6 +138,11 @@ struct Executable {
     position: Option<u32>,
     views: Vec<PositionView>,
     constants: Vec<(Handle, Vec<u8>)>,
+    preparation: crate::native_cache::Policy,
+    native_uid: u64,
+    position_index: Option<Handle>,
+    kv_tails: Vec<(Handle, usize)>,
+    zero_tail: Vec<u8>,
 }
 enum PositionView {
     Write {
@@ -160,9 +165,18 @@ enum PositionView {
 }
 impl Executable {
     unsafe fn retarget(&mut self, position: u32) -> Result<()> {
+        use crate::native_cache::Policy;
         if self.position == Some(position) {
             return Ok(());
         }
+        let old_position = self.position;
+        let positioned = matches!(self.preparation, Policy::Positioned { .. });
+        let bucket = self.preparation.bucket(position);
+        if positioned && bucket.is_none() {
+            return Err(fail("prepared NPU position exceeds KV capacity"));
+        }
+        let visible = bucket.unwrap_or(position as usize + 1);
+        let previous_bucket = old_position.and_then(|p| self.preparation.bucket(p));
         for view in &self.views {
             let ok = match *view {
                 PositionView::Write {
@@ -172,24 +186,25 @@ impl Executable {
                     row_bytes,
                     extent,
                 } => {
+                    if positioned {
+                        return Err(fail("prepared NPU cache retained a moving copy view"));
+                    }
                     let offset = position as usize * row_bytes;
                     ffi::m4a_npu_retarget_view(target, bytes, offset, 0, extent)
                         && ffi::m4a_npu_retarget_view(copy, bytes, offset, 0, extent)
                 }
                 PositionView::Attention { view, bytes } => {
-                    ffi::m4a_npu_retarget_view(view, bytes, 0, 1, position as i64 + 1)
+                    ffi::m4a_npu_retarget_view(view, bytes, 0, 1, visible as i64)
                 }
                 PositionView::Mask { view, capacity, .. } => {
-                    ffi::m4a_npu_retarget_view(view, capacity * 2, 0, 0, position as i64 + 1)
+                    ffi::m4a_npu_retarget_view(view, capacity * 2, 0, 0, visible as i64)
                 }
             };
             if !ok {
                 return Err(fail("NPU decode view retarget outside persistent KV"));
             }
         }
-        // Only external KV/mask views change size; allocated intermediate
-        // tensors keep their geometry. Direct graphs have no scheduler UID,
-        // so HTP resolves fresh kparams instead of replaying stale KV geometry.
+        // Mask content is dynamic; its allocated shape stays stable inside one native bucket.
         for view in &self.views {
             if let PositionView::Mask { base, window, .. } = *view {
                 let (_, data) = self
@@ -198,24 +213,72 @@ impl Executable {
                     .find(|(tensor, _)| *tensor == base)
                     .ok_or_else(|| fail("NPU replay mask missing"))?;
                 let end = position as usize + 1;
-                let begin = end.saturating_sub(window);
-                for (row, value) in data.chunks_exact_mut(2).take(end).enumerate() {
-                    value.copy_from_slice(&if row < begin { 0xfc00u16 } else { 0 }.to_le_bytes());
+                let begin = if positioned && window == 0 {
+                    0
+                } else {
+                    end.saturating_sub(window)
+                };
+                for (row, value) in data.chunks_exact_mut(2).take(visible).enumerate() {
+                    value.copy_from_slice(
+                        &if row >= begin && row < end {
+                            0u16
+                        } else {
+                            0xfc00u16
+                        }
+                        .to_le_bytes(),
+                    );
                 }
+                (self.workspace.api.ggml_backend_tensor_set)(
+                    base,
+                    data.as_ptr().cast(),
+                    0,
+                    visible * 2,
+                );
             }
         }
-        for (tensor, data) in &self.constants {
+        if let Some(index) = self.position_index {
+            let data = (position as i32).to_le_bytes();
             (self.workspace.api.ggml_backend_tensor_set)(
-                *tensor,
+                index,
                 data.as_ptr().cast(),
                 0,
                 data.len(),
             );
         }
+        if positioned
+            && (bucket != previous_bucket || old_position.is_none_or(|old| position < old))
+        {
+            // Future masked values can otherwise contain NaNs from uninitialized/reused KV.
+            // Clear only the invalid tail, never the valid prefix or another slot's storage.
+            for &(tensor, row_bytes) in &self.kv_tails {
+                let mut offset = (position as usize + 1) * row_bytes;
+                let limit = visible * row_bytes;
+                while offset < limit {
+                    let count = (limit - offset).min(self.zero_tail.len());
+                    (self.workspace.api.ggml_backend_tensor_set)(
+                        tensor,
+                        self.zero_tail.as_ptr().cast(),
+                        offset,
+                        count,
+                    );
+                    offset += count;
+                }
+            }
+            let next = crate::native_cache::next_uid()?;
+            if !self
+                .workspace
+                .api
+                .graph_uid(self.graph, self.native_uid, next)
+            {
+                return Err(fail("prepared native graph identity changed"));
+            }
+            self.native_uid = next;
+        }
         self.position = Some(position);
         Ok(())
     }
 }
+
 struct NativeWorkspace {
     api: Arc<Api>,
     handle: Handle,
@@ -264,6 +327,7 @@ struct PersistentPlan {
     owner: Arc<Shared>,
     graph: Graph,
     ffn_regions: Vec<infr_core::ffn::Region>,
+    native_preparation: bool,
     native: Mutex<Option<Executable>>,
 }
 impl Plan for PersistentPlan {
@@ -361,6 +425,7 @@ pub struct PersistentHexagonBackend {
     profile: NpuProfiler,
     inner: HexagonBackend,
     recognize_ffn: bool,
+    prepare_native: bool,
 }
 impl PersistentHexagonBackend {
     /// Small known-answer operator execution, distinct from device discovery and
@@ -448,12 +513,19 @@ impl PersistentHexagonBackend {
             profile: NpuProfiler::default(),
             inner: HexagonBackend::open(directory, index)?,
             recognize_ffn: true,
+            prepare_native: false,
         })
     }
     /// Initialization-time diagnostic control. Disabling regions retains the original operator
     /// lowering on this same device; it does not introduce runtime device fallback.
     pub fn with_ffn_regions(mut self, enabled: bool) -> Self {
         self.recognize_ffn = enabled;
+        self
+    }
+    /// Experimental, default-off initialization-time native preparation control. Positioned graphs
+    /// qualify their complete KV/update geometry before using cached native parameters.
+    pub fn with_native_preparation(mut self, enabled: bool) -> Self {
+        self.prepare_native = enabled;
         self
     }
     pub fn device_name(&self) -> &str {
@@ -471,6 +543,7 @@ impl PersistentHexagonBackend {
             workspace: Arc::default(),
             profile: NpuProfiler::default(),
             recognize_ffn: true,
+            prepare_native: false,
             inner: HexagonBackend::open_plugin(
                 directory,
                 0,
@@ -961,6 +1034,7 @@ impl Backend for PersistentHexagonBackend {
             } else {
                 Vec::new()
             },
+            native_preparation: self.prepare_native,
             native: Mutex::new(None),
         }))
     }
@@ -1009,7 +1083,9 @@ impl Backend for PersistentHexagonBackend {
             .collect::<Result<Vec<_>>>()?;
         if native.as_ref().is_none_or(|n| n.ids != ids) {
             *native = None;
-            *native = Some(unsafe { self.lower(&p.graph, b, ids, &p.ffn_regions)? });
+            *native = Some(unsafe {
+                self.lower(&p.graph, b, ids, &p.ffn_regions, p.native_preparation)?
+            });
         }
         let n = native.as_mut().unwrap();
         if let Some(position) = p.graph.retarget_single_decode {
@@ -1054,8 +1130,41 @@ struct Lower<'a> {
     layouts: Vec<StateLayout>,
     aliasable: Vec<bool>,
     ffn_activation: bool,
+    preparation: crate::native_cache::Policy,
+    position_index: Option<Handle>,
+    kv_tails: Vec<(Handle, usize)>,
 }
 impl Lower<'_> {
+    unsafe fn qualify_preparation(&mut self) -> Result<()> {
+        use crate::native_cache::Policy;
+        let Policy::Positioned { caches, .. } = &self.preparation else {
+            return Ok(());
+        };
+        let caches = caches.clone();
+        let index = (self.a.ggml_new_tensor)(self.c, native_dtype(DType::I32)?, 1, [1i64].as_ptr());
+        for shape in &caches {
+            let source = (self.a.ggml_new_tensor)(self.c, 0, 1, [shape.width as i64].as_ptr());
+            let target = self.matrix(shape.id, shape.width, shape.capacity as u32)?;
+            let write = (self.a.ggml_set_rows)(self.c, target, source, index);
+            if !(self.a.ggml_backend_dev_supports_op)(self.device, write) {
+                self.preparation = Policy::Disabled;
+                return Ok(());
+            }
+        }
+        self.position_index = Some(index);
+        self.constants.push((
+            index,
+            (self.ir.retarget_single_decode.unwrap() as i32)
+                .to_le_bytes()
+                .to_vec(),
+        ));
+        self.kv_tails = caches
+            .iter()
+            .map(|shape| (self.leaves[shape.id.0 as usize], shape.width as usize * 2))
+            .collect();
+        Ok(())
+    }
+
     fn get(&self, id: TensorId) -> Result<Handle> {
         let value = self.raw(id)?;
         unsafe { Ok(self.relayout(value, self.layouts[id.0 as usize], false)) }
@@ -1273,6 +1382,7 @@ impl PersistentHexagonBackend {
         b: &Bindings,
         ids: Vec<(u64, u64)>,
         ffn: &[infr_core::ffn::Region],
+        prepare_native: bool,
     ) -> Result<Executable> {
         let _timer = self.profile.timer(Phase::Lower);
         let a = &self.inner.shared.api;
@@ -1300,6 +1410,13 @@ impl PersistentHexagonBackend {
             (a.ggml_new_graph_custom)(c, capacity, false),
             "stateful graph",
         )?;
+        let mut preparation =
+            crate::native_cache::Policy::from_graph(g, prepare_native, self.runtime_commit());
+        if !matches!(preparation, crate::native_cache::Policy::Disabled)
+            && !a.graph_uid(graph, 0, 0)
+        {
+            preparation = crate::native_cache::Policy::Disabled;
+        }
         let mut l = Lower {
             a,
             device: self.inner.shared.device,
@@ -1319,6 +1436,9 @@ impl PersistentHexagonBackend {
                 .map(|t| t.kind == TensorKind::Internal)
                 .collect(),
             ffn_activation: false,
+            preparation,
+            position_index: None,
+            kv_tails: Vec::new(),
         };
         let mut held = Vec::new();
         let mut active = vec![false; g.tensors.len()];
@@ -1436,6 +1556,7 @@ impl PersistentHexagonBackend {
             l.leaves[i] = l.values[i];
             held.push(allocation);
         }
+        l.qualify_preparation()?;
         let ffn_activations: std::collections::HashSet<_> =
             ffn.iter().filter_map(|r| r.activation_op).collect();
         for (index, op) in g.ops.iter().enumerate() {
@@ -1445,6 +1566,7 @@ impl PersistentHexagonBackend {
         for (i, t) in g.tensors.iter().enumerate() {
             if (t.kind == TensorKind::Output || t.kind == TensorKind::Input)
                 && l.values[i] != l.leaves[i]
+                && !ffi::m4a_npu_aliases_whole_tensor(l.values[i], l.leaves[i])
             {
                 l.copy_to(l.values[i], l.leaves[i]);
             }
@@ -1452,6 +1574,14 @@ impl PersistentHexagonBackend {
         for i in 0..(a.ggml_graph_n_nodes)(graph) {
             let node = (a.ggml_graph_node)(graph, i);
             if !(a.ggml_backend_dev_supports_op)(self.inner.shared.device, node) {
+                if !matches!(l.preparation, crate::native_cache::Policy::Disabled) {
+                    // No commands have run and no live KV has been changed. A backend which
+                    // rejects the optional prepared geometry retains the original lowering.
+                    drop(l);
+                    drop(held);
+                    drop(scratch);
+                    return self.lower(g, b, ids, ffn, false);
+                }
                 let op = CStr::from_ptr((a.ggml_op_desc)(node)).to_string_lossy();
                 return Err(fail(format!(
                     "{} rejects native node {i} ({op}); graph was not executed",
@@ -1490,16 +1620,47 @@ impl PersistentHexagonBackend {
         for (tensor, bytes) in &l.constants {
             (a.ggml_backend_tensor_set)(*tensor, bytes.as_ptr().cast(), 0, bytes.len());
         }
-        Ok(Executable {
+        let positioned = matches!(
+            l.preparation,
+            crate::native_cache::Policy::Positioned { .. }
+        );
+        let zero_bytes = l
+            .kv_tails
+            .iter()
+            .map(|(_, width)| *width)
+            .max()
+            .unwrap_or(0)
+            .saturating_mul(crate::native_cache::KV_BUCKET_ROWS)
+            .min(64 * 1024);
+        let mut executable = Executable {
             workspace,
             _scratch: scratch,
             graph,
             _leaves: held,
             ids,
-            position: g.retarget_single_decode,
+            position: if positioned {
+                None
+            } else {
+                g.retarget_single_decode
+            },
             views: l.views,
             constants: l.constants,
-        })
+            preparation: l.preparation,
+            native_uid: 0,
+            position_index: l.position_index,
+            kv_tails: l.kv_tails,
+            zero_tail: vec![0u8; zero_bytes],
+        };
+        if positioned {
+            executable.retarget(g.retarget_single_decode.unwrap())?;
+        } else if matches!(executable.preparation, crate::native_cache::Policy::Static) {
+            let uid = crate::native_cache::next_uid()?;
+            if !a.graph_uid(graph, 0, uid) {
+                return Err(fail("native graph preparation identity failed"));
+            }
+            executable.native_uid = uid;
+        }
+        Ok(executable)
     }
 }
 impl Lower<'_> {
@@ -1923,6 +2084,15 @@ impl Lower<'_> {
                 row_stride,
                 pos,
             } => {
+                if let Some(index) = self.position_index {
+                    let capacity = elements(self.ir, cache)? / row_stride as usize;
+                    let source = self.matrix(src, row_stride, 1)?;
+                    let target = self.matrix(cache, row_stride, capacity as u32)?;
+                    let update = (a.ggml_set_rows)(c, target, source, index);
+                    (a.ggml_build_forward_expand)(self.g, update);
+                    self.values[cache.0 as usize] = update;
+                    return Ok(());
+                }
                 let count = rows as usize * row_stride as usize;
                 let off = pos as usize * row_stride as usize;
                 let source = self.matrix(src, row_stride, rows)?;
@@ -1963,6 +2133,8 @@ impl Lower<'_> {
                 if rows == 0 || n_kv == 0 || n_head % n_kv != 0 || kv_len == 0 {
                     return Err(fail("invalid NPU attention shape"));
                 }
+                let prepared_len = self.preparation.bucket(pos);
+                let view_len = prepared_len.unwrap_or(kv_len as usize);
                 let q = (a.ggml_cast)(c, self.get(q)?, 0);
                 let q = (a.ggml_reshape_3d)(c, q, head_dim as i64, n_head as i64, rows as i64);
                 let q = (a.ggml_permute)(c, q, 0, 2, 1, 3);
@@ -1973,13 +2145,13 @@ impl Lower<'_> {
                         c,
                         self.get(id)?,
                         head_dim as i64,
-                        kv_len as i64,
+                        view_len as i64,
                         n_kv as i64,
                         head_dim as usize * n_kv as usize * element,
                         head_dim as usize * element,
                         0,
                     );
-                    if !ffi::m4a_npu_retarget_view(t, bytes, 0, 1, kv_len as i64) {
+                    if !ffi::m4a_npu_retarget_view(t, bytes, 0, 1, view_len as i64) {
                         return Err(fail("NPU attention view exceeds persistent KV"));
                     }
                     if self.ir.retarget_single_decode.is_some() {
@@ -1989,7 +2161,44 @@ impl Lower<'_> {
                 };
                 let key = cache(k_cache)?;
                 let value = cache(v_cache)?;
-                let mask_tensor = if rows == 1
+                let mask_tensor = if let Some(visible) = prepared_len {
+                    let capacity = match &self.preparation {
+                        crate::native_cache::Policy::Positioned { capacity, .. } => *capacity,
+                        _ => unreachable!(),
+                    };
+                    let window = match mask {
+                        infr_core::AttnMask::Causal => 0,
+                        infr_core::AttnMask::SlidingWindow(window) => window,
+                        _ => return Err(fail("unqualified prepared attention mask")),
+                    };
+                    let base = (a.ggml_new_tensor)(c, 1, 1, [capacity as i64].as_ptr());
+                    let mut data = vec![0u8; capacity * 2];
+                    let end = pos as usize + 1;
+                    let begin = if window == 0 {
+                        0
+                    } else {
+                        end.saturating_sub(window)
+                    };
+                    for (row, value) in data.chunks_exact_mut(2).take(visible).enumerate() {
+                        value.copy_from_slice(
+                            &if row >= begin && row < end {
+                                0u16
+                            } else {
+                                0xfc00u16
+                            }
+                            .to_le_bytes(),
+                        );
+                    }
+                    let view = (a.ggml_view_2d)(c, base, visible as i64, 1, visible * 2, 0);
+                    self.constants.push((base, data));
+                    self.views.push(PositionView::Mask {
+                        view,
+                        base,
+                        capacity,
+                        window,
+                    });
+                    view
+                } else if rows == 1
                     && matches!(mask, infr_core::AttnMask::Causal)
                     && kv_len == pos + 1
                 {
@@ -2537,6 +2746,7 @@ mod tests {
         native.qualify().unwrap();
         for be in [
             Box::new(native) as Box<dyn Backend>,
+            Box::new(runtime().with_native_preparation(true)) as Box<dyn Backend>,
             Box::new(infr_cpu::CpuBackend::new_with(cfg.clone())),
         ] {
             let model =
@@ -2556,7 +2766,9 @@ mod tests {
             }
             outputs.push(runs);
         }
-        assert_eq!(outputs[0], outputs[1], "full model greedy token mismatch");
+        for output in &outputs[1..] {
+            assert_eq!(&outputs[0], output, "full model greedy token mismatch");
+        }
     }
     #[test]
     #[ignore = "requires pinned CPU ABI oracle; batched causal attention and GDN qualification"]

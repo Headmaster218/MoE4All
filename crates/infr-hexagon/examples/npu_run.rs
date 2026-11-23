@@ -19,6 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "         --profile --json --prefill-sweep (64/128/256/512/1024, identical prompt)\n",
             "         --warmup / --no-warmup (sweep defaults to warmup)\n",
             "         --no-ffn-regions (same-device unfused semantic-region control)\n",
+            "         --native-cache (experimental pinned-runtime command preparation)\n",
             "Dense text models; fixed NPU placement; F16 KV; no runtime CPU fallback."
         ));
         return Ok(());
@@ -48,8 +49,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| "0".into())
         .parse::<usize>()?;
     let ffn_regions = !args.iter().any(|arg| arg == "--no-ffn-regions");
-    let backend =
-        PersistentHexagonBackend::open(Path::new(&directory), index)?.with_ffn_regions(ffn_regions);
+    let native_cache = args.iter().any(|arg| arg == "--native-cache");
+    let backend = PersistentHexagonBackend::open(Path::new(&directory), index)?
+        .with_ffn_regions(ffn_regions)
+        .with_native_preparation(native_cache);
     eprintln!(
         "NPU={} kernel_runtime={} fixed_placement=true runtime_cpu_fallback=false",
         backend.device_name(),
@@ -93,7 +96,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let backend = match first_backend.take() {
             Some(backend) => backend,
             None => PersistentHexagonBackend::open(Path::new(&directory), index)?
-                .with_ffn_regions(ffn_regions),
+                .with_ffn_regions(ffn_regions)
+                .with_native_preparation(native_cache),
         };
         let profiler = backend.profiler();
         let mut cfg = Config::default();
@@ -122,6 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let result = serde_json::json!({
             "prefill_rows": rows, "prompt_tokens": stats.n_prompt,
             "ffn_regions": ffn_regions,
+            "native_cache": native_cache,
             "prefill_seconds": stats.prompt_secs,
             "prefill_tok_s": stats.n_prompt as f64 / stats.prompt_secs.max(1e-9),
             "decode_tokens": stats.n_gen, "decode_seconds": stats.decode_secs,

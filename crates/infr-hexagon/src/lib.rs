@@ -2,6 +2,7 @@
 //! No QNN conversion, CPU compute fallback, or runtime device reassignment.
 //! Initial coverage is dense FFN segments; unsupported semantics fail at compile.
 mod ffi;
+mod native_cache;
 mod persistent;
 mod profile;
 pub use profile::{NpuExecutionStats, NpuProfiler};
