@@ -1670,6 +1670,9 @@ fn qualification_fixture_env_read(path: &Path, key: &str) -> bool {
             path.ends_with("crates/infr-hexagon/src/persistent.rs")
                 || path.ends_with("crates/infr-android/src/app/benchmark.rs")
         }
+        "INFR_NPU_MOE_MODEL_TEST" | "INFR_NPU_MODEL_CACHE_MIB" | "INFR_NPU_LOGIT_REPORT" => {
+            path.ends_with("crates/infr-hexagon/src/persistent_execution_tests.rs")
+        }
         "INFR_GGML_ABI_TEST_DIR" => {
             path.ends_with("crates/infr-hexagon/src/lib.rs")
                 || path.ends_with("crates/infr-hexagon/src/persistent.rs")
@@ -1681,6 +1684,20 @@ fn qualification_fixture_env_read(path: &Path, key: &str) -> bool {
 
 #[test]
 fn qualification_fixture_exceptions_cannot_hide_runtime_reads() {
+    for key in [
+        "INFR_NPU_MOE_MODEL_TEST",
+        "INFR_NPU_MODEL_CACHE_MIB",
+        "INFR_NPU_LOGIT_REPORT",
+    ] {
+        assert!(qualification_fixture_env_read(
+            Path::new("crates/infr-hexagon/src/persistent_execution_tests.rs"),
+            key
+        ));
+        assert!(!qualification_fixture_env_read(
+            Path::new("crates/infr-hexagon/src/persistent.rs"),
+            key
+        ));
+    }
     for (file, key) in [
         (
             "crates/infr-llama/src/seam/ple_lookup_bench.rs",

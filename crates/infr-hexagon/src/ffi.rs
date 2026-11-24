@@ -38,6 +38,30 @@ unsafe extern "C" {
         count: c_int,
     ) -> Handle;
     fn m4a_npu_compute(function: Handle, backend: Handle, graph: Handle) -> c_int;
+    fn m4a_npu_reinit_tensor(function: Handle, tensor: Handle, commit: *const c_char) -> c_int;
+    fn m4a_npu_pack_expert(
+        function: Handle,
+        alloc_size: Handle,
+        buft: Handle,
+        commit: *const c_char,
+        dtype: c_int,
+        cols: i64,
+        rows: i64,
+        block: usize,
+        block_bytes: usize,
+        raw: *const u8,
+        raw_bytes: usize,
+        dst: *mut u8,
+        dst_bytes: usize,
+    ) -> usize;
+    fn m4a_npu_write_packed(
+        tensor: Handle,
+        alloc_size: Handle,
+        buft: Handle,
+        commit: *const c_char,
+        src: *const u8,
+        bytes: usize,
+    ) -> bool;
     fn m4a_npu_workspace_new(function: Handle, buffer_type: Handle) -> Handle;
     fn m4a_npu_workspace_alloc(function: Handle, workspace: Handle, graph: Handle) -> bool;
     #[cfg(test)]
@@ -70,6 +94,58 @@ pub fn native_error() -> String {
 }
 
 impl Api {
+    pub fn host_packing_enabled(&self) -> bool {
+        self.pack_expert.is_some()
+            && self
+                .host_packing
+                .is_some_and(|p| unsafe { *(p as *const c_int) != 0 })
+    }
+    pub unsafe fn packed_expert(
+        &self,
+        buft: Handle,
+        dtype: c_int,
+        shape: [i64; 2],
+        layout: (usize, usize),
+        raw: &[u8],
+        dst: &mut [u8],
+    ) -> usize {
+        let Some(pack) = self.pack_expert else {
+            return 0;
+        };
+        m4a_npu_pack_expert(
+            pack as Handle,
+            self.ggml_backend_buft_get_alloc_size as Handle,
+            buft,
+            (self.ggml_commit)(),
+            dtype,
+            shape[0],
+            shape[1],
+            layout.0,
+            layout.1,
+            raw.as_ptr(),
+            raw.len(),
+            dst.as_mut_ptr(),
+            dst.len(),
+        )
+    }
+    pub unsafe fn write_packed(&self, buft: Handle, tensor: Handle, bytes: &[u8]) -> bool {
+        self.pack_expert.is_some()
+            && m4a_npu_write_packed(
+                tensor,
+                self.ggml_backend_buft_get_alloc_size as Handle,
+                buft,
+                (self.ggml_commit)(),
+                bytes.as_ptr(),
+                bytes.len(),
+            )
+    }
+    pub unsafe fn reinit_tensor(&self, tensor: Handle) -> c_int {
+        m4a_npu_reinit_tensor(
+            self.ggml_backend_buffer_init_tensor as Handle,
+            tensor,
+            (self.ggml_commit)(),
+        )
+    }
     pub unsafe fn graph_uid(&self, graph: Handle, expected: u64, next: u64) -> bool {
         m4a_npu_graph_uid(
             graph,
@@ -93,6 +169,8 @@ macro_rules! api {
     ($($name:ident: ($($arg:ty),*) -> $ret:ty;)*) => {
         pub struct Api {
             $(pub $name: unsafe extern "C" fn($($arg),*) -> $ret,)*
+            pack_expert: Option<unsafe extern "C" fn(Handle,*const c_void,usize)>,
+            host_packing: Option<usize>,
             _libraries: [libloading::Library; 2],
         }
         impl Api {
@@ -101,6 +179,7 @@ macro_rules! api {
             pub unsafe fn alloc_context(&self,context:Handle,backend:Handle)->Handle {m4a_npu_alloc_ctx(self.ggml_backend_alloc_ctx_tensors as Handle,context,backend)}
             pub unsafe fn alloc_batch(&self,buft:Handle,tensors:&mut [Handle])->Handle {m4a_npu_alloc_batch(self.ggml_backend_buft_alloc_buffer_n as Handle,buft,tensors.as_mut_ptr(),tensors.len() as c_int)}
             pub unsafe fn compute(&self,backend:Handle,graph:Handle)->c_int {m4a_npu_compute(self.ggml_backend_graph_compute as Handle,backend,graph)}
+            pub unsafe fn compute_async(&self,backend:Handle,graph:Handle)->c_int {m4a_npu_compute(self.ggml_backend_graph_compute_async as Handle,backend,graph)}
             pub unsafe fn workspace(&self,backend:Handle)->Handle {m4a_npu_workspace_new(self.ggml_gallocr_new as Handle,(self.ggml_backend_get_default_buffer_type)(backend))}
             pub unsafe fn allocate_graph(&self,workspace:Handle,graph:Handle)->bool {
                 // A new lowering may have the same node sizes but different
@@ -138,6 +217,8 @@ macro_rules! api {
                         .or_else(|_| library.get::<unsafe extern "C" fn($($arg),*) -> $ret>(concat!(stringify!($name), "\0").as_bytes()))
                         .or_else(|_| base.get::<unsafe extern "C" fn($($arg),*) -> $ret>(concat!(stringify!($name), "\0").as_bytes()))
                         .map_err(|e| Error::backend(format!("missing runtime symbol {}: {e}", stringify!($name))))?,)*
+                    pack_expert: library.get::<unsafe extern "C" fn(Handle,*const c_void,usize)>(b"_Z23htp_repack_tensor_tiledP11ggml_tensorPKvm\0").ok().map(|s|*s),
+                    host_packing:library.get::<*const c_int>(b"opt_rt_repack\0").ok().map(|p|*p as usize),
                     _libraries: [library, base],
                 };
                 // The optional package pins b12549. Checked view retargeting
@@ -165,6 +246,7 @@ api! {
     ggml_backend_dev_supports_op: (Handle, Handle) -> bool;
     ggml_backend_free: (Handle) -> ();
     ggml_backend_graph_compute: (Handle, Handle) -> c_int;
+    ggml_backend_graph_compute_async: (Handle, Handle) -> c_int;
     ggml_backend_get_default_buffer_type: (Handle) -> Handle;
     ggml_backend_buft_alloc_buffer_n: (Handle, *mut Handle, c_int) -> Handle;
     ggml_backend_buft_get_alloc_size: (Handle, Handle) -> usize;
@@ -179,6 +261,7 @@ api! {
     ggml_backend_buffer_free: (Handle) -> ();
     ggml_backend_buffer_get_size: (Handle) -> usize;
     ggml_backend_buffer_set_usage: (Handle, c_int) -> ();
+    ggml_backend_buffer_init_tensor: (Handle, Handle) -> c_int;
     ggml_backend_tensor_set: (Handle, *const c_void, usize, usize) -> ();
     ggml_backend_tensor_get: (Handle, *mut c_void, usize, usize) -> ();
     ggml_init: (InitParams) -> Handle;
@@ -244,6 +327,11 @@ mod tests {
     use super::*;
     unsafe extern "C" {
         fn m4a_npu_exception_fixture_check() -> c_int;
+        fn m4a_npu_packed_fixture_check() -> c_int;
+    }
+    #[test]
+    fn prepared_expert_checks_expanded_size_and_native_layout_boundary() {
+        assert_eq!(unsafe { m4a_npu_packed_fixture_check() }, 0);
     }
     #[test]
     fn native_initialization_exception_does_not_unwind_into_rust() {

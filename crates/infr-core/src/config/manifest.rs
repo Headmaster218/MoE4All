@@ -402,6 +402,9 @@ pub const NOT_MIGRATED: &[(&str, &str)] = &[
         "INFR_NPU_MODEL_TEST",
         "test-only model path for ignored Hexagon and Android orchestration qualification.",
     ),
+    ("INFR_NPU_MOE_MODEL_TEST", "test-only routed-model fixture for ignored Hexagon qualification."),
+    ("INFR_NPU_MODEL_CACHE_MIB", "test-only expert cache budget for ignored Hexagon supply-tier comparison."),
+    ("INFR_NPU_LOGIT_REPORT", "test-only evidence path for ignored Hexagon teacher-forced logit comparison."),
     (
         "INFR_DIAGNOSTIC_DIR",
         "diagnostic bootstrap output path: resolved through config/env.rs before runtime Config \

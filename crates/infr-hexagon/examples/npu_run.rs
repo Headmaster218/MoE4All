@@ -74,6 +74,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "         --host-logits (diagnostic: download logits and sample on the host)\n",
             "         --check-argmax (diagnostic: preserve and verify the native Argmax input)\n",
             "         --expert-cache-mib N (MoE host cache; 0 streams selected experts)\n",
+            "         --prepared-expert-cache-mib N --sync-routed (same-device diagnostics)\n",
+            "         --no-prepared-host-experts (diagnostic: canonical RAM expert layout)\n",
             "         --cold-file (diagnostic: discard reclaimable cache for this model only)\n",
             "Dense and routed MoE text models; fixed NPU placement; F16 KV; no runtime CPU fallback."
         ));
@@ -107,8 +109,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let native_cache = args.iter().any(|arg| arg == "--native-cache");
     let host_logits = args.iter().any(|arg| arg == "--host-logits");
     let verify_argmax = args.iter().any(|arg| arg == "--check-argmax");
+    let queue_routed = !args.iter().any(|arg| arg == "--sync-routed");
+    let prepared_limit = option(&args, "--prepared-expert-cache-mib")
+        .map(|s| -> Result<u64, Box<dyn std::error::Error>> {
+            Ok(s.parse::<u64>()?
+                .checked_mul(1024 * 1024)
+                .ok_or("prepared cache size overflow")?)
+        })
+        .transpose()?;
     let backend = PersistentHexagonBackend::open(Path::new(&directory), index)?
         .with_ffn_regions(ffn_regions)
+        .with_routed_queueing(queue_routed)
+        .with_prepared_expert_limit(prepared_limit)
+        .with_prepared_host_experts(!args.iter().any(|arg| arg == "--no-prepared-host-experts"))
         .with_native_preparation(native_cache)
         .with_argmax_verification(verify_argmax);
     eprintln!(
@@ -154,6 +167,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let backend = match first_backend.take() {
             Some(backend) => backend,
             None => PersistentHexagonBackend::open(Path::new(&directory), index)?
+                .with_routed_queueing(queue_routed)
+                .with_prepared_expert_limit(prepared_limit)
+                .with_prepared_host_experts(
+                    !args.iter().any(|arg| arg == "--no-prepared-host-experts"),
+                )
                 .with_ffn_regions(ffn_regions)
                 .with_native_preparation(native_cache)
                 .with_argmax_verification(verify_argmax),
@@ -217,7 +235,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "process_io_after_inference": process_io(),
             "process_memory_after_inference": process_memory(),
             "prefill_seconds": stats.prompt_secs,
-            "prefill_tok_s": stats.n_prompt as f64 / stats.prompt_secs.max(1e-9),
+            "prefill_tok_s": (stats.prompt_secs > 0.).then(|| stats.n_prompt as f64 / stats.prompt_secs),
             "decode_tokens": stats.n_gen, "decode_seconds": stats.decode_secs,
             "decode_tok_s": stats.n_gen as f64 / stats.decode_secs.max(1e-9),
             "generated_token_ids": generated,

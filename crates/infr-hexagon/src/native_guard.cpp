@@ -105,6 +105,51 @@ extern "C" void *m4a_npu_alloc_batch(void *fn,void *buft,void **tensors,int coun
 extern "C" int m4a_npu_compute(void *fn,void *backend,void *graph) noexcept {
     return guarded([=]{return reinterpret_cast<int (*)(void *,void *)>(fn)(backend,graph);},-1000);
 }
+extern "C" int m4a_npu_reinit_tensor(void *fn,void *value,const char *commit) noexcept {
+    if (!fn || !value || !commit || std::strncmp(commit,"8af68d486",9)!=0) return -1001;
+    auto *t=static_cast<ggml_tensor *>(value);
+    if (!t->buffer || !t->data) return -1002;
+    // The native owner may be a child of a multi-buffer bank. Use the tensor's
+    // actual buffer and its public callback; never reset the whole shared bank.
+    return guarded([=]{return reinterpret_cast<int (*)(void *,void *)>(fn)(t->buffer,t);},-1000);
+}
+// The pinned repacker is CPU-only. Query the real native allocation size: K
+// quantization tiles can expand their scales, so raw GGUF bytes are not a bound.
+extern "C" size_t m4a_npu_pack_expert(void *fn,void *alloc_fn,void *buft,const char *commit,
+    int type,int64_t cols,int64_t rows,size_t block,size_t block_bytes,
+    const uint8_t *raw,size_t raw_bytes,uint8_t *dst,size_t dst_bytes) noexcept {
+    if (!fn || !alloc_fn || !buft || !commit || std::strcmp(commit,"8af68d486") ||
+        cols<32 || rows<32 || cols%32 || rows%32 || !block || !block_bytes || size_t(cols)%block) return 0;
+    if (!(type==2 || type==3 || type==6 || type==7 || type==8 || (type>=10 && type<=14))) return 0;
+    if (size_t(cols)/block>SIZE_MAX/block_bytes) return 0;
+    size_t row_bytes=size_t(cols)/block*block_bytes;
+    if (size_t(rows)>SIZE_MAX/row_bytes) return 0;
+    ggml_tensor t={}; t.type=static_cast<ggml_type>(type);
+    t.ne[0]=cols;t.ne[1]=rows;t.ne[2]=t.ne[3]=1;
+    t.nb[0]=block_bytes;t.nb[1]=row_bytes;t.nb[2]=t.nb[3]=row_bytes*size_t(rows);
+    return guarded([&]()->size_t {
+        const size_t size=reinterpret_cast<size_t (*)(void *,const ggml_tensor *)>(alloc_fn)(buft,&t);
+        if (size<t.nb[2]) return 0;
+        if (!raw_bytes && !dst_bytes) return size;
+        if (!raw || !dst || raw_bytes!=t.nb[2] || dst_bytes!=size) return 0;
+        t.data=dst;
+        reinterpret_cast<void (*)(ggml_tensor *,const void *,size_t)>(fn)(&t,raw,raw_bytes);
+        return size;
+    },size_t(0));
+}
+extern "C" bool m4a_npu_write_packed(void *value,void *alloc_fn,void *buft,const char *commit,
+    const uint8_t *src,size_t bytes) noexcept {
+    auto *t=static_cast<ggml_tensor *>(value);
+    if (!t || !t->data || !t->buffer || !alloc_fn || !buft || !commit ||
+        std::strcmp(commit,"8af68d486") || !src || !bytes || t->view_src) return false;
+    return guarded([&]{
+        if (reinterpret_cast<size_t (*)(void *,const ggml_tensor *)>(alloc_fn)(buft,t)!=bytes) return false;
+        std::memcpy(t->data,src,bytes);
+        // b12549 htp-common.h/htp-ops.h: extra holds WEIGHT(1)|TILED(2).
+        t->extra=reinterpret_cast<void *>(uintptr_t(t->extra)|uintptr_t(3));
+        return true;
+    },false);
+}
 extern "C" void *m4a_npu_workspace_new(void *fn,void *buffer_type) noexcept {
     return guarded([=]{return reinterpret_cast<void *(*)(void *)>(fn)(buffer_type);},static_cast<void *>(nullptr));
 }
@@ -116,6 +161,27 @@ extern "C" void *m4a_npu_matmul_input(void *value) noexcept {
     return t && t->op == GGML_OP_MUL_MAT ? t->src[1] : nullptr;
 }
 static void *exception_fixture() { throw std::runtime_error("native exception fixture"); }
+static size_t packed_fixture_size(void *,const ggml_tensor *t) {
+    return t->type==GGML_TYPE_Q8_0 && t->ne[0]==32 && t->ne[1]==32 && t->nb[1]==34 ? 2048 : 0;
+}
+static void packed_fixture_copy(ggml_tensor *t,const void *raw,size_t n) {
+    for(size_t i=0;i<2048;i++) static_cast<uint8_t *>(t->data)[i]=static_cast<const uint8_t *>(raw)[i%n]^0x55;
+}
+extern "C" int m4a_npu_packed_fixture_check() noexcept {
+    uint8_t raw[1088]={},dst[2048]={},copy[2048]={};
+    void *buft=reinterpret_cast<void *>(uintptr_t(1));
+    void *pack=reinterpret_cast<void *>(&packed_fixture_copy),*size=reinterpret_cast<void *>(&packed_fixture_size);
+    const char *commit="8af68d486";
+    if(m4a_npu_pack_expert(pack,size,buft,commit,8,32,32,32,34,nullptr,0,nullptr,0)!=2048) return 1;
+    if(m4a_npu_pack_expert(pack,size,buft,commit,8,32,32,32,34,raw,1088,dst,2047)!=0) return 2;
+    if(m4a_npu_pack_expert(pack,size,buft,commit,8,32,32,32,34,raw,1088,dst,2048)!=2048) return 3;
+    ggml_tensor t={};t.type=GGML_TYPE_Q8_0;t.ne[0]=t.ne[1]=32;t.nb[1]=34;t.data=copy;
+    t.buffer=reinterpret_cast<ggml_backend_buffer *>(uintptr_t(1));
+    if(m4a_npu_write_packed(&t,size,buft,commit,dst,2047)) return 4;
+    if(!m4a_npu_write_packed(&t,size,buft,commit,dst,2048) || copy[2047]!=0x55 || uintptr_t(t.extra)!=3) return 5;
+    if(m4a_npu_write_packed(&t,size,buft,"wrong",dst,2048)) return 6;
+    return 0;
+}
 extern "C" int m4a_npu_exception_fixture_check() noexcept {
     return m4a_npu_call0(reinterpret_cast<void *>(&exception_fixture))==nullptr ? 1 : 0;
 }

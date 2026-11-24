@@ -2,8 +2,56 @@
 //! services selected expert bytes and builds assignments; it never computes an
 //! expert or substitutes a CPU backend. File supply lives in infr-core.
 use super::*;
-use infr_core::{graph::MoeGating, routed_experts::ExpertBuffer, TensorDesc};
+use infr_core::{graph::MoeGating, TensorDesc};
 use std::collections::BTreeMap;
+
+struct ExpertFlight {
+    _plan: Box<dyn Plan>,
+    _buffers: Vec<(TensorId, Arc<dyn Buffer>)>,
+    _weights: Vec<expert_weights::PreparedLease>,
+}
+/// Never free an uploaded expert, graph or workspace while its NPU commands are
+/// queued. The public Backend::execute remains synchronous, including on error.
+pub(super) struct RoutedFlight<'a> {
+    backend: &'a PersistentHexagonBackend,
+    held: Vec<ExpertFlight>,
+    dirty: bool,
+}
+impl<'a> RoutedFlight<'a> {
+    pub(super) fn new(backend: &'a PersistentHexagonBackend) -> Self {
+        Self {
+            backend,
+            held: Vec::new(),
+            dirty: false,
+        }
+    }
+    pub(super) fn queued(&mut self) {
+        self.dirty = true;
+    }
+    fn routed(&mut self) {
+        // Router readback has drained every earlier command on this device.
+        self.dirty = false;
+        self.held.clear();
+    }
+    pub(super) fn finish(&mut self) -> Result<()> {
+        if self.dirty {
+            let _timer = self.backend.profile.timer(Phase::Compute);
+            self.backend.inner.sync()?;
+            self.dirty = false;
+        }
+        self.held.clear();
+        Ok(())
+    }
+}
+impl Drop for RoutedFlight<'_> {
+    fn drop(&mut self) {
+        // Also covers Rust unwinding. Ordinary errors use finish() so a drain
+        // error is reported rather than hidden by a destructor.
+        if self.dirty {
+            let _ = self.backend.inner.sync();
+        }
+    }
+}
 
 pub(super) fn validate(op: &Op) -> Result<()> {
     let Op::MoeFfn {
@@ -219,10 +267,17 @@ impl PersistentHexagonBackend {
         Ok(ix.into_iter().zip(weight).collect())
     }
 
-    pub(super) fn execute_moe(&self, op: &Op, ir: &Graph, bindings: &Bindings) -> Result<()> {
+    pub(super) fn execute_moe(
+        &self,
+        op: &Op,
+        ir: &Graph,
+        bindings: &Bindings,
+        flight: &mut RoutedFlight<'_>,
+    ) -> Result<()> {
         validate(op)?;
         let Op::MoeFfn {
             x,
+            router,
             gate_exps,
             up_exps,
             down_exps,
@@ -243,7 +298,10 @@ impl PersistentHexagonBackend {
             unreachable!()
         };
         let routes = unsafe { self.route_moe(op, ir, bindings)? };
+        flight.routed();
         let rows = routes.len() / n_used as usize;
+        tracing::debug!(router = ?router, rows,
+            "routed assignments ready");
         let (base, count) = ep_band.unwrap_or((0, n_expert));
         let mut groups = BTreeMap::<u32, Vec<(usize, usize, f32)>>::new();
         for (index, &(expert, w)) in routes.iter().enumerate() {
@@ -258,7 +316,7 @@ impl PersistentHexagonBackend {
         let mut graph = Graph::new();
         let input = graph.input(TensorDesc::new(vec![rows, ne as usize], DType::F32));
         let output = graph.output(TensorDesc::new(vec![rows, ne as usize], DType::F32));
-        let mut buffers = Vec::<(TensorId, Box<dyn Buffer>)>::new();
+        let mut buffers = Vec::<(TensorId, Arc<dyn Buffer>)>::new();
         let mut contributions = BTreeMap::<(usize, usize), (TensorId, usize, f32)>::new();
         let mut scales = vec![1f32; n_expert as usize];
         if let Some(id) = down_scale {
@@ -274,6 +332,11 @@ impl PersistentHexagonBackend {
                 *dst = f32::from_ne_bytes(src.try_into().unwrap());
             }
         }
+        let selected = groups
+            .keys()
+            .map(|&expert| expert - base)
+            .collect::<Vec<_>>();
+        let prepared = self.expert_weight_groups(ir, bindings, op, &selected)?;
         for (expert, assignments) in groups {
             let m = assignments.len() as u32;
             let group_x =
@@ -311,36 +374,17 @@ impl PersistentHexagonBackend {
                     });
                 }
             }
-            let mut weight = |original: TensorId, cols: u32, out: u32| -> Result<TensorId> {
-                let b = bindings
-                    .get(original)
-                    .ok_or_else(|| fail("unbound expert source"))?;
-                let dtype = ir.desc(original).dtype;
-                let bytes = storage(dtype, cols as usize * out as usize)?;
-                let data = if let Some(source) = b.as_any().downcast_ref::<ExpertBuffer>() {
-                    if source.owner != self.inner.shared.id
-                        || source.source().input != cols as usize
-                        || source.source().output != out as usize
-                        || source.source().experts != count as usize
-                    {
-                        return Err(fail("expert source owner/geometry mismatch"));
-                    }
-                    source.read((expert - base) as usize)?
-                } else {
-                    let mut data = vec![0; bytes];
-                    self.download_range(b, (expert - base) as usize * bytes, &mut data)?;
-                    data
-                };
-                if data.len() != bytes {
-                    return Err(fail("expert source byte size mismatch"));
-                }
-                let id = graph.weight(TensorDesc::new(vec![out as usize, cols as usize], dtype));
-                let buffer = self.alloc(bytes, BufferUsage::Weights)?;
-                self.upload(buffer.as_ref(), &data)?;
-                buffers.push((id, buffer));
-                Ok(id)
+            let prepared = &prepared[&(expert - base)];
+            let mut matrix = |index: usize, original: TensorId, cols: u32, out: u32| {
+                let id = graph.weight(TensorDesc::new(
+                    vec![out as usize, cols as usize],
+                    ir.desc(original).dtype,
+                ));
+                buffers.push((id, prepared.weights[index].clone()));
+                id
             };
-            let gate_weight = weight(
+            let gate_weight = matrix(
+                0,
                 gate_exps,
                 ne,
                 if fused_gate_up {
@@ -348,13 +392,13 @@ impl PersistentHexagonBackend {
                 } else {
                     n_ff_exp
                 },
-            )?;
+            );
             let up_weight = if fused_gate_up {
                 None
             } else {
-                Some(weight(up_exps, ne, n_ff_exp)?)
+                Some(matrix(1, up_exps, ne, n_ff_exp))
             };
-            let down_weight = weight(down_exps, n_ff_exp, ne)?;
+            let down_weight = matrix(if fused_gate_up { 1 } else { 2 }, down_exps, n_ff_exp, ne);
             let gate = graph.internal(TensorDesc::new(
                 vec![
                     m as usize,
@@ -485,7 +529,7 @@ impl PersistentHexagonBackend {
                 let b = self.alloc(ne as usize * 4, BufferUsage::Activations)?;
                 self.upload(b.as_ref(), &vec![0; ne as usize * 4])?;
                 let zero = graph.input(TensorDesc::new(vec![ne as usize], DType::F32));
-                buffers.push((zero, b));
+                buffers.push((zero, Arc::from(b)));
                 graph.push(Op::Copy {
                     src: zero,
                     src_off: 0,
@@ -502,6 +546,16 @@ impl PersistentHexagonBackend {
                 n: ne,
             });
         }
+        let plan = self.compile(&graph)?;
+        // Own the leases before submitting, so both an error and unwinding
+        // drain queued work before graph metadata or weights can disappear.
+        flight.queued();
+        flight.held.push(ExpertFlight {
+            _plan: plan,
+            _buffers: buffers,
+            _weights: prepared.into_values().collect(),
+        });
+        let current = flight.held.last().unwrap();
         let mut b = Bindings::default();
         b.bind(
             input,
@@ -515,10 +569,9 @@ impl PersistentHexagonBackend {
                 .get(dst)
                 .ok_or_else(|| fail("missing routed output"))?,
         );
-        for (id, buffer) in &buffers {
+        for (id, buffer) in &current._buffers {
             b.bind(*id, buffer.as_ref());
         }
-        let plan = self.compile(&graph)?;
-        self.execute(plan.as_ref(), &b)
+        self.execute_native(current._plan.as_ref(), &b, self.queue_routed)
     }
 }

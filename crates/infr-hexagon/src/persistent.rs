@@ -3,6 +3,10 @@
 use super::*;
 use crate::profile::Phase;
 use std::ptr::null_mut;
+#[path = "expert_codec.rs"]
+mod expert_codec;
+#[path = "expert_weights.rs"]
+mod expert_weights;
 #[path = "moe.rs"]
 mod moe;
 
@@ -95,6 +99,7 @@ impl Drop for Allocation {
 }
 struct Data {
     pending: Vec<u8>,
+    pending_tiled: bool,
     native: Option<Arc<Allocation>>,
 }
 
@@ -424,10 +429,17 @@ impl Drop for PersistentPlan {
 }
 
 pub struct PersistentHexagonBackend {
+    // Covers the whole public execution, including the final routed drain.
+    // The native gate below protects individual FFI operations, not a forward.
+    execution: Mutex<()>,
     workspace: Arc<WorkspacePool>,
     profile: NpuProfiler,
     inner: HexagonBackend,
     expert_sources: Mutex<Option<Arc<infr_core::routed_experts::ExpertStore>>>,
+    expert_weights: Arc<Mutex<expert_weights::ExpertWeights>>,
+    prepared_expert_limit: Option<u64>,
+    queue_routed: bool,
+    prepare_host_experts: bool,
     recognize_ffn: bool,
     prepare_native: bool,
     verify_argmax: bool,
@@ -514,10 +526,15 @@ impl PersistentHexagonBackend {
     }
     pub fn open(directory: &Path, index: usize) -> Result<Self> {
         Ok(Self {
+            execution: Mutex::new(()),
+            prepared_expert_limit: None,
+            queue_routed: true,
+            prepare_host_experts: true,
             workspace: Arc::default(),
             profile: NpuProfiler::default(),
             inner: HexagonBackend::open(directory, index)?,
             expert_sources: Mutex::new(None),
+            expert_weights: Arc::new(Mutex::new(expert_weights::ExpertWeights::default())),
             recognize_ffn: true,
             prepare_native: false,
             verify_argmax: false,
@@ -541,6 +558,20 @@ impl PersistentHexagonBackend {
         self.verify_argmax = enabled;
         self
     }
+    /// Initialization-only controls for isolating queueing and prepared-weight
+    /// reuse on the same device. Neither changes placement or model semantics.
+    pub fn with_routed_queueing(mut self, enabled: bool) -> Self {
+        self.queue_routed = enabled;
+        self
+    }
+    pub fn with_prepared_expert_limit(mut self, bytes: Option<u64>) -> Self {
+        self.prepared_expert_limit = bytes;
+        self
+    }
+    pub fn with_prepared_host_experts(mut self, enabled: bool) -> Self {
+        self.prepare_host_experts = enabled;
+        self
+    }
     pub fn device_name(&self) -> &str {
         &self.inner.name
     }
@@ -553,6 +584,10 @@ impl PersistentHexagonBackend {
     #[cfg(test)]
     fn cpu_reference(directory: &Path) -> Result<Self> {
         Ok(Self {
+            execution: Mutex::new(()),
+            prepared_expert_limit: None,
+            queue_routed: true,
+            prepare_host_experts: true,
             workspace: Arc::default(),
             profile: NpuProfiler::default(),
             recognize_ffn: true,
@@ -569,6 +604,7 @@ impl PersistentHexagonBackend {
                 "CPU",
             )?,
             expert_sources: Mutex::new(None),
+            expert_weights: Arc::new(Mutex::new(expert_weights::ExpertWeights::default())),
         })
     }
     fn own<'a>(&self, b: &'a dyn Buffer) -> Result<&'a PersistentBuffer> {
@@ -668,7 +704,14 @@ impl PersistentHexagonBackend {
         // A zero-filled buffer is a real initialized state, including KV and GDN.
         // Do not retain a second host copy after the first native upload.
         if !data.pending.is_empty() {
-            if layout == StateLayout::Canonical {
+            if data.pending_tiled {
+                let buft = (a.ggml_backend_get_default_buffer_type)(self.inner.shared.backend);
+                if layout != StateLayout::Canonical
+                    || !a.write_packed(buft, allocation.tensor, &data.pending)
+                {
+                    return Err(fail("prepared expert initialization mismatch"));
+                }
+            } else if layout == StateLayout::Canonical {
                 (a.ggml_backend_tensor_set)(
                     allocation.tensor,
                     data.pending.as_ptr().cast(),
@@ -691,6 +734,7 @@ impl PersistentHexagonBackend {
             }
         }
         data.pending = Vec::new();
+        data.pending_tiled = false;
         let allocation = Arc::new(allocation);
         data.native = Some(allocation.clone());
         Ok(allocation)
@@ -878,6 +922,27 @@ impl Backend for PersistentHexagonBackend {
     fn accepts_expert_sources(&self) -> bool {
         true
     }
+    fn expert_source_codec(
+        &self,
+    ) -> Result<Option<Arc<dyn infr_core::routed_experts::ExpertCodec>>> {
+        Ok(
+            (self.prepare_host_experts && self.inner.shared.api.host_packing_enabled()).then(
+                || {
+                    Arc::new(expert_codec::NativeCodec {
+                        shared: self.inner.shared.clone(),
+                    }) as Arc<dyn infr_core::routed_experts::ExpertCodec>
+                },
+            ),
+        )
+    }
+    fn reserve_prepared_expert_cache(&self, bytes: u64) -> Result<u64> {
+        let bytes = bytes.min(self.prepared_expert_limit.unwrap_or(u64::MAX));
+        self.expert_weights
+            .lock()
+            .map_err(|_| fail("prepared expert cache poisoned"))?
+            .configure(bytes)?;
+        Ok(bytes)
+    }
     fn set_expert_sources(
         &self,
         sources: Arc<infr_core::routed_experts::ExpertStore>,
@@ -901,7 +966,9 @@ impl Backend for PersistentHexagonBackend {
             .and_then(|s| s.buffer(name, self.inner.shared.id)))
     }
     fn expert_source_stats(&self) -> Option<infr_core::routed_experts::ExpertStoreStats> {
-        self.expert_sources.lock().ok()?.as_ref().map(|s| s.stats())
+        let mut stats = self.expert_sources.lock().ok()?.as_ref()?.stats();
+        self.expert_weights.lock().ok()?.stats(&mut stats);
+        Some(stats)
     }
     fn release_transient_runtime(&self) {
         let _gate = self
@@ -948,6 +1015,7 @@ impl Backend for PersistentHexagonBackend {
             revision: AtomicU64::new(0),
             data: Mutex::new(Data {
                 pending: Vec::new(),
+                pending_tiled: false,
                 native: None,
             }),
         }))
@@ -977,7 +1045,37 @@ impl Backend for PersistentHexagonBackend {
         if let Some(n) = &data.native {
             unsafe {
                 if n.layout == StateLayout::Canonical {
-                    (n.api.ggml_backend_tensor_set)(n.tensor, src.as_ptr().cast(), off, src.len());
+                    let mut canonical = None;
+                    if matches!(b.usage, BufferUsage::Weights | BufferUsage::HostWeights) {
+                        (n.api.ggml_backend_synchronize)(self.inner.shared.backend);
+                        if off != 0 || src.len() != b.len {
+                            let mut bytes = vec![0u8; b.len];
+                            (n.api.ggml_backend_tensor_get)(
+                                n.tensor,
+                                bytes.as_mut_ptr().cast(),
+                                0,
+                                b.len,
+                            );
+                            bytes[off..off + src.len()].copy_from_slice(src);
+                            canonical = Some(bytes);
+                        }
+                        // The pinned native setter retains its old TILED bit.
+                        // A canonical overwrite must reset that per-tensor
+                        // state, or subsequent kernels interpret raw bytes as
+                        // the previous packed representation.
+                        if n.api.reinit_tensor(n.tensor) != 0 {
+                            self.inner.shared.failed.store(true, Ordering::Release);
+                            return Err(fail("native weight layout reset failed"));
+                        }
+                    }
+                    let (bytes, offset) =
+                        canonical.as_deref().map_or((src, off), |bytes| (bytes, 0));
+                    (n.api.ggml_backend_tensor_set)(
+                        n.tensor,
+                        bytes.as_ptr().cast(),
+                        offset,
+                        bytes.len(),
+                    );
                 } else {
                     let mut canonical = vec![0; b.len];
                     if off != 0 || src.len() != b.len {
@@ -995,6 +1093,15 @@ impl Backend for PersistentHexagonBackend {
                 }
             }
         } else {
+            if data.pending_tiled && (off != 0 || src.len() != b.len) {
+                return Err(fail(
+                    "partial canonical update of an unmaterialized prepared expert",
+                ));
+            }
+            if data.pending_tiled {
+                data.pending = Vec::new();
+                data.pending_tiled = false;
+            }
             if data.pending.is_empty() {
                 data.pending.try_reserve_exact(b.len).map_err(fail)?;
                 data.pending.resize(b.len, 0);
@@ -1038,6 +1145,10 @@ impl Backend for PersistentHexagonBackend {
             }
         } else if data.pending.is_empty() {
             dst.fill(0);
+        } else if data.pending_tiled {
+            return Err(fail(
+                "prepared expert must be materialized before canonical readback",
+            ));
         } else {
             dst.copy_from_slice(&data.pending[off..off + dst.len()]);
         }
@@ -1095,6 +1206,10 @@ impl Backend for PersistentHexagonBackend {
         }))
     }
     fn execute(&self, p: &dyn Plan, b: &Bindings) -> Result<()> {
+        let _execution = self
+            .execution
+            .lock()
+            .map_err(|_| fail("NPU execution scope poisoned"))?;
         if let Some(p) = p
             .as_any()
             .downcast_ref::<infr_core::routed_experts::RoutedPlan>()
@@ -1103,16 +1218,31 @@ impl Backend for PersistentHexagonBackend {
                 return Err(fail("foreign routed plan"));
             }
             self.healthy()?;
-            let result = p.execute(self, b, |op, bindings| {
-                self.execute_moe(op, &p.graph, bindings)
+            let mut flight = moe::RoutedFlight::new(self);
+            let result = p.execute_parts(b, |part, bindings| match part {
+                infr_core::routed_experts::RoutedPart::Graph(plan) => {
+                    flight.queued();
+                    self.execute_native(plan.as_ref(), bindings, self.queue_routed)
+                }
+                infr_core::routed_experts::RoutedPart::Expert(op) => {
+                    self.execute_moe(op, &p.graph, bindings, &mut flight)
+                }
             });
+            let completed = flight.finish();
             // Prefixes may already have updated KV/recurrent state. A supply
             // or native error cannot authorize replay of that partial forward.
-            if result.is_err() {
+            if result.is_err() || completed.is_err() {
                 self.inner.shared.failed.store(true, Ordering::Release);
             }
-            return result;
+            return result.and(completed);
         }
+        self.execute_native(p, b, false)
+    }
+}
+impl PersistentHexagonBackend {
+    /// Queueing is private to a routed execution scope whose flight guard keeps
+    /// resources alive and drains before the public execute call returns.
+    fn execute_native(&self, p: &dyn Plan, b: &Bindings, queued: bool) -> Result<()> {
         let p = p
             .as_any()
             .downcast_ref::<PersistentPlan>()
@@ -1180,10 +1310,12 @@ impl Backend for PersistentHexagonBackend {
         }
         let _timer = self.profile.timer(Phase::Compute);
         let status = unsafe {
-            self.inner
-                .shared
-                .api
-                .compute(self.inner.shared.backend, n.graph)
+            let a = &self.inner.shared.api;
+            if queued {
+                a.compute_async(self.inner.shared.backend, n.graph)
+            } else {
+                a.compute(self.inner.shared.backend, n.graph)
+            }
         };
         if status != 0 {
             self.inner.shared.failed.store(true, Ordering::Release);

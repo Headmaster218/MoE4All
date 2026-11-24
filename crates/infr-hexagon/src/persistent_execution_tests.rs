@@ -1238,7 +1238,10 @@ fn routed_ffn_grouping_and_order_match_common_cpu_semantics() {
 fn full_moe_cached_and_streamed_sessions_match_shared_cpu_runner() {
     let path = std::env::var_os("INFR_NPU_MOE_MODEL_TEST").expect("explicit MoE model path");
     let mut results = Vec::new();
-    for cache in [Some(1024u64), Some(0), None] {
+    let full_cache_mib = std::env::var("INFR_NPU_MODEL_CACHE_MIB")
+        .map(|s| s.parse::<u64>().expect("cache MiB must be an integer"))
+        .unwrap_or(1024);
+    for cache in [Some(full_cache_mib), Some(0), None] {
         let mut cfg = infr_core::config::Config::default();
         cfg.device.ubatch = Some(8);
         cfg.device.ubatch_specified = true;
@@ -1270,8 +1273,13 @@ fn full_moe_cached_and_streamed_sessions_match_shared_cpu_runner() {
         }
         if let Some(before) = before {
             let after = session.expert_source_stats().unwrap();
+            assert!(
+                after.cache_bytes + after.prepared_cache_limit_bytes
+                    <= cache.unwrap() * 1024 * 1024
+            );
             if cache == Some(0) {
                 assert_eq!(after.cache_bytes, 0);
+                assert_eq!(after.prepared_cache_limit_bytes, 0);
                 assert!(after.reads > before.reads);
             } else {
                 assert_eq!(after.cache_bytes, after.payload_bytes);
@@ -1288,4 +1296,187 @@ fn full_moe_cached_and_streamed_sessions_match_shared_cpu_runner() {
         results[0], results[2],
         "MoE backend model semantics differ from common CPU runner"
     );
+}
+
+#[test]
+#[ignore = "requires pinned CPU ABI oracle; prepared expert lifetime and weight revision"]
+fn prepared_expert_cache_tracks_weight_updates_and_decode_retarget() {
+    let native = runtime();
+    native.reserve_prepared_expert_cache(12 * 1024).unwrap();
+    let mut g = Graph::new();
+    let f = |n| TensorDesc::new(vec![n], DType::F32);
+    let x = g.input(f(32));
+    let r = g.weight(f(64));
+    let gate = g.weight(f(2048));
+    let up = g.weight(f(2048));
+    let down = g.weight(f(2048));
+    let y = g.output(f(32));
+    g.retarget_single_decode = Some(0);
+    g.push(Op::MoeFfn {
+        x,
+        router_x: x,
+        router: r,
+        gate_exps: gate,
+        up_exps: up,
+        down_exps: down,
+        down_scale: None,
+        fused_gate_up: false,
+        dst: y,
+        ne: 32,
+        n_expert: 2,
+        n_used: 1,
+        n_ff_exp: 32,
+        scale: 1.,
+        act: Activation::Silu,
+        swiglu_clamp: None,
+        gating: infr_core::graph::MoeGating::Softmax,
+        norm_w: true,
+        weight_before: false,
+        ep_band: None,
+        exp_probs_b: None,
+        n_expert_groups: 0,
+        n_expert_groups_used: 0,
+        expert_ids: None,
+    });
+    let mut buffers = Vec::new();
+    for (i, t) in g.tensors.iter().enumerate() {
+        let buf = native
+            .alloc(
+                t.desc.numel() * 4,
+                if t.kind == TensorKind::Weight {
+                    BufferUsage::Weights
+                } else {
+                    BufferUsage::Activations
+                },
+            )
+            .unwrap();
+        let value = if TensorId(i as u32) == x {
+            0.2f32
+        } else {
+            0.03f32
+        };
+        native
+            .upload(
+                buf.as_ref(),
+                bytemuck::cast_slice(&vec![value; t.desc.numel()]),
+            )
+            .unwrap();
+        buffers.push(buf);
+    }
+    let mut b = Bindings::new();
+    for (i, buf) in buffers.iter().enumerate() {
+        b.bind(TensorId(i as u32), buf.as_ref());
+    }
+    let mut plan = native.compile(&g).unwrap();
+    let mut first = None;
+    for pos in 0..3 {
+        assert!(plan.retarget_independent_decode(&[pos]).unwrap());
+        native.execute(plan.as_ref(), &b).unwrap();
+        let mut out = vec![0f32; 32];
+        native
+            .download(
+                buffers[y.0 as usize].as_ref(),
+                bytemuck::cast_slice_mut(&mut out),
+            )
+            .unwrap();
+        assert!(out.iter().all(|v| v.is_finite()));
+        if let Some(old) = &first {
+            assert_eq!(old, &out);
+        } else {
+            first = Some(out);
+        }
+    }
+    let mut stats = infr_core::routed_experts::ExpertStoreStats::default();
+    native.expert_weights.lock().unwrap().stats(&mut stats);
+    assert_eq!((stats.prepared_hits, stats.prepared_misses), (2, 1));
+    let original_slot = native.expert_weights.lock().unwrap().first_cached_weight();
+    native
+        .upload(
+            buffers[gate.0 as usize].as_ref(),
+            bytemuck::cast_slice(&vec![0.06f32; 2048]),
+        )
+        .unwrap();
+    native.execute(plan.as_ref(), &b).unwrap();
+    let mut changed = vec![0f32; 32];
+    native
+        .download(
+            buffers[y.0 as usize].as_ref(),
+            bytemuck::cast_slice_mut(&mut changed),
+        )
+        .unwrap();
+    assert_ne!(first.unwrap(), changed);
+    assert!(Arc::ptr_eq(
+        &original_slot,
+        &native.expert_weights.lock().unwrap().first_cached_weight()
+    ));
+    native.expert_weights.lock().unwrap().stats(&mut stats);
+    assert_eq!(stats.prepared_misses, 2);
+}
+
+#[test]
+#[ignore = "requires explicit MoE GGUF and pinned CPU ABI oracle; raw-logit diagnostic"]
+fn moe_model_teacher_forced_logits_diagnostic() {
+    let path = std::env::var_os("INFR_NPU_MOE_MODEL_TEST").expect("explicit model");
+    let mut cfg = infr_core::config::Config::default();
+    cfg.device.ubatch = Some(8);
+    cfg.device.ubatch_specified = true;
+    cfg.device.threads = Some(4);
+    cfg.sampling.temp = 0.;
+    cfg.kv.type_k = Some(DType::F16);
+    cfg.kv.type_v = Some(DType::F16);
+    cfg.paging.dram = Some(infr_core::SizeSpec::Bytes(512 * 1024 * 1024));
+    let cfg = Arc::new(cfg);
+    let mut inputs = Vec::new();
+    let mut reference = Vec::new();
+    let model = infr_llama::SeamModel::load_with(Path::new(&path), None, cfg.clone()).unwrap();
+    let mut ids = model.encode("The capital of France is").unwrap();
+    {
+        let cpu = infr_cpu::CpuBackend::new_with(cfg.clone());
+        let mut session = model.backend_session(Box::new(cpu), 128).unwrap();
+        for _ in 0..2 {
+            inputs.push(ids.clone());
+            let logits = model.backend_prompt_logits(&mut session, &ids).unwrap();
+            let next = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            ids.push(next as u32);
+            reference.push(logits);
+        }
+    }
+    let mut session = model.backend_session(Box::new(runtime()), 128).unwrap();
+    let mut reports = Vec::new();
+    for (ids, expected) in inputs.iter().zip(&reference) {
+        let actual = model.backend_prompt_logits(&mut session, ids).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual.iter().all(|x| x.is_finite()));
+        let dot: f64 = actual
+            .iter()
+            .zip(expected)
+            .map(|(a, b)| *a as f64 * *b as f64)
+            .sum();
+        let aa: f64 = actual.iter().map(|a| (*a as f64).powi(2)).sum();
+        let bb: f64 = expected.iter().map(|a| (*a as f64).powi(2)).sum();
+        let mse: f64 = actual
+            .iter()
+            .zip(expected)
+            .map(|(a, b)| (*a as f64 - *b as f64).powi(2))
+            .sum::<f64>()
+            / actual.len() as f64;
+        let top = |values: &[f32]| {
+            let mut order: Vec<_> = values.iter().copied().enumerate().collect();
+            order.sort_by(|a, b| b.1.total_cmp(&a.1));
+            order.truncate(8);
+            order
+        };
+        let report = serde_json::json!({"input":ids,"cosine":dot/(aa*bb).sqrt(),"rmse":mse.sqrt(),
+            "max_error":actual.iter().zip(expected).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max),"native":top(&actual),"reference":top(expected)});
+        eprintln!("LOGIT_DIAGNOSTIC {report}");
+        reports.push(report);
+    }
+    if let Some(path) = std::env::var_os("INFR_NPU_LOGIT_REPORT") {
+        std::fs::write(path, serde_json::to_vec_pretty(&reports).unwrap()).unwrap();
+    }
 }
