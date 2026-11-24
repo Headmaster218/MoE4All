@@ -646,6 +646,17 @@ pub trait Backend: Send + Sync {
     fn accepts_expert_sources(&self) -> bool {
         false
     }
+    fn expert_source_codec(
+        &self,
+    ) -> Result<Option<std::sync::Arc<dyn crate::routed_experts::ExpertCodec>>> {
+        Ok(None)
+    }
+    /// Optional backend-prepared expert cache. Its reservation is subtracted
+    /// from the same process RAM budget before allocating the host source tier.
+    /// Backends may decline it; this never changes model placement.
+    fn reserve_prepared_expert_cache(&self, _bytes: u64) -> Result<u64> {
+        Ok(0)
+    }
     fn set_expert_sources(
         &self,
         _sources: std::sync::Arc<crate::routed_experts::ExpertStore>,

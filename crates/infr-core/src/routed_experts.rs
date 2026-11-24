@@ -10,7 +10,10 @@ use crate::{
 use std::{
     any::Any,
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 #[derive(Clone, Debug)]
@@ -42,10 +45,79 @@ impl ExpertSource {
         .any(|suffix| name.ends_with(suffix))
     }
 }
+/// The model's numerical dtype stays unchanged; only its backend storage layout
+/// may differ. The format is frozen at session initialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertEncoding {
+    Canonical,
+    Prepared(&'static str),
+}
+/// Optional weight-layout preparation. It runs in the existing
+/// BlockIo/HostPager fill, so every backend uses the same cache and error rules.
+pub trait ExpertCodec: Send + Sync {
+    fn encoding(&self, source: &ExpertSource) -> ExpertEncoding;
+    fn encoded_bytes(&self, source: &ExpertSource) -> usize;
+    fn encode(&self, source: &ExpertSource, raw: &[u8], dst: &mut [u8]) -> Result<()>;
+}
+struct EncodedIo {
+    raw: Arc<dyn BlockIo>,
+    codec: Arc<dyn ExpertCodec>,
+    sources: Vec<(u32, u32, ExpertSource, ExpertEncoding)>,
+    raw_bytes: AtomicU64,
+}
+impl BlockIo for EncodedIo {
+    fn read_block(&self, desc: &BlockDesc, dst: &mut [u8]) -> Result<()> {
+        let index = self
+            .sources
+            .partition_point(|(_, end, _, _)| *end <= desc.id);
+        let (first, end, source, encoding) = self
+            .sources
+            .get(index)
+            .ok_or_else(|| Error::backend("unknown encoded expert block"))?;
+        if desc.id < *first || desc.id >= *end {
+            return Err(Error::backend("encoded expert identity mismatch"));
+        }
+        let raw_desc = source_block(source, desc.id, (desc.id - first) as usize)?;
+        if *encoding == ExpertEncoding::Canonical {
+            self.raw.read_block(&raw_desc, dst)?;
+            self.raw_bytes
+                .fetch_add(raw_desc.nbytes() as u64, Ordering::Relaxed);
+        } else {
+            let mut raw = vec![0; source.expert_bytes()];
+            self.raw.read_block(&raw_desc, &mut raw)?;
+            self.raw_bytes
+                .fetch_add(raw_desc.nbytes() as u64, Ordering::Relaxed);
+            self.codec.encode(source, &raw, dst)?;
+        }
+        Ok(())
+    }
+}
+fn source_block(source: &ExpertSource, id: u32, expert: usize) -> Result<BlockDesc> {
+    let begin = expert * source.expert_bytes();
+    let end = begin + source.expert_bytes();
+    let mut cursor = 0;
+    let mut extents = Vec::new();
+    for extent in &source.extents {
+        let lo = begin.max(cursor);
+        let hi = end.min(cursor + extent.len);
+        if lo < hi {
+            extents.push(BlockExtent {
+                offset: extent
+                    .offset
+                    .checked_add((lo - cursor) as u64)
+                    .ok_or_else(|| Error::backend("expert file offset overflow"))?,
+                len: hi - lo,
+            });
+        }
+        cursor += extent.len;
+    }
+    Ok(BlockDesc { id, extents })
+}
 struct Entry {
     source: ExpertSource,
     pool: usize,
     first: u32,
+    encoding: ExpertEncoding,
 }
 struct Pool {
     pager: HostPager,
@@ -55,6 +127,7 @@ pub struct ExpertStore {
     entries: Vec<Entry>,
     names: HashMap<String, usize>,
     pools: Vec<Pool>,
+    encoded_io: Option<Arc<EncodedIo>>,
 }
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct ExpertStoreStats {
@@ -64,9 +137,21 @@ pub struct ExpertStoreStats {
     pub misses: u64,
     pub reads: u64,
     pub bytes_read: u64,
+    pub prepared_cache_limit_bytes: u64,
+    pub prepared_cache_bytes: u64,
+    pub prepared_hits: u64,
+    pub prepared_misses: u64,
 }
 impl ExpertStore {
     pub fn new(sources: Vec<ExpertSource>, io: Arc<dyn BlockIo>, budget: u64) -> Result<Arc<Self>> {
+        Self::with_codec(sources, io, budget, None)
+    }
+    pub fn with_codec(
+        sources: Vec<ExpertSource>,
+        mut io: Arc<dyn BlockIo>,
+        budget: u64,
+        codec: Option<Arc<dyn ExpertCodec>>,
+    ) -> Result<Arc<Self>> {
         let mut classes = BTreeMap::<usize, usize>::new();
         let mut total = 0u64;
         for source in &sources {
@@ -87,34 +172,61 @@ impl ExpertStore {
                     "expert source does not match quantized matrix size",
                 ));
             }
-            *classes.entry(source.expert_bytes()).or_default() += source.experts;
+            let size = codec
+                .as_ref()
+                .map_or(source.expert_bytes(), |c| c.encoded_bytes(source));
+            if size == 0
+                || (codec
+                    .as_ref()
+                    .is_none_or(|c| c.encoding(source) == ExpertEncoding::Canonical)
+                    && size != source.expert_bytes())
+            {
+                return Err(Error::backend("invalid encoded expert size"));
+            }
+            *classes.entry(size).or_default() += source.experts;
             total = total
-                .checked_add(source.bytes() as u64)
+                .checked_add(
+                    (size as u64)
+                        .checked_mul(source.experts as u64)
+                        .ok_or_else(|| Error::backend("encoded expert payload overflow"))?,
+                )
                 .ok_or_else(|| Error::backend("expert payload overflow"))?;
         }
         let budget = budget.min(total);
-        let mut slots = BTreeMap::new();
-        let mut remaining = budget;
-        for (&size, &count) in &classes {
-            let share = if total == 0 {
-                0
-            } else {
-                (budget as u128 * size as u128 * count as u128 / total as u128) as u64
-            };
-            let n = (share / size as u64).min(count as u64) as usize;
-            slots.insert(size, n);
-            remaining -= n as u64 * size as u64;
+        let mut encoded_io = None;
+        if let Some(codec) = &codec {
+            let mut first = 0u32;
+            let mut ranges = Vec::new();
+            for source in &sources {
+                let count = u32::try_from(source.experts)
+                    .map_err(|_| Error::backend("expert count exceeds identity range"))?;
+                let end = first
+                    .checked_add(count)
+                    .filter(|n| *n < u32::MAX)
+                    .ok_or_else(|| Error::backend("too many encoded expert blocks"))?;
+                ranges.push((first, end, source.clone(), codec.encoding(source)));
+                first = end;
+            }
+            let encoded = Arc::new(EncodedIo {
+                raw: io,
+                codec: codec.clone(),
+                sources: ranges,
+                raw_bytes: AtomicU64::new(0),
+            });
+            io = encoded.clone();
+            encoded_io = Some(encoded);
         }
-        for (&size, &count) in &classes {
-            let n = slots.get_mut(&size).unwrap();
-            let extra = (remaining / size as u64).min((count - *n) as u64) as usize;
-            *n += extra;
-            remaining -= extra as u64 * size as u64;
-        }
+        let class_list = classes
+            .iter()
+            .map(|(&size, &count)| (size, count))
+            .collect::<Vec<_>>();
+        let slots = crate::hostpager::plan_slots(
+            usize::try_from(budget).unwrap_or(usize::MAX),
+            &class_list,
+        );
         let mut pools = Vec::new();
         let mut indices = BTreeMap::new();
-        for (&size, &count) in &classes {
-            let n = slots[&size];
+        for ((&size, &count), n) in classes.iter().zip(slots) {
             indices.insert(size, pools.len());
             pools.push(Pool {
                 pager: if n == 0 {
@@ -132,40 +244,39 @@ impl ExpertStore {
             if names.insert(source.name.clone(), entries.len()).is_some() {
                 return Err(Error::backend("duplicate expert source"));
             }
-            let size = source.expert_bytes();
+            let size = codec
+                .as_ref()
+                .map_or(source.expert_bytes(), |c| c.encoded_bytes(&source));
             let pool = indices[&size];
             let first = next;
             for expert in 0..source.experts {
-                let begin = expert * size;
-                let end = begin + size;
-                let mut cursor = 0usize;
-                let mut extents = Vec::new();
-                for extent in &source.extents {
-                    let lo = begin.max(cursor);
-                    let hi = end.min(cursor + extent.len);
-                    if lo < hi {
-                        extents.push(BlockExtent {
-                            offset: extent
-                                .offset
-                                .checked_add((lo - cursor) as u64)
-                                .ok_or_else(|| Error::backend("expert file offset overflow"))?,
-                            len: hi - lo,
-                        });
+                let desc = if codec.is_some() {
+                    // Logical cache extent; EncodedIo reconstructs the original
+                    // file extents before reading. Never pass it to raw I/O.
+                    BlockDesc {
+                        id: next,
+                        extents: vec![BlockExtent {
+                            offset: 0,
+                            len: size,
+                        }],
                     }
-                    cursor += extent.len;
-                }
-                pools[pool]
-                    .pager
-                    .register(BlockDesc { id: next, extents })?;
+                } else {
+                    source_block(&source, next, expert)?
+                };
+                pools[pool].pager.register(desc)?;
                 next = next
                     .checked_add(1)
                     .filter(|n| *n != u32::MAX)
                     .ok_or_else(|| Error::backend("too many expert blocks"))?;
             }
+            let encoding = codec
+                .as_ref()
+                .map_or(ExpertEncoding::Canonical, |codec| codec.encoding(&source));
             entries.push(Entry {
                 source,
                 pool,
                 first,
+                encoding,
             });
         }
         // Fully cached classes are loaded once. Partial classes remain demand-driven;
@@ -185,6 +296,7 @@ impl ExpertStore {
             entries,
             names,
             pools,
+            encoded_io,
         }))
     }
     pub fn buffer(self: &Arc<Self>, name: &str, owner: u64) -> Option<Box<dyn Buffer>> {
@@ -206,6 +318,9 @@ impl ExpertStore {
             s.bytes_read += n.bytes_read;
         }
         s.payload_bytes = self.entries.iter().map(|e| e.source.bytes() as u64).sum();
+        if let Some(io) = &self.encoded_io {
+            s.bytes_read = io.raw_bytes.load(Ordering::Relaxed);
+        }
         s
     }
 }
@@ -215,6 +330,9 @@ pub struct ExpertBuffer {
     pub owner: u64,
 }
 impl ExpertBuffer {
+    pub fn encoding(&self) -> ExpertEncoding {
+        self.store.entries[self.index].encoding
+    }
     pub fn source(&self) -> &ExpertSource {
         &self.store.entries[self.index].source
     }
@@ -223,10 +341,22 @@ impl ExpertBuffer {
         if expert >= e.source.experts {
             return Err(Error::backend("expert index exceeds source"));
         }
-        let mut bytes = vec![0; e.source.expert_bytes()];
-        self.store.pools[e.pool]
-            .pager
-            .fill(e.first + expert as u32, &mut bytes)?;
+        let pager = &self.store.pools[e.pool].pager;
+        let id = e.first + expert as u32;
+        let mut bytes = vec![
+            0;
+            pager
+                .block_bytes(id)
+                .ok_or_else(|| Error::backend("unregistered expert"))?
+        ];
+        if pager.n_slots() == 0 {
+            pager.fill(id, &mut bytes)?;
+        } else {
+            // Routed access is sparse and changes with the input. `fill` is the
+            // sweep/no-eviction policy; it leaves a partial MoE cache stale.
+            let pin = pager.pin(id, crate::pager::Insert::Mru)?;
+            bytes.copy_from_slice(&pin);
+        }
         Ok(bytes)
     }
 }
@@ -255,6 +385,47 @@ pub struct RoutedPlan {
 impl Plan for RoutedPlan {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+    fn retarget_independent_decode(&mut self, positions: &[usize]) -> Result<bool> {
+        let [position] = positions else {
+            return Ok(false);
+        };
+        if self.graph.retarget_single_decode.is_none() {
+            return Ok(false);
+        }
+        let Ok(position) = u32::try_from(*position) else {
+            return Ok(false);
+        };
+        if position == u32::MAX {
+            return Ok(false);
+        }
+        for part in &mut self.parts {
+            match part {
+                RoutedPart::Graph(plan) => {
+                    if !plan.retarget_independent_decode(positions)? {
+                        return Ok(false);
+                    }
+                }
+                RoutedPart::Expert(Op::MoeFfn { x, ne, .. })
+                    if self.graph.desc(*x).numel() != *ne as usize =>
+                {
+                    return Ok(false)
+                }
+                _ => {}
+            }
+        }
+        for op in &mut self.graph.ops {
+            match op {
+                Op::WriteKv { pos, .. } => *pos = position,
+                Op::Attention { pos, kv_len, .. } => {
+                    *pos = position;
+                    *kv_len = position + 1;
+                }
+                _ => {}
+            }
+        }
+        self.graph.retarget_single_decode = Some(position);
+        Ok(true)
     }
 }
 impl RoutedPlan {
@@ -328,6 +499,19 @@ impl RoutedPlan {
         bindings: &Bindings,
         mut expert: impl FnMut(&Op, &Bindings) -> Result<()>,
     ) -> Result<()> {
+        self.execute_parts(bindings, |part, all| match part {
+            RoutedPart::Graph(p) => backend.execute(p.as_ref(), all),
+            RoutedPart::Expert(op) => expert(op, all),
+        })
+    }
+    /// Ordered stages with the same shared storage and serialization. A backend
+    /// can queue stages on one device, retaining all leases until its readback or
+    /// final completion boundary. This does not authorize independent execution.
+    pub fn execute_parts(
+        &self,
+        bindings: &Bindings,
+        mut execute: impl FnMut(&RoutedPart, &Bindings) -> Result<()>,
+    ) -> Result<()> {
         let _serial = self
             .serial
             .lock()
@@ -337,10 +521,7 @@ impl RoutedPlan {
             all.bind(*id, b.as_ref());
         }
         for part in &self.parts {
-            match part {
-                RoutedPart::Graph(p) => backend.execute(p.as_ref(), &all)?,
-                RoutedPart::Expert(op) => expert(op, &all)?,
-            }
+            execute(part, &all)?;
         }
         Ok(())
     }
@@ -432,6 +613,23 @@ mod tests {
         assert_eq!(b.read(0).unwrap(), io.bytes[..32]);
     }
     #[test]
+    fn partial_routed_cache_admits_first_access_and_replaces_cold_experts() {
+        let io = io();
+        let store = ExpertStore::new(vec![source()], io.clone(), 64).unwrap();
+        let b = store.buffer("blk.0.ffn_gate_exps.weight", 1).unwrap();
+        let b = b.as_any().downcast_ref::<ExpertBuffer>().unwrap();
+        for expert in [0, 1, 0, 2, 0, 2] {
+            assert_eq!(
+                b.read(expert).unwrap(),
+                io.bytes[expert * 32..(expert + 1) * 32]
+            );
+        }
+        assert_eq!(store.stats().reads, 3);
+        assert_eq!(b.read(1).unwrap(), io.bytes[32..64]);
+        assert_eq!(store.stats().reads, 4);
+        assert_eq!(store.stats().cache_bytes, 64);
+    }
+    #[test]
     fn invalid_sources_are_rejected_before_io() {
         let io = io();
         let mut bad = source();
@@ -439,6 +637,49 @@ mod tests {
         assert!(ExpertStore::new(vec![bad], io.clone(), 128).is_err());
         assert!(ExpertStore::new(vec![source(), source()], io.clone(), 128).is_err());
         assert_eq!(io.calls.load(Ordering::Relaxed), 0);
+    }
+    #[test]
+    fn prepared_layout_uses_the_same_ram_cache_and_failed_fills_are_not_ready() {
+        struct Codec {
+            calls: AtomicU64,
+            fail: AtomicBool,
+        }
+        impl ExpertCodec for Codec {
+            fn encoding(&self, _: &ExpertSource) -> ExpertEncoding {
+                ExpertEncoding::Prepared("test-layout")
+            }
+            fn encoded_bytes(&self, s: &ExpertSource) -> usize {
+                s.expert_bytes() * 2
+            }
+            fn encode(&self, _: &ExpertSource, raw: &[u8], bytes: &mut [u8]) -> Result<()> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail.load(Ordering::Relaxed) {
+                    return Err(Error::backend("injected layout error"));
+                }
+                bytes.fill(0);
+                for (dst, src) in bytes.iter_mut().zip(raw) {
+                    *dst = *src ^ 0x55;
+                }
+                Ok(())
+            }
+        }
+        let io = io();
+        let codec = Arc::new(Codec {
+            calls: AtomicU64::new(0),
+            fail: AtomicBool::new(true),
+        });
+        let store =
+            ExpertStore::with_codec(vec![source()], io.clone(), 64, Some(codec.clone())).unwrap();
+        let b = store.buffer("blk.0.ffn_gate_exps.weight", 1).unwrap();
+        let b = b.as_any().downcast_ref::<ExpertBuffer>().unwrap();
+        assert_eq!(b.encoding(), ExpertEncoding::Prepared("test-layout"));
+        assert!(b.read(0).is_err());
+        codec.fail.store(false, Ordering::Relaxed);
+        let mut expected = io.bytes[..32].iter().map(|b| b ^ 0x55).collect::<Vec<_>>();
+        expected.resize(64, 0);
+        assert_eq!(b.read(0).unwrap(), expected);
+        assert_eq!(b.read(0).unwrap(), expected);
+        assert_eq!(codec.calls.load(Ordering::Relaxed), 2);
     }
     #[test]
     fn graph_slice_does_not_retain_old_mutation_summary() {

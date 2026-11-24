@@ -65,6 +65,17 @@ impl SeamModel {
             }
             let total = infr_core::hostmem::total_bytes();
             let payload = sources.iter().map(|s| s.bytes() as u64).sum::<u64>();
+            let codec = backend.expert_source_codec()?;
+            let cache_payload = sources.iter().try_fold(0u64, |sum, s| {
+                let bytes = codec
+                    .as_ref()
+                    .map_or(s.expert_bytes(), |c| c.encoded_bytes(s))
+                    as u64;
+                bytes
+                    .checked_mul(s.experts as u64)
+                    .and_then(|n| sum.checked_add(n))
+                    .ok_or_else(|| anyhow::anyhow!("prepared expert payload overflow"))
+            })?;
             // Fixed weights may coexist briefly as upload bytes + native layout.
             // One layer's selected experts has the same bounded overlap. KV is F16
             // on both native attention paths; recurrent-state space is also covered.
@@ -73,7 +84,7 @@ impl SeamModel {
                 * self.cfg.n_kv as u64
                 * self.cfg.head_dim as u64
                 * 4;
-            let reserve = fixed.saturating_mul(2).saturating_add(kv).saturating_add(
+            let mut reserve = fixed.saturating_mul(2).saturating_add(kv).saturating_add(
                 largest_layer
                     .values()
                     .copied()
@@ -81,12 +92,57 @@ impl SeamModel {
                     .unwrap_or(0)
                     .saturating_mul(2),
             );
+            let process_budget = self
+                .ecfg
+                .device
+                .ram_budget
+                .map(|s| s.resolve(total.unwrap_or(0)));
+            let legacy = self.ecfg.paging.dram.map(|s| s.resolve(total.unwrap_or(0)));
+            let available = infr_core::hostmem::available_bytes();
+            let resident = infr_core::hostmem::process_resident_bytes().unwrap_or(0);
+            let desired = self.cfg.moe.as_ref().map_or(0, |mc| {
+                sources
+                    .iter()
+                    .map(|s| s.expert_bytes() as u64 * mc.n_used as u64)
+                    .sum::<u64>()
+                    // Keep the current and preceding routed working set. A
+                    // single exactly-sized generation thrashes a cyclic layer
+                    // walk as soon as a new route needs another native bank.
+                    .saturating_mul(2)
+            });
+            let process_room = self
+                .ecfg
+                .device
+                .ram_budget
+                .map(|s| {
+                    s.resolve(total.unwrap_or(0))
+                        .saturating_sub(resident)
+                        .saturating_sub(reserve)
+                })
+                .unwrap_or(u64::MAX);
+            let cache_room = available
+                .unwrap_or(0)
+                .saturating_sub(reserve)
+                .min(process_room)
+                .min(if process_budget.is_none() {
+                    legacy.unwrap_or(u64::MAX)
+                } else {
+                    u64::MAX
+                });
+            let target = if self.ecfg.paging.dram_bypass {
+                0
+            } else {
+                desired.min(cache_room)
+            };
+            let prepared = backend.reserve_prepared_expert_cache(target)?;
+            anyhow::ensure!(
+                prepared <= target,
+                "prepared cache exceeds its process reservation"
+            );
+            reserve = reserve.saturating_add(prepared);
             let request = infr_core::hostmem::RamRequest::from_config(
-                self.ecfg
-                    .device
-                    .ram_budget
-                    .map(|s| s.resolve(total.unwrap_or(0))),
-                self.ecfg.paging.dram.map(|s| s.resolve(total.unwrap_or(0))),
+                process_budget,
+                legacy.map(|n| n.saturating_sub(prepared)),
                 self.ecfg.paging.dram_bypass,
             );
             // This is a separate host arena, not an imported alias of the device
@@ -95,21 +151,23 @@ impl SeamModel {
             let plan = infr_core::hostmem::streaming_arena_plan_for_snapshot(
                 self.ecfg.device.auto_profile,
                 request,
-                infr_core::hostmem::available_bytes().map(|n| n.saturating_sub(reserve)),
+                available.map(|n| n.saturating_sub(reserve)),
                 total,
-                infr_core::hostmem::process_resident_bytes().map(|n| n.saturating_add(reserve)),
+                Some(resident.saturating_add(reserve)),
                 false,
-                payload,
+                cache_payload,
             );
             let budget = match plan {
-                infr_core::hostmem::ArenaPlan::Take(n) => n.min(payload),
+                infr_core::hostmem::ArenaPlan::Take(n) => n.min(cache_payload),
                 _ => 0,
             };
             let io = std::sync::Arc::new(FileBlockIo::open_shards(&self.gguf.shards())?);
-            let store = ExpertStore::new(sources, io, budget)?;
+            let store = ExpertStore::with_codec(sources, io, budget, codec)?;
             tracing::info!(
                 payload_bytes = payload,
+                prepared_payload_bytes = cache_payload,
                 cache_bytes = store.stats().cache_bytes,
+                prepared_expert_cache_bytes = prepared,
                 "common routed-expert source ready; bounded device uploads, no whole-bank materialization"
             );
             backend.set_expert_sources(store)?;
@@ -144,7 +202,7 @@ impl SeamModel {
         req: Option<&crate::sampling::RequestCtx>,
         on_id: impl FnMut(u32),
     ) -> Result<(Vec<u32>, crate::GenStats)> {
-        self.generate_backend_ids_mode(session, tokens, max_new, req, on_id, false)
+        self.generate_backend_ids_mode(session, tokens, max_new, req, on_id, false, None)
     }
     pub fn benchmark_backend_ids(
         &self,
@@ -153,8 +211,21 @@ impl SeamModel {
         max_new: usize,
         req: Option<&crate::sampling::RequestCtx>,
     ) -> Result<(Vec<u32>, crate::GenStats)> {
-        self.generate_backend_ids_mode(session, tokens, max_new, req, |_| {}, true)
+        self.generate_backend_ids_mode(session, tokens, max_new, req, |_| {}, true, None)
     }
+    /// Diagnostic forward through the ordinary model path. Returns the raw
+    /// next-token logits after this prompt; one prediction is sampled but not
+    /// fed back. No additional graph, device, or numerical policy is selected.
+    pub fn backend_prompt_logits(
+        &self,
+        session: &mut BackendSession,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>> {
+        let mut logits = Vec::new();
+        self.generate_backend_ids_mode(session, tokens, 1, None, |_| {}, false, Some(&mut logits))?;
+        Ok(logits)
+    }
+    #[allow(clippy::too_many_arguments)]
     fn generate_backend_ids_mode(
         &self,
         session: &mut BackendSession,
@@ -163,6 +234,7 @@ impl SeamModel {
         req: Option<&crate::sampling::RequestCtx>,
         on_id: impl FnMut(u32),
         benchmark: bool,
+        prompt_logits: Option<&mut Vec<f32>>,
     ) -> Result<(Vec<u32>, crate::GenStats)> {
         let be = session.backend.as_ref();
         let bind = crate::seam::BindWeight::new(move |name, bytes, dtype, _numel| {
@@ -206,7 +278,7 @@ impl SeamModel {
             None,
             None,
             None,
-            None,
+            prompt_logits,
             None,
             None,
             None,
