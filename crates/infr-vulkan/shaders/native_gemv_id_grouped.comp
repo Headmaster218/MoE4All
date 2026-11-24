@@ -26,6 +26,12 @@ layout(binding = 3) readonly buffer Lut { uvec2 lut[]; };
 layout(binding = 4) buffer Output { float y[]; };
 #include "native_weight_addr.glsl"
 #define NW(i) arena_word(i)
+// IQ4's one block scale is common to all 32 products. Keep activations F32,
+// decode the unchanged signed codebook first, then apply the scale to its dot.
+// Other formats and every non-grouped consumer retain their current arithmetic.
+#if defined(FMT_IQ4NL) && defined(COMPACT_WG32)
+#define IQ4NL_DEFER_SCALE
+#endif
 #include "native_decode.glsl"
 #ifdef PORTABLE_SUBGROUP
 const uint REDUCE = 64u;
@@ -114,6 +120,9 @@ void main() {
                 float dot_sum = 0.0;
                 for (uint t = 0u; t < 32u; ++t)
                     dot_sum += values[t] * x4[b + t / 4u][t % 4u];
+#ifdef IQ4NL_DEFER_SCALE
+                dot_sum *= f16tof32(ru16(((o0 + o) * pc.in_f / 32u + s) * 18u));
+#endif
                 acc[o][m] += dot_sum;
 
             }

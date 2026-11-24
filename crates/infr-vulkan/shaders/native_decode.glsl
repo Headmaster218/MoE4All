@@ -661,7 +661,11 @@ float dq(uint g) {
 // so this is directly visible in prefill GEMM throughput.
 void dqblk(uint gstart, out float v[32]) {
     uint bd = (gstart / 32u) * 18u;
+#ifdef IQ4NL_DEFER_SCALE
+    float d = 1.0;
+#else
     float d = f16tof32(ru16(bd));
+#endif
     for (uint w8 = 0u; w8 < 4u; w8++) {
         uint q = ru32u(bd + 2u + w8 * 4u);
         for (uint b = 0u; b < 4u; b++) {
