@@ -808,10 +808,7 @@ pub(super) fn prefix_end(graph: &Graph) -> Option<usize> {
         .ops
         .iter()
         .position(|op| matches!(op, Op::MoeFfn { .. }))
-        .or_else(|| {
-            infr_core::ffn::first_dense_region(graph)
-                .map(|r| r.ops.start)
-        })?;
+        .or_else(|| infr_core::ffn::first_dense_region(graph).map(|r| r.ops.start))?;
     if graph.ops.iter().any(|op| match op {
         Op::MoeFfn { x, ne, .. } => *ne == 0 || graph.desc(*x).numel() != rows * *ne as usize,
         _ => false,
@@ -871,7 +868,7 @@ pub(super) fn supported_op_rows(op: &Op, rows: usize) -> bool {
         | Op::QwenHcInject { rows: n, .. }
         | Op::QwenHcInjectNorm { rows: n, .. }
         | Op::QwenPleGate { rows: n, .. } => return *n as usize == rows,
-        Op::QwenHcDownInject { .. } => return rows == 1,
+        Op::QwenHcDownInject { rows: n, .. } => return *n as usize == rows,
         _ => {}
     }
     matches!(

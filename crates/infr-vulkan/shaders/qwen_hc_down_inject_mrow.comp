@@ -1,0 +1,121 @@
+#version 460
+// HC Q8 down + scaled SiLU and independent Q8 inject; decode each block once for all rows.
+#ifndef PORTABLE_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// The two weights retain their independent BDA addresses and native Q8_0 layout.
+layout(push_constant) uniform PC {
+    uint rows;
+    uint in_f;
+    uint low_rank;
+    uint hc;
+    uint down_lo;
+    uint down_hi;
+    uint inject_lo;
+    uint inject_hi;
+    float silu_scale;
+} pc;
+// Activations as vec4 (in_f % 32 == 0, so every row/sub-block boundary is vec4-aligned): 8 wide
+// loads per (row, sub-block) instead of 32 scalar ones — at m=8 the inner loop is issue-bound
+// (m*32 scalar FMAs + loads per decoded block), and the vec4 form keeps the cost near-flat in m.
+layout(binding = 1) readonly buffer XB { vec4 x4[]; };
+layout(binding = 2) buffer LowB { float y_buf[]; };
+layout(binding = 3) buffer InjectB { float inject_buf[]; };
+
+#ifndef MR
+#define MR 4
+#endif
+const uint MAX_ROWS = MR;
+#ifdef PORTABLE_SUBGROUP
+const uint REDUCE_SLOTS = 64u;
+#else
+const uint REDUCE_SLOTS = 8u;       // 64 threads / min 8-wide subgroup
+#endif
+shared float part[MAX_ROWS * REDUCE_SLOTS];
+
+#include "native_weight_addr.glsl"
+#define NW(i) arena_word(i)
+
+#include "native_decode.glsl"
+
+void main() {
+    uint width = pc.low_rank + pc.hc;
+    // Flat-index recovery for a possibly-2-D dispatch grid — see native_mmv.comp's main() for why
+    // an explicit early return is needed (the final `y_buf[...+o]` write below is unconditional on
+    // o, unlike native_gemv_rm/sg's per-output-guarded writes).
+    uint o = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x; // grid = out_f: one wg/output
+    if (o >= width) { return; }
+    uint t = gl_LocalInvocationID.x;
+    w_addr = o < pc.low_rank ? arena_base(pc.down_lo, pc.down_hi)
+                            : arena_base(pc.inject_lo, pc.inject_hi);
+    uint column = o < pc.low_rank ? o : o - pc.low_rank;
+    uint wbase = column * pc.in_f;
+
+    uint nsub = pc.in_f / 32u;
+    uint in_f4 = pc.in_f >> 2u;
+    float acc[MAX_ROWS];
+    for (uint r = 0u; r < MAX_ROWS; r++) { acc[r] = 0.0; }
+    for (uint s = t; s < nsub; s += 64u) {
+        float v[32];
+        dqblk(wbase + s * 32u, v);
+        // Repack the decoded sub-block into vec4s once; each row then runs 8 vec4 dots.
+        vec4 v4[8];
+        for (uint w4 = 0u; w4 < 8u; w4++) {
+            v4[w4] = vec4(v[4u * w4], v[4u * w4 + 1u], v[4u * w4 + 2u], v[4u * w4 + 3u]);
+        }
+        uint xo4 = s * 8u;
+        for (uint r = 0u; r < MAX_ROWS; r++) {
+            if (r < pc.rows) {
+                uint b = r * in_f4 + xo4;
+                vec4 a = v4[0] * x4[b] + v4[1] * x4[b + 1u];
+                a += v4[2] * x4[b + 2u] + v4[3] * x4[b + 3u];
+                a += v4[4] * x4[b + 4u] + v4[5] * x4[b + 5u];
+                a += v4[6] * x4[b + 6u] + v4[7] * x4[b + 7u];
+                acc[r] += a.x + a.y + a.z + a.w;
+            }
+        }
+    }
+#ifdef PORTABLE_SUBGROUP
+    for (uint r = 0u; r < MAX_ROWS; r++) {
+        if (r < pc.rows) { part[r * REDUCE_SLOTS + t] = acc[r]; }
+    }
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (t < s) {
+            for (uint r = 0u; r < MAX_ROWS; r++) {
+                if (r < pc.rows) {
+                    part[r * REDUCE_SLOTS + t] += part[r * REDUCE_SLOTS + t + s];
+                }
+            }
+        }
+        barrier();
+    }
+#else
+    for (uint r = 0u; r < MAX_ROWS; r++) {
+        if (r < pc.rows) {
+            float sg = subgroupAdd(acc[r]);
+            if (subgroupElect()) { part[r * REDUCE_SLOTS + gl_SubgroupID] = sg; }
+        }
+    }
+    barrier();
+#endif
+    if (t < pc.rows) {
+#ifdef PORTABLE_SUBGROUP
+        float tot = part[t * REDUCE_SLOTS];
+#else
+        float tot = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) { tot += part[t * REDUCE_SLOTS + s]; }
+#endif
+
+        if (o < pc.low_rank) {
+            float value = tot * pc.silu_scale;
+            y_buf[t * pc.low_rank + o] = value / (1.0 + exp(-value));
+        } else {
+            inject_buf[t * pc.hc + o - pc.low_rank] = tot;
+        }
+    }
+}

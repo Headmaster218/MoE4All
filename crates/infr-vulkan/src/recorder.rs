@@ -6780,6 +6780,51 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Multirow Q8 HC fusion. Input and weight layouts are unchanged; outputs keep row-major order.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn qwen_hc_down_inject_mrow(
+        &self,
+        x: &dyn Buffer,
+        down: &dyn Buffer,
+        inject: &dyn Buffer,
+        low_dst: &dyn Buffer,
+        inject_dst: &dyn Buffer,
+        rows: u32,
+        in_f: u32,
+        low_rank: u32,
+        hc: u32,
+        scale: f32,
+    ) {
+        debug_assert!((2..=4).contains(&rows));
+        let a = down.device_addr().expect("HC down BDA");
+        let b = inject.device_addr().expect("HC inject BDA");
+        let (name, spv) = crate::gemm::qwen_hc_down_inject_mrow_spv(rows);
+        let kernel = self.kernel(name, spv, 4, 36);
+        let push = [
+            rows,
+            in_f,
+            low_rank,
+            hc,
+            a as u32,
+            (a >> 32) as u32,
+            b as u32,
+            (b >> 32) as u32,
+            scale.to_bits(),
+        ];
+        self.dispatch_wide(
+            kernel,
+            &[
+                Self::vkb(x),
+                Self::vkb(x),
+                Self::vkb(low_dst),
+                Self::vkb(inject_dst),
+            ],
+            2,
+            bytemuck::cast_slice(&push),
+            low_rank + hc,
+        );
+    }
+
     /// Qwen3.8 decode HC fast path. The Q8_0 down projection, its scaled SiLU, and the four-row
     /// F32 inject projection share the input and one dispatch. Both weights remain independently
     /// addressable, so this adds no packed copy or persistent allocation.

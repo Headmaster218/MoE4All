@@ -3322,6 +3322,33 @@ pub(crate) fn qwen_hc_inject_norm_spv() -> &'static [u32] {
         )))
     })
 }
+/// Fused multirow Q8_0 HC down + scaled SiLU + Q8_0 inject.
+pub(crate) fn qwen_hc_down_inject_mrow_spv(rows: u32) -> (&'static str, &'static [u32]) {
+    if rows == 2 {
+        static S: OnceLock<Vec<u32>> = OnceLock::new();
+        (
+            "qwen_hc_down_inject_m2",
+            S.get_or_init(|| {
+                spv_words(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/qwen_hc_down_inject_m2.spv"
+                )))
+            }),
+        )
+    } else {
+        static S: OnceLock<Vec<u32>> = OnceLock::new();
+        (
+            "qwen_hc_down_inject_m4",
+            S.get_or_init(|| {
+                spv_words(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/qwen_hc_down_inject_m4.spv"
+                )))
+            }),
+        )
+    }
+}
+
 /// SPIR-V for Qwen3.8's one-row Q8_0 HC down + scaled SiLU + F32 inject projection.
 pub(crate) fn qwen_hc_down_inject_spv() -> &'static [u32] {
     static S: OnceLock<Vec<u32>> = OnceLock::new();

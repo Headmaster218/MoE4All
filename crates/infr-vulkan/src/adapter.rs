@@ -4936,6 +4936,7 @@ fn lower_op(
             inject_weight,
             low_dst,
             inject_dst,
+            rows,
             in_f,
             low_rank,
             hc,
@@ -4954,46 +4955,79 @@ fn lower_op(
                     "vulkan adapter: QwenHcDownInject requires F32 activations, Q8_0 down and F32/Q8_0 inject",
                 ));
             }
-            if *in_f == 0 || *low_rank == 0 || *hc == 0 || *in_f % 32 != 0 || *in_f % 4 != 0 {
+            if *rows == 0
+                || *in_f == 0
+                || *low_rank == 0
+                || *hc == 0
+                || *in_f % 32 != 0
+                || *in_f % 4 != 0
+            {
                 return Err(be(
                     "vulkan adapter: QwenHcDownInject requires non-zero outputs and in_f divisible by 32",
                 ));
             }
-            if graph.desc(*x).numel() != *in_f as usize
-                || graph.desc(*low_dst).numel() != *low_rank as usize
-                || graph.desc(*inject_dst).numel() != *hc as usize
+            if graph.desc(*x).numel() != *rows as usize * *in_f as usize
+                || graph.desc(*low_dst).numel() != *rows as usize * *low_rank as usize
+                || graph.desc(*inject_dst).numel() != *rows as usize * *hc as usize
             {
                 return Err(be("vulkan adapter: QwenHcDownInject row geometry mismatch"));
             }
-            if !be_.can_run_subgroup32() {
-                rec.linear_native(
-                    infr_core::DType::Q8_0,
-                    r(*down_weight)?,
-                    0,
+            if (2..=4).contains(rows)
+                && graph.desc(*inject_weight).dtype == infr_core::DType::Q8_0
+                && be_.can_run_subgroup32()
+            {
+                rec.qwen_hc_down_inject_mrow(
                     r(*x)?,
+                    r(*down_weight)?,
+                    r(*inject_weight)?,
                     r(*low_dst)?,
-                    1,
-                    *in_f as usize,
-                    *low_rank as usize,
+                    r(*inject_dst)?,
+                    *rows,
+                    *in_f,
+                    *low_rank,
+                    *hc,
+                    *silu_scale,
                 );
-                rec.silu_scale(r(*low_dst)?, r(*low_dst)?, *low_rank, *silu_scale);
+                return Ok(());
+            }
+            // General geometry / subgroup fallback retains the original three operations.
+            if *rows != 1 || !be_.can_run_subgroup32() {
+                let input = r(*x)?;
+                let q8 = |weight: &dyn Buffer, dst: &dyn Buffer, out_f: u32| {
+                    if (2..=8).contains(rows) {
+                        rec.linear_native_mrow(
+                            infr_core::DType::Q8_0,
+                            weight,
+                            0,
+                            input,
+                            dst,
+                            *rows as usize,
+                            *in_f as usize,
+                            out_f as usize,
+                        );
+                    } else {
+                        rec.linear_native(
+                            infr_core::DType::Q8_0,
+                            weight,
+                            0,
+                            input,
+                            dst,
+                            *rows as usize,
+                            *in_f as usize,
+                            out_f as usize,
+                        );
+                    }
+                };
+                q8(r(*down_weight)?, r(*low_dst)?, *low_rank);
+                rec.silu_scale(r(*low_dst)?, r(*low_dst)?, *rows * *low_rank, *silu_scale);
                 if graph.desc(*inject_weight).dtype == infr_core::DType::Q8_0 {
-                    rec.linear_native(
-                        infr_core::DType::Q8_0,
-                        r(*inject_weight)?,
-                        0,
-                        r(*x)?,
-                        r(*inject_dst)?,
-                        1,
-                        *in_f as usize,
-                        *hc as usize,
-                    );
+                    q8(r(*inject_weight)?, r(*inject_dst)?, *hc);
                 } else {
                     rec.linear_f32(
                         r(*inject_weight)?,
                         r(*x)?,
                         r(*inject_dst)?,
-                        1,
+                        *rows as usize,
                         *in_f as usize,
                         *hc as usize,
                     );
@@ -27282,6 +27316,7 @@ mod tests {
             inject_weight: inject_w,
             low_dst: fused_low,
             inject_dst: fused_inject,
+            rows: 1,
             in_f: in_f as u32,
             low_rank: low_rank as u32,
             hc: hc as u32,
@@ -27391,7 +27426,7 @@ mod tests {
             cfg.kernels.vulkan.qwen_hc_down_prefetch = prefetch;
             let be_ = VulkanBackend::new_with(std::sync::Arc::new(cfg)).unwrap();
             for inject_dtype in [DType::F32, DType::Q8_0] {
-                for rows in [1usize] {
+                for rows in [1usize, 2, 3, 4, 8] {
                     if inject_dtype == DType::F32 && rows > 1 {
                         continue;
                     }
@@ -27415,6 +27450,7 @@ mod tests {
                         inject_weight: iw,
                         low_dst: outputs[0],
                         inject_dst: outputs[1],
+                        rows: rows as u32,
                         in_f: in_f as u32,
                         low_rank: rank as u32,
                         hc: hc as u32,
@@ -27462,6 +27498,14 @@ mod tests {
                     }
                     let plan = be_.compile(&g).unwrap();
                     be_.execute(plan.as_ref(), &bindings).unwrap();
+                    if (2..=4).contains(&rows) && be_.can_run_subgroup32() {
+                        let expected = if rows == 2 {
+                            "qwen_hc_down_inject_m2"
+                        } else {
+                            "qwen_hc_down_inject_m4"
+                        };
+                        assert!(be_.built_kernel_names().contains(&expected));
+                    }
                     let mut values = Vec::new();
                     for (size, buffer) in sizes.iter().zip(&buffers) {
                         let mut v = vec![0f32; *size];

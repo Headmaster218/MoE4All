@@ -421,6 +421,7 @@ fn emit_hc_mix(
             inject_weight: inject,
             low_dst: scratch.low,
             inject_dst: scratch.inject,
+            rows: rows as u32,
             in_f: hcw as u32,
             low_rank: cfg.hc_low_rank as u32,
             hc: cfg.hc_mult as u32,

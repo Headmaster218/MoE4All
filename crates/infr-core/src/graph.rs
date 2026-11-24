@@ -236,7 +236,7 @@ pub enum Op {
         in_f: u32,
         out_f: u32,
     },
-    /// Qwen3.8 one-row HC bottleneck fast path. Computes the Q8_0 `down` projection followed by
+    /// Qwen3.8 HC bottleneck fast path. Computes the Q8_0 `down` projection followed by
     /// `silu(x * silu_scale)` and the independent F32/Q8_0 injection in one dispatch.
     /// The two weights and two outputs remain separate; this adds no packed-weight allocation.
     QwenHcDownInject {
@@ -245,6 +245,7 @@ pub enum Op {
         inject_weight: TensorId,
         low_dst: TensorId,
         inject_dst: TensorId,
+        rows: u32,
         in_f: u32,
         low_rank: u32,
         hc: u32,

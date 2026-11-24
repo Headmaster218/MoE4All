@@ -6600,7 +6600,9 @@ fn generate_dense_backend_inner(
                 }
                 let inject = t.inject;
                 let fused_down_inject = fuse_qwen_hc_down_inject
-                    && batch == 1
+                    && (batch == 1
+                        || ((2..=4).contains(&batch)
+                            && inject.is_some_and(|id| g.desc(id).dtype == DType::Q8_0)))
                     && inject.is_some_and(|inject| {
                         g.desc(t.down).dtype == DType::Q8_0
                             && matches!(g.desc(inject).dtype, DType::F32 | DType::Q8_0)
@@ -6613,6 +6615,7 @@ fn generate_dense_backend_inner(
                         inject_weight: inject,
                         low_dst: qwen_low,
                         inject_dst: qwen_inject,
+                        rows: batch as u32,
                         in_f: hcw as u32,
                         low_rank: c.hc_low_rank as u32,
                         hc: c.hc_mult as u32,

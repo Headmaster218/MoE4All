@@ -1612,6 +1612,16 @@ fn main() {
             "qwen_hc_down_inject_q8",
             &["-DHC_INJECT_Q8"],
         ),
+        (
+            "qwen_hc_down_inject_mrow",
+            "qwen_hc_down_inject_m2",
+            &["-DFMT_Q8_0", "-DSTREAMED", "-DMR=2"],
+        ),
+        (
+            "qwen_hc_down_inject_mrow",
+            "qwen_hc_down_inject_m4",
+            &["-DFMT_Q8_0", "-DSTREAMED", "-DMR=4"],
+        ),
         ("softmax", "softmax", &[]),
         // DiffusionGemma denoise self-conditioning perf: scale read from a device buffer instead
         // of a push constant (see `Op::Softmax::scale_buf`'s doc + `Recorder::softmax_dyn`).
