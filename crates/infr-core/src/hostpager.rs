@@ -1653,7 +1653,7 @@ impl HostPager {
             }
             // Resident and readable? Take the pin and go.
             if inner.state.get(&id) == Some(&SlotState::Ready) {
-                if let Some(slot) = inner.pager.pin_if_resident(id) {
+                if let Some(slot) = inner.pager.pin_resident(id, insert) {
                     let pin = self.pinned(id, slot, &inner);
                     if prof {
                         pager_profile::record_host_hit(pin.len());

@@ -767,13 +767,7 @@ impl Pager {
     /// On a `Miss` the caller must fill the slot before reading it; on a `Hit` it is already valid.
     /// Either way the block comes back pinned exactly once.
     pub fn resolve_and_pin(&mut self, id: BlockId, insert: Insert) -> Option<Resolution> {
-        if let Some(&slot) = self.resident.get(&id) {
-            self.epoch.insert(id, self.cur_epoch);
-            self.stats.hits += 1;
-            if insert == Insert::Mru {
-                self.mark_mru(id);
-            }
-            *self.pinned.entry(id).or_insert(0) += 1;
+        if let Some(slot) = self.pin_resident(id, insert) {
             return Some(Resolution::Hit { slot });
         }
         let (slot, evicted) = self.take_slot_opt(true)?;
@@ -807,9 +801,18 @@ impl Pager {
     /// the tier below". A hit counts as a hit; a miss counts as nothing, because no residency
     /// decision was made.
     pub fn pin_if_resident(&mut self, id: BlockId) -> Option<u32> {
+        self.pin_resident(id, Insert::Cold)
+    }
+
+    /// Borrow an existing resident with the same hit policy as `resolve_and_pin`,
+    /// without admitting a miss. Used by shared RAM and device-weight caches.
+    pub fn pin_resident(&mut self, id: BlockId, insert: Insert) -> Option<u32> {
         let slot = *self.resident.get(&id)?;
         self.epoch.insert(id, self.cur_epoch);
         self.stats.hits += 1;
+        if insert == Insert::Mru {
+            self.mark_mru(id);
+        }
         *self.pinned.entry(id).or_insert(0) += 1;
         Some(slot)
     }
