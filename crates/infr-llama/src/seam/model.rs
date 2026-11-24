@@ -15,9 +15,9 @@ use tokenizers::Tokenizer;
 #[path = "prefix_reuse_tests.rs"]
 mod prefix_reuse_tests;
 
+mod backend;
 mod pipeline;
 mod pipeline_placement;
-mod backend;
 pub use backend::BackendSession;
 
 /// The placement/dispatch choices a Vulkan bench run actually settled on — reported next to the

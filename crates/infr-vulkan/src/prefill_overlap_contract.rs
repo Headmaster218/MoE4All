@@ -3,10 +3,10 @@
 use super::*;
 use crate::VulkanShared;
 use std::sync::Arc;
-#[path = "expert_overlap_matrix_contract.rs"]
-mod fair;
 #[path = "decode_overlap_isolation_contract.rs"]
 mod decode_isolation;
+#[path = "expert_overlap_matrix_contract.rs"]
+mod fair;
 struct Payloads {
     _host: Vec<Arc<crate::AlignedHostBuffer>>,
     _plan: crate::transfer::SessionTransferPlan,

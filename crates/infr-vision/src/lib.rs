@@ -26,8 +26,8 @@ pub mod deepseek41;
 mod engine;
 mod heif;
 mod preprocess;
-mod residency;
 mod resample;
+mod residency;
 mod weights;
 
 #[cfg(test)]

@@ -120,9 +120,9 @@ impl<'a> FullLayer<'a> {
         let masks: Vec<u32> = ids
             .chunks_exact(U)
             .map(|row| {
-                row.iter()
-                    .enumerate()
-                    .fold(0, |m, (s, &id)| m | (u32::from((id as usize) % U < hit) << s))
+                row.iter().enumerate().fold(0, |m, (s, &id)| {
+                    m | (u32::from((id as usize) % U < hit) << s)
+                })
             })
             .collect();
         ids.extend(masks.iter().map(|m| m | (1 << U)));

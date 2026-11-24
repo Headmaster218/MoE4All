@@ -28,7 +28,13 @@ fn backend() -> VulkanBackend {
 fn session(be: &VulkanBackend, mapped: usize) -> MoePagerSession {
     session_with_budget(be, mapped, 64, 48 * S, 48 * S)
 }
-fn session_with_budget(be: &VulkanBackend, mapped: usize, slots: usize, runtime: usize, workspace: usize) -> MoePagerSession {
+fn session_with_budget(
+    be: &VulkanBackend,
+    mapped: usize,
+    slots: usize,
+    runtime: usize,
+    workspace: usize,
+) -> MoePagerSession {
     let mut s = MoePagerSession::new(
         be,
         MoePagerLayout {
@@ -56,7 +62,11 @@ fn session_with_budget(be: &VulkanBackend, mapped: usize, slots: usize, runtime:
     .unwrap();
     let claim = s
         .unified_pool
-        .plan_owner_claim(&[workspace], crate::unified::UnifiedVramClass::LlmRuntime, &[])
+        .plan_owner_claim(
+            &[workspace],
+            crate::unified::UnifiedVramClass::LlmRuntime,
+            &[],
+        )
         .unwrap();
     drop(s.commit_unified_claim(be, claim).unwrap());
     for (index, (role, id)) in [(Role::Gate, 101), (Role::Down, 103)]
@@ -278,13 +288,24 @@ fn prefill_progress_owner_handoff() {
     // One span per role is the native admission contract. The established
     // fragmented-source tests above continue to exercise the original fallback.
     let bytes = s.host_store[0].range(0, 2 * E * S).unwrap();
-    let source: Arc<dyn Buffer> = Arc::from(be.alloc(bytes.len(), BufferUsage::Activations).unwrap());
+    let source: Arc<dyn Buffer> =
+        Arc::from(be.alloc(bytes.len(), BufferUsage::Activations).unwrap());
     be.upload(source.as_ref(), bytes).unwrap();
-    s.install_transfer_plan(Arc::new(SessionTransferPlan::new(vec![crate::ImportedHostAllocation {
-        base: bytes.as_ptr() as usize, logical_len: bytes.len(), imported_len: bytes.len(),
-        shards: vec![crate::ImportedHostShard { offset: 0, len: bytes.len(), buffer: source }],
-    }])));
-    let gpu = PrefillGpu::new(&be, s.prefill_gpu_input().unwrap().unwrap()).unwrap().unwrap();
+    s.install_transfer_plan(Arc::new(SessionTransferPlan::new(vec![
+        crate::ImportedHostAllocation {
+            base: bytes.as_ptr() as usize,
+            logical_len: bytes.len(),
+            imported_len: bytes.len(),
+            shards: vec![crate::ImportedHostShard {
+                offset: 0,
+                len: bytes.len(),
+                buffer: source,
+            }],
+        },
+    ])));
+    let gpu = PrefillGpu::new(&be, s.prefill_gpu_input().unwrap().unwrap())
+        .unwrap()
+        .unwrap();
     assert!(gpu.native_sdma && gpu.owner.native_sdma.is_some());
     assert!(gpu.stream.is_some());
     let bases = ROLES.map(|id| s.sources[&id].2.block_base);
@@ -292,20 +313,37 @@ fn prefill_progress_owner_handoff() {
     let mut cursor = 0;
     let windows = ROLES.map(|id| s.resident_lut_coordinates(&mut cursor, id, E).unwrap());
     let tape = s.retained_tape();
-    for (generation, weights) in [[7, 5, 3, 0], [0, 0, 0, 9], [7, 5, 3, 0]].into_iter().enumerate() {
+    for (generation, weights) in [[7, 5, 3, 0], [0, 0, 0, 9], [7, 5, 3, 0]]
+        .into_iter()
+        .enumerate()
+    {
         let counts = count_buffer(&be, &weights);
         gpu.owner.begin(&be, &mut s).unwrap();
         let r = be.recorder().unwrap();
         // Reuse the wave predicates inside one submission, then across ownership
         // generations. The second layer is all-hit and must not inherit a wave.
         for ordinal in 0..2 {
-            r.prefill_owned_prepare(counts.as_ref(), tape.as_ref(), &gpu, E,
-                weights.iter().sum::<u32>() as usize, ordinal, bases, windows, geometry);
+            r.prefill_owned_prepare(
+                counts.as_ref(),
+                tape.as_ref(),
+                &gpu,
+                E,
+                weights.iter().sum::<u32>() as usize,
+                ordinal,
+                bases,
+                windows,
+                geometry,
+            );
             r.arena_stream_barrier();
-            let stream = r.prefill_progress_payload(&gpu, bases, E).expect("production progress admission");
+            let stream = r
+                .prefill_progress_payload(&gpu, bases, E)
+                .expect("production progress admission");
             r.global_barrier();
             for wave in 0..stream.state.policy.waves {
-                r.begin_immutable_conditional_at(stream.state.buffer.as_ref(), crate::recorder::prefill_stream::FLAGS + wave);
+                r.begin_immutable_conditional_at(
+                    stream.state.buffer.as_ref(),
+                    crate::recorder::prefill_stream::FLAGS + wave,
+                );
                 stream.collect(&r, gpu.work.as_ref(), None, wave);
                 r.end_conditional();
             }
@@ -319,15 +357,28 @@ fn prefill_progress_owner_handoff() {
             let src = &s.sources[&id].2;
             let table = s.pools[0].pager.lut_words(src.block_base as usize, E);
             for (expert, &count) in weights.iter().enumerate() {
-                if count == 0 { continue; }
+                if count == 0 {
+                    continue;
+                }
                 let target = s.pools[0].pager.slot_copy_target(table[expert]).unwrap();
                 let out = be.alloc(S, BufferUsage::Readback).unwrap();
-                let r = be.recorder().unwrap();r.copy(target.buffer(), target.buffer_offset(), out.as_ref(), 0, S);
-                r.publish_host_reads();r.finish().unwrap();let mut actual = vec![0;S];be.download(out.as_ref(), &mut actual).unwrap();
-                assert_eq!(&actual, s.host_store[0].range(src.host_offset + expert * S, S).unwrap());
+                let r = be.recorder().unwrap();
+                r.copy(target.buffer(), target.buffer_offset(), out.as_ref(), 0, S);
+                r.publish_host_reads();
+                r.finish().unwrap();
+                let mut actual = vec![0; S];
+                be.download(out.as_ref(), &mut actual).unwrap();
+                assert_eq!(
+                    &actual,
+                    s.host_store[0]
+                        .range(src.host_offset + expert * S, S)
+                        .unwrap()
+                );
             }
         }
-        println!("STREAM_OWNER generation={generation} aliases=true payload_exact=true handoff=true");
+        println!(
+            "STREAM_OWNER generation={generation} aliases=true payload_exact=true handoff=true"
+        );
     }
 }
 

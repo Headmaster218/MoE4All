@@ -249,7 +249,6 @@ impl DeviceArena {
         Ok(arena)
     }
 
-
     pub(crate) fn backing(&self) -> DeviceArenaBacking {
         self.backing
     }
