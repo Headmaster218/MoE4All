@@ -6421,9 +6421,6 @@ fn cmd_serve(
                 let backend = infr_vulkan::VulkanBackend::new_on_with(index, stage_cfg.clone())
                     .map_err(|e| anyhow::anyhow!("vision device: {e}"))?;
                 backend
-                    .init_unified_vram_from_available(256 * 1024 * 1024)
-                    .map_err(|e| anyhow::anyhow!("vision arena: {e}"))?;
-                backend
                     .fork_vision_client()
                     .map_err(|e| anyhow::anyhow!("vision client: {e}"))?
             };

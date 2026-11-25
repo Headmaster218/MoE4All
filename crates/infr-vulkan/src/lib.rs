@@ -3256,8 +3256,8 @@ pub struct VulkanBackend {
     unified_phases: Arc<UnifiedPhaseRegistry>,
     unified_phase_id: u64,
     auxiliary_runtime_reaper: Option<AuxiliaryRuntimeReaper>,
-    /// Auxiliary-engine allocation routing. `None` keeps every established LLM allocation path;
-    /// an Embedding fork sends only weights and graph activations into the shared elastic arena.
+    /// Auxiliary-engine ownership. `None` keeps established LLM allocation paths; forks reuse an
+    /// existing elastic arena, or allocate reclaimable buffers on demand when no arena exists.
     unified_client: Option<UnifiedClient>,
     /// The engine configuration this backend reads its knobs from — one value, held for the
     /// backend's whole life, borrowed (never cloned) at every read site (`docs/config-plan.md`
@@ -7318,25 +7318,20 @@ impl VulkanBackend {
         self.unified_pool.lock().unwrap().clone()
     }
 
-    /// Derive a second execution backend over the same Vulkan device, queue, MoE pager and elastic
-    /// arena. It owns independent graph/weight allocator cursors but no second device or VRAM pool.
+    /// Derive a second execution backend over the same Vulkan device, queue and budget. Reuse an
+    /// existing expert arena; dense/standalone clients allocate only their actual working set.
     pub fn fork_embedding_client(&self) -> Result<Self> {
-        self.fork_auxiliary_client(UnifiedClient::Embedding, "Embedding")
+        self.fork_auxiliary_client(UnifiedClient::Embedding)
     }
 
-    /// Derive a vision execution client over the primary model's device, pager and unified arena.
+    /// Derive a vision execution client over the primary model's device and optional expert arena.
     /// Vision weights and runtime are separate ownership classes, so they can be released as one
     /// temporary workload without disturbing the LLM's persistent state.
     pub fn fork_vision_client(&self) -> Result<Self> {
-        self.fork_auxiliary_client(UnifiedClient::Vision, "Vision")
+        self.fork_auxiliary_client(UnifiedClient::Vision)
     }
 
-    fn fork_auxiliary_client(&self, client: UnifiedClient, label: &str) -> Result<Self> {
-        if self.unified_vram().is_none() {
-            return Err(be(format!(
-                "cannot fork a unified {label} backend before the MoE arena is initialized"
-            )));
-        }
+    fn fork_auxiliary_client(&self, client: UnifiedClient) -> Result<Self> {
         let runtime_phase = Arc::new(Mutex::new(adapter::RuntimePhaseArena::default()));
         let unified_phase_id = self.unified_phases.register(&runtime_phase);
         let auxiliary_runtime_reaper =
@@ -7550,9 +7545,8 @@ impl VulkanBackend {
     /// request acquire it normally. This is deliberately exclusive rather than an upgradable read
     /// lock: scratch allocation may have to evict cold expert slots before recording can proceed.
     fn with_unified_gate<T>(&self, f: impl FnOnce() -> T) -> T {
-        if self.unified_vram().is_none() {
-            return f();
-        }
+        // A dense auxiliary client shares the device and idle reapers even without an expert
+        // arena. Gate ownership must not depend on the physical allocation strategy.
         let owner = Arc::as_ptr(&self.unified_exec) as usize;
         let current = UNIFIED_EXEC_OWNER.with(Cell::get);
         if current == owner {
@@ -8639,6 +8633,12 @@ impl VulkanBackend {
         &self,
         usage: BufferUsage,
     ) -> Option<crate::unified::UnifiedVramClass> {
+        // An auxiliary fork is an execution/ownership boundary, not a request to reserve every
+        // unused byte. Dense clients have no expert filler to lend to runtime: a new arena would
+        // strand free ranges while staging, KV and other ordinary allocations fail outside it.
+        if self.unified_vram().is_none() {
+            return None;
+        }
         match (self.unified_client, usage) {
             (Some(UnifiedClient::Embedding), BufferUsage::Weights) => {
                 Some(crate::unified::UnifiedVramClass::EmbeddingWeights)
@@ -8673,6 +8673,14 @@ impl VulkanBackend {
         if adapter::preparing_commands() {
             return Err(be("command preparation requires retained workspace"));
         }
+        if self.unified_client.is_some() {
+            self.with_unified_gate(|| self.make_alloc_inner(bytes, usage))
+        } else {
+            self.make_alloc_inner(bytes, usage)
+        }
+    }
+
+    fn make_alloc_inner(&self, bytes: usize, usage: BufferUsage) -> Result<VkBuffer> {
         let unified_class = self.unified_class_for_usage(usage);
         if let Some(class) = unified_class {
             let mut buf = self.alloc_unified_buffer(bytes, class)?;
@@ -8687,11 +8695,23 @@ impl VulkanBackend {
             }
             return Ok(buf);
         }
-        // Weights are addressed exclusively by 64-bit device address: every `BufferUsage::Weights`
-        // alloc sub-allocates from the BDA arena (`bda_weight_alloc`), the ONE weight path. Every
-        // other `BufferUsage` takes the gpu-allocator path in `make_buf` below.
+        // Weights use 64-bit device addresses. Primary weights use the resident BDA arena;
+        // auxiliary weights without an expert pool need independently reclaimable ownership.
         if usage == BufferUsage::Weights {
-            let buf = self.bda_weight_alloc(bytes)?;
+            let buf = if self.unified_client.is_some() {
+                // Dense auxiliary weights must disappear when the idle cache releases its last
+                // reader. The primary model's append-only BDA arena retains blocks until model
+                // teardown, so use ordinary, individually owned BDA buffers here instead.
+                self.make_buf_ex(
+                    bytes,
+                    MemoryLocation::GpuOnly,
+                    "auxiliary-weights",
+                    false,
+                    true,
+                )?
+            } else {
+                self.bda_weight_alloc(bytes)?
+            };
             if let Some(pb) = self.shared.weight_pb.lock().unwrap().as_ref() {
                 pb.inc(bytes as u64);
             }
@@ -8770,18 +8790,13 @@ impl VulkanBackend {
                 pb.inc(bytes as u64);
             }
         }
-        // Charge the live-activation tally and raise the high-water mark (see
+        // Charge the primary LLM activation tally and raise its high-water mark (see
         // `VulkanShared::act_live`). The logical `bytes`, not the allocation's aligned size: this
         // measures what the seam's reserve is trying to predict, which is asked for in logical
-        // bytes. Released by `VkBuffer::drop` through the `act_bytes` set here.
-        if usage == BufferUsage::Activations {
-            buf.act_bytes = bytes as u64;
-            let live = self
-                .shared
-                .act_live
-                .fetch_add(bytes as u64, Ordering::Relaxed)
-                + bytes as u64;
-            self.shared.act_peak.fetch_max(live, Ordering::Relaxed);
+        // bytes. Released by `VkBuffer::drop` through the `act_bytes` set here. Auxiliary
+        // workspaces have separate lifetimes and must not inflate that signal.
+        if usage == BufferUsage::Activations && self.unified_client.is_none() {
+            self.account_llm_runtime(&mut buf, bytes);
         }
         Ok(buf)
     }
@@ -9135,8 +9150,8 @@ impl Backend for VulkanBackend {
         &self,
         sizes: &[usize],
     ) -> Result<Option<Box<dyn WeightAllocationBatch + '_>>> {
-        // Vision/embedding clients allocate weights from the shared elastic unified arena.
-        // Reserving separate BDA blocks here would bypass that allocator's ownership/budgeting.
+        // Auxiliary clients either borrow the existing elastic arena or use individually owned
+        // BDA buffers. Neither may retain the primary model's append-only packed weight blocks.
         if self.unified_client.is_some() {
             return Ok(None);
         }
@@ -9931,7 +9946,7 @@ impl Backend for VulkanBackend {
     }
 
     fn register_idle_reclaimer(&self, reclaimer: Weak<dyn IdleResourceReclaimer>) {
-        if matches!(self.unified_client, Some(UnifiedClient::Embedding)) {
+        if self.unified_client.is_some() {
             self.unified_phases
                 .register_idle_reclaimer(self.unified_phase_id, reclaimer);
         }
@@ -12593,6 +12608,135 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan-capable GPU"]
+    fn dense_auxiliary_clients_share_device_without_reserving_an_arena() {
+        use infr_core::graph::{Graph, Op};
+        use infr_core::{DType, TensorDesc};
+
+        let primary = VulkanBackend::new().unwrap();
+        let embedding = primary.fork_embedding_client().unwrap();
+        let vision = primary.fork_vision_client().unwrap();
+        for backend in [&embedding, &vision] {
+            assert!(Arc::ptr_eq(&primary.shared, &backend.shared));
+            assert!(Arc::ptr_eq(&primary.unified_exec, &backend.unified_exec));
+            assert!(Arc::ptr_eq(
+                &primary.unified_phases,
+                &backend.unified_phases
+            ));
+            assert!(backend.unified_vram().is_none());
+            assert!(backend.bda_weight_arena.lock().unwrap().is_none());
+            let releases = Arc::new(AtomicUsize::new(0));
+            let callback_releases = Arc::clone(&releases);
+            let reclaimer = test_idle_reclaimer(move || {
+                callback_releases.fetch_add(1, Ordering::SeqCst);
+                true
+            });
+            backend.register_idle_reclaimer(Arc::downgrade(&reclaimer));
+            primary
+                .unified_phases
+                .claim_with_reclaim(primary.unified_phase_id, || Ok(()))
+                .unwrap();
+            assert_eq!(releases.load(Ordering::SeqCst), 0);
+            primary
+                .unified_phases
+                .claim_with_reclaim(primary.unified_phase_id, || {
+                    if releases.load(Ordering::SeqCst) != 0 {
+                        Ok(())
+                    } else {
+                        Err(be("test pressure"))
+                    }
+                })
+                .unwrap();
+            assert_eq!(releases.load(Ordering::SeqCst), 1);
+        }
+        // Upload staging is device-shared and deliberately retained; warm it before checking
+        // that request-owned allocations balance exactly across repeated auxiliary lifetimes.
+        let warm = vision.alloc_uninit(128, BufferUsage::Weights).unwrap();
+        vision.upload(warm.as_ref(), &[0; 128]).unwrap();
+        vision.shared.drain_staging_ring().unwrap();
+        drop(warm);
+        let baseline = primary.shared.budget_used();
+        let activation_peak = primary.shared.act_peak.load(Ordering::Relaxed);
+        for backend in [&vision, &embedding, &vision] {
+            // Repeated load/unload must not accumulate append-only BDA weight blocks.
+            let sizes = [4096, 40 * 1024 * 1024];
+            let weights = backend
+                .alloc_uninit_batch(&sizes, BufferUsage::Weights)
+                .unwrap();
+            for weight in &weights {
+                let vk = as_vk_buf(weight.as_ref()).unwrap();
+                assert!(vk.own_addr.is_some());
+                backend.fill_buf(vk, 0).unwrap();
+                backend.upload_range(weight.as_ref(), 0, &[37; 64]).unwrap();
+                let mut bytes = vec![0u8; weight.len_bytes()];
+                backend.download(weight.as_ref(), &mut bytes).unwrap();
+                assert_eq!(&bytes[..64], &[37; 64]);
+            }
+            let mut graph = Graph::new();
+            let desc = TensorDesc::new(vec![32], DType::F32);
+            let input = graph.input(desc.clone());
+            let weight = graph.weight(TensorDesc::new(vec![32, 32], DType::F32));
+            let scratch = graph.internal(desc.clone());
+            let output = graph.output(desc);
+            graph.push(Op::Linear {
+                x: input,
+                weight,
+                dst: scratch,
+                m: 1,
+                in_f: 32,
+                out_f: 32,
+                w_off: 0,
+            });
+            graph.push(Op::Scale {
+                x: scratch,
+                dst: output,
+                s: 3.0,
+                n: 32,
+            });
+            let plan = backend.compile(&graph).unwrap();
+            let input_buffer = backend.alloc(128, BufferUsage::Staging).unwrap();
+            let output_buffer = backend.alloc(128, BufferUsage::Readback).unwrap();
+            backend
+                .upload(input_buffer.as_ref(), bytemuck::cast_slice(&[1.25f32; 32]))
+                .unwrap();
+            let mut matrix = vec![0f32; 32 * 32];
+            for index in 0..32 {
+                matrix[index * 32 + index] = 2.0;
+            }
+            backend
+                .upload(weights[0].as_ref(), bytemuck::cast_slice(&matrix))
+                .unwrap();
+            let mut bindings = Bindings::new();
+            bindings.bind(input, input_buffer.as_ref());
+            bindings.bind(weight, weights[0].as_ref());
+            bindings.bind(output, output_buffer.as_ref());
+            backend.execute(plan.as_ref(), &bindings).unwrap();
+            let mut actual = [0f32; 32];
+            backend
+                .download(
+                    output_buffer.as_ref(),
+                    bytemuck::cast_slice_mut(&mut actual),
+                )
+                .unwrap();
+            assert_eq!(actual, [7.5; 32]);
+            drop(bindings);
+            drop(plan);
+            backend.release_auxiliary_runtime().unwrap();
+            drop(input_buffer);
+            drop(output_buffer);
+            drop(weights);
+            assert!(backend.bda_weight_arena.lock().unwrap().is_none());
+            assert!(primary.unified_vram().is_none());
+            assert_eq!(primary.shared.budget_used(), baseline);
+            assert_eq!(primary.shared.act_live.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                primary.shared.act_peak.load(Ordering::Relaxed),
+                activation_peak
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
     fn auxiliary_workspaces_coexist_reuse_and_expire_on_gpu() {
         use crate::unified::UnifiedVramClass as Class;
         use infr_core::graph::{Graph, Op};
@@ -12768,9 +12912,17 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan-capable GPU"]
     fn staged_state_upload_waits_for_primary_recording_and_allows_nested_copies() {
+        for pooled in [false, true] {
+            staged_state_upload_gate_case(pooled);
+        }
+    }
+
+    fn staged_state_upload_gate_case(pooled: bool) {
         use std::sync::mpsc;
         let primary = VulkanBackend::new().unwrap();
-        primary.init_unified_vram(8 * 1024 * 1024).unwrap();
+        if pooled {
+            primary.init_unified_vram(8 * 1024 * 1024).unwrap();
+        }
         let auxiliary = primary.fork_vision_client().unwrap();
         let destination = primary
             .make_buf(4096, MemoryLocation::GpuOnly, "test-unmapped-state")

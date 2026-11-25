@@ -529,13 +529,8 @@ impl VulkanStageRunner {
     }
 
     pub(crate) fn module_backend(&self, vision: bool) -> Result<infr_vulkan::VulkanBackend> {
-        // Fully resident stages do not create an expert arena. After every slot's fixed state is
-        // resident, the measured remainder can back LLM scratch and whole auxiliary modules.
-        if self.backend.unified_vram().is_none() {
-            self.backend
-                .init_unified_vram_from_available(crate::seam::POST_KV_DEVICE_RESERVE)
-                .map_err(|e| anyhow!("initialize stage module arena: {e}"))?;
-        }
+        // Share an existing expert pool when present; otherwise allocate module resources on
+        // demand from this device's ordinary allocator and the same process budget.
         if vision {
             self.backend.fork_vision_client()
         } else {

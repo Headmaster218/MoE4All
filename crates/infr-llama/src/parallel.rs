@@ -1696,11 +1696,6 @@ impl CompatibilityEngine {
     }
 
     pub fn fork_vision_backend(&self) -> Result<infr_vulkan::VulkanBackend> {
-        // Dense models have fixed weights/KV but no expert arena. Admit the module from
-        // the remaining room, as stage module_backend does, before deriving its client.
-        self.vk
-            .init_unified_vram_from_available(crate::seam::POST_KV_DEVICE_RESERVE)
-            .map_err(|error| anyhow!("initialize unified Vision arena: {error}"))?;
         self.vk
             .fork_vision_client()
             .map_err(|error| anyhow!("derive unified Vision backend: {error}"))
