@@ -63,12 +63,17 @@ struct Cli {
     /// PEM private key matching `--tls-cert`.
     #[arg(long, value_name = "FILE")]
     tls_key: Option<PathBuf>,
-    /// Require HTTPS. Certificates are picked up automatically; this only turns a missing
-    /// certificate into a startup error instead of a silent fallback to HTTP.
+    /// Require a certificate. Without one startup fails instead of silently falling back to HTTP.
+    /// By default a certificate means the port serves both HTTPS and HTTP; add `--tls-only` for
+    /// HTTPS exclusively.
     #[arg(long)]
     tls: bool,
+    /// Serve HTTPS only on --listen. Without it, a detected certificate enables HTTPS while the
+    /// same port keeps accepting plain HTTP (so old `http://` links still work).
+    #[arg(long, conflicts_with = "no_tls")]
+    tls_only: bool,
     /// Never serve HTTPS, even when a certificate is present.
-    #[arg(long, conflicts_with_all = ["tls", "tls_cert", "tls_key"])]
+    #[arg(long, conflicts_with_all = ["tls", "tls_only", "tls_cert", "tls_key"])]
     no_tls: bool,
 }
 
@@ -110,13 +115,13 @@ impl Cli {
                 return Ok(Some((cert, key)));
             }
         }
-        if self.tls {
+        if self.tls || self.tls_only {
             let first = dirs
                 .first()
                 .cloned()
                 .unwrap_or_else(|| PathBuf::from("certs"));
             anyhow::bail!(
-                "已指定 --tls，但 {} 下没有 console-cert.pem / console-key.pem；先运行 make-cert.cmd",
+                "已指定 --tls / --tls-only，但 {} 下没有 console-cert.pem / console-key.pem；先运行 make-cert.cmd",
                 first.display()
             );
         }
@@ -133,8 +138,12 @@ async fn main() -> anyhow::Result<()> {
 
     let state_path = cli.state.clone().unwrap_or_else(default_state_path);
     let tls_files = cli.tls_files(&state_path)?;
-    let auto_tls =
-        tls_files.is_some() && cli.tls_cert.is_none() && cli.tls_key.is_none() && !cli.tls;
+    let auto_tls = tls_files.is_some()
+        && cli.tls_cert.is_none()
+        && cli.tls_key.is_none()
+        && !cli.tls
+        && !cli.tls_only;
+    let tls_only = tls_files.is_some() && cli.tls_only;
     let binary = cli.binary.unwrap_or_else(default_binary);
     let store = Arc::new(crypto::SecureStore::new(&state_path)?);
     let keys = store.load("keys.json").unwrap_or_default();
@@ -169,6 +178,7 @@ async fn main() -> anyhow::Result<()> {
         store: Arc::clone(&store),
         auth: Mutex::new(auth::AuthState::from_persistent(persisted_auth)),
         tls: tls_files.is_some(),
+        tls_only,
         http: reqwest::Client::builder()
             .pool_max_idle_per_host(8)
             .build()?,
@@ -204,16 +214,36 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Some(addr.ip())
     };
-    let scheme = if tls_files.is_some() { "https" } else { "http" };
+    let schemes: Vec<&str> = if tls_files.is_some() {
+        if tls_only {
+            vec!["https"]
+        } else {
+            vec!["https", "http"]
+        }
+    } else {
+        vec!["http"]
+    };
+    let urls_for = |ip: std::net::IpAddr| {
+        schemes
+            .iter()
+            .map(|scheme| format!("{scheme}://{ip}:{port}"))
+            .collect::<Vec<_>>()
+            .join("  ")
+    };
     match advertised {
-        Some(ip) => println!("INFR Console  {scheme}://{ip}:{port}"),
+        Some(ip) => println!("INFR Console  {}", urls_for(ip)),
         None => println!("INFR Console  监听 {}，未检测到局域网地址", cli.listen),
     }
+    let host = advertised
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".into());
     println!(
-        "用户端入口    {scheme}://{}:{port}/user",
-        advertised
-            .map(|ip| ip.to_string())
-            .unwrap_or_else(|| "127.0.0.1".into())
+        "用户端入口    {}",
+        schemes
+            .iter()
+            .map(|scheme| format!("{scheme}://{host}:{port}/user"))
+            .collect::<Vec<_>>()
+            .join("  ")
     );
     match &pinned {
         Some(_) => println!("管理端口令    使用 --admin-password 指定（不在终端显示）"),
@@ -226,16 +256,21 @@ async fn main() -> anyhow::Result<()> {
                 "其他网卡地址  {}",
                 hosts
                     .iter()
-                    .map(|ip| format!("{scheme}://{ip}:{port}"))
+                    .map(|ip| urls_for(*ip))
                     .collect::<Vec<_>>()
                     .join("  ")
             );
         }
         if tls_files.is_some() {
-            if auto_tls {
-                println!("安全提示      检测到证书，已自动启用 HTTPS；自签证书首次访问需在浏览器里手动信任。");
+            let detected = if auto_tls {
+                "检测到证书，已自动启用"
             } else {
-                println!("安全提示      已启用 HTTPS；自签证书首次访问需在浏览器里手动信任。");
+                "已启用"
+            };
+            if tls_only {
+                println!("安全提示      {detected} HTTPS（--tls-only，不提供 HTTP）；自签证书首次访问需在浏览器里手动信任。");
+            } else {
+                println!("安全提示      {detected} HTTPS，同一端口仍接受明文 HTTP；敏感网络请用 HTTPS 或加 --tls-only 关闭 HTTP。");
             }
         } else {
             let helper = std::env::current_exe()
@@ -275,7 +310,12 @@ async fn main() -> anyhow::Result<()> {
         Some((cert, key)) => {
             let config = tls::server_config(&cert, &key)?;
             println!("TLS 证书      {}（{}）", cert.display(), key.display());
-            tls::serve(app, listener, config).await?;
+            if tls_only {
+                tls::serve(app, listener, config).await?;
+            } else {
+                println!("双协议监听     HTTPS 与 HTTP 共用端口 {port}");
+                tls::serve_dual(app, listener, config).await?;
+            }
         }
         None => axum::serve(listener, app).await?,
     }

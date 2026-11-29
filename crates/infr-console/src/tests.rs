@@ -62,6 +62,7 @@ fn console() -> Arc<Console> {
         store,
         auth: Mutex::new(auth),
         tls: false,
+        tls_only: false,
         http: reqwest::Client::new(),
         keys: Mutex::new(Vec::new()),
         rounds: Mutex::new(Default::default()),
@@ -1135,4 +1136,59 @@ fn rounds_are_capped_per_conversation_not_globally() {
     assert_eq!(long.first().unwrap().id, 139);
     assert_eq!(long.last().unwrap().id, 40);
     assert_eq!(rounds.front().unwrap().id, 145);
+}
+
+/// With HTTP and HTTPS on one port, the cookie's `Secure` flag and HSTS must follow the actual
+/// connection. A process-wide "TLS configured" flag would either drop the cookie on plain HTTP or
+/// pin browsers to HTTPS and make the HTTP half unusable.
+#[tokio::test]
+async fn dual_listener_cookie_and_hsts_follow_the_connection() {
+    let mut dual = console();
+    Arc::get_mut(&mut dual).unwrap().tls = true; // certificate present, both schemes on one port
+    let app = ui::router(Arc::clone(&dual));
+
+    let login = |secure: bool| {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/ui/login")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"password":"test-admin"}"#))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(crate::tls::SecureConnection(secure));
+        request
+    };
+    let set_cookie = axum::http::header::SET_COOKIE;
+    let hsts = axum::http::header::STRICT_TRANSPORT_SECURITY;
+
+    let plain = app.clone().oneshot(login(false)).await.unwrap();
+    let cookie = plain.headers().get(&set_cookie).unwrap().to_str().unwrap();
+    assert!(!cookie.contains("; Secure"), "plain login: {cookie}");
+    assert!(plain.headers().get(&hsts).is_none());
+
+    let encrypted = app.clone().oneshot(login(true)).await.unwrap();
+    let cookie = encrypted
+        .headers()
+        .get(&set_cookie)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(cookie.contains("; Secure"), "HTTPS login: {cookie}");
+    assert!(
+        encrypted.headers().get(&hsts).is_none(),
+        "a dual listener must not pin the browser to HTTPS"
+    );
+
+    let mut strict_console = console();
+    {
+        let strict = Arc::get_mut(&mut strict_console).unwrap();
+        strict.tls = true;
+        strict.tls_only = true;
+    }
+    let strict = ui::router(strict_console)
+        .oneshot(login(true))
+        .await
+        .unwrap();
+    assert!(strict.headers().get(&hsts).is_some());
 }

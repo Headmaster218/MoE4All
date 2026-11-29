@@ -16,13 +16,14 @@ use axum::middleware::{from_fn_with_state, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
-use axum::{extract::Request, Json};
+use axum::{extract::Request, Extension, Json};
 use futures_util::Stream;
 use serde::Deserialize;
 
 use crate::auth::{self, ADMIN_COOKIE, USER_COOKIE};
 use crate::launch;
 use crate::state::{new_token, ApiKey, Console, KeyView, Settings};
+use crate::tls::SecureConnection;
 
 pub struct UiError(anyhow::Error);
 
@@ -88,17 +89,45 @@ pub fn router(console: Arc<Console>) -> axum::Router {
         // it before the engine ever saw it. The engine applies its own limit downstream.
         .layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024))
         .layer(from_fn_with_state(Arc::clone(&console), security_headers))
+        .layer(from_fn_with_state(
+            Arc::clone(&console),
+            connection_security,
+        ))
         .with_state(console)
 }
 
-/// Only meaningful on the TLS listener: tells the browser to keep using HTTPS for this host.
+/// The accept loops stamp each connection with its actual scheme. Direct router calls (tests and
+/// any future embedding) bypass them, so fill in the process-wide flag as a fallback.
+async fn connection_security(
+    State(console): State<Arc<Console>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if request.extensions().get::<SecureConnection>().is_none() {
+        request
+            .extensions_mut()
+            .insert(SecureConnection(console.tls));
+    }
+    next.run(request).await
+}
+
+fn connection_is_secure(request: &Request) -> bool {
+    request
+        .extensions()
+        .get::<SecureConnection>()
+        .is_some_and(|connection| connection.0)
+}
+
+/// Only on an HTTPS-only listener: HSTS applies to the whole host, so sending it from a dual
+/// listener would make browsers refuse the plain-HTTP side on that same port.
 async fn security_headers(
     State(console): State<Arc<Console>>,
     request: Request,
     next: Next,
 ) -> Response {
+    let secure = connection_is_secure(&request);
     let mut response = next.run(request).await;
-    if console.tls {
+    if console.tls_only && secure {
         response.headers_mut().insert(
             header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=31536000"),
@@ -200,6 +229,7 @@ struct ChangeAdminPasswordBody {
 
 async fn admin_login(
     State(console): State<Arc<Console>>,
+    Extension(secure): Extension<SecureConnection>,
     Json(body): Json<PasswordBody>,
 ) -> Response {
     if !console.auth.lock().unwrap().verify_admin(&body.password) {
@@ -212,21 +242,23 @@ async fn admin_login(
     let token = console.auth.lock().unwrap().issue_admin();
     with_cookie(
         Json(serde_json::json!({ "ok": true })).into_response(),
-        auth::cookie_header(ADMIN_COOKIE, &token, 12 * 60 * 60, console.tls),
+        auth::cookie_header(ADMIN_COOKIE, &token, 12 * 60 * 60, secure.0),
     )
 }
 
 async fn admin_logout(State(console): State<Arc<Console>>, request: Request) -> Response {
     let token = auth::cookie_value(request.headers(), ADMIN_COOKIE);
+    let secure = connection_is_secure(&request);
     console.auth.lock().unwrap().revoke_admin(token.as_deref());
     with_cookie(
         Json(serde_json::json!({ "ok": true })).into_response(),
-        auth::cookie_header(ADMIN_COOKIE, "", 0, console.tls),
+        auth::cookie_header(ADMIN_COOKIE, "", 0, secure),
     )
 }
 
 async fn user_login(
     State(console): State<Arc<Console>>,
+    Extension(secure): Extension<SecureConnection>,
     Json(body): Json<UserLoginBody>,
 ) -> Response {
     let ok = console
@@ -250,16 +282,17 @@ async fn user_login(
     };
     with_cookie(
         Json(serde_json::json!({ "ok": true, "username": body.username })).into_response(),
-        auth::cookie_header(USER_COOKIE, &token, 12 * 60 * 60, console.tls),
+        auth::cookie_header(USER_COOKIE, &token, 12 * 60 * 60, secure.0),
     )
 }
 
 async fn user_logout(State(console): State<Arc<Console>>, request: Request) -> Response {
     let token = auth::cookie_value(request.headers(), USER_COOKIE);
+    let secure = connection_is_secure(&request);
     console.auth.lock().unwrap().revoke_user(token.as_deref());
     with_cookie(
         Json(serde_json::json!({ "ok": true })).into_response(),
-        auth::cookie_header(USER_COOKIE, "", 0, console.tls),
+        auth::cookie_header(USER_COOKIE, "", 0, secure),
     )
 }
 

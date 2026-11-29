@@ -1,7 +1,8 @@
 //! HTTPS termination for the console.
 //!
-//! The console keeps a single port: when TLS is configured that port speaks HTTPS directly, so the
-//! admin password and session cookie never cross the LAN in clear text. Certificates are read as
+//! The console keeps a single port. When TLS is configured that port accepts both HTTPS and plain
+//! HTTP: a TLS ClientHello is sniffed by its first byte and everything else is served as HTTP/1.1,
+//! so old links and devices without a trusted certificate keep working. Certificates are read as
 //! PEM, which is what `openssl`, `mkcert`, Caddy and every reverse proxy already hand out.
 
 use std::path::Path;
@@ -62,8 +63,42 @@ pub fn server_config(cert_path: &Path, key_path: &Path) -> anyhow::Result<Arc<Se
     Ok(Arc::new(config))
 }
 
-/// Accept loop that terminates TLS and hands the decrypted stream to the same axum router used for
-/// plain HTTP. HTTP/1.1 only: browsers speak it over TLS without ALPN negotiation.
+/// Per-connection scheme, read by the router to decide `Secure` cookies and HSTS. A process-wide
+/// "TLS is configured" flag is wrong once one port serves both protocols.
+#[derive(Clone, Copy)]
+pub struct SecureConnection(pub bool);
+
+/// A TLS record always starts with the handshake byte `0x16`; an HTTP request starts with an ASCII
+/// method byte. Peeking does not consume the byte, so the acceptor still sees a complete ClientHello.
+fn is_tls_first_byte(byte: u8) -> bool {
+    byte == 0x16
+}
+
+/// Serve one connection through the same axum router, whether the stream came from the TLS
+/// acceptor or straight from the socket. HTTP/1.1 only: browsers speak it over TLS without ALPN.
+async fn serve_connection<I>(io: I, app: axum::Router, secure: bool)
+where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let service =
+        hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+            let mut request = request.map(Body::new);
+            request.extensions_mut().insert(SecureConnection(secure));
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(request)
+                    .await
+                    .expect("axum router is infallible");
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .serve_connection(io, service)
+        .await;
+}
+
+/// HTTPS-only accept loop, kept for `--tls-only`.
 pub async fn serve(
     app: axum::Router,
     listener: TcpListener,
@@ -78,22 +113,37 @@ pub async fn serve(
             let Ok(tls) = acceptor.accept(stream).await else {
                 return;
             };
-            let io = TokioIo::new(tls);
-            let service = hyper::service::service_fn(
-                move |request: hyper::Request<hyper::body::Incoming>| {
-                    let app = app.clone();
-                    async move {
-                        let response = app
-                            .oneshot(request.map(Body::new))
-                            .await
-                            .expect("axum router is infallible");
-                        Ok::<_, std::convert::Infallible>(response)
-                    }
-                },
-            );
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
+            serve_connection(TokioIo::new(tls), app, true).await;
+        });
+    }
+}
+
+/// Accept HTTPS and HTTP on one port. The first byte decides which protocol the client speaks;
+/// a connection that closes without sending anything is simply dropped.
+pub async fn serve_dual(
+    app: axum::Router,
+    listener: TcpListener,
+    config: Arc<ServerConfig>,
+) -> anyhow::Result<()> {
+    let acceptor = TlsAcceptor::from(config);
+    loop {
+        let (stream, _peer) = listener.accept().await?;
+        let acceptor = acceptor.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut first = [0u8; 1];
+            match stream.peek(&mut first).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            if is_tls_first_byte(first[0]) {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                serve_connection(TokioIo::new(tls), app, true).await;
+            } else {
+                serve_connection(TokioIo::new(stream), app, false).await;
+            }
         });
     }
 }
@@ -143,6 +193,15 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peeking_the_first_byte_distinguishes_tls_from_http() {
+        assert!(is_tls_first_byte(0x16));
+        for method in *b"GPDH" {
+            assert!(!is_tls_first_byte(method));
+        }
+        assert!(!is_tls_first_byte(0x80)); // legacy SSLv2 hello is not handled
+    }
 
     #[test]
     fn decodes_a_known_pem_block() {

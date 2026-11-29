@@ -256,8 +256,9 @@ pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 pub fn cookie_header(name: &str, token: &str, max_age: u64, secure: bool) -> String {
-    // `Secure` is only set when the listener terminates TLS itself; on plain HTTP the browser would
-    // drop the cookie and logins would silently fail. `HttpOnly` and `SameSite=Strict` always apply.
+    // Callers pass the scheme of the actual connection: with HTTP and HTTPS sharing one port, a
+    // `Secure` cookie set over plain HTTP would be dropped by the browser and logins would fail.
+    // `HttpOnly` and `SameSite=Strict` always apply.
     let secure = if secure { "; Secure" } else { "" };
     format!("{name}={token}; Path=/; HttpOnly{secure}; SameSite=Strict; Max-Age={max_age}")
 }

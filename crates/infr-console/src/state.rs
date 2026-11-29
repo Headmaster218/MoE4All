@@ -599,8 +599,12 @@ pub struct Console {
     pub store: std::sync::Arc<SecureStore>,
     /// Login records and in-memory sessions. Never serialized directly.
     pub auth: Mutex<AuthState>,
-    /// True when the listener terminates TLS, which adds `Secure` to session cookies and HSTS.
+    /// True when a certificate is configured. With dual protocols the listener still accepts
+    /// plain HTTP on the same port, so cookie/HSTS decisions must use the per-connection scheme.
     pub tls: bool,
+    /// True when the listener serves HTTPS only (`--tls-only`); required before sending HSTS,
+    /// which would otherwise force browsers to upgrade the plain-HTTP side of a dual listener.
+    pub tls_only: bool,
     pub http: reqwest::Client,
     pub keys: Mutex<Vec<ApiKey>>,
     pub rounds: Mutex<VecDeque<Round>>,
