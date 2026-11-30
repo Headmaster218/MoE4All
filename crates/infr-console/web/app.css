@@ -408,6 +408,40 @@ pre.json .b { color: var(--think); }
 .copy-btn { padding: 3px 8px; font-size: 11px; flex: none; }
 .prose { white-space: pre-wrap; word-break: break-word; font-size: 13px; }
 .prose.thinking { color: var(--text-dim); border-left: 2px solid var(--think); padding-left: 10px; }
+/* Markdown 只在“思考 / 输出”两页启用；JSON 与工具页仍是原样的高亮纯文本。 */
+.prose.markdown { white-space: normal; }
+.prose.markdown > :first-child { margin-top: 0; }
+.prose.markdown > :last-child { margin-bottom: 0; }
+.prose.markdown p { margin: 0 0 9px; }
+.prose.markdown h1, .prose.markdown h2, .prose.markdown h3,
+.prose.markdown h4, .prose.markdown h5, .prose.markdown h6 {
+  margin: 14px 0 7px; line-height: 1.35; color: var(--text); font-weight: 650;
+}
+.prose.markdown h1 { font-size: 17px; }
+.prose.markdown h2 { font-size: 15px; }
+.prose.markdown h3 { font-size: 14px; }
+.prose.markdown h4, .prose.markdown h5, .prose.markdown h6 { font-size: 13px; }
+.prose.markdown ul, .prose.markdown ol { margin: 0 0 9px; padding-left: 21px; }
+.prose.markdown li { margin-bottom: 3px; }
+.prose.markdown blockquote {
+  margin: 0 0 9px; padding: 5px 10px; border-left: 3px solid var(--border-strong);
+  background: var(--bg-inset); color: var(--text-dim);
+}
+.prose.markdown blockquote p { margin: 0; }
+.prose.markdown code {
+  font: 11.5px var(--mono); background: var(--bg-inset); border: 1px solid var(--border);
+  border-radius: 4px; padding: 1px 4px;
+}
+.prose.markdown pre.md-code {
+  margin: 0 0 9px; padding: 9px 11px; overflow-x: auto; background: var(--bg-inset);
+  border: 1px solid var(--border); border-radius: 8px;
+}
+.prose.markdown pre.md-code code { font: 11.5px/1.5 var(--mono); border: 0; padding: 0; background: none; white-space: pre; }
+.prose.markdown a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.prose.markdown hr { border: 0; border-top: 1px solid var(--border); margin: 12px 0; }
+.prose.markdown table { border-collapse: collapse; margin: 0 0 9px; font-size: 12px; max-width: 100%; display: block; overflow-x: auto; }
+.prose.markdown th, .prose.markdown td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; }
+.prose.markdown th { background: var(--bg-inset); color: var(--text-dim); font-weight: 650; }
 
 .frames-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12px; color: var(--text-dim); }
 .frames-bar select { padding: 3px 8px; font-size: 12px; }

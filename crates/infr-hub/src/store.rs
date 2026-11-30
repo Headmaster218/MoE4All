@@ -444,7 +444,11 @@ mod tests {
         // fake_hf sets refs/main to the last commit written; assert it wins.
         let store = store_at(hub.to_path_buf());
         let got = store.resolve_repo("u/r", None).unwrap();
-        assert!(got.to_string_lossy().contains("snapshots/new/"));
+        // Windows renders the same path with backslashes; normalize before comparing separators.
+        assert!(got
+            .to_string_lossy()
+            .replace('\\', "/")
+            .contains("snapshots/new/"));
     }
 
     #[test]

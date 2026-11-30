@@ -116,6 +116,7 @@ let selectedConv = null;      // conv of the open session, for the in-sidebar ro
 let sbPinned = false;         // operator clicked an older round: stop auto-following the newest
 let sbTab = "frames";
 let sbFollow = true;
+let sidebarRenderedSig = "";  // last body signature, so a 1 Hz state tick can repair a missed live frame
 let jsonFollowText = "";      // last assembled JSON rendered in the sidebar, for diff-based following
 const DETAIL_CACHE_CAP = 32; // rounds whose raw frames / request body may be held in the browser
 const liveFrames = new Map(); // round id -> [{seq, data}] for the open sidebar
@@ -217,7 +218,13 @@ function render() {
   renderLogs();
   renderContext();
   followNewestRound();
-  if (selectedRound != null) renderSidebarHead();
+  if (selectedRound != null) {
+    // Frame events normally drive the sidebar body. A frame can arrive before the round exists in
+    // the 1 Hz snapshot (updateLivePane used to bail out via currentRound() in that window), and a
+    // coalesced rAF can miss the final delta. Re-fold from the cached frames on state ticks too.
+    if (computeSidebarSig() !== sidebarRenderedSig) renderSidebar();
+    else renderSidebarHead();
+  }
 }
 
 function renderPill() {
@@ -833,6 +840,7 @@ $("#sb-close").addEventListener("click", () => {
   selectedRound = null;
   selectedConv = null;
   sbPinned = false;
+  sidebarRenderedSig = "";
   jsonFollowText = "";
   renderHistory();
 });
@@ -848,6 +856,13 @@ $$("#sb-tabs .tab").forEach((b) => b.addEventListener("click", () => {
 }));
 
 function currentRound() { return (S && S.rounds || []).find((r) => r.id === selectedRound); }
+// Signature of everything the sidebar body is folded from. Frame events are the primary refresh;
+// this lets the 1 Hz state tick detect a body that missed a delta and rebuild it from cached frames.
+function computeSidebarSig() {
+  if (selectedRound == null) return "";
+  const r = currentRound();
+  return `${sbTab}|${selectedRound}|${detailFrames(selectedRound).length}|${r ? r.status : ""}`;
+}
 
 // Short display label for a round. The internal id keeps growing for the lifetime of the process,
 // which makes a chip like #18432 useless in a narrow tab and unbounded over a long session. Wrap
@@ -969,6 +984,120 @@ function highlight(json) {
   return pre;
 }
 
+// ── Markdown for the 思考 / 输出 panes ────────────────────────────────────
+// Only these two panes are Markdown. 响应 JSON is the wire structure an operator needs verbatim,
+// and 工具 arguments are JSON strings that must not be reinterpreted — both keep highlight().
+// Model text is untrusted: escape first, then inject only the tags generated below.
+const HTML_ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
+const safeHref = (url) => {
+  const u = String(url).trim();
+  if (u.startsWith("//")) return null; // protocol-relative off-site link
+  return /^(?:https?:\/\/|mailto:|\/|#|\.\.?\/)/i.test(u) ? u : null;
+};
+function inlineMd(s) {
+  let out = escapeHtml(s);
+  // Inline code first so *_ markers inside it stay literal.
+  out = out.replace(/`([^`\n]+)`/g, (_, code) => `<code>${code}</code>`);
+  out = out.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (whole, text, url) => {
+    const href = safeHref(url);
+    return href ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>` : whole;
+  });
+  out = out.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  out = out.replace(/(^|[^_])_([^_\n]+)_(?!_)/g, "$1<em>$2</em>");
+  out = out.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+  return out;
+}
+function mdBlock(tag, content) {
+  const node = el(tag);
+  node.innerHTML = inlineMd(content);
+  return node;
+}
+function renderMarkdown(text, thinking = false) {
+  const wrap = el("div", { class: `prose markdown${thinking ? " thinking" : ""}` });
+  const lines = String(text ?? "").split("\n");
+  let para = [];
+  const flush = () => {
+    if (!para.length) return;
+    const p = el("p");
+    p.innerHTML = inlineMd(para.join("\n")).replace(/\n/g, "<br>");
+    wrap.append(p);
+    para = [];
+  };
+  const tableCells = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fence = /^\s*```\s*([\w+-]*)\s*$/.exec(line);
+    if (fence) {
+      flush();
+      const code = [];
+      while (++i < lines.length && !/^\s*```\s*$/.test(lines[i])) code.push(lines[i]);
+      wrap.append(el("pre", { class: "md-code" }, el("code", { text: code.join("\n") })));
+      continue;
+    }
+    if (!line.trim()) { flush(); continue; }
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) { flush(); wrap.append(el("hr")); continue; }
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (heading) { flush(); wrap.append(mdBlock(`h${heading[1].length}`, heading[2])); continue; }
+    // A table needs a header row followed by the |---|---| separator.
+    if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1] || "")) {
+      flush();
+      const table = el("table");
+      const head = el("tr");
+      tableCells(line).forEach((c) => head.append(mdBlock("th", c)));
+      table.append(el("thead", {}, head));
+      const body = el("tbody");
+      i += 2;
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) {
+        const tr = el("tr");
+        tableCells(lines[i]).forEach((c) => tr.append(mdBlock("td", c)));
+        body.append(tr);
+        i++;
+      }
+      i--;
+      table.append(body);
+      wrap.append(table);
+      continue;
+    }
+    const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
+    const numbered = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+    if (bullet || numbered) {
+      flush();
+      const itemRe = bullet ? /^\s*[-*+]\s+(.*)$/ : /^\s*\d+[.)]\s+(.*)$/;
+      const list = el(bullet ? "ul" : "ol");
+      while (i < lines.length) {
+        const m = itemRe.exec(lines[i]);
+        if (!m) break;
+        list.append(mdBlock("li", m[1]));
+        i++;
+      }
+      i--;
+      wrap.append(list);
+      continue;
+    }
+    if (/^\s*>\s?/.test(line)) {
+      flush();
+      const rows = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        rows.push(lines[i].replace(/^\s*>\s?/, ""));
+        i++;
+      }
+      i--;
+      wrap.append(el("blockquote", {}, mdBlock("p", rows.join("\n"))));
+      continue;
+    }
+    para.push(line);
+  }
+  flush();
+  return wrap;
+}
+function paneText(text, thinking) {
+  return text
+    ? renderMarkdown(text, thinking)
+    : el("div", { class: "empty", text: thinking ? "无思考文本" : "无输出文本" });
+}
+
 // Fold SSE frames back into the shape a non-streaming client receives. Responses API emits one
 // event per delta; rendering those raw produced a wall of six-line JSON snippets. The completed
 // event already carries the authoritative full object, so a finished round is exact; while streaming
@@ -1076,11 +1205,11 @@ function scheduleLiveFrames() {
   if (sbTab !== "frames" || liveFramesRaf) return;
   liveFramesRaf = requestAnimationFrame(() => {
     liveFramesRaf = 0;
-    const r = currentRound();
-    if (!r || sbTab !== "frames") return;
+    if (selectedRound == null || sbTab !== "frames") return;
     const body = $("#sb-body");
-    body.replaceChildren(highlight(assembleResponse(detailFrames(r.id))));
+    body.replaceChildren(highlight(assembleResponse(detailFrames(selectedRound))));
     followJson(body, body.querySelector("pre.json")?.textContent || "");
+    sidebarRenderedSig = computeSidebarSig();
   });
 }
 
@@ -1092,30 +1221,29 @@ function scheduleLivePane() {
   livePaneRaf = requestAnimationFrame(() => { livePaneRaf = 0; updateLivePane(); });
 }
 function updateLivePane() {
-  const r = currentRound();
-  if (!r) return;
+  // Fold from the cached frame log, not from currentRound(): a round's first tool / delta frames
+  // can arrive before the next 1 Hz state snapshot contains it, and every frame in that window
+  // used to be dropped, leaving the 工具 / 输出 / 思考 panes frozen until a manual re-click.
+  if (selectedRound == null || sbTab === "frames" || sbTab === "request") return;
   const body = $("#sb-body");
-  const parts = assemble(detailFrames(r.id));
+  const parts = assemble(detailFrames(selectedRound));
   if (sbTab === "tools") {
     body.replaceChildren(...(parts.tools.length
       ? parts.tools.map((t) => highlight(t))
       : [el("div", { class: "empty", text: "本轮没有工具调用" })]));
   } else {
-    const text = sbTab === "output" ? parts.content : parts.reasoning;
-    body.replaceChildren(text
-      ? el("div", { class: `prose${sbTab === "thinking" ? " thinking" : ""}`, text })
-      : el("div", { class: "empty", text: sbTab === "output" ? "无输出文本" : "无思考文本" }));
+    body.replaceChildren(paneText(sbTab === "output" ? parts.content : parts.reasoning, sbTab === "thinking"));
   }
   if (sbFollow) body.scrollTop = body.scrollHeight;
+  sidebarRenderedSig = computeSidebarSig();
 }
 
 function renderSidebar() {
   renderSidebarHead();
   const body = $("#sb-body");
-  const r = currentRound();
   body.replaceChildren();
-  if (!r) { body.append(el("div", { class: "empty", text: "该轮次已不在保留窗口内" })); return; }
-  const frames = detailFrames(r.id);
+  if (selectedRound == null) { sidebarRenderedSig = ""; return; }
+  const frames = detailFrames(selectedRound);
   if (sbTab === "frames") {
     if (!frames.length) {
       body.append(el("div", { class: "empty", text: "等待流式帧…" }));
@@ -1126,19 +1254,18 @@ function renderSidebar() {
       followJson(body, body.querySelector("pre.json")?.textContent || "");
     }
   } else if (sbTab === "request") {
-    body.append(highlight(detailRequest(r.id)));
+    body.append(highlight(detailRequest(selectedRound)));
   } else {
     const parts = assemble(frames);
     if (sbTab === "tools") {
       if (!parts.tools.length) body.append(el("div", { class: "empty", text: "本轮没有工具调用" }));
       parts.tools.forEach((t) => body.append(highlight(t)));
     } else {
-      const text = sbTab === "output" ? parts.content : parts.reasoning;
-      body.append(text ? el("div", { class: `prose${sbTab === "thinking" ? " thinking" : ""}`, text })
-        : el("div", { class: "empty", text: sbTab === "output" ? "无输出文本" : "无思考文本" }));
+      body.append(paneText(sbTab === "output" ? parts.content : parts.reasoning, sbTab === "thinking"));
     }
   }
   if (sbFollow) body.scrollTop = body.scrollHeight;
+  sidebarRenderedSig = computeSidebarSig();
 }
 
 // Fold the SSE deltas back into what the client saw. Both API families land here: Responses emits
