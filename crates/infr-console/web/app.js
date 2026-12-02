@@ -732,10 +732,27 @@ $("#new-key-add").addEventListener("click", async () => {
 });
 
 // ── Logs ───────────────────────────────────────────────────────────────────
+// Both panels show a backend ring (LOG_CAP lines), not an unbounded history. Only touch the DOM
+// when the text actually changed: a 1 Hz state tick with no new lines must not reset scrollTop or
+// drag the operator back to the bottom while they are reading an earlier line.
+let lastEngineLog = null;
+let lastConsoleLog = null;
 function renderLogs() {
-  $("#engine-log").textContent = (S.engine.log_tail || []).join("\n") || "（无输出）";
+  const engine = $("#engine-log");
+  const consoleLog = $("#console-log");
+  const engineText = (S.engine.log_tail || []).join("\n") || "（无输出）";
+  const consoleText = (S.console_log || []).join("\n");
+  if (lastEngineLog !== engineText) {
+    engine.textContent = engineText;
+    engine.scrollTop = engine.scrollHeight;
+    lastEngineLog = engineText;
+  }
+  if (lastConsoleLog !== consoleText) {
+    consoleLog.textContent = consoleText;
+    consoleLog.scrollTop = consoleLog.scrollHeight;
+    lastConsoleLog = consoleText;
+  }
   $("#log-note").textContent = S.engine.pid ? `pid ${S.engine.pid}` : "";
-  $("#console-log").textContent = (S.console_log || []).join("\n");
 }
 
 // ── Responses context lifecycle ──────────────────────────────────────────────
@@ -2203,10 +2220,19 @@ $("#vector-download").addEventListener("click", () => {
     $("#vector-status").textContent = "下载中…（HuggingFace 优先，连不上自动转 hf-mirror）";
     try {
       const r = await api("ui/vector/download", { method: "POST", body: { path: custom || null, consent: true } });
-      // Point the launch form at the downloaded file so 启动引擎 picks it up (consent asked again there).
+      // Point the launch form at the downloaded file so 启动引擎 picks it up (consent asked again there),
+      // then persist it: a form-only change vanished on refresh or console restart.
       FORM["uncensor.vector"] = r.path;
+      $("#vector-path").value = r.path;
       renderLaunch();
-      toast("去审查向量已下载并校验通过", "ok");
+      let saved = true;
+      try {
+        await api("ui/settings", { method: "POST", body: { preset: PRESET, set: FORM } });
+      } catch (e) {
+        saved = false;
+        toast(`向量已下载，但写入启动参数失败：${e.message}`, "bad");
+      }
+      if (saved) toast("去审查向量已下载并保存到启动参数", "ok");
     } finally {
       btn.disabled = false;
       refreshVectorStatus();

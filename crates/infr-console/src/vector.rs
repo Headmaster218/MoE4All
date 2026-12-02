@@ -6,7 +6,7 @@
 //! validates the qwen4exp architecture, width and layer range. The only two URLs this module ever
 //! contacts are the real, task-pinned HF origin and its mirror — no proxy substitution.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,25 +22,41 @@ const SHA256: &str = "ef0724c5b79297e481017be85769832bc26eb220c984ecba2b0e1b0c84
 /// huggingface.co first, then the mirror — the wizard's order. Some machines can reach only one.
 const ORIGINS: &[&str] = &["https://huggingface.co", "https://hf-mirror.com"];
 
-/// Default destination `<repo root>/models/control-vectors/<file>`, mirroring the wizard. The repo
-/// root is inferred from the engine binary (`…/target/release/infr.exe` → three parents up); when
-/// the binary is not inside a build tree, fall back to the console state directory.
-pub fn default_path(console: &Console) -> PathBuf {
-    let root = console
-        .binary
+/// Root that mirrors the wizard's `$repoRoot`: `<repo>/models/control-vectors/<file>`.
+///
+/// Only a Cargo build tree has three parents to walk (`<repo>/target/release/infr.exe`). A packaged
+/// install puts `infr.exe` at the package root next to `models/` and `scripts/`, so climbing three
+/// levels put the vector outside the install and disagreed with `Get-UncensorVectorPath`.
+fn vector_root(binary: &Path, state_path: &Path) -> PathBuf {
+    let dev_root = binary
         .parent()
+        .filter(|p| {
+            matches!(
+                p.file_name().and_then(|s| s.to_str()),
+                Some("release" | "debug")
+            )
+        })
         .and_then(|p| p.parent())
+        .filter(|p| p.file_name().and_then(|s| s.to_str()) == Some("target"))
         .and_then(|p| p.parent());
-    match root {
-        Some(root) => root.join("models").join("control-vectors").join(FILE),
-        None => console
-            .state_path
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("control-vectors")
-            .join(FILE),
+    if let Some(root) = dev_root {
+        return root.to_path_buf();
     }
+    if let Some(root) = binary.parent().filter(|p| !p.as_os_str().is_empty()) {
+        return root.to_path_buf();
+    }
+    state_path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Default destination `<repo root>/models/control-vectors/<file>`, mirroring the wizard.
+pub fn default_path(console: &Console) -> PathBuf {
+    vector_root(&console.binary, &console.state_path)
+        .join("models")
+        .join("control-vectors")
+        .join(FILE)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -143,4 +159,53 @@ pub async fn status(console: &Console, path: Option<PathBuf>) -> serde_json::Val
         "file": FILE,
         "origins": ORIGINS,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_vector_path_matches_wizard_layouts() {
+        let file = |root: &Path| root.join("models").join("control-vectors").join(FILE);
+
+        // Cargo build tree: <repo>/target/release/infr.exe -> <repo>/models/...
+        let dev = vector_root(
+            Path::new("/repo/target/release/infr.exe"),
+            Path::new("/elsewhere/settings.json"),
+        );
+        assert_eq!(
+            file(&dev),
+            Path::new("/repo/models/control-vectors/cvec-qwen4exp.gguf")
+        );
+
+        let debug = vector_root(
+            Path::new("/repo/target/debug/infr-console.exe"),
+            Path::new("/elsewhere/settings.json"),
+        );
+        assert_eq!(
+            file(&debug),
+            Path::new("/repo/models/control-vectors/cvec-qwen4exp.gguf")
+        );
+
+        // Packaged install: infr.exe sits beside models/ and scripts/, so the root is its folder.
+        let installed = vector_root(
+            Path::new("C:/MoE4All/infr.exe"),
+            Path::new("C:/MoE4All/state/settings.json"),
+        );
+        assert_eq!(
+            file(&installed),
+            Path::new("C:/MoE4All/models/control-vectors/cvec-qwen4exp.gguf")
+        );
+
+        // Bare relative binary name: fall back to the console state directory.
+        let relative = vector_root(
+            Path::new("infr"),
+            Path::new("C:/MoE4All/state/settings.json"),
+        );
+        assert_eq!(
+            file(&relative),
+            Path::new("C:/MoE4All/state/models/control-vectors/cvec-qwen4exp.gguf")
+        );
+    }
 }
