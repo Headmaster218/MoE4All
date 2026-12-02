@@ -371,7 +371,9 @@ tr.row-enter { animation: row-enter 0.28s ease; }
 .sidebar-head strong { font-family: var(--mono); font-size: 13px; }
 .sidebar-tabs { display: flex; gap: 2px; padding: 10px 12px 0; border-bottom: 1px solid var(--border); }
 .sidebar-tabs .tab[aria-selected="true"]::after { bottom: -1px; }
-.sidebar-body { flex: 1; overflow: auto; padding: 12px 14px; }
+/* The streamed body is rebuilt wholesale on each fold. Browser scroll anchoring tries to keep a
+   removed node in view and fights our explicit follow position, so disable it here. */
+.sidebar-body { flex: 1; overflow: auto; padding: 12px 14px; overflow-anchor: none; }
 
 /* 会话内轮次导航：一个 agent 会话归为一个窗口后，用这排 chip 在各轮之间切换。 */
 .sidebar-rounds { display: flex; flex-wrap: wrap; gap: 5px; padding: 10px 12px 0; }

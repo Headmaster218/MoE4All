@@ -937,21 +937,36 @@ function renderSessionRounds(g) {
   host.replaceChildren(...chips);
 }
 
+// Replacing every child detaches the nodes the viewport was anchored to: scrollHeight collapses
+// and the browser clamps scrollTop to 0. Save the offset across the swap and restore it before any
+// follow pass runs, so a 1 Hz state tick cannot yank the viewport away from what is being read.
+function swapSidebarBody(body, build) {
+  const top = body.scrollTop;
+  body.replaceChildren(...build());
+  body.scrollTop = top;
+  return top;
+}
+
 // Pin the view to the place where new content actually landed, not to the bottom of the object:
 // in an assembled response the growing `text` field sits in the middle, while usage / status
 // fields tail the JSON. Diff the last render against this one, map the first changed character
 // back to a DOM text node, and scroll that node into view with some context above it.
 function followJson(body, text) {
-  if (!sbFollow) return;
+  // Track the folded text even while following is off. Otherwise re-enabling it diffs against a
+  // stale snapshot and lands somewhere in the middle of the round.
   const prev = jsonFollowText;
   jsonFollowText = text;
+  if (!sbFollow) return;
   const pre = body.querySelector("pre.json");
   if (!pre) return;
+  // First render of this tab / round: start at the newest content.
   if (!prev) { body.scrollTop = body.scrollHeight; return; }
   let at = 0;
   const n = Math.min(prev.length, text.length);
   while (at < n && prev[at] === text[at]) at++;
-  if (at >= text.length) { body.scrollTop = body.scrollHeight; return; }
+  // Nothing new since the last render (a status-only state tick, or a coalesced frame that was
+  // already folded). swapSidebarBody restored the previous offset; jumping here was the flicker.
+  if (at >= text.length) return;
   const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
   let node = null, seen = 0;
   while (walker.nextNode()) {
@@ -959,7 +974,7 @@ function followJson(body, text) {
     if (seen + cur.nodeValue.length > at) { node = cur; break; }
     seen += cur.nodeValue.length;
   }
-  if (!node) { body.scrollTop = body.scrollHeight; return; }
+  if (!node) return;
   const range = document.createRange();
   const off = Math.min(Math.max(at - seen, 0), Math.max(node.nodeValue.length - 1, 0));
   range.setStart(node, off);
@@ -1207,7 +1222,7 @@ function scheduleLiveFrames() {
     liveFramesRaf = 0;
     if (selectedRound == null || sbTab !== "frames") return;
     const body = $("#sb-body");
-    body.replaceChildren(highlight(assembleResponse(detailFrames(selectedRound))));
+    swapSidebarBody(body, () => [highlight(assembleResponse(detailFrames(selectedRound)))]);
     followJson(body, body.querySelector("pre.json")?.textContent || "");
     sidebarRenderedSig = computeSidebarSig();
   });
@@ -1226,45 +1241,59 @@ function updateLivePane() {
   // used to be dropped, leaving the 工具 / 输出 / 思考 panes frozen until a manual re-click.
   if (selectedRound == null || sbTab === "frames" || sbTab === "request") return;
   const body = $("#sb-body");
+  const before = body.textContent.length;
   const parts = assemble(detailFrames(selectedRound));
   if (sbTab === "tools") {
-    body.replaceChildren(...(parts.tools.length
+    swapSidebarBody(body, () => parts.tools.length
       ? parts.tools.map((t) => highlight(t))
-      : [el("div", { class: "empty", text: "本轮没有工具调用" })]));
+      : [el("div", { class: "empty", text: "本轮没有工具调用" })]);
   } else {
-    body.replaceChildren(paneText(sbTab === "output" ? parts.content : parts.reasoning, sbTab === "thinking"));
+    swapSidebarBody(body, () => [paneText(sbTab === "output" ? parts.content : parts.reasoning, sbTab === "thinking")]);
   }
-  if (sbFollow) body.scrollTop = body.scrollHeight;
+  // Follow only when the streamed text actually grew. A status-only state tick rebuilds the same
+  // text; pinning to the bottom in that case is what made the other tabs jump as well.
+  if (sbFollow && body.textContent.length > before) body.scrollTop = body.scrollHeight;
   sidebarRenderedSig = computeSidebarSig();
 }
 
 function renderSidebar() {
   renderSidebarHead();
   const body = $("#sb-body");
-  body.replaceChildren();
-  if (selectedRound == null) { sidebarRenderedSig = ""; return; }
+  const before = body.textContent.length;
+  if (selectedRound == null) {
+    swapSidebarBody(body, () => []);
+    sidebarRenderedSig = "";
+    return;
+  }
   const frames = detailFrames(selectedRound);
   if (sbTab === "frames") {
     if (!frames.length) {
-      body.append(el("div", { class: "empty", text: "等待流式帧…" }));
+      swapSidebarBody(body, () => [el("div", { class: "empty", text: "等待流式帧…" })]);
     } else {
-      body.append(el("div", { class: "frames-bar" },
-        el("span", { class: "frame-seq", text: `由 ${frames.length} 个流式帧聚合` })));
-      body.append(highlight(assembleResponse(frames)));
+      swapSidebarBody(body, () => [
+        el("div", { class: "frames-bar" },
+          el("span", { class: "frame-seq", text: `由 ${frames.length} 个流式帧聚合` })),
+        highlight(assembleResponse(frames)),
+      ]);
+      // followJson pins to the first changed byte, not the bottom: usage / status tail the JSON.
+      // No unconditional scroll-to-bottom here — it used to undo this position on every tick.
       followJson(body, body.querySelector("pre.json")?.textContent || "");
     }
   } else if (sbTab === "request") {
-    body.append(highlight(detailRequest(selectedRound)));
+    swapSidebarBody(body, () => [highlight(detailRequest(selectedRound))]);
   } else {
     const parts = assemble(frames);
+    let nodes;
     if (sbTab === "tools") {
-      if (!parts.tools.length) body.append(el("div", { class: "empty", text: "本轮没有工具调用" }));
-      parts.tools.forEach((t) => body.append(highlight(t)));
+      nodes = parts.tools.length
+        ? parts.tools.map((t) => highlight(t))
+        : [el("div", { class: "empty", text: "本轮没有工具调用" })];
     } else {
-      body.append(paneText(sbTab === "output" ? parts.content : parts.reasoning, sbTab === "thinking"));
+      nodes = [paneText(sbTab === "output" ? parts.content : parts.reasoning, sbTab === "thinking")];
     }
+    swapSidebarBody(body, () => nodes);
+    if (sbFollow && body.textContent.length > before) body.scrollTop = body.scrollHeight;
   }
-  if (sbFollow) body.scrollTop = body.scrollHeight;
   sidebarRenderedSig = computeSidebarSig();
 }
 
