@@ -329,6 +329,17 @@ impl FramePool {
         self.tiers[Self::idx(tier)].held
     }
 
+    /// One past the highest slot that still has an owner, or 0 when the tier is empty. Host-side
+    /// backing stores are indexed by absolute slot, so everything at or above this offset is dead
+    /// bytes and can be truncated without touching a live frame.
+    pub(crate) fn held_span(&self, tier: Tier) -> usize {
+        self.tiers[Self::idx(tier)]
+            .slots
+            .iter()
+            .rposition(|slot| slot.refcount > 0)
+            .map_or(0, |slot| slot + 1)
+    }
+
     pub(crate) fn free_frames(&self, tier: Tier) -> usize {
         self.capacity_frames(tier) - self.held_frames(tier)
     }

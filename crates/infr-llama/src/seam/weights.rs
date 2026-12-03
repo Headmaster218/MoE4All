@@ -1833,6 +1833,22 @@ impl SeamKv {
         !self.segmented_kv.chain.is_empty()
     }
 
+    /// Return any paged frames this KV still owns WITHOUT touching the device page table. Used on
+    /// drop paths where the KV is being discarded and no baton/backend is available (a decode
+    /// batch returning to an inconsistent slot): leaving the chain here would pin every frame
+    /// with an unreachable session owner forever, growing RAM until mem-guard tripped.
+    pub(crate) fn release_paged_frames_on_drop(&mut self) {
+        if let Some(paged) = self.segmented_kv.paged.as_ref() {
+            let chain = std::mem::take(&mut self.segmented_kv.chain);
+            if !chain.is_empty() {
+                paged
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .session_release(&chain);
+            }
+        }
+    }
+
     /// A turn that ended in error must not hand its slot back as reusable... unless the prefill
     /// sweep vouched for its ledger: stopping BETWEEN two chunks leaves `cached` exactly equal to
     /// what every layer wrote, and then the next checkout publishes that prefix to the radix tree
@@ -2883,6 +2899,7 @@ mod tests {
         row_copies: AtomicUsize,
         fail_snapshot: AtomicBool,
         fail_restore: AtomicBool,
+        fail_sync: AtomicBool,
     }
 
     impl CountingRollbackBackend {
@@ -2896,6 +2913,7 @@ mod tests {
                 row_copies: AtomicUsize::new(0),
                 fail_snapshot: AtomicBool::new(false),
                 fail_restore: AtomicBool::new(false),
+                fail_sync: AtomicBool::new(false),
             }
         }
 
@@ -2969,6 +2987,9 @@ mod tests {
             self.inner.execute(plan, bindings)
         }
         fn sync(&self) -> BackendResult<()> {
+            if self.fail_sync.swap(false, Ordering::Relaxed) {
+                return Err(BackendError::backend("injected sync failure"));
+            }
             self.inner.sync()
         }
         // The CPU has no device page table to zero, so the paged detach's release is a no-op here
@@ -3903,6 +3924,71 @@ mod tests {
         let (depth, ckpt) = tree.hit_prefix(node, cfg.has_recurrent_state(), reusable);
         assert_eq!(depth, 8);
         assert!(ckpt.is_some(), "the retried publish lost the anchor");
+    }
+
+    /// A post-publish failure during detach used to `?` out with the frame chain still owned by
+    /// the slot. The tree had already pinned each frame, so refcount stayed at 2 forever: the
+    /// caller's `reset()` does not clear the chain, the next checkout re-published and pinned
+    /// again, and no corridor frame was ever reclaimable. The session owners must be returned
+    /// before any error is reported, leaving exactly the tree's single owner.
+    #[test]
+    fn a_failed_paged_detach_returns_the_session_owners() {
+        let be = CountingRollbackBackend::new();
+        let (cfg, mut slot) = rollback_slot(&be, false, false, 57);
+        let page = 4;
+        let tokens: Vec<u32> = (1..=8).collect();
+        slot.segmented_kv = SegmentedKvState::enabled(page);
+        slot.cached = tokens.clone();
+        let tree = Arc::new(std::sync::Mutex::new(crate::paged_cache::PagedKv::new(
+            1 << 20,
+            page,
+            vec![0],
+            8,
+            0,
+            0,
+            None,
+            cfg.has_recurrent_state(),
+        )));
+        {
+            let mut guard = tree.lock().unwrap();
+            guard.set_vram_segments(&[infr_core::backend::KvFrameCorridor {
+                base: 0x1_0000_0000,
+                frames: 8,
+            }]);
+        }
+        slot.set_paged(tree.clone());
+
+        let chain = {
+            let mut guard = tree.lock().unwrap();
+            // alloc_frame already gives each frame its single session owner, exactly as the
+            // growth path leaves it in the slot chain before a detach publishes it.
+            let chain: Vec<_> = (0..2).map(|_| guard.alloc_frame(&be).unwrap()).collect();
+            chain
+        };
+        slot.segmented_kv.chain = chain.clone();
+
+        // Inject a failure AFTER publish succeeds (sync runs after publish_with_ckpts).
+        be.fail_sync.store(true, Ordering::Relaxed);
+        {
+            let mut guard = tree.lock().unwrap();
+            assert!(slot.paged_publish_detach(&be, &cfg, &mut guard).is_err());
+        }
+
+        // The slot no longer owns anything, so a reset/retry cannot double-pin.
+        assert!(
+            slot.segmented_kv.chain.is_empty(),
+            "a failed detach left the chain in the slot"
+        );
+        // Publish entered the tree with one owner per frame; session owners were returned.
+        let guard = tree.lock().unwrap();
+        for frame in &chain {
+            assert_eq!(
+                guard.frame_refcount_for_test(*frame),
+                1,
+                "a failed detach left a frame doubly owned"
+            );
+        }
+        assert_eq!(guard.held_frames(crate::seam::kv_frame_pool::Tier::Vram), 2);
     }
 
     /// A paged frame claimed by `ensure_depth` is active and session-owned immediately. When a

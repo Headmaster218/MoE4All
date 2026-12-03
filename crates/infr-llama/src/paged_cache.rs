@@ -441,6 +441,13 @@ impl PagedKv {
         self.pool.held_frames(tier)
     }
 
+    /// Owner count on one frame. Regression tests use it to prove a failed detach leaves only
+    /// the tree's owner, not a stray session owner that keeps the frame pinned forever.
+    #[cfg(test)]
+    pub(crate) fn frame_refcount_for_test(&self, frame: FrameId) -> u32 {
+        self.pool.refcount(frame)
+    }
+
     /// Install the VRAM corridors backing frames `0..vram_frames`. Usually one segment; the
     /// unified arena hands back several when the request exceeds a single shard's largest gap.
     pub(crate) fn set_vram_segments(&mut self, corridors: &[KvFrameCorridor]) {
@@ -662,8 +669,39 @@ impl PagedKv {
     /// long-lived conversation lives) resident. Pool slots are retired BEFORE the backend lease is
     /// dropped: a failed release then leaks arena bytes, which is recoverable, instead of leaving
     /// live frames pointing at memory the arena already handed to an expert.
+    /// Give back host bytes the RAM tier no longer needs. `ram_backing` is indexed by absolute
+    /// slot and only ever grew, so a single long conversation that demoted many frames left its
+    /// full high-water mark committed for the life of the process even after those frames were
+    /// returned and the tier went idle. Truncate to the highest slot that still has an owner.
+    ///
+    /// Throttled: reallocating the backing copies every live frame, so only run when the tail
+    /// holds at least one frame AND at least a quarter of the buffer is reclaimable. A read path
+    /// that later claims a truncated slot re-grows it before touching the slice.
+    pub(crate) fn trim_ram_backing(&mut self) {
+        if self.ram_backing.is_empty() {
+            return;
+        }
+        let frame_bytes = self.pool.frame_bytes() as usize;
+        let needed = self.pool.held_span(Tier::Ram) * frame_bytes;
+        let reclaimable = self.ram_backing.len().saturating_sub(needed);
+        if reclaimable < frame_bytes || reclaimable * 4 < self.ram_backing.len() {
+            return;
+        }
+        self.ram_backing.truncate(needed);
+        self.ram_backing.shrink_to_fit();
+        tracing::debug!(
+            kept_bytes = needed,
+            reclaimed_bytes = reclaimable,
+            "paged KV RAM backing trimmed to the live frame span"
+        );
+    }
+
     pub(crate) fn release_idle_corridors<M: FrameDma + ?Sized>(&mut self, be: &M) {
         self.grow_stalled = false;
+        // Every caller is a request boundary (detach, or a corridor-pressure yield), so this is
+        // the one place that reclaims the RAM backing's dead tail regardless of whether the
+        // elastic corridor is enabled below.
+        self.trim_ram_backing();
         if self.grow_chunk == 0 {
             return;
         }
@@ -2223,6 +2261,41 @@ mod tests {
         );
         assert!(kv.grow_stalled);
         assert_eq!(kv.corridor_grows, 0);
+    }
+
+    /// The RAM backing is indexed by absolute slot and used to grow monotonically: a long
+    /// conversation that demoted frames left its high-water mark committed even after the frames
+    /// came back and the tier went idle. That hidden host bytes bill is exactly what walks a
+    /// long-lived server into the mem-guard's RAM headroom. Trimming must keep every live frame's
+    /// bytes, release the dead tail, and leave later allocations able to re-grow safely.
+    #[test]
+    fn idle_ram_backing_shrinks_back_to_the_live_span() {
+        let mut kv = cache_ram(4, 8);
+        let frame_bytes = FB as usize;
+
+        // Simulate a peak: eight RAM frames claimed, backing grown to the high-water mark.
+        let peak: Vec<_> = (0..8).map(|_| kv.pool.alloc(Tier::Ram).unwrap()).collect();
+        kv.ram_backing.resize(8 * frame_bytes, 0xAA);
+        assert_eq!(kv.ram_backing.len(), 8 * frame_bytes);
+
+        // A live frame in the middle keeps the tail up to its slot; only slots above it are dead.
+        kv.pool.unpin(peak[7]);
+        kv.pool.unpin(peak[6]);
+        kv.trim_ram_backing();
+        assert_eq!(kv.ram_backing.len(), 6 * frame_bytes);
+
+        // Release everything: the whole backing goes back to the allocator.
+        for frame in &peak[..6] {
+            kv.pool.unpin(*frame);
+        }
+        kv.trim_ram_backing();
+        assert!(kv.ram_backing.is_empty());
+
+        // Re-growing from an empty backing is safe: the alloc path re-sizes before any read.
+        let fresh = kv.pool.alloc(Tier::Ram).unwrap();
+        kv.ram_backing.resize((fresh.slot() + 1) * frame_bytes, 0);
+        kv.ram_backing[fresh.slot() * frame_bytes] = 42;
+        assert_eq!(kv.ram_backing[fresh.slot() * frame_bytes], 42);
     }
 
     #[test]

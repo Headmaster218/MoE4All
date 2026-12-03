@@ -4076,7 +4076,7 @@ impl ParallelSeam {
 
     /// Render an OpenAI conversation through the model's own chat template.
     /// Return a KV whose request thread no longer owns it while a decode cohort is active.
-    fn return_detached_slot(&self, index: usize, kv: SeamKv) {
+    fn return_detached_slot(&self, index: usize, mut kv: SeamKv) {
         let mut pool = match self.pool.lock() {
             Ok(pool) => pool,
             Err(error) => error.into_inner(),
@@ -4085,6 +4085,9 @@ impl ParallelSeam {
         let tick = pool.tick;
         let Some(slot) = pool.slots.get_mut(index) else {
             tracing::error!(slot = index, "decode batch returned an unknown KV slot");
+            // Dropping a SeamKv does not run its paged frame owners: hand them back explicitly,
+            // otherwise this narrow race pins a chain with an owner nobody can reach.
+            kv.release_paged_frames_on_drop();
             return;
         };
         if !slot.busy || slot.kv.is_some() {
@@ -4094,6 +4097,7 @@ impl ParallelSeam {
                 has_kv = slot.kv.is_some(),
                 "decode batch found an inconsistent detached KV slot"
             );
+            kv.release_paged_frames_on_drop();
             return;
         }
         slot.kv = Some(kv);

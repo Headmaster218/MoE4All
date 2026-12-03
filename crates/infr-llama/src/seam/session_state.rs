@@ -537,8 +537,23 @@ impl SeamKv {
                 self.paged_cache_projection(),
             )?;
         }
-        be.sync()
-            .map_err(|error| anyhow!("sync before paged KV detach: {error}"))?;
+        // From here the tree owns a pin on every published frame, so the session's owners must be
+        // returned on EVERY exit path. A failed sync or page-table clear used to `?` out with the
+        // chain still in the slot: each frame stayed doubly owned (tree + session), its refcount
+        // never reached zero, and `reset()` in the caller does not clear the chain — so the next
+        // checkout re-published the same frames and added another tree pin each retry. Those
+        // frames could never be evicted and accumulated until every corridor was pinned.
+        let chain = std::mem::take(&mut self.segmented_kv.chain);
+        kv.session_release(&chain);
+
+        // The device-side cleanup is best-effort once the tree owns the frames: collect errors
+        // instead of early-returning, and finish the boundary bookkeeping before reporting them.
+        // A failed page-table clear cannot strand a frame because the tree now owns it and a later
+        // attach rewrites the entry before any dispatch reads it.
+        let mut detach_error = None;
+        if let Err(error) = be.sync() {
+            detach_error = Some(anyhow!("sync before paged KV detach: {error}"));
+        }
         self.segmented_kv.committed_tokens = 0;
         self.cached.clear();
         self.ledger_matches_kv = false;
@@ -548,13 +563,23 @@ impl SeamKv {
         for checkpoint in self.turn_recurrent_ckpts.iter_mut().flatten() {
             checkpoint.invalidate();
         }
-        let buffers = self.plane_buffers(cfg)?;
-        for &buffer in &buffers {
-            be.release_segmented_kv(buffer)
-                .map_err(|error| anyhow!("zero paged KV plane table during detach: {error}"))?;
+        match self.plane_buffers(cfg) {
+            Ok(buffers) => {
+                for &buffer in &buffers {
+                    if let Err(error) = be.release_segmented_kv(buffer) {
+                        if detach_error.is_none() {
+                            detach_error =
+                                Some(anyhow!("zero paged KV plane table during detach: {error}"));
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                if detach_error.is_none() {
+                    detach_error = Some(error);
+                }
+            }
         }
-        let chain = std::mem::take(&mut self.segmented_kv.chain);
-        kv.session_release(&chain);
         // Cold tails the expert arena can use leave before the corridor is measured for release,
         // so the segments they empty go back in this same boundary. The tree owns the opt-in.
         kv.yield_vram_under_expert_pressure(be);
@@ -562,6 +587,9 @@ impl SeamKv {
         // goes back to the expert arena here — the baton still guarantees no dispatch names those
         // frames, and the next checkout grows the corridor again if it needs the room.
         kv.release_idle_corridors(be);
+        if let Some(error) = detach_error {
+            return Err(error);
+        }
         Ok(full * page)
     }
 
