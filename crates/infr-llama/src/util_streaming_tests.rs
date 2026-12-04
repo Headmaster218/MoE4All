@@ -1,4 +1,4 @@
-use super::{emit_decoded_suffix, stream_token, stream_tokens};
+use super::{decode_output, emit_decoded_suffix, stream_token, stream_tokens};
 use std::collections::HashMap;
 use tokenizers::decoders::{
     byte_level::ByteLevel, metaspace::Metaspace, sequence::Sequence, wordpiece::WordPiece,
@@ -311,4 +311,130 @@ fn byte_level_callback_panic_does_not_discard_pending_output() {
     assert_eq!(chunks, ["a"]);
     assert!(pending.is_empty());
     assert_eq!(printed, 0);
+}
+
+fn protocol_tokenizer(special: bool) -> Tokenizer {
+    let mut tokenizer = byte_level_tokenizer();
+    let tokens = [
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<|tool_call>",
+        "<tool_call|>",
+        "<|channel>thought",
+        "<channel|>",
+        "<arg_key>",
+        "</arg_key>",
+        "<arg_value>",
+        "</arg_value>",
+    ]
+    .map(|text| AddedToken::from(text, special));
+    tokenizer.add_tokens(&tokens);
+    tokenizer.add_special_tokens(&[
+        AddedToken::from("<|im_start|>", true),
+        AddedToken::from("<|im_end|>", true),
+        AddedToken::from("<|image_pad|>", true),
+    ]);
+    tokenizer
+}
+
+#[test]
+fn generated_protocol_keeps_control_and_user_defined_syntax_without_changing_tokenizer() {
+    for special in [false, true] {
+        let original = protocol_tokenizer(special);
+        // Sidecars must work too; decoding must not rewrite their special-token metadata.
+        let tokenizer = Tokenizer::from_bytes(original.to_string(false).unwrap()).unwrap();
+        let text = "<think>plan</think><tool_call>{\"name\":\"test\"}</tool_call>";
+        let ids = tokenizer.encode(text, false).unwrap().get_ids().to_vec();
+        let before = tokenizer.to_string(false).unwrap();
+        let legacy = tokenizer.decode(&ids, true).unwrap();
+        assert_eq!(legacy.contains("</think>"), !special);
+        assert_eq!(decode_output(&tokenizer, &ids).unwrap(), text);
+        let mut with_controls = vec![tokenizer.token_to_id("<|im_start|>").unwrap()];
+        with_controls.extend_from_slice(&ids);
+        with_controls.extend([
+            tokenizer.token_to_id("<|im_end|>").unwrap(),
+            tokenizer.token_to_id("<|image_pad|>").unwrap(),
+            u32::MAX,
+        ]);
+        assert_eq!(decode_output(&tokenizer, &with_controls).unwrap(), text);
+        assert_eq!(tokenizer.encode(text, false).unwrap().get_ids(), ids);
+        assert_eq!(tokenizer.to_string(false).unwrap(), before);
+    }
+}
+
+#[test]
+fn generated_protocol_stream_and_span_restore_reasoning_answers_and_xml_tools() {
+    use infr_chat::{ChatStream, Delta};
+    for special in [false, true] {
+        let tokenizer = protocol_tokenizer(special);
+        for prefilled in [false, true] {
+            for chunk_size in [1, 2, 7, usize::MAX] {
+                for tool in [false, true] {
+                    let body = if tool {
+                        "<tool_call><function=test><parameter=value>42</parameter></function></tool_call>"
+                    } else {
+                        "answer"
+                    };
+                    let head = if prefilled { "" } else { "<think>" };
+                    let raw = format!("{head}plan</think>{body}<|im_end|>");
+                    let ids = tokenizer.encode(raw, false).unwrap().get_ids().to_vec();
+                    let (mut reasoning, mut content, mut calls) =
+                        (String::new(), String::new(), Vec::new());
+                    let mut on_delta = |delta| match delta {
+                        Delta::Reasoning(text) => reasoning.push_str(&text),
+                        Delta::Content(text) => content.push_str(&text),
+                        Delta::ToolCall { name, arguments } => calls.push((name, arguments)),
+                    };
+                    let mut stream = ChatStream::new(true);
+                    if prefilled {
+                        stream.push("<think>", &mut on_delta);
+                    }
+                    let (mut pending, mut printed) = (Vec::new(), 0);
+                    for chunk in ids.chunks(chunk_size.min(ids.len())) {
+                        stream_tokens(
+                            &tokenizer,
+                            &mut pending,
+                            &mut printed,
+                            chunk,
+                            &mut |piece| {
+                                stream.push(piece, &mut on_delta);
+                            },
+                        );
+                    }
+                    stream.finish(&mut on_delta);
+                    assert_eq!(reasoning, "plan");
+                    assert_eq!(content, if tool { "" } else { "answer" });
+                    if tool {
+                        assert_eq!(calls.len(), 1);
+                        assert_eq!(calls[0].0, "test");
+                        assert_eq!(
+                            serde_json::from_str::<serde_json::Value>(&calls[0].1).unwrap(),
+                            serde_json::json!({"value": 42})
+                        );
+                    } else {
+                        assert!(calls.is_empty());
+                    }
+                    assert!(pending.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn generated_protocol_channel_and_pipe_tools_survive_control_classification() {
+    let tokenizer = protocol_tokenizer(true);
+    let raw =
+        "<|channel>thoughtplan<channel|><|tool_call>call:test{value:42}<tool_call|><|im_end|>";
+    let ids = tokenizer.encode(raw, false).unwrap();
+    let decoded = decode_output(&tokenizer, ids.get_ids()).unwrap();
+    let (reasoning, content) = infr_chat::split_reasoning(&decoded);
+    let (clean, calls) = infr_chat::parse_any_tool_calls(&content);
+    assert_eq!(reasoning, "plan");
+    assert!(clean.is_empty());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "test");
+    assert_eq!(calls[0].arguments, serde_json::json!({"value": 42}));
 }

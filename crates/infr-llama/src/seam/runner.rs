@@ -416,29 +416,20 @@ enum ResidentFullGraphModel {
     /// The model has no host-produced data between L0 and L1, so Decode can enter the resident
     /// backend as one uninterrupted graph at every context length.
     NoHostInterlock,
-    /// FlashNext can also run as one graph, but its PLE overlap makes the automatic choice
-    /// context-sensitive. Keep its existing short-context policy unchanged.
-    FlashNextPle,
+    /// Host-gathered PLE input makes the automatic overlap choice context-sensitive.
+    /// Preserve the existing short-context policy independently of model geometry.
+    PleInterlock,
 }
 
 fn resident_full_graph_model(c: &Config) -> Option<ResidentFullGraphModel> {
-    let moe = c.moe.as_ref()?;
+    c.moe.as_ref()?;
     if c.n_layer <= 1 {
         return None;
     }
-    if !c.qwen4exp {
-        Some(ResidentFullGraphModel::NoHostInterlock)
-    } else if c.qwen4exp
-        && c.n_layer > 1
-        && c.n_embd == 2560
-        && c.hc_mult == 4
-        && moe.n_expert == 512
-        && moe.n_used == 10
-        && moe.n_ff_exp == 640
-    {
-        Some(ResidentFullGraphModel::FlashNextPle)
+    if (0..c.n_layer).any(|layer| c.is_ple_layer(layer)) {
+        Some(ResidentFullGraphModel::PleInterlock)
     } else {
-        None
+        Some(ResidentFullGraphModel::NoHostInterlock)
     }
 }
 
@@ -452,7 +443,7 @@ fn resident_auto_submit_layers(
         // Matched A/B favored two-layer lookahead for a single Qwen35 lane, while two active
         // lanes were neutral-to-negative. Full-graph execution remains enabled for both.
         Some(ResidentFullGraphModel::NoHostInterlock) if c.qwen35 && full_graph && lanes == 1 => 2,
-        Some(ResidentFullGraphModel::FlashNextPle) if context_tokens > 96 * 1024 => 2,
+        Some(ResidentFullGraphModel::PleInterlock) if context_tokens > 96 * 1024 => 2,
         _ => 1,
     }
 }
@@ -472,7 +463,7 @@ fn resident_full_graph_decode(
     };
     let automatic = match model {
         ResidentFullGraphModel::NoHostInterlock => true,
-        ResidentFullGraphModel::FlashNextPle => context_tokens <= 96 * 1024,
+        ResidentFullGraphModel::PleInterlock => context_tokens <= 96 * 1024,
     };
     ec.kernels
         .vulkan
@@ -3228,11 +3219,12 @@ fn generate_dense_backend_inner(
         let mut allocation_batch = bind_weight.prepare(&allocation_specs)?;
         let mut wload = |names: &[&str]| -> AResult<()> {
             let info = |name: &str| {
-                g.tensors()
-                    .iter()
-                    .find(|t| t.name == name)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("tensor not found: {name}"))
+                super::weight_upload::resolve(c, g.tensors(), name).map(|view| view.info)
+            };
+            let source_bytes = |name: &str| -> AResult<infr_gguf::TensorBytes> {
+                let view = super::weight_upload::resolve(c, g.tensors(), name)?;
+                let bytes = g.tensor_bytes_arc(&view.source_name)?;
+                Ok(bytes.slice(view.source_offset..view.source_offset + view.info.nbytes)?)
             };
             // Bytes-per-row for the permute: a weight row is `n_embd` elements of the tensor's
             // dtype (block-aligned); a bias "row" is one f32.
@@ -3260,7 +3252,7 @@ fn generate_dense_backend_inner(
                         return Err(anyhow!("wload concat dtype mismatch: {names:?}"));
                     }
                     numel += i.shape.iter().product::<usize>();
-                    let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
+                    let tb = source_bytes(name)?;
                     let f32v = crate::dequant_block(DType::I2S, &tb).map_err(|e| anyhow!("{e}"))?;
                     let f16: Vec<u8> = f32v
                         .iter()
@@ -3284,7 +3276,7 @@ fn generate_dense_backend_inner(
                 // dequant kernel). Without this the kernel indexes ~1M floats into a ~1/5-size
                 // quantized buffer → OOB GPU fault → device lost.
                 if layout.rewrite == super::weight_upload::Rewrite::PleConvF32 {
-                    let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
+                    let tb = source_bytes(name)?;
                     let src = crate::dequant_block(i.dtype, &tb).map_err(|e| anyhow!("{e}"))?;
                     let channels = c.hc_mult * c.n_embd;
                     let src_k = c.ple_conv_kernel;
@@ -3304,13 +3296,13 @@ fn generate_dense_backend_inner(
                     let bytes = expanded.iter().flat_map(|&x| x.to_le_bytes()).collect();
                     (WBytes::Owned(bytes), DType::F32, expanded.len())
                 } else if layout.rewrite == super::weight_upload::Rewrite::AbsorbedF32 {
-                    let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
+                    let tb = source_bytes(name)?;
                     let numel = i.shape.iter().product();
                     let f32v = crate::dequant_block(i.dtype, &tb).map_err(|e| anyhow!("{e}"))?;
                     let bytes: Vec<u8> = f32v.iter().flat_map(|&x| x.to_le_bytes()).collect();
                     (WBytes::Owned(bytes), DType::F32, numel)
                 } else {
-                    let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
+                    let tb = source_bytes(name)?;
                     let numel = i.shape.iter().product();
                     match qk_perm_heads(name) {
                         Some(heads) => {
@@ -3339,7 +3331,7 @@ fn generate_dense_backend_inner(
                         return Err(anyhow!("wload concat dtype mismatch: {names:?}"));
                     }
                     numel += i.shape.iter().product::<usize>();
-                    parts.push(g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?);
+                    parts.push(source_bytes(name)?);
                     permuted |= qk_perm_heads(name).is_some();
                 }
                 if !permuted {
@@ -12657,6 +12649,7 @@ fn generate_dense_backend_inner(
     struct PreparedSerialDecodePlans {
         first: Option<(Box<dyn Plan>, DecodeHandles)>,
         main: (Box<dyn Plan>, DecodeHandles),
+        full_graph: bool,
     }
     let prepare_ahead = ro.is_none()
         && ec.device.decode_prepare_ahead
@@ -12664,12 +12657,30 @@ fn generate_dense_backend_inner(
         && max_new > 1;
     let command_ahead =
         prepare_ahead && ec.device.decode_command_ahead && be.supports_execution_lookahead();
+    let captures_hidden = h_out.is_some();
+    let serial_full_graph = |shape: Shape| {
+        c.qwen4exp
+            && shape.gpu_embed_tok
+            && resident_full_graph_decode(
+                c,
+                ec,
+                be.name(),
+                1,
+                0,
+                shape.want_h || captures_hidden,
+                mm.is_some(),
+                shape.pos + 1,
+            )
+    };
     // Only immutable graph metadata reaches this closure: no bindings, buffers or token history.
     let prepare_decode_plan =
         |shape: Shape, first: bool| -> AResult<(Box<dyn Plan>, DecodeHandles)> {
-            let span = c
-                .qwen4exp
-                .then_some(if first { 0..1 } else { 1..c.n_layer });
+            let full_graph = serial_full_graph(shape);
+            let span = c.qwen4exp.then_some(if first {
+                0..1
+            } else {
+                usize::from(!full_graph)..c.n_layer
+            });
             let (g, h) = build(
                 1,
                 shape.pos,
@@ -12680,7 +12691,7 @@ fn generate_dense_backend_inner(
                 !first && shape.want_h,
                 !first && gpu_argmax,
                 !first && gpu_sample,
-                (!c.qwen4exp || first) && shape.gpu_embed_tok,
+                (!c.qwen4exp || first || full_graph) && shape.gpu_embed_tok,
                 false, // mtp_verify: ordinary per-token decode
                 false, // independent_rows: ordinary single-session decode
                 None,
@@ -12693,7 +12704,8 @@ fn generate_dense_backend_inner(
             Ok((plan, h))
         };
     let prepare_decode_plans = |shape: Shape| -> AResult<PreparedSerialDecodePlans> {
-        let first = if c.qwen4exp {
+        let full_graph = serial_full_graph(shape);
+        let first = if c.qwen4exp && !full_graph {
             Some(prepare_decode_plan(shape, true)?)
         } else {
             None
@@ -12701,6 +12713,7 @@ fn generate_dense_backend_inner(
         Ok(PreparedSerialDecodePlans {
             first,
             main: prepare_decode_plan(shape, false)?,
+            full_graph,
         })
     };
     infr_core::step_pipeline::with_step_preparation(
@@ -13105,11 +13118,12 @@ fn generate_dense_backend_inner(
                                 bind_step_input(
                                     &mut bindings,
                                     handles,
-                                    shape.gpu_embed_tok && (!c.qwen4exp || is_first),
+                                    shape.gpu_embed_tok
+                                        && (!c.qwen4exp || is_first || candidate.full_graph),
                                     dec_ids_buf.as_ref(),
                                     hidden_buf.as_ref(),
                                 );
-                                if is_first {
+                                if is_first || candidate.full_graph {
                                     bindings.bind(handles.hidden, hidden_buf.as_ref());
                                 }
                                 bindings.bind(handles.positions, pos_buf.as_ref());
@@ -13199,39 +13213,53 @@ fn generate_dense_backend_inner(
                     be.execute(plan.as_ref(), b).map_err(|e| anyhow!("{e}"))?;
                     exec_el = t_exec.elapsed();
                 } else if c.qwen4exp {
-                    // Start the mmap/SSD PLE gather before layer 0. The first GPU plan initializes the
-                    // four-stream residual and executes layer 0 while this CPU worker hashes/dequants the
-                    // 16 selected rows; the second plan starts at the PLE-bearing layer 1.
-                    let (plan0, h0) = match prepared.as_mut().and_then(|plans| plans.first.take()) {
-                        Some(first) => first,
-                        None => prepare_decode_plan(shape, true)?,
+                    // Use the same full-graph admission as the token-row service. Ineligible
+                    // steps retain the L0/PLE split; full graphs consume PLE before submitting.
+                    let full_graph = serial_full_graph(shape);
+                    if prepared
+                        .as_ref()
+                        .is_some_and(|plans| plans.full_graph != full_graph)
+                    {
+                        return Err(anyhow!(
+                            "prepared serial Decode graph mode changed unexpectedly"
+                        ));
+                    }
+                    let first_layer = if full_graph {
+                        None
+                    } else {
+                        let (plan0, h0) =
+                            match prepared.as_mut().and_then(|plans| plans.first.take()) {
+                                Some(first) => first,
+                                None => prepare_decode_plan(shape, true)?,
+                            };
+                        let mut b0 = Bindings::new();
+                        if let Some(ids) = h0.tok_ids {
+                            b0.bind(ids, dec_ids_buf.as_ref());
+                        }
+                        // Partial spans expose hidden even when EmbedGather writes it.
+                        b0.bind(h0.hidden, hidden_buf.as_ref());
+                        b0.bind(h0.positions, pos_buf.as_ref());
+                        if let (Some(id), Some(buf)) = (h0.positions4, &pos4_buf) {
+                            b0.bind(id, buf.as_ref());
+                        }
+                        bind_layer_io(
+                            &mut b0,
+                            &h0,
+                            c.n_layer,
+                            rf_buf,
+                            yff_buf,
+                            &kbufs[..],
+                            &vbufs[..],
+                            &qsa_kbufs[..],
+                            &qsa_cbufs[..],
+                            &mrope_history_buf,
+                            &wbufs[..],
+                            qwen_wide_buf,
+                            ple_embd_buf,
+                            ple_state_buf,
+                        );
+                        Some((plan0, b0))
                     };
-                    let mut b0 = Bindings::new();
-                    if let Some(ids) = h0.tok_ids {
-                        b0.bind(ids, dec_ids_buf.as_ref());
-                    }
-                    // A partial span exposes hidden as an Input even when EmbedGather writes it.
-                    b0.bind(h0.hidden, hidden_buf.as_ref());
-                    b0.bind(h0.positions, pos_buf.as_ref());
-                    if let (Some(id), Some(buf)) = (h0.positions4, &pos4_buf) {
-                        b0.bind(id, buf.as_ref());
-                    }
-                    bind_layer_io(
-                        &mut b0,
-                        &h0,
-                        c.n_layer,
-                        rf_buf,
-                        yff_buf,
-                        &kbufs[..],
-                        &vbufs[..],
-                        &qsa_kbufs[..],
-                        &qsa_cbufs[..],
-                        &mrope_history_buf,
-                        &wbufs[..],
-                        qwen_wide_buf,
-                        ple_embd_buf,
-                        ple_state_buf,
-                    );
                     let ple_buf = ple_embd_buf
                         .as_ref()
                         .ok_or_else(|| anyhow!("qwen4exp session has no PLE staging buffer"))?;
@@ -13242,6 +13270,9 @@ fn generate_dense_backend_inner(
                         None => prepare_decode_plan(shape, false)?,
                     };
                     let mut b1 = Bindings::new();
+                    if let Some(ids) = h1.tok_ids {
+                        b1.bind(ids, dec_ids_buf.as_ref());
+                    }
                     b1.bind(h1.hidden, hidden_buf.as_ref());
                     b1.bind(h1.positions, pos_buf.as_ref());
                     if let (Some(id), Some(buf)) = (h1.positions4, &pos4_buf) {
@@ -13286,11 +13317,13 @@ fn generate_dense_backend_inner(
                     let mut ple_ticket = ple_ticket;
                     let mut layer0_started = None;
                     let mut input_ready = |stage| -> infr_core::error::Result<()> {
-                        if stage == 0 {
+                        if first_layer.is_some() && stage == 0 {
                             layer0_started = Some(std::time::Instant::now());
                             return Ok(());
                         }
-                        layer0_el = layer0_started.expect("L0 started before PLE").elapsed();
+                        if let Some(started) = layer0_started {
+                            layer0_el = started.elapsed();
+                        }
                         let ple_started = std::time::Instant::now();
                         let result = (|| -> AResult<()> {
                             let wait_span = infr_core::timeline::span("PLE_wait");
@@ -13324,14 +13357,20 @@ fn generate_dense_backend_inner(
                     };
                     let t_exec = std::time::Instant::now();
                     let main = ExecutionStage::new(plan1.as_ref(), &b1);
-                    let main = if !ec.spec.mtp && h_out.is_none() && mtp_prefill_sink.is_none() {
+                    let main = if first_layer.is_some()
+                        && !ec.spec.mtp
+                        && h_out.is_none()
+                        && mtp_prefill_sink.is_none()
+                    {
                         main.with_independent_host_inputs(h1.ple_embd.as_slice())
                     } else {
                         main
                     };
                     execute_decode(
                         main,
-                        Some(ExecutionStage::new(plan0.as_ref(), &b0)),
+                        first_layer
+                            .as_ref()
+                            .map(|(plan, bindings)| ExecutionStage::new(plan.as_ref(), bindings)),
                         &mut input_ready,
                     )?;
                     exec_el = t_exec.elapsed().saturating_sub(ple_el);
@@ -14455,6 +14494,7 @@ mod tests {
     fn resident_full_graph_follows_host_interlocks_and_journal_capacity() {
         let flashnext = crate::Config {
             qwen4exp: true,
+            ple_layers: (0..48).map(|layer| layer == 1).collect(),
             n_layer: 48,
             n_embd: 2560,
             hc_mult: 4,
@@ -14529,9 +14569,9 @@ mod tests {
                 4 => excluded.moe.as_mut().unwrap().n_used = 8,
                 _ => excluded.moe.as_mut().unwrap().n_ff_exp = 512,
             }
-            assert!(!eligible(&excluded, &ec));
+            assert_eq!(eligible(&excluded, &ec), shape != 0);
         }
-        let mut automatic = ec;
+        let mut automatic = ec.clone();
         automatic.kernels.vulkan.decode_gpu_resident_full_graph = None;
         for (context, full_graph) in [(96 * 1024, true), (96 * 1024 + 1, false)] {
             assert_eq!(
@@ -14547,6 +14587,26 @@ mod tests {
         assert!(!super::resident_full_graph_decode(
             &flashnext, &automatic, "vulkan", 1, 0, false, false, 150_000
         ));
+
+        let mut qwen4 = flashnext.clone();
+        qwen4.n_layer = 40;
+        qwen4.n_embd = 2048;
+        qwen4.moe.as_mut().unwrap().n_expert = 256;
+        qwen4.moe.as_mut().unwrap().n_used = 8;
+        qwen4.moe.as_mut().unwrap().n_ff_exp = 512;
+        assert_eq!(
+            super::resident_full_graph_model(&qwen4),
+            Some(super::ResidentFullGraphModel::PleInterlock)
+        );
+        for lanes in 1..=infr_vulkan::GPU_RESIDENT_MAX_ROWS {
+            assert!(super::resident_full_graph_decode(
+                &qwen4, &automatic, "vulkan", lanes, 0, false, false, 30_000
+            ));
+        }
+        assert!(!eligible(&qwen4, &automatic));
+        assert!(eligible(&qwen4, &ec)); // An explicit full-graph override still works at depth.
+        qwen4.ple_layers.clear();
+        assert!(eligible(&qwen4, &automatic)); // No host input means no PLE context policy.
 
         let qwen35 = crate::Config {
             qwen35: true,

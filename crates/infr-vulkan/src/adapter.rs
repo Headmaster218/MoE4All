@@ -3490,6 +3490,8 @@ struct HcUpMixPair {
     weight: TensorId,
     x: TensorId,
     dst: TensorId,
+    in_f: u32,
+    n_embd: u32,
 }
 
 fn hc_up_mix_gate_unobserved(graph: &Graph, start: usize, gate: TensorId) -> bool {
@@ -3557,8 +3559,8 @@ fn hc_up_mix_at(graph: &Graph, idx: usize) -> Option<HcUpMixPair> {
         weight,
         dst: gate,
         m: 1,
-        in_f: 320,
-        out_f: 10240,
+        in_f,
+        out_f,
         w_off: 0,
     } = graph.ops.get(idx)?
     else {
@@ -3570,12 +3572,23 @@ fn hc_up_mix_at(graph: &Graph, idx: usize) -> Option<HcUpMixPair> {
         dst,
         rows: 1,
         hc: 4,
-        n_embd: 2560,
+        n_embd,
     } = graph.ops.get(idx + 1)?
     else {
         return None;
     };
-    if graph.independent_rows || graph.mtp_verify {
+    // Match the split Wave32 NR4 dot tree, not a checkpoint's dimensions.
+    if *in_f == 0
+        || *in_f > 2560
+        || !in_f.is_multiple_of(32)
+        || *n_embd == 0
+        || !n_embd.is_multiple_of(4)
+        || n_embd.checked_mul(4) != Some(*out_f)
+        || *out_f < 1024
+        || *out_f >= 131072
+        || graph.independent_rows
+        || graph.mtp_verify
+    {
         return None;
     }
     if gate != mix_gate
@@ -3594,6 +3607,8 @@ fn hc_up_mix_at(graph: &Graph, idx: usize) -> Option<HcUpMixPair> {
         weight: *weight,
         x: *x,
         dst: *dst,
+        in_f: *in_f,
+        n_embd: *n_embd,
     })
 }
 
@@ -3620,17 +3635,20 @@ fn hc_up_mix_buffers(
 ) -> Option<()> {
     let output = resolve(scratch, bindings, pair.dst).ok()?;
     let start = output.device_addr()?;
-    let end = start.checked_add(2560 * 4)?;
+    let in_f = pair.in_f as usize;
+    let n_embd = pair.n_embd as usize;
+    let wide = n_embd.checked_mul(4)?;
+    let end = start.checked_add(u64::try_from(n_embd.checked_mul(4)?).ok()?)?;
     // The unfused scratch plan may recycle the final-read low row for Mix's output.
     // A fused dispatch extends that read: only disjoint physical views are eligible.
     for (id, bytes) in [
-        (pair.low, 320 * 4),
-        (pair.x, 10240 * 4),
-        (pair.weight, 10240 * 320 / 32 * 34),
+        (pair.low, in_f.checked_mul(4)?),
+        (pair.x, wide.checked_mul(4)?),
+        (pair.weight, wide.checked_mul(in_f / 32)?.checked_mul(34)?),
     ] {
         let buffer = resolve(scratch, bindings, id).ok()?;
         let a = buffer.device_addr()?;
-        let b = a.checked_add(bytes)?;
+        let b = a.checked_add(u64::try_from(bytes).ok()?)?;
         if start < b && a < end {
             return None;
         }
@@ -3838,7 +3856,14 @@ fn lower_op(
     }
     if be_.cfg().kernels.vulkan.hc_up_mix && wsub.is_none() && matches!(op, Op::Linear { .. }) {
         if let Some(pair) = hc_up_mix_pair(be_, graph, op_idx, scratch, bindings) {
-            rec.qwen_hc_up_mix(r(pair.low)?, r(pair.weight)?, r(pair.x)?, r(pair.dst)?);
+            rec.qwen_hc_up_mix(
+                r(pair.low)?,
+                r(pair.weight)?,
+                r(pair.x)?,
+                r(pair.dst)?,
+                pair.in_f,
+                pair.n_embd,
+            );
             return Ok(());
         }
     }

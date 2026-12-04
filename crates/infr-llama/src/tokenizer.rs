@@ -43,8 +43,8 @@ fn parse_merges(arr: &[MetaValue]) -> Vec<(String, String)> {
 /// Register `tokenizer.ggml.token_type` 3 (CONTROL) and 4 (USER_DEFINED) tokens on `tok`, matching
 /// HF: control tokens are SPECIAL (`AddedToken::from(s, true)`), user-defined ones are normal added
 /// tokens. Both encode atomically; only the special ones are dropped by
-/// `decode(.., skip_special=true)`, which is why `<think>`/`</think>` (type 4) must NOT be special —
-/// the reasoning block has to stay visible in the output for the reasoning split to find it.
+/// `decode(.., skip_special=true)`. Generated chat text instead uses [`crate::decode_output`],
+/// which also preserves protocol delimiters marked CONTROL by newer tokenizers such as Qwen4.
 ///
 /// Absent `token_type` ⇒ nothing to register. The empty-vec guards are kept because `add_tokens` /
 /// `add_special_tokens` on an empty slice still bump the tokenizer's added-vocab bookkeeping, and
@@ -101,6 +101,10 @@ pub(crate) fn build_tokenizer(g: &Gguf) -> Result<Tokenizer> {
              (only gpt2 BPE / llama SPM); pass a tokenizer.json sidecar instead"
         ),
     }
+    build_bpe_tokenizer_from_metadata(md)
+}
+
+fn build_bpe_tokenizer_from_metadata(md: &Metadata) -> Result<Tokenizer> {
     let toks = md
         .get("tokenizer.ggml.tokens")
         .and_then(MetaValue::as_arr)
@@ -117,6 +121,9 @@ pub(crate) fn build_tokenizer(g: &Gguf) -> Result<Tokenizer> {
     );
     let bpe = BPE::builder()
         .vocab_and_merges(vocab, merges)
+        // Qwen4's tiktoken-compatible encoding first accepts a complete pre-token when it is
+        // already in the vocabulary. Qwen3.5 uses the same regex but keeps ordinary BPE merges.
+        .ignore_merges(md.str("tokenizer.ggml.pre") == Some("qwen4"))
         .build()
         .map_err(|e| anyhow!("build bpe: {e}"))?;
     let mut tok = Tokenizer::new(bpe);
@@ -151,10 +158,10 @@ pub(crate) fn build_tokenizer(g: &Gguf) -> Result<Tokenizer> {
             let seq = build_multi_split_seq(DEEPSEEK_V3_PRE_RES.as_slice())?;
             tok.with_pre_tokenizer(Some(seq));
         }
-        "qwen2" | "qwen35" | "llama4" | "bailingmoe2" => {
+        "qwen2" | "qwen35" | "qwen4" | "llama4" | "bailingmoe2" => {
             let re = if pre == "qwen2" {
                 QWEN2_PRE_RE
-            } else if pre == "qwen35" {
+            } else if matches!(pre, "qwen35" | "qwen4") {
                 QWEN35_PRE_RE
             } else if pre == "bailingmoe2" {
                 BAILINGMOE_PRE_RE
@@ -343,6 +350,119 @@ fn build_spm_tokenizer_from_metadata(md: &Metadata) -> Result<Tokenizer> {
 mod tokenizer_tests {
     use super::*;
     use crate::sampling::{sample_logits, Sampler};
+
+    fn qwen_bpe_metadata(pre: &str) -> Metadata {
+        let mut md = Metadata::default();
+        md.kv
+            .insert("tokenizer.ggml.pre".into(), MetaValue::Str(pre.into()));
+        md.kv.insert(
+            "tokenizer.ggml.tokens".into(),
+            MetaValue::Arr(
+                ["a", "b", "c", "ab", "abc", "1", "2", "12"]
+                    .into_iter()
+                    .map(|s| MetaValue::Str(s.into()))
+                    .collect(),
+            ),
+        );
+        md.kv.insert(
+            "tokenizer.ggml.merges".into(),
+            MetaValue::Arr(vec![MetaValue::Str("a b".into())]),
+        );
+        md
+    }
+
+    #[test]
+    fn qwen4_uses_whole_vocab_pieces_and_single_digit_boundaries() {
+        let tok = build_bpe_tokenizer_from_metadata(&qwen_bpe_metadata("qwen4")).unwrap();
+        assert_eq!(tok.encode("abc", false).unwrap().get_ids(), [4]);
+        // ignore_merges must not cross the regex's one-digit boundary, even when "12" exists.
+        assert_eq!(tok.encode("12", false).unwrap().get_ids(), [5, 6]);
+        assert_eq!(tok.decode(&[4, 5, 6], false).unwrap(), "abc12");
+    }
+
+    #[test]
+    fn qwen35_keeps_merge_ranks_for_the_same_vocab() {
+        let tok = build_bpe_tokenizer_from_metadata(&qwen_bpe_metadata("qwen35")).unwrap();
+        assert_eq!(tok.encode("abc", false).unwrap().get_ids(), [3, 2]);
+        assert_eq!(tok.encode("12", false).unwrap().get_ids(), [5, 6]);
+    }
+
+    #[test]
+    fn qwen4_real_vocab_matches_official_compat_tokenizer() {
+        let (Ok(gguf), Ok(reference)) = (
+            std::env::var("MOE4ALL_TEST_QWEN4_GGUF"),
+            std::env::var("MOE4ALL_TEST_QWEN4_TOKENIZER_JSON"),
+        ) else {
+            return;
+        };
+        let g = Gguf::open(std::path::Path::new(&gguf)).unwrap();
+        let ours = build_tokenizer(&g).unwrap();
+        let reference = Tokenizer::from_file(reference).unwrap();
+        for text in [
+            "Hello, world!",
+            "1234567890 3.141592653589793 1e-12",
+            "你好，请用中文介绍长江流域的水文特点。",
+            "def fibonacci(n):\n    return n if n < 2 else fibonacci(n-1) + fibonacci(n-2)\n",
+            "{\"name\": \"测试\", \"value\": 1.25, \"ok\": true}",
+            "I'm sure we'll test every path. DON'T skip it!",
+            "Cafe\u{301} Ελληνικά Привет مرحبا नमस्ते",
+            "\t    \r\n\n a  b \u{a0}. b",
+            "👩‍💻🙂中文English混合 日本語 한국어",
+            "https://example.com/a?q=1&v=2#anchor",
+            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+            "<think>check</think><tool_call>{\"name\":\"test\"}</tool_call>",
+        ] {
+            let actual = ours.encode(text, false).unwrap();
+            let expected = reference.encode(text, false).unwrap();
+            assert_eq!(actual.get_ids(), expected.get_ids(), "{text:?}");
+            assert_eq!(ours.decode(actual.get_ids(), false).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn qwen4_real_output_protocol_survives_both_tokenizer_sources() {
+        let (Ok(gguf), Ok(sidecar)) = (
+            std::env::var("MOE4ALL_TEST_QWEN4_GGUF"),
+            std::env::var("MOE4ALL_TEST_QWEN4_TOKENIZER_JSON"),
+        ) else {
+            return;
+        };
+        let g = Gguf::open(std::path::Path::new(&gguf)).unwrap();
+        for tokenizer in [
+            build_tokenizer(&g).unwrap(),
+            Tokenizer::from_file(sidecar).unwrap(),
+        ] {
+            let text = "<think>check</think><tool_call><function=test><parameter=value>42</parameter></function></tool_call>";
+            let ids = tokenizer.encode(text, false).unwrap();
+            // Reproduce the production bug without inference: ordinary skip-special decoding
+            // loses both the reasoning close and the tool envelope in the published Qwen4 vocab.
+            let legacy = tokenizer.decode(ids.get_ids(), true).unwrap();
+            assert!(!legacy.contains("</think>"));
+            assert!(!legacy.contains("<tool_call>"));
+            let decoded = crate::decode_output(&tokenizer, ids.get_ids()).unwrap();
+            assert_eq!(decoded, text);
+            let (reasoning, content) = infr_chat::split_reasoning(&decoded);
+            let (clean, calls) = infr_chat::parse_any_tool_calls(&content);
+            assert_eq!(reasoning, "check");
+            assert!(clean.is_empty());
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "test");
+            assert_eq!(calls[0].arguments, serde_json::json!({"value": 42}));
+            for marker in ["<think>", "</think>", "<tool_call>", "</tool_call>"] {
+                let id = tokenizer.token_to_id(marker).unwrap();
+                assert_eq!(tokenizer.encode(marker, false).unwrap().get_ids(), [id]);
+            }
+            for marker in [
+                "<|im_start|>",
+                "<|im_end|>",
+                "<|endoftext|>",
+                "<|image_pad|>",
+            ] {
+                let id = tokenizer.token_to_id(marker).unwrap();
+                assert_eq!(crate::decode_output(&tokenizer, &[id]).unwrap(), "");
+            }
+        }
+    }
 
     fn spm_metadata(model: &str) -> Metadata {
         let mut md = Metadata::default();
