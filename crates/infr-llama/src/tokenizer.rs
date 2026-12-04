@@ -112,6 +112,10 @@ pub(crate) fn build_tokenizer(g: &Gguf) -> Result<Tokenizer> {
              (only gpt2 BPE / llama SPM); pass a tokenizer.json sidecar instead"
         ),
     }
+    build_bpe_tokenizer_from_metadata(md)
+}
+
+fn build_bpe_tokenizer_from_metadata(md: &Metadata) -> Result<Tokenizer> {
     let toks = md
         .get("tokenizer.ggml.tokens")
         .and_then(MetaValue::as_arr)
@@ -128,6 +132,9 @@ pub(crate) fn build_tokenizer(g: &Gguf) -> Result<Tokenizer> {
     );
     let bpe = BPE::builder()
         .vocab_and_merges(vocab, merges)
+        // Qwen4's tiktoken-compatible encoding first accepts a complete pre-token when it is
+        // already in the vocabulary. Qwen3.5 uses the same regex but keeps ordinary BPE merges.
+        .ignore_merges(md.str("tokenizer.ggml.pre") == Some("qwen4"))
         .build()
         .map_err(|e| anyhow!("build bpe: {e}"))?;
     let mut tok = Tokenizer::new(bpe);
@@ -165,10 +172,10 @@ pub(crate) fn build_tokenizer(g: &Gguf) -> Result<Tokenizer> {
             let seq = build_multi_split_seq(DEEPSEEK_V3_PRE_RES.as_slice())?;
             tok.with_pre_tokenizer(Some(seq));
         }
-        "qwen2" | "qwen35" | "llama4" | "bailingmoe2" => {
+        "qwen2" | "qwen35" | "qwen4" | "llama4" | "bailingmoe2" => {
             let re = if pre == "qwen2" {
                 QWEN2_PRE_RE
-            } else if pre == "qwen35" {
+            } else if matches!(pre, "qwen35" | "qwen4") {
                 QWEN35_PRE_RE
             } else if pre == "bailingmoe2" {
                 BAILINGMOE_PRE_RE
@@ -357,6 +364,74 @@ fn build_spm_tokenizer_from_metadata(md: &Metadata) -> Result<Tokenizer> {
 mod tokenizer_tests {
     use super::*;
     use crate::sampling::{sample_logits, Sampler};
+
+    fn qwen_bpe_metadata(pre: &str) -> Metadata {
+        let mut md = Metadata::default();
+        md.kv
+            .insert("tokenizer.ggml.pre".into(), MetaValue::Str(pre.into()));
+        md.kv.insert(
+            "tokenizer.ggml.tokens".into(),
+            MetaValue::Arr(
+                ["a", "b", "c", "ab", "abc", "1", "2", "12"]
+                    .into_iter()
+                    .map(|s| MetaValue::Str(s.into()))
+                    .collect(),
+            ),
+        );
+        md.kv.insert(
+            "tokenizer.ggml.merges".into(),
+            MetaValue::Arr(vec![MetaValue::Str("a b".into())]),
+        );
+        md
+    }
+
+    #[test]
+    fn qwen4_uses_whole_vocab_pieces_and_single_digit_boundaries() {
+        let tok = build_bpe_tokenizer_from_metadata(&qwen_bpe_metadata("qwen4")).unwrap();
+        assert_eq!(tok.encode("abc", false).unwrap().get_ids(), [4]);
+        // ignore_merges must not cross the regex's one-digit boundary, even when "12" exists.
+        assert_eq!(tok.encode("12", false).unwrap().get_ids(), [5, 6]);
+        assert_eq!(tok.decode(&[4, 5, 6], false).unwrap(), "abc12");
+    }
+
+    #[test]
+    fn qwen35_keeps_merge_ranks_for_the_same_vocab() {
+        let tok = build_bpe_tokenizer_from_metadata(&qwen_bpe_metadata("qwen35")).unwrap();
+        assert_eq!(tok.encode("abc", false).unwrap().get_ids(), [3, 2]);
+        assert_eq!(tok.encode("12", false).unwrap().get_ids(), [5, 6]);
+    }
+
+    #[test]
+    fn qwen4_real_vocab_matches_official_compat_tokenizer() {
+        let (Ok(gguf), Ok(reference)) = (
+            std::env::var("MOE4ALL_TEST_QWEN4_GGUF"),
+            std::env::var("MOE4ALL_TEST_QWEN4_TOKENIZER_JSON"),
+        ) else {
+            return;
+        };
+        let g = Gguf::open(std::path::Path::new(&gguf)).unwrap();
+        let ours = build_tokenizer(&g).unwrap();
+        let reference = Tokenizer::from_file(reference).unwrap();
+        for text in [
+            "Hello, world!",
+            "1234567890 3.141592653589793 1e-12",
+            "你好，请用中文介绍长江流域的水文特点。",
+            "def fibonacci(n):\n    return n if n < 2 else fibonacci(n-1) + fibonacci(n-2)\n",
+            "{\"name\": \"测试\", \"value\": 1.25, \"ok\": true}",
+            "I'm sure we'll test every path. DON'T skip it!",
+            "Cafe\u{301} Ελληνικά Привет مرحبا नमस्ते",
+            "\t    \r\n\n a  b \u{a0}. b",
+            "👩‍💻🙂中文English混合 日本語 한국어",
+            "https://example.com/a?q=1&v=2#anchor",
+            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+            "<think>check</think><tool_call>{\"name\":\"test\"}</tool_call>",
+        ] {
+            let actual = ours.encode(text, false).unwrap();
+            let expected = reference.encode(text, false).unwrap();
+            assert_eq!(actual.get_ids(), expected.get_ids(), "{text:?}");
+            assert_eq!(ours.decode(actual.get_ids(), false).unwrap(), text);
+        }
+    }
 
     fn spm_metadata(model: &str) -> Metadata {
         let mut md = Metadata::default();
