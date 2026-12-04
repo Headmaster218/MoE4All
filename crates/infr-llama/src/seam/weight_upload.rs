@@ -379,10 +379,12 @@ mod tests {
         let c = Config::from_gguf(&g).unwrap();
         assert_eq!((c.n_layer, c.n_layer_nextn, c.n_embd), (40, 1, 2048));
         for fused in [false, true] {
-            let mut caps = infr_core::Capabilities::default();
-            caps.combined_gu = fused;
-            caps.embed_gather = fused;
-            caps.qwen_hc_down_inject = fused;
+            let caps = infr_core::Capabilities {
+                combined_gu: fused,
+                embed_gather: fused,
+                qwen_hc_down_inject: fused,
+                ..Default::default()
+            };
             let plan = super::super::runner::cold_weight_plan(
                 &g,
                 &c,
