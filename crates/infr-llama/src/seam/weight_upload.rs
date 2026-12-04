@@ -2,7 +2,7 @@
 //! The same rewrite choice drives allocation planning and payload materialization.
 use super::WeightUploadSpec;
 use crate::Config;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use infr_core::{loader::TensorInfo, DType};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,19 +20,169 @@ pub(super) struct UploadLayout {
     pub rewrite: Rewrite,
 }
 
+pub(super) struct TensorView {
+    pub info: TensorInfo,
+    pub source_name: String,
+    pub source_offset: usize,
+}
+
+/// Normalize the converter's optional row concatenations at load time. The graph and backend
+/// continue consuming the same separate matrices; payload bytes retain their native dtype.
+pub(super) fn resolve(c: &Config, tensors: &[TensorInfo], name: &str) -> Result<TensorView> {
+    if let Some(info) = tensors.iter().find(|info| info.name == name) {
+        return Ok(TensorView {
+            info: info.clone(),
+            source_name: name.into(),
+            source_offset: 0,
+        });
+    }
+    let missing = || anyhow!("tensor not found: {name}");
+    if !c.qwen4exp {
+        return Err(missing());
+    }
+    let (layer, suffix) = name
+        .strip_prefix("blk.")
+        .and_then(|rest| rest.split_once('.'))
+        .ok_or_else(missing)?;
+    layer.parse::<usize>().map_err(|_| missing())?;
+    let wide = c
+        .hc_mult
+        .checked_mul(c.n_embd)
+        .context("HC width overflow")?;
+    let key_rows = c
+        .ssm_n_group
+        .checked_mul(c.ssm_d_state)
+        .context("GDN key width overflow")?;
+    let qkv_rows = key_rows
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(c.ssm_d_inner))
+        .context("GDN QKV width overflow")?;
+    let (packed, input, first_rows, second_rows, second) = match suffix {
+        "hc_attn_down.weight" => (
+            "hc_attn_down_inject.weight",
+            wide,
+            c.hc_low_rank,
+            c.hc_mult,
+            false,
+        ),
+        "hc_attn_inject.weight" => (
+            "hc_attn_down_inject.weight",
+            wide,
+            c.hc_low_rank,
+            c.hc_mult,
+            true,
+        ),
+        "hc_ffn_down.weight" => (
+            "hc_ffn_down_inject.weight",
+            wide,
+            c.hc_low_rank,
+            c.hc_mult,
+            false,
+        ),
+        "hc_ffn_inject.weight" => (
+            "hc_ffn_down_inject.weight",
+            wide,
+            c.hc_low_rank,
+            c.hc_mult,
+            true,
+        ),
+        "attn_qkv.weight" => (
+            "attn_qkv_gate.weight",
+            c.n_embd,
+            qkv_rows,
+            c.ssm_d_inner,
+            false,
+        ),
+        "attn_gate.weight" => (
+            "attn_qkv_gate.weight",
+            c.n_embd,
+            qkv_rows,
+            c.ssm_d_inner,
+            true,
+        ),
+        "ssm_beta.weight" => (
+            "ssm_beta_alpha.weight",
+            c.n_embd,
+            c.ssm_dt_rank,
+            c.ssm_dt_rank,
+            false,
+        ),
+        "ssm_alpha.weight" => (
+            "ssm_beta_alpha.weight",
+            c.n_embd,
+            c.ssm_dt_rank,
+            c.ssm_dt_rank,
+            true,
+        ),
+        _ => return Err(missing()),
+    };
+    let source_name = format!("blk.{layer}.{packed}");
+    let source = tensors
+        .iter()
+        .find(|info| info.name == source_name)
+        .ok_or_else(missing)?;
+    let rows = first_rows
+        .checked_add(second_rows)
+        .context("packed row count overflow")?;
+    if input == 0 || first_rows == 0 || second_rows == 0 || source.shape != [input, rows] {
+        return Err(anyhow!(
+            "{source_name}: packed shape {:?}, expected [{input}, {rows}]",
+            source.shape
+        ));
+    }
+    if source.dtype == DType::I2S {
+        return Err(anyhow!(
+            "{source_name}: per-tensor I2S scales cannot be row-sliced"
+        ));
+    }
+    let (block, _) = infr_gguf::block_layout(source.dtype);
+    if !input.is_multiple_of(block) {
+        return Err(anyhow!(
+            "{source_name}: row is not independently block-aligned"
+        ));
+    }
+    let row_bytes = infr_gguf::nbytes(source.dtype, input);
+    if row_bytes.checked_mul(rows) != Some(source.nbytes) {
+        return Err(anyhow!("{source_name}: packed row byte size mismatch"));
+    }
+    let start = if second { first_rows } else { 0 };
+    let count = if second { second_rows } else { first_rows };
+    let source_offset = row_bytes
+        .checked_mul(start)
+        .context("packed offset overflow")?;
+    let bytes = row_bytes
+        .checked_mul(count)
+        .context("packed byte size overflow")?;
+    let offset = source
+        .offset
+        .checked_add(source_offset as u64)
+        .context("packed file offset overflow")?;
+    Ok(TensorView {
+        source_name,
+        source_offset,
+        info: TensorInfo {
+            name: name.into(),
+            dtype: source.dtype,
+            shape: vec![input, count],
+            nbytes: bytes,
+            offset,
+        },
+    })
+}
+
 pub(super) fn describe(c: &Config, tensors: &[TensorInfo], names: &[&str]) -> Result<UploadLayout> {
     let first = names
         .first()
         .ok_or_else(|| anyhow!("empty weight upload group"))?;
     let infos = names
         .iter()
-        .map(|name| {
-            tensors
-                .iter()
-                .find(|info| info.name == *name)
-                .ok_or_else(|| anyhow!("tensor not found: {name}"))
-        })
+        .map(|name| resolve(c, tensors, name))
         .collect::<Result<Vec<_>>>()?;
+    let is_view = infos
+        .iter()
+        .zip(names)
+        .any(|(view, name)| view.source_name != *name);
+    let infos = infos.iter().map(|view| &view.info).collect::<Vec<_>>();
     let dtype = infos[0].dtype;
     if infos.iter().any(|info| info.dtype != dtype) {
         return Err(anyhow!("wload concat dtype mismatch: {names:?}"));
@@ -104,7 +254,7 @@ pub(super) fn describe(c: &Config, tensors: &[TensorInfo], names: &[&str]) -> Re
         spec: WeightUploadSpec {
             name: (*first).to_owned(),
             bytes,
-            direct_mmap: names.len() == 1 && rewrite == Rewrite::Native && !permuted,
+            direct_mmap: names.len() == 1 && rewrite == Rewrite::Native && !permuted && !is_view,
         },
         dtype,
         numel,
@@ -115,6 +265,7 @@ pub(super) fn describe(c: &Config, tensors: &[TensorInfo], names: &[&str]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use infr_core::WeightSource;
 
     fn tensor(name: &str, dtype: DType, shape: &[usize], nbytes: usize) -> TensorInfo {
         TensorInfo {
@@ -123,6 +274,134 @@ mod tests {
             shape: shape.into(),
             nbytes,
             offset: 0,
+        }
+    }
+
+    #[test]
+    fn qwen4_packed_rows_keep_native_quant_bytes_and_beta_alpha_order() {
+        let c = Config {
+            qwen4exp: true,
+            n_embd: 32,
+            hc_mult: 4,
+            hc_low_rank: 8,
+            ssm_n_group: 2,
+            ssm_d_state: 4,
+            ssm_d_inner: 16,
+            ssm_dt_rank: 4,
+            ..Default::default()
+        };
+        for (packed, width, rows, first, second, cut) in [
+            (
+                "hc_attn_down_inject.weight",
+                128,
+                12,
+                "hc_attn_down.weight",
+                "hc_attn_inject.weight",
+                8,
+            ),
+            (
+                "hc_ffn_down_inject.weight",
+                128,
+                12,
+                "hc_ffn_down.weight",
+                "hc_ffn_inject.weight",
+                8,
+            ),
+            (
+                "attn_qkv_gate.weight",
+                32,
+                48,
+                "attn_qkv.weight",
+                "attn_gate.weight",
+                32,
+            ),
+            (
+                "ssm_beta_alpha.weight",
+                32,
+                8,
+                "ssm_beta.weight",
+                "ssm_alpha.weight",
+                4,
+            ),
+        ] {
+            let raw = tensor(
+                &format!("blk.0.{packed}"),
+                DType::Q8_0,
+                &[width, rows],
+                infr_gguf::nbytes(DType::Q8_0, width * rows),
+            );
+            let tensors = [raw];
+            let a = resolve(&c, &tensors, &format!("blk.0.{first}")).unwrap();
+            let b = resolve(&c, &tensors, &format!("blk.0.{second}")).unwrap();
+            assert_eq!(a.info.shape, [width, cut]);
+            assert_eq!(b.info.shape, [width, rows - cut]);
+            assert_eq!(a.source_offset, 0);
+            assert_eq!(b.source_offset, a.info.nbytes);
+            assert_eq!(a.info.nbytes + b.info.nbytes, tensors[0].nbytes);
+            assert_eq!(b.info.dtype, DType::Q8_0);
+            let layout = describe(&c, &tensors, &[&b.info.name]).unwrap();
+            assert_eq!(layout.spec.bytes, b.info.nbytes);
+            assert!(!layout.spec.direct_mmap);
+            assert!(resolve(&Config::default(), &tensors, &b.info.name).is_err());
+        }
+    }
+
+    #[test]
+    fn qwen4_packed_rows_reject_bad_shapes_before_loading() {
+        let c = Config {
+            qwen4exp: true,
+            n_embd: 32,
+            hc_mult: 4,
+            hc_low_rank: 8,
+            ..Default::default()
+        };
+        for (shape, bytes) in [
+            ([128, 11], 128 * 11 * 4),
+            ([128, 12], 1),
+            ([32, 12], 32 * 12 * 4),
+        ] {
+            let tensors = [tensor(
+                "blk.0.hc_attn_down_inject.weight",
+                DType::F32,
+                &shape,
+                bytes,
+            )];
+            assert!(resolve(&c, &tensors, "blk.0.hc_attn_down.weight").is_err());
+        }
+    }
+
+    #[test]
+    fn qwen4_real_checkpoint_cold_plan_skips_head_and_resolves_packed_rows() {
+        let Ok(path) = std::env::var("MOE4ALL_TEST_QWEN4_MODEL") else {
+            return;
+        };
+        let g = infr_gguf::Gguf::open(std::path::Path::new(&path)).unwrap();
+        let c = Config::from_gguf(&g).unwrap();
+        assert_eq!((c.n_layer, c.n_layer_nextn, c.n_embd), (40, 1, 2048));
+        for fused in [false, true] {
+            let mut caps = infr_core::Capabilities::default();
+            caps.combined_gu = fused;
+            caps.embed_gather = fused;
+            caps.qwen_hc_down_inject = fused;
+            let plan = super::super::runner::cold_weight_plan(
+                &g,
+                &c,
+                &caps,
+                &infr_core::config::Config::default(),
+            )
+            .unwrap();
+            assert_eq!(plan.footprint().unwrap().expert, 26424115200);
+            assert!(plan.specs.iter().all(|s| !s.name.starts_with("blk.40.")));
+            for group in &plan.groups {
+                for name in group {
+                    let view = resolve(&c, g.tensors(), name).unwrap();
+                    let raw = g.tensor_bytes_arc(&view.source_name).unwrap();
+                    let bytes = raw
+                        .slice(view.source_offset..view.source_offset + view.info.nbytes)
+                        .unwrap();
+                    assert_eq!(bytes.len(), view.info.nbytes);
+                }
+            }
         }
     }
 

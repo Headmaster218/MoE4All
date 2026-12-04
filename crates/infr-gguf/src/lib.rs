@@ -134,6 +134,23 @@ impl AsRef<[u8]> for TensorBytes {
 }
 
 impl TensorBytes {
+    /// A checked, zero-copy byte view retaining the original shard mapping and file address.
+    /// Model loaders can split row-packed matrices without decoding or duplicating weights.
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Result<Self> {
+        if range.start > range.end || range.end > self.len {
+            return Err(Error::Loader(format!(
+                "tensor byte view {range:?} is outside {} bytes",
+                self.len
+            )));
+        }
+        Ok(Self {
+            mmap: Arc::clone(&self.mmap),
+            off: self.off + range.start,
+            len: range.end - range.start,
+            file_base: self.file_base,
+        })
+    }
+
     /// This view's `(offset, len)` in the model's concatenated file address space, for a reader
     /// that opens the files instead of using the mapping (the pager's disk tier — see
     /// [`Gguf::tensor_file_range`], which reports the same numbers by tensor name).
@@ -1089,6 +1106,41 @@ mod tests {
         f.write_all(bytes).expect("write fixture");
         f.flush().expect("flush");
         f
+    }
+
+    #[test]
+    fn tensor_byte_slice_keeps_mapping_bounds_and_file_address() {
+        let mut fixture = build_fixture();
+        let end = fixture.len();
+        fixture[end - 16..].copy_from_slice(&(0u8..16).collect::<Vec<_>>());
+        let tmp = write_temp_gguf(&fixture);
+        let gguf = Gguf::open(tmp.path()).unwrap();
+        let parent = gguf.tensor_bytes_arc("tensor0").unwrap();
+        let base = parent.file_range().0;
+        let child = parent.slice(4..12).unwrap();
+        let nested = child.slice(2..6).unwrap();
+        assert_eq!(nested.file_range(), (base + 6, 4));
+        let reversed = std::ops::Range { start: 12, end: 8 };
+        assert!(parent.slice(reversed).is_err());
+        assert!(parent.slice(0..17).is_err());
+        assert!(parent.slice(16..16).unwrap().is_empty());
+        drop(parent);
+        drop(gguf);
+        assert_eq!(nested.as_ref(), &[6, 7, 8, 9]);
+        assert_eq!(child.as_ref(), &[4, 5, 6, 7, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn tensor_byte_slice_preserves_nonzero_shard_base() {
+        let (_dir, paths) = two_shard_fixture();
+        let gguf = Gguf::open(&paths[0]).unwrap();
+        let tensor = gguf.tensors().last().unwrap();
+        let parent = gguf.tensor_bytes_arc(&tensor.name).unwrap();
+        let base = parent.file_range().0;
+        assert!(base >= std::fs::metadata(&paths[0]).unwrap().len());
+        let child = parent.slice(1..parent.len() - 1).unwrap();
+        assert_eq!(child.file_range(), (base + 1, parent.len() - 2));
+        assert_eq!(child.as_ref(), &parent[1..parent.len() - 1]);
     }
 
     // ── offline fixture test ──────────────────────────────────────────────────
