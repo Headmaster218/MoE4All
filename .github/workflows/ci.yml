@@ -130,6 +130,8 @@ jobs:
         run: bash scripts/test-submission-launchers.sh "$GITHUB_WORKSPACE"
       - name: Release promotion metadata tests
         run: python3 -m unittest discover -s scripts -p 'test_release_ci.py' -v
+      - name: Image codec source compatibility tests
+        run: python3 -m unittest discover -s scripts -p 'test_image_codecs.py' -v
       - name: Portable speech setup helper tests
         run: python3 -m unittest discover -s scripts -p 'test_convert_melotts_chinese.py' -v
       - name: Submission protocol and PR classification tests
