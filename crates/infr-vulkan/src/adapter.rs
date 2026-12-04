@@ -4408,6 +4408,8 @@ struct HcUpMixPair {
     x: TensorId,
     dst: TensorId,
     rows: usize,
+    in_f: u32,
+    n_embd: u32,
 }
 
 fn hc_up_mix_gate_unobserved(graph: &Graph, start: usize, gate: TensorId) -> bool {
@@ -4475,8 +4477,8 @@ fn hc_up_mix_at(graph: &Graph, idx: usize) -> Option<HcUpMixPair> {
         weight,
         dst: gate,
         m: rows,
-        in_f: 320,
-        out_f: 10240,
+        in_f,
+        out_f,
         w_off: 0,
     } = graph.ops.get(idx)?
     else {
@@ -4488,12 +4490,27 @@ fn hc_up_mix_at(graph: &Graph, idx: usize) -> Option<HcUpMixPair> {
         dst,
         rows: mix_rows,
         hc: 4,
-        n_embd: 2560,
+        n_embd,
     } = graph.ops.get(idx + 1)?
     else {
         return None;
     };
-    if graph.mtp_verify || !(1..=4).contains(rows) || rows != mix_rows {
+    // The generalized NR4 geometry is qualified for single-row decode.
+    // Preserve the original multirow and independent-row geometry.
+    let legacy_geometry = *in_f == 320 && *n_embd == 2560;
+    if graph.mtp_verify
+        || !(1..=4).contains(rows)
+        || rows != mix_rows
+        || (!legacy_geometry && (*rows != 1 || graph.independent_rows))
+        || *in_f == 0
+        || *in_f > 2560
+        || !in_f.is_multiple_of(32)
+        || *n_embd == 0
+        || !n_embd.is_multiple_of(4)
+        || n_embd.checked_mul(4) != Some(*out_f)
+        || *out_f < 1024
+        || *out_f >= 131072
+    {
         return None;
     }
     if gate != mix_gate
@@ -4513,6 +4530,8 @@ fn hc_up_mix_at(graph: &Graph, idx: usize) -> Option<HcUpMixPair> {
         x: *x,
         dst: *dst,
         rows: *rows as usize,
+        in_f: *in_f,
+        n_embd: *n_embd,
     })
 }
 
@@ -4540,15 +4559,17 @@ fn hc_up_mix_buffers(
 ) -> Option<()> {
     let output = resolve(scratch, bindings, pair.dst).ok()?;
 
-    // The unfused scratch plan may recycle the final-read low row for Mix's output.
-    // A fused dispatch extends that read: only disjoint physical views are eligible.
+    let in_f = pair.in_f as usize;
+    let n_embd = pair.n_embd as usize;
+    let wide = n_embd * 4;
+    // Fusion extends the low row's last read through Mix.
     for (id, bytes) in [
-        (pair.low, pair.rows * 320 * 4),
-        (pair.x, pair.rows * 10240 * 4),
-        (pair.weight, 10240 * 320 / 32 * 34),
+        (pair.low, pair.rows * in_f * 4),
+        (pair.x, pair.rows * wide * 4),
+        (pair.weight, wide * (in_f / 32) * 34),
     ] {
         let buffer = resolve(scratch, bindings, id).ok()?;
-        if !physical_views_disjoint(output, pair.rows * 2560 * 4, buffer, bytes) {
+        if !physical_views_disjoint(output, pair.rows * n_embd * 4, buffer, bytes) {
             return None;
         }
     }
@@ -4774,6 +4795,7 @@ fn lower_op(
                 r(pair.x)?,
                 r(pair.dst)?,
                 pair.rows,
+                (pair.in_f, pair.n_embd),
             );
             return Ok(());
         }

@@ -738,6 +738,7 @@ fn hc_up_mix_multirow_contract() {
                         x.as_ref(),
                         destination.as_ref(),
                         rows,
+                        (320, 2560),
                     );
                 }
             }

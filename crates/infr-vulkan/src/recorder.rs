@@ -6709,16 +6709,6 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    pub(crate) fn qwen_hc_up_mix(
-        &self,
-        low: &dyn Buffer,
-        weight: &dyn Buffer,
-        x: &dyn Buffer,
-        dst: &dyn Buffer,
-    ) {
-        self.qwen_hc_up_mix_rows(low, weight, x, dst, 1);
-    }
-
     pub(crate) fn qwen_hc_up_mix_rows(
         &self,
         low: &dyn Buffer,
@@ -6726,10 +6716,11 @@ impl<'a> Recorder<'a> {
         x: &dyn Buffer,
         dst: &dyn Buffer,
         rows: usize,
+        (in_f, n_embd): (u32, u32),
     ) {
         assert!((1..=8).contains(&rows));
         let addr = weight.device_addr().expect("fixed HC up weight address");
-        let pc = [320, 2560, addr as u32, (addr >> 32) as u32];
+        let pc = [in_f, n_embd, addr as u32, (addr >> 32) as u32];
         let kernel = self.kernel_sg(
             if rows == 1 {
                 "qwen_hc_up_mix_e14_wave32"
@@ -6750,7 +6741,7 @@ impl<'a> Recorder<'a> {
             &[Self::vkb(low), Self::vkb(x), Self::vkb(dst)],
             1,
             bytemuck::cast_slice(&pc),
-            640,
+            n_embd.div_ceil(4),
             rows as u32,
             1,
         );

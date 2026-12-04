@@ -15,6 +15,7 @@ const FUSED: &str = "qwen_hc_up_mix_e14_wave32";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
     Eligible,
+    Qwen4Eligible,
     LowDstAlias,
     XDstAlias,
     WeightDstAlias,
@@ -37,10 +38,19 @@ enum Case {
 }
 
 impl Case {
+    fn geometry(self) -> (usize, usize) {
+        if self == Self::Qwen4Eligible {
+            (256, 2048)
+        } else {
+            (K, N)
+        }
+    }
+
     fn fuses(self) -> bool {
         matches!(
             self,
             Self::Eligible
+                | Self::Qwen4Eligible
                 | Self::Multirow
                 | Self::IndependentRows
                 | Self::GateFullCopy
@@ -75,38 +85,40 @@ struct ContractGraph {
 }
 
 fn contract_graph(case: Case) -> ContractGraph {
+    let (k, n) = case.geometry();
+    let wide = n * 4;
     let rows = if case == Case::Multirow { 2 } else { 1 };
     let mut graph = Graph::new();
     let f32d = |n| TensorDesc::new(vec![n], DType::F32);
-    let low = graph.input(f32d(rows * K));
-    let x = graph.input(f32d(rows * WIDE));
+    let low = graph.input(f32d(rows * k));
+    let x = graph.input(f32d(rows * wide));
     let dtype = if case == Case::F32Weight {
         DType::F32
     } else {
         DType::Q8_0
     };
-    let desc = TensorDesc::new(vec![WIDE, K], dtype);
+    let desc = TensorDesc::new(vec![wide, k], dtype);
     let weight = if case == Case::WeightInput {
         graph.input(desc)
     } else {
         graph.weight(desc)
     };
     let gate = if case == Case::ExternalGate {
-        graph.output(f32d(rows * WIDE))
+        graph.output(f32d(rows * wide))
     } else {
-        graph.internal(f32d(rows * WIDE))
+        graph.internal(f32d(rows * wide))
     };
-    let dst = graph.output(f32d(rows * N));
+    let dst = graph.output(f32d(rows * n));
     let side = (matches!(case, Case::InterveningReader | Case::LaterReader)
         || case.rewrites_gate())
-    .then(|| graph.output(f32d(rows * WIDE)));
+    .then(|| graph.output(f32d(rows * wide)));
     graph.push(Op::Linear {
         x: low,
         weight,
         dst: gate,
         m: rows as u32,
-        in_f: K as u32,
-        out_f: WIDE as u32,
+        in_f: k as u32,
+        out_f: wide as u32,
         w_off: 0,
     });
     let copy = side.map(|dst| Op::Copy {
@@ -114,7 +126,7 @@ fn contract_graph(case: Case) -> ContractGraph {
         src_off: 0,
         dst,
         dst_off: 0,
-        n: (rows * WIDE) as u32,
+        n: (rows * wide) as u32,
     });
     if case == Case::InterveningReader {
         graph.push(copy.clone().unwrap());
@@ -125,22 +137,22 @@ fn contract_graph(case: Case) -> ContractGraph {
         dst,
         rows: rows as u32,
         hc: 4,
-        n_embd: N as u32,
+        n_embd: n as u32,
     });
     if case.rewrites_gate() {
         let write = match case {
             Case::GateStridedPartial | Case::GateFullStrided => Op::CopyStrided {
                 src: x,
                 src_off: 0,
-                src_stride: (WIDE / 2) as u32,
+                src_stride: (wide / 2) as u32,
                 dst: gate,
                 dst_off: 0,
-                dst_stride: (WIDE / 2) as u32,
+                dst_stride: (wide / 2) as u32,
                 rows: 2,
                 n: if case == Case::GateFullStrided {
-                    (WIDE / 2) as u32
+                    (wide / 2) as u32
                 } else {
-                    (WIDE / 4) as u32
+                    (wide / 4) as u32
                 },
             },
             _ => Op::Copy {
@@ -148,12 +160,12 @@ fn contract_graph(case: Case) -> ContractGraph {
                 src_off: 0,
                 dst: gate,
                 dst_off: if case == Case::GateSuffixWrite {
-                    (WIDE - 1) as u32
+                    (wide - 1) as u32
                 } else {
                     0
                 },
                 n: if case == Case::GateFullCopy {
-                    WIDE as u32
+                    wide as u32
                 } else {
                     1
                 },
@@ -166,7 +178,7 @@ fn contract_graph(case: Case) -> ContractGraph {
                 src_off: 0,
                 dst: gate,
                 dst_off: 0,
-                n: WIDE as u32,
+                n: wide as u32,
             });
         }
         graph.push(copy.unwrap());
@@ -210,9 +222,9 @@ fn signal(n: usize, seed: u32) -> Vec<u8> {
     bytemuck::cast_slice(&values).to_vec()
 }
 
-fn q8(seed: u32) -> Vec<u8> {
+fn q8(seed: u32, elements: usize) -> Vec<u8> {
     let scales = [0u16, 0x8000, 0x1400, 0x9400, 0x1800, 0x9800, 0x1c00, 0x9c00];
-    let mut data = vec![0u8; WIDE * K / 32 * 34];
+    let mut data = vec![0u8; elements / 32 * 34];
     for (b, block) in data.chunks_exact_mut(34).enumerate() {
         block[..2].copy_from_slice(&scales[(b + seed as usize) % scales.len()].to_le_bytes());
         for (j, v) in block[2..].iter_mut().enumerate() {
@@ -294,6 +306,8 @@ fn exact(got: &[u32], expected: &[u32], case: Case, output: usize) {
 }
 
 fn run_case(be: &mut VulkanBackend, case: Case, seed: u32) -> Vec<u32> {
+    let (k, n) = case.geometry();
+    let wide = n * 4;
     let c = contract_graph(case);
     let fused_name = if c.rows == 1 {
         FUSED
@@ -301,32 +315,32 @@ fn run_case(be: &mut VulkanBackend, case: Case, seed: u32) -> Vec<u32> {
         "qwen_hc_up_mix_rows_wave32"
     };
     let weight = if case == Case::F32Weight {
-        signal(WIDE * K, seed ^ 55)
+        signal(wide * k, seed ^ 55)
     } else {
-        q8(seed)
+        q8(seed, wide * k)
     };
     let low_len = if case == Case::LowDstAlias {
-        c.rows * N
+        c.rows * n
     } else {
-        c.rows * K
+        c.rows * k
     };
     let data = [
         Data::new(be, signal(low_len, seed), true),
-        Data::new(be, signal(c.rows * WIDE, seed ^ 23), true),
+        Data::new(be, signal(c.rows * wide, seed ^ 23), true),
         Data::new(be, weight, true),
         Data::new(
             be,
-            bytemuck::cast_slice(&vec![0x7fc0_1234u32; c.rows * N]).to_vec(),
+            bytemuck::cast_slice(&vec![0x7fc0_1234u32; c.rows * n]).to_vec(),
             case != Case::NoOutputAddress,
         ),
         Data::new(
             be,
-            bytemuck::cast_slice(&vec![0x7fc0_5678u32; c.rows * WIDE]).to_vec(),
+            bytemuck::cast_slice(&vec![0x7fc0_5678u32; c.rows * wide]).to_vec(),
             true,
         ),
         Data::new(
             be,
-            bytemuck::cast_slice(&vec![0x7fc0_9abcu32; c.rows * WIDE]).to_vec(),
+            bytemuck::cast_slice(&vec![0x7fc0_9abcu32; c.rows * wide]).to_vec(),
             true,
         ),
     ];
@@ -410,7 +424,7 @@ fn run_case(be: &mut VulkanBackend, case: Case, seed: u32) -> Vec<u32> {
         for input in &data {
             input.check_guard(be);
         }
-        let out_bytes = c.rows * N * 4;
+        let out_bytes = c.rows * n * 4;
         let mut untouched = [0u8; GUARD * 4];
         be.download_range(output, out_bytes, &mut untouched)
             .unwrap();
@@ -419,12 +433,12 @@ fn run_case(be: &mut VulkanBackend, case: Case, seed: u32) -> Vec<u32> {
             &data[out_index].initial[out_bytes..out_bytes + GUARD * 4],
             "write past logical output in {case:?}"
         );
-        let mut reads = vec![(output, c.rows * N)];
+        let mut reads = vec![(output, c.rows * n)];
         if case == Case::ExternalGate {
-            reads.push((data[4].buffer.as_ref(), c.rows * WIDE));
+            reads.push((data[4].buffer.as_ref(), c.rows * wide));
         }
         if c.side.is_some() {
-            reads.push((data[5].buffer.as_ref(), c.rows * WIDE));
+            reads.push((data[5].buffer.as_ref(), c.rows * wide));
         }
         let got: Vec<Vec<u32>> = reads
             .into_iter()
@@ -451,8 +465,10 @@ fn backend() -> VulkanBackend {
     let mut cfg = (*VulkanBackend::cfg_from_env().unwrap()).clone();
     cfg.kernels.vulkan.hc_up_mix = false;
     cfg.kernels.vulkan.gemv.q8_wave32 = Some(true);
-    let be =
-        VulkanBackend::new_with(Arc::new(cfg)).expect("HC graph contract requires the parent GPU");
+    let index = std::env::var("MOE4ALL_TEST_VULKAN_DEVICE")
+        .map_or(0, |index| index.parse().expect("GPU index"));
+    let be = VulkanBackend::new_on_with(index, Arc::new(cfg))
+        .expect("HC graph contract requires the selected GPU");
     assert!(
         be.caps().name.contains("7900 XTX"),
         "wrong adapter: {}",
@@ -466,16 +482,49 @@ fn backend() -> VulkanBackend {
 fn hc_up_mix_graph_fixture_shapes() {
     for case in [
         Case::Eligible,
+        Case::Qwen4Eligible,
         Case::Multirow,
         Case::F32Weight,
         Case::ExternalGate,
     ] {
         let c = contract_graph(case);
-        assert_eq!(c.graph.desc(c.low).numel(), c.rows * K);
-        assert_eq!(c.graph.desc(c.x).numel(), c.rows * WIDE);
-        assert_eq!(c.graph.desc(c.weight).numel(), WIDE * K);
-        assert_eq!(c.graph.desc(c.dst).numel(), c.rows * N);
+        let (k, n) = case.geometry();
+        assert_eq!(c.graph.desc(c.low).numel(), c.rows * k);
+        assert_eq!(c.graph.desc(c.x).numel(), c.rows * 4 * n);
+        assert_eq!(c.graph.desc(c.weight).numel(), 4 * n * k);
+        assert_eq!(c.graph.desc(c.dst).numel(), c.rows * n);
         assert_ne!(c.low, c.dst);
+    }
+}
+
+#[test]
+fn hc_up_mix_accepts_nr4_geometry_and_rejects_incompatible_shapes() {
+    for case in [Case::Eligible, Case::Qwen4Eligible] {
+        let c = contract_graph(case);
+        let pair = hc_up_mix_at(&c.graph, 0).expect("four-stream Q8 up/mix");
+        let (k, n) = case.geometry();
+        assert_eq!((pair.in_f as usize, pair.n_embd as usize), (k, n));
+    }
+    for k in [0, 255, 2561] {
+        let mut c = contract_graph(Case::Qwen4Eligible);
+        if let Op::Linear { in_f, .. } = &mut c.graph.ops[0] {
+            *in_f = k;
+        }
+        assert!(hc_up_mix_at(&c.graph, 0).is_none());
+    }
+    let mut c = contract_graph(Case::Qwen4Eligible);
+    if let Op::QwenHcMix { n_embd, .. } = &mut c.graph.ops[1] {
+        *n_embd = 2049;
+    }
+    assert!(hc_up_mix_at(&c.graph, 0).is_none());
+}
+
+#[test]
+#[ignore = "requires selected Vulkan device; compares split/fused Qwen4 geometry bitwise"]
+fn hc_up_mix_qwen4_graph_exact() {
+    let mut be = backend();
+    for seed in [0, 19, 37] {
+        run_case(&mut be, Case::Qwen4Eligible, seed);
     }
 }
 
