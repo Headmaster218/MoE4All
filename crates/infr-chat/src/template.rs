@@ -82,6 +82,87 @@ fn invalid_input_error(message: impl Into<String>) -> minijinja::Error {
         .with_source(TemplateInputError)
 }
 
+/// HF's generation blocks annotate assistant-token masks; inference renders their body normally.
+/// Map them to transparent blocks, preserving whitespace control. Skip quoted expressions,
+/// comments and raw bodies so text that merely mentions a tag is never rewritten.
+fn inference_template(source: &str) -> String {
+    let mut output = String::with_capacity(source.len());
+    let mut cursor = 0;
+    let mut raw = false;
+    while let Some(relative) = source[cursor..].find('{') {
+        let start = cursor + relative;
+        output.push_str(&source[cursor..start]);
+        let (close, quoted) = match source.as_bytes().get(start + 1) {
+            Some(b'%') => ("%}", !raw),
+            Some(b'{') if !raw => ("}}", true),
+            Some(b'#') if !raw => ("#}", false),
+            _ => {
+                output.push('{');
+                cursor = start + 1;
+                continue;
+            }
+        };
+        let mut end = start + 2;
+        let mut quote = None;
+        let bytes = source.as_bytes();
+        while end + 1 < bytes.len() {
+            if let Some(q) = quote {
+                if bytes[end] == b'\\' {
+                    end += 2;
+                    continue;
+                }
+                if bytes[end] == q {
+                    quote = None;
+                }
+            } else if bytes[end..].starts_with(close.as_bytes()) {
+                break;
+            } else if quoted && matches!(bytes[end], b'\'' | b'"') {
+                quote = Some(bytes[end]);
+            }
+            end += 1;
+        }
+        if end + 1 >= bytes.len() {
+            output.push_str(&source[start..]);
+            return output; // Let MiniJinja report the original malformed tag.
+        }
+        let body = &source[start + 2..end];
+        let tag = body.trim().trim_matches(['-', '+']).trim();
+        if raw && tag != "endraw" {
+            // Raw text can contain an unmatched tag opener before its real endraw marker.
+            output.push('{');
+            cursor = start + 1;
+            continue;
+        }
+        let replacement = if close == "%}" {
+            match (raw, tag) {
+                (false, "raw") => {
+                    raw = true;
+                    None
+                }
+                (true, "endraw") => {
+                    raw = false;
+                    None
+                }
+                (false, "generation") => Some(("generation", "if true")),
+                (false, "endgeneration") => Some(("endgeneration", "endif")),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        output.push_str(&source[start..start + 2]);
+        if let Some((from, to)) = replacement {
+            output.push_str(&body.replacen(from, to, 1));
+        } else {
+            output.push_str(body);
+        }
+        output.push_str(close);
+        cursor = end + 2;
+    }
+    output.push_str(&source[cursor..]);
+    output
+}
+
 /// Build a minijinja `Environment` with the full infr jinja surface (pycompat, `raise_exception`,
 /// `strftime_now`, `tojson` with `indent=`), a [`CHAT_TEMPLATE_FUEL`] execution bound, and the
 /// given chat template compiled under `"chat"`.
@@ -132,7 +213,7 @@ fn build_env(template: &str) -> Result<minijinja::Environment<'static>, minijinj
             Ok(out.unwrap_or_else(|| "null".to_owned()))
         },
     );
-    env.add_template_owned("chat", template.to_owned())?;
+    env.add_template_owned("chat", inference_template(template))?;
     Ok(env)
 }
 
@@ -576,6 +657,46 @@ pub fn render_chat_user(
 #[cfg(test)]
 mod template_tests {
     use super::*;
+
+    #[test]
+    fn generation_annotations_render_the_same_body_and_whitespace() {
+        for (source, expected) in [
+            ("A {% generation %}B{{ 2 }}{% endgeneration %} C", "A B2 C"),
+            (
+                "A \n{%- generation -%}\n B \n{%- endgeneration -%}\n C",
+                "ABC",
+            ),
+            (
+                "{% for n in [1, 2] %}{% generation %}{{ n }}{% endgeneration %}{% endfor %}",
+                "12",
+            ),
+        ] {
+            let env = build_env(source).unwrap();
+            assert_eq!(
+                env.get_template("chat").unwrap().render(()).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn generation_text_in_strings_comments_and_raw_blocks_is_unchanged() {
+        let source = "{{ '{% generation %}' }}{# {% generation %} #}{% raw %}{% generation %}{% endgeneration %}{% endraw %}";
+        assert_eq!(inference_template(source), source);
+        let env = build_env(source).unwrap();
+        assert_eq!(
+            env.get_template("chat").unwrap().render(()).unwrap(),
+            "{% generation %}{% generation %}{% endgeneration %}"
+        );
+        assert!(build_env("{% generation nope %}").is_err());
+        let source =
+            "{% raw %}{% unfinished '中文 {% endraw %}{% generation %}好{% endgeneration %}";
+        let env = build_env(source).unwrap();
+        assert_eq!(
+            env.get_template("chat").unwrap().render(()).unwrap(),
+            "{% unfinished '中文 好"
+        );
+    }
 
     #[test]
     fn qwen35_prompt_effort_is_model_scoped_and_preserves_defaults() {
