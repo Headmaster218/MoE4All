@@ -29,6 +29,8 @@
 - **1.3.0 · Qwen3.6 35B 5.91bpw**: **154.6 tok/s** with one stream and **248.3 tok/s** aggregate with four streams at 6K context.
 - **Previously measured Qwen3.8 Flash-Next 4.27bpw**: **50.44 tok/s** with one stream and **71.20 tok/s** aggregate with three streams at 30K context.
 
+- **1.4.0 · Qwen4 35B Q6_K_XL (XTX 24 GB + 128 GB DDR4)**: Text and vision tested; **118.1 tok/s** with one stream and **206.0 tok/s** aggregate with four streams at 6K context; **46.1 tok/s** with one stream at 512K.
+
 [See test conditions and full results ↓](#measured-performance)
 
 MoE4All is a lightweight local inference engine. VRAM, RAM and SSD work together to run MoE models far larger than VRAM, with computation on the GPU. Extract the program, prepare a model, and start chatting locally or serving an API.
@@ -190,6 +192,22 @@ Exclude the first 512 warmup tokens per stream, then measure 1,024 tokens in seg
 | 150K | Decode x2 | 72.4 | 70.8 | 68.4 | 70.5 |
 | 150K | Decode x3 | 76.5 | 79.5 | 78.0 | 78.0 |
 | 150K | Decode x4 | 80.3 | 80.9 | 81.8 | 81.0 |
+
+</details>
+
+<details>
+<summary>Expand the Qwen4 35B context and concurrency test matrix</summary>
+
+Model: `Qwen4-35B-A3B-UD-Q6_K_XL`, using the adaptation based on 1.3.0. This run used 128 GiB DDR4 and one XTX without display output; other hardware and resource settings are as above. Each context was prefilled once, with KV reused across concurrency tests; PLE was warmed through a read-only mmap. Decode warmup and measurement lengths are as above.
+
+| Context | Prefill | Decode x1 | Decode x2 | Decode x3 | Decode x4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 6K | 2,083.5 | 118.1 | 157.2 | 185.6 | 206.0 |
+| 30K | 1,964.6 | 116.6 | 157.7 | 182.5 | 200.0 |
+| 150K | 1,790.3 | 101.4 | 98.8 | 115.4 | 113.5 |
+| 512K | 1,076.4 | 46.1 | 46.3 | — | — |
+
+Three and four streams at 512K exceeded this machine's VRAM budget and were not measured (`—`).
 
 </details>
 
