@@ -15002,6 +15002,7 @@ fn generate_dense_backend_inner(
     struct PreparedSerialDecodePlans {
         first: Option<(Box<dyn Plan>, DecodeHandles)>,
         main: (Box<dyn Plan>, DecodeHandles),
+        full_graph: bool,
     }
     let mut retained_decode: Option<(Box<dyn Plan>, DecodeHandles, bool, bool)> = None;
     let prepare_ahead = ro.is_none()
@@ -15010,12 +15011,30 @@ fn generate_dense_backend_inner(
         && max_new > 1;
     let command_ahead =
         prepare_ahead && ec.device.decode_command_ahead && be.supports_execution_lookahead();
+    let captures_hidden = h_out.is_some();
+    let serial_full_graph = |shape: Shape| {
+        c.qwen4exp
+            && shape.gpu_embed_tok
+            && resident_full_graph_decode(
+                c,
+                ec,
+                be.name(),
+                1,
+                0,
+                shape.want_h || captures_hidden,
+                mm.is_some(),
+                shape.pos + 1,
+            )
+    };
     // Only immutable graph metadata reaches this closure: no bindings, buffers or token history.
     let prepare_decode_plan =
         |shape: Shape, first: bool| -> AResult<(Box<dyn Plan>, DecodeHandles)> {
-            let span = c
-                .qwen4exp
-                .then_some(if first { 0..1 } else { 1..c.n_layer });
+            let full_graph = serial_full_graph(shape);
+            let span = c.qwen4exp.then_some(if first {
+                0..1
+            } else {
+                usize::from(!full_graph)..c.n_layer
+            });
             let (mut g, h) = build(
                 1,
                 shape.pos,
@@ -15026,7 +15045,7 @@ fn generate_dense_backend_inner(
                 !first && shape.want_h,
                 !first && gpu_argmax,
                 !first && gpu_sample,
-                (!c.qwen4exp || first) && shape.gpu_embed_tok,
+                (!c.qwen4exp || first || full_graph) && shape.gpu_embed_tok,
                 false, // mtp_verify: ordinary per-token decode
                 false, // independent_rows: ordinary single-session decode
                 None,
@@ -15042,7 +15061,8 @@ fn generate_dense_backend_inner(
             Ok((plan, h))
         };
     let prepare_decode_plans = |shape: Shape| -> AResult<PreparedSerialDecodePlans> {
-        let first = if c.qwen4exp {
+        let full_graph = serial_full_graph(shape);
+        let first = if c.qwen4exp && !full_graph {
             Some(prepare_decode_plan(shape, true)?)
         } else {
             None
@@ -15050,6 +15070,7 @@ fn generate_dense_backend_inner(
         Ok(PreparedSerialDecodePlans {
             first,
             main: prepare_decode_plan(shape, false)?,
+            full_graph,
         })
     };
     infr_core::step_pipeline::with_step_preparation(
@@ -15472,11 +15493,12 @@ fn generate_dense_backend_inner(
                                 bind_step_input(
                                     &mut bindings,
                                     handles,
-                                    shape.gpu_embed_tok && (!c.qwen4exp || is_first),
+                                    shape.gpu_embed_tok
+                                        && (!c.qwen4exp || is_first || candidate.full_graph),
                                     dec_ids_buf.as_ref(),
                                     hidden_buf.as_ref(),
                                 );
-                                if is_first {
+                                if is_first || candidate.full_graph {
                                     bindings.bind(handles.hidden, hidden_buf.as_ref());
                                 }
                                 bindings.bind(handles.positions, pos_buf.as_ref());
@@ -15569,42 +15591,56 @@ fn generate_dense_backend_inner(
                     be.execute(plan.as_ref(), b).map_err(|e| anyhow!("{e}"))?;
                     exec_el = t_exec.elapsed();
                 } else if c.qwen4exp {
-                    // Start the mmap/SSD PLE gather before layer 0. The first GPU plan initializes the
-                    // four-stream residual and executes layer 0 while this CPU worker hashes/dequants the
-                    // 16 selected rows; the second plan starts at the PLE-bearing layer 1.
-                    let (plan0, h0) = match prepared.as_mut().and_then(|plans| plans.first.take()) {
-                        Some(first) => first,
-                        None => prepare_decode_plan(shape, true)?,
+                    // Use the same full-graph admission as the token-row service. Ineligible
+                    // steps retain the L0/PLE split; full graphs consume PLE before submitting.
+                    let full_graph = serial_full_graph(shape);
+                    if prepared
+                        .as_ref()
+                        .is_some_and(|plans| plans.full_graph != full_graph)
+                    {
+                        return Err(anyhow!(
+                            "prepared serial Decode graph mode changed unexpectedly"
+                        ));
+                    }
+                    let first_layer = if full_graph {
+                        None
+                    } else {
+                        let (plan0, h0) =
+                            match prepared.as_mut().and_then(|plans| plans.first.take()) {
+                                Some(first) => first,
+                                None => prepare_decode_plan(shape, true)?,
+                            };
+                        let mut b0 = Bindings::new();
+                        if let Some(ids) = h0.tok_ids {
+                            b0.bind(ids, dec_ids_buf.as_ref());
+                        }
+                        // Partial spans expose hidden even when EmbedGather writes it.
+                        b0.bind(h0.hidden, hidden_buf.as_ref());
+                        b0.bind(h0.positions, pos_buf.as_ref());
+                        if let (Some(id), Some(buf)) = (h0.image_rows, &pos4_buf) {
+                            b0.bind(id, buf.as_ref());
+                        }
+                        if let (Some(id), Some(buf)) = (h0.positions4, &pos4_buf) {
+                            b0.bind(id, buf.as_ref());
+                        }
+                        bind_layer_io(
+                            &mut b0,
+                            &h0,
+                            c.n_layer,
+                            rf_buf,
+                            yff_buf,
+                            &kbufs[..],
+                            &vbufs[..],
+                            &qsa_kbufs[..],
+                            &qsa_cbufs[..],
+                            &mrope_history_buf,
+                            &wbufs[..],
+                            qwen_wide_buf,
+                            ple_embd_buf,
+                            ple_state_buf,
+                        );
+                        Some((plan0, b0))
                     };
-                    let mut b0 = Bindings::new();
-                    if let Some(ids) = h0.tok_ids {
-                        b0.bind(ids, dec_ids_buf.as_ref());
-                    }
-                    // A partial span exposes hidden as an Input even when EmbedGather writes it.
-                    b0.bind(h0.hidden, hidden_buf.as_ref());
-                    b0.bind(h0.positions, pos_buf.as_ref());
-                    if let (Some(id), Some(buf)) = (h0.image_rows, &pos4_buf) {
-                        b0.bind(id, buf.as_ref());
-                    }
-                    if let (Some(id), Some(buf)) = (h0.positions4, &pos4_buf) {
-                        b0.bind(id, buf.as_ref());
-                    }
-                    bind_layer_io(
-                        &mut b0,
-                        &h0,
-                        c.n_layer,
-                        rf_buf,
-                        yff_buf,
-                        &kbufs[..],
-                        &vbufs[..],
-                        &qsa_kbufs[..],
-                        &qsa_cbufs[..],
-                        &mrope_history_buf,
-                        &wbufs[..],
-                        qwen_wide_buf,
-                        ple_embd_buf,
-                        ple_state_buf,
-                    );
                     let ple_buf = ple_embd_buf
                         .as_ref()
                         .ok_or_else(|| anyhow!("qwen4exp session has no PLE staging buffer"))?;
@@ -15615,6 +15651,9 @@ fn generate_dense_backend_inner(
                         None => prepare_decode_plan(shape, false)?,
                     };
                     let mut b1 = Bindings::new();
+                    if let Some(ids) = h1.tok_ids {
+                        b1.bind(ids, dec_ids_buf.as_ref());
+                    }
                     b1.bind(h1.hidden, hidden_buf.as_ref());
                     b1.bind(h1.positions, pos_buf.as_ref());
                     if let (Some(id), Some(buf)) = (h1.image_rows, &pos4_buf) {
@@ -15662,11 +15701,13 @@ fn generate_dense_backend_inner(
                     let mut ple_ticket = ple_ticket;
                     let mut layer0_started = None;
                     let mut input_ready = |stage| -> infr_core::error::Result<()> {
-                        if stage == 0 {
+                        if first_layer.is_some() && stage == 0 {
                             layer0_started = Some(std::time::Instant::now());
                             return Ok(());
                         }
-                        layer0_el = layer0_started.expect("L0 started before PLE").elapsed();
+                        if let Some(started) = layer0_started {
+                            layer0_el = started.elapsed();
+                        }
                         let ple_started = std::time::Instant::now();
                         let result = (|| -> AResult<()> {
                             let wait_span = infr_core::timeline::span("PLE_wait");
@@ -15700,14 +15741,20 @@ fn generate_dense_backend_inner(
                     };
                     let t_exec = std::time::Instant::now();
                     let main = ExecutionStage::new(plan1.as_ref(), &b1);
-                    let main = if !ec.spec.mtp && h_out.is_none() && mtp_prefill_sink.is_none() {
+                    let main = if first_layer.is_some()
+                        && !ec.spec.mtp
+                        && h_out.is_none()
+                        && mtp_prefill_sink.is_none()
+                    {
                         main.with_independent_host_inputs(h1.ple_embd.as_slice())
                     } else {
                         main
                     };
                     execute_decode(
                         main,
-                        Some(ExecutionStage::new(plan0.as_ref(), &b0)),
+                        first_layer
+                            .as_ref()
+                            .map(|(plan, bindings)| ExecutionStage::new(plan.as_ref(), bindings)),
                         &mut input_ready,
                     )?;
                     exec_el = t_exec.elapsed().saturating_sub(ple_el);
