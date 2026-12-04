@@ -54,8 +54,8 @@ fn parse_merges(arr: &[MetaValue]) -> Vec<(String, String)> {
 /// Register `tokenizer.ggml.token_type` 3 (CONTROL) and 4 (USER_DEFINED) tokens on `tok`, matching
 /// HF: control tokens are SPECIAL (`AddedToken::from(s, true)`), user-defined ones are normal added
 /// tokens. Both encode atomically; only the special ones are dropped by
-/// `decode(.., skip_special=true)`, which is why `<think>`/`</think>` (type 4) must NOT be special —
-/// the reasoning block has to stay visible in the output for the reasoning split to find it.
+/// `decode(.., skip_special=true)`. Generated chat text instead uses [`crate::decode_output`],
+/// which also preserves protocol delimiters marked CONTROL by newer tokenizers such as Qwen4.
 ///
 /// Absent `token_type` ⇒ nothing to register. The empty-vec guards are kept because `add_tokens` /
 /// `add_special_tokens` on an empty slice still bump the tokenizer's added-vocab bookkeeping, and
@@ -430,6 +430,51 @@ mod tokenizer_tests {
             let expected = reference.encode(text, false).unwrap();
             assert_eq!(actual.get_ids(), expected.get_ids(), "{text:?}");
             assert_eq!(ours.decode(actual.get_ids(), false).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn qwen4_real_output_protocol_survives_both_tokenizer_sources() {
+        let (Ok(gguf), Ok(sidecar)) = (
+            std::env::var("MOE4ALL_TEST_QWEN4_GGUF"),
+            std::env::var("MOE4ALL_TEST_QWEN4_TOKENIZER_JSON"),
+        ) else {
+            return;
+        };
+        let g = Gguf::open(std::path::Path::new(&gguf)).unwrap();
+        for tokenizer in [
+            build_tokenizer(&g).unwrap(),
+            Tokenizer::from_file(sidecar).unwrap(),
+        ] {
+            let text = "<think>check</think><tool_call><function=test><parameter=value>42</parameter></function></tool_call>";
+            let ids = tokenizer.encode(text, false).unwrap();
+            // Reproduce the production bug without inference: ordinary skip-special decoding
+            // loses both the reasoning close and the tool envelope in the published Qwen4 vocab.
+            let legacy = tokenizer.decode(ids.get_ids(), true).unwrap();
+            assert!(!legacy.contains("</think>"));
+            assert!(!legacy.contains("<tool_call>"));
+            let decoded = crate::decode_output(&tokenizer, ids.get_ids()).unwrap();
+            assert_eq!(decoded, text);
+            let (reasoning, content) = infr_chat::split_reasoning(&decoded);
+            let (clean, calls) = infr_chat::parse_any_tool_calls(&content);
+            assert_eq!(reasoning, "check");
+            assert!(clean.is_empty());
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "test");
+            assert_eq!(calls[0].arguments, serde_json::json!({"value": 42}));
+            for marker in ["<think>", "</think>", "<tool_call>", "</tool_call>"] {
+                let id = tokenizer.token_to_id(marker).unwrap();
+                assert_eq!(tokenizer.encode(marker, false).unwrap().get_ids(), [id]);
+            }
+            for marker in [
+                "<|im_start|>",
+                "<|im_end|>",
+                "<|endoftext|>",
+                "<|image_pad|>",
+            ] {
+                let id = tokenizer.token_to_id(marker).unwrap();
+                assert_eq!(crate::decode_output(&tokenizer, &[id]).unwrap(), "");
+            }
         }
     }
 

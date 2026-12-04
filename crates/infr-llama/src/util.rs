@@ -4,7 +4,7 @@ use crate::*;
 use anyhow::{anyhow, Result};
 use infr_core::WeightSource;
 use infr_gguf::Gguf;
-use tokenizers::{DecoderWrapper, Tokenizer};
+use tokenizers::{Decoder, DecoderWrapper, Tokenizer};
 
 /// Qwen2/Qwen3 pre-tokenizer regex (same string the HF `tokenizer.json` uses) — applied via a
 /// Split before ByteLevel. Differs from the default GPT-2 ByteLevel regex (punctuation/number runs),
@@ -91,6 +91,26 @@ pub(crate) fn build_per_layer_embd(g: &Gguf, cfg: &Config) -> Result<Option<PerL
     }))
 }
 
+/// Decode generated text without dropping syntax needed by the chat parsers. HF/GGUF tokenizers
+/// disagree on whether reasoning/tool delimiters are special (Qwen4 marks both as CONTROL).
+/// Match Tokenizer::decode(skip_special=true) for everything else, keeping its decoder and
+/// unknown-ID behavior. The tokenizer itself is untouched, so encoding and grammar IDs stay exact.
+pub(crate) fn decode_output(tokenizer: &Tokenizer, ids: &[u32]) -> tokenizers::Result<String> {
+    let added = tokenizer.get_added_vocabulary();
+    let tokens = ids
+        .iter()
+        .filter_map(|&id| {
+            tokenizer.id_to_token(id).filter(|token| {
+                !added.is_special_token(token) || infr_chat::is_output_protocol_token(token)
+            })
+        })
+        .collect();
+    match tokenizer.get_decoder() {
+        Some(decoder) => decoder.decode(tokens),
+        None => Ok(tokens.join(" ")),
+    }
+}
+
 /// UTF-8-safe streaming detokenizer: appends `id` to `acc` and emits the newly-completed suffix
 /// past `printed`, holding back a trailing replacement character until it completes. Pure
 /// ByteLevel decoders discard fully emitted history; contextual decoders retain it.
@@ -138,7 +158,7 @@ fn emit_decoded_suffix(
     on_piece: &mut impl FnMut(&str),
 ) {
     let decode_span = infr_core::timeline::span("token_detokenize");
-    let decoded = tokenizer.decode(acc, true);
+    let decoded = decode_output(tokenizer, acc);
     drop(decode_span);
     if let Ok(full) = decoded {
         if !full.ends_with('\u{FFFD}') && full.len() > *printed && full.is_char_boundary(*printed) {

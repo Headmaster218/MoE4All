@@ -1103,15 +1103,12 @@ impl SeamModel {
         Ok(ctx)
     }
 
-    /// Detokenize ids back to text (`encode`'s twin, `skip_special_tokens=true` — matches
-    /// [`crate::stream_token`]'s convention so a thinking model's `<|channel>thought`/`<channel|>`
-    /// markers, which aren't in the tokenizer's added-specials set, still come through as text) —
+    /// Detokenize ids back to text (`encode`'s twin). Like [`crate::stream_token`], preserve chat
+    /// protocol syntax even when it is marked special, while filtering other special tokens —
     /// for callers that drive a decode loop directly on token ids (the diffusion decode loop's own
     /// tests) instead of through one of the `generate_*` string-in/string-out helpers.
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
-        self.tokenizer
-            .decode(ids, true)
-            .map_err(|e| anyhow!("decode: {e}"))
+        crate::decode_output(&self.tokenizer, ids).map_err(|e| anyhow!("decode: {e}"))
     }
 
     /// DiffusionGemma Phase-1 validation: a causal prefill of `tokens` on the CPU reference
@@ -1278,9 +1275,7 @@ impl SeamModel {
             max_new,
             |_| {},
         )?;
-        self.tokenizer
-            .decode(&generated, true)
-            .map_err(|e| anyhow!("decode: {e}"))
+        crate::decode_output(&self.tokenizer, &generated).map_err(|e| anyhow!("decode: {e}"))
     }
 
     /// Token-level Vulkan greedy generation: prefill the given prompt token ids and stream each
@@ -1353,9 +1348,7 @@ impl SeamModel {
             max_new,
             |_| {},
         )?;
-        self.tokenizer
-            .decode(&generated, true)
-            .map_err(|e| anyhow!("decode: {e}"))
+        crate::decode_output(&self.tokenizer, &generated).map_err(|e| anyhow!("decode: {e}"))
     }
 
     /// Token-id twin of [`generate_dense_vulkan_pipeline`](Self::generate_dense_vulkan_pipeline)
@@ -1418,9 +1411,7 @@ impl SeamModel {
             max_new,
             |_| {},
         )?;
-        self.tokenizer
-            .decode(&generated, true)
-            .map_err(|e| anyhow!("decode: {e}"))
+        crate::decode_output(&self.tokenizer, &generated).map_err(|e| anyhow!("decode: {e}"))
     }
 
     /// Token-id twin of [`generate_dense_vulkan_tp`](Self::generate_dense_vulkan_tp) — raw ids for
@@ -1469,9 +1460,7 @@ impl SeamModel {
             max_new,
             |_| {},
         )?;
-        self.tokenizer
-            .decode(&generated, true)
-            .map_err(|e| anyhow!("decode: {e}"))
+        crate::decode_output(&self.tokenizer, &generated).map_err(|e| anyhow!("decode: {e}"))
     }
 
     /// Token-id twin of [`generate_moe_vulkan_ep`](Self::generate_moe_vulkan_ep) — raw ids for the
