@@ -420,9 +420,9 @@ enum ResidentFullGraphModel {
     /// The model has no host-produced data between L0 and L1, so Decode can enter the resident
     /// backend as one uninterrupted graph at every context length.
     NoHostInterlock,
-    /// FlashNext can also run as one graph, but its PLE overlap makes the automatic choice
-    /// context-sensitive. Keep its existing short-context policy unchanged.
-    FlashNextPle,
+    /// Host-gathered PLE input makes the automatic overlap choice context-sensitive.
+    /// Preserve the existing short-context policy independently of model geometry.
+    PleInterlock,
 }
 
 fn model_lookup_width(c: &Config) -> usize {
@@ -451,23 +451,14 @@ fn submit_model_lookup(
 }
 
 fn resident_full_graph_model(c: &Config) -> Option<ResidentFullGraphModel> {
-    let moe = c.moe.as_ref()?;
+    c.moe.as_ref()?;
     if c.n_layer <= 1 {
         return None;
     }
-    if !c.qwen4exp {
-        Some(ResidentFullGraphModel::NoHostInterlock)
-    } else if c.qwen4exp
-        && c.n_layer > 1
-        && c.n_embd == 2560
-        && c.hc_mult == 4
-        && moe.n_expert == 512
-        && moe.n_used == 10
-        && moe.n_ff_exp == 640
-    {
-        Some(ResidentFullGraphModel::FlashNextPle)
+    if (0..c.n_layer).any(|layer| c.is_ple_layer(layer)) {
+        Some(ResidentFullGraphModel::PleInterlock)
     } else {
-        None
+        Some(ResidentFullGraphModel::NoHostInterlock)
     }
 }
 
@@ -481,7 +472,7 @@ fn resident_auto_submit_layers(
         // Matched A/B favored two-layer lookahead for a single Qwen35 lane, while two active
         // lanes were neutral-to-negative. Full-graph execution remains enabled for both.
         Some(ResidentFullGraphModel::NoHostInterlock) if c.qwen35 && full_graph && lanes == 1 => 2,
-        Some(ResidentFullGraphModel::FlashNextPle) if context_tokens > 96 * 1024 => 2,
+        Some(ResidentFullGraphModel::PleInterlock) if context_tokens > 96 * 1024 => 2,
         _ => 1,
     }
 }
@@ -501,7 +492,7 @@ fn resident_full_graph_decode(
     };
     let automatic = match model {
         ResidentFullGraphModel::NoHostInterlock => true,
-        ResidentFullGraphModel::FlashNextPle => context_tokens <= 96 * 1024,
+        ResidentFullGraphModel::PleInterlock => context_tokens <= 96 * 1024,
     };
     ec.kernels
         .vulkan
@@ -16870,6 +16861,7 @@ mod tests {
     fn resident_full_graph_follows_host_interlocks_and_journal_capacity() {
         let flashnext = crate::Config {
             qwen4exp: true,
+            ple_layers: (0..48).map(|layer| layer == 1).collect(),
             n_layer: 48,
             n_embd: 2560,
             hc_mult: 4,
@@ -16944,9 +16936,9 @@ mod tests {
                 4 => excluded.moe.as_mut().unwrap().n_used = 8,
                 _ => excluded.moe.as_mut().unwrap().n_ff_exp = 512,
             }
-            assert!(!eligible(&excluded, &ec));
+            assert_eq!(eligible(&excluded, &ec), shape != 0);
         }
-        let mut automatic = ec;
+        let mut automatic = ec.clone();
         automatic.kernels.vulkan.decode_gpu_resident_full_graph = None;
         for (context, full_graph) in [(96 * 1024, true), (96 * 1024 + 1, false)] {
             assert_eq!(
@@ -16962,6 +16954,26 @@ mod tests {
         assert!(!super::resident_full_graph_decode(
             &flashnext, &automatic, "vulkan", 1, 0, false, false, 150_000
         ));
+
+        let mut qwen4 = flashnext.clone();
+        qwen4.n_layer = 40;
+        qwen4.n_embd = 2048;
+        qwen4.moe.as_mut().unwrap().n_expert = 256;
+        qwen4.moe.as_mut().unwrap().n_used = 8;
+        qwen4.moe.as_mut().unwrap().n_ff_exp = 512;
+        assert_eq!(
+            super::resident_full_graph_model(&qwen4),
+            Some(super::ResidentFullGraphModel::PleInterlock)
+        );
+        for lanes in 1..=infr_vulkan::GPU_RESIDENT_MAX_ROWS {
+            assert!(super::resident_full_graph_decode(
+                &qwen4, &automatic, "vulkan", lanes, 0, false, false, 30_000
+            ));
+        }
+        assert!(!eligible(&qwen4, &automatic));
+        assert!(eligible(&qwen4, &ec)); // An explicit full-graph override still works at depth.
+        qwen4.ple_layers.clear();
+        assert!(eligible(&qwen4, &automatic)); // No host input means no PLE context policy.
 
         let qwen35 = crate::Config {
             qwen35: true,
