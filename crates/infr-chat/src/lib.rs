@@ -22,8 +22,8 @@ pub use template::{
     render_template, render_template_with_options, TemplateError,
 };
 pub use tools::{
-    parse_any_tool_calls, parse_hermes_tool_calls, parse_tool_calls, split_channels,
-    split_reasoning, split_think, ToolCall,
+    is_output_protocol_token, parse_any_tool_calls, parse_hermes_tool_calls, parse_tool_calls,
+    split_channels, split_reasoning, split_think, ToolCall,
 };
 
 /// Internal sentinel placed where an OpenAI content-part image occurred. It survives Jinja

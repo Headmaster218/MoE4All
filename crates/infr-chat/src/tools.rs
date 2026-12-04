@@ -628,6 +628,30 @@ pub(crate) fn parse_bare_json_call(text: &str) -> Option<ToolCall> {
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 
+/// Output syntax consumed by the reasoning/tool parsers, even when a tokenizer marks it special.
+/// EOS, turn boundaries and image/audio placeholders are not part of this syntax. Keep this
+/// policy with the parsers rather than deriving it from a model name or GGUF token type.
+pub fn is_output_protocol_token(token: &str) -> bool {
+    matches!(
+        token,
+        THINK_OPEN
+            | THINK_CLOSE
+            | HERMES_OPEN
+            | HERMES_CLOSE
+            | TC_OPEN
+            | TC_CLOSE
+            | "<|\"|>"
+            | "<function="
+            | "</function>"
+            | "<parameter="
+            | "</parameter>"
+            | "<arg_key>"
+            | "</arg_key>"
+            | "<arg_value>"
+            | "</arg_value>"
+    ) || MARKERS.contains(&token)
+}
+
 /// Format-aware reasoning split: channel-marker output (E2B/gpt-oss `<|channel>thought…<channel|>`)
 /// uses the same leading header as the stream, everything else uses [`split_think`]. THE entry point
 /// for "what part of this reply was reasoning" — history stripping and batch consumers use this.
