@@ -14,6 +14,36 @@ PINS = {
     "dav1d": ("https://github.com/videolan/dav1d", "54706fc6bc0cdecab7e9593974a4039cc038fca7"),
     "libheif": ("https://github.com/strukturag/libheif", "f81f28ac014b1c28dee483ac45b72c6b05bc421a"),
 }
+DAV1D_MSVC_HEADER = "include/compat/msvc/stdatomic.h"
+# Backport only the preprocessor fix; keep the decoder version and ABI pinned.
+DAV1D_MSVC_BACKPORT = "https://github.com/videolan/dav1d/commit/a34e0685b9111b9eb1d7835ea7bea5b425dced73"
+
+
+def dav1d_msvc_compat(text):
+    condition = "#if defined(__clang__) && __has_include_next(<stdatomic.h>)"
+    replacement = "#ifndef __has_include_next\n#define __has_include_next(x) 0\n#endif\n\n" + condition
+    if replacement in text:
+        return text
+    if text.count(condition) != 1:
+        raise ValueError("Unexpected dav1d MSVC compatibility header")
+    return text.replace(condition, replacement, 1)
+
+
+def verify_git_source(name, source, revision):
+    git = ["git", "-C", str(source)]
+    actual = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+    if actual != revision:
+        raise ValueError("Unexpected source revision for " + name)
+    status = subprocess.check_output(git + ["status", "--porcelain"], text=True).rstrip("\n")
+    if not status:
+        return
+    # A previous build may have applied exactly this backport. No other edits,
+    # staged changes or untracked files are accepted in a pinned Git checkout.
+    if name == "dav1d" and status == " M " + DAV1D_MSVC_HEADER:
+        original = subprocess.check_output(git + ["show", "HEAD:" + DAV1D_MSVC_HEADER], text=True)
+        if (source / DAV1D_MSVC_HEADER).read_text(encoding="utf-8") == dav1d_msvc_compat(original):
+            return
+    raise ValueError("Modified codec source: " + str(source))
 
 
 def run(*args):
@@ -34,17 +64,19 @@ def build(work, output, avif, jobs, source_root=None):
             run("git", "-C", source, "fetch", "--depth=1", url, revision)
             run("git", "-C", source, "checkout", "--detach", "FETCH_HEAD")
         if (source / ".git").exists():
-            actual = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
-            if actual != revision:
-                raise ValueError("Unexpected source revision for " + name)
-            if subprocess.check_output(["git", "-C", str(source), "status", "--porcelain"], text=True).strip():
-                raise ValueError("Modified codec source: " + str(source))
+            verify_git_source(name, source, revision)
         else:
             # A corresponding-source archive has no Git metadata. It may be modified/rebuilt.
             marker = source.parent / "source-revisions.json"
             if not source_root or not marker.is_file() or json.loads(marker.read_text())[name] != revision:
                 raise ValueError("Unrecognised source archive: " + str(source))
         sources[name] = source
+    if avif:
+        header = sources["dav1d"] / DAV1D_MSVC_HEADER
+        original = header.read_text(encoding="utf-8")
+        patched = dav1d_msvc_compat(original)
+        if patched != original:
+            header.write_text(patched, encoding="utf-8")
     prefixes = {name: work / ("install-" + name) for name in components}
     common = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=ON",
               "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON", "-DCMAKE_INSTALL_LIBDIR=lib"]
@@ -100,6 +132,8 @@ def build(work, output, avif, jobs, source_root=None):
                     "Extract the source archive, then: python3 build-image-codecs.py --source-root . --work ./build --output ./image-codecs",
                     "Add --heic-only to omit AVIF. Release users need no build tools."]
     instructions += [name + " " + PINS[name][0] + "/tree/" + PINS[name][1] for name in components]
+    if avif:
+        instructions += ["dav1d MSVC compatibility backport: " + DAV1D_MSVC_BACKPORT]
     (output / "SOURCES.txt").write_text("\n".join(instructions) + "\n", encoding="utf-8")
     with tarfile.open(output.parent / "image-codec-sources.tar.gz", "w:gz") as archive:
         for name in components:
