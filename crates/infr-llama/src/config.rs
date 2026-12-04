@@ -924,19 +924,23 @@ impl Config {
         // or (worse) misreads the ones it finds. It is not "MTP is unimplemented": qwen35 splits
         // and USES the block, and `deepseek32` splits and SKIPS it, which is exactly what
         // `deepseek32.cpp::load_arch_tensors` does with its `i >= n_layer` → `TENSOR_SKIP` arm. So
-        // the arch list here is "arches that handle the split", and an arch missing from it still
-        // fails loudly rather than silently.
+        // qwen4exp now also ships GGUFs with an embedded NextN block (Qwen4-35B-A3B). Its
+        // ordinary runner loads only the trunk; the existing detached MTP path remains opt-in.
+        // The arch list here is "arches that handle the split", and an arch missing from it
+        // still fails loudly rather than silently.
         if n_layer_nextn > 0
             && arch != crate::arch::QWEN35
             && arch != crate::arch::QWEN35_MOE
             && !deepseek32
+            && !qwen4exp
         {
             bail!(
-                "{arch}.nextn_predict_layers is only supported on arch={}|{}|{} (MTP/NextN); got \
+                "{arch}.nextn_predict_layers is only supported on arch={}|{}|{}|{} (MTP/NextN); got \
                  nextn_predict_layers={n_layer_nextn} on arch={arch:?}",
                 crate::arch::QWEN35,
                 crate::arch::QWEN35_MOE,
                 crate::arch::DEEPSEEK32,
+                crate::arch::QWEN4EXP,
             );
         }
         // The reference caps qwen35 at a single MTP block (`GGML_ASSERT(hparams.n_layer_nextn ==
@@ -946,7 +950,7 @@ impl Config {
         // (`deepseek32.cpp` asserts only `n_layer_nextn < n_layer_all`, which is the next check).
         if n_layer_nextn > 1 && !deepseek32 {
             bail!(
-                "qwen35 MTP: nextn_predict_layers={n_layer_nextn} > 1 not supported (the \
+                "{arch} MTP: nextn_predict_layers={n_layer_nextn} > 1 not supported (the \
                  reference implementation caps at a single MTP block — see docs/mtp.md)",
             );
         }
@@ -2074,17 +2078,33 @@ mod tests {
         full_attention_interval: u32,
         compress_ratios: &[u32],
     ) -> Vec<u8> {
+        qwen4exp_fixture_with_nextn(
+            ple_row_dim,
+            indexer_top_k,
+            full_attention_interval,
+            compress_ratios,
+            0,
+        )
+    }
+
+    fn qwen4exp_fixture_with_nextn(
+        ple_row_dim: u32,
+        indexer_top_k: u32,
+        full_attention_interval: u32,
+        compress_ratios: &[u32],
+        nextn: u32,
+    ) -> Vec<u8> {
         let mut bytes = Vec::new();
         push_u32(&mut bytes, 0x4655_4747); // GGUF magic
         push_u32(&mut bytes, 3);
         push_u64(&mut bytes, 1); // tensor count
-        push_u64(&mut bytes, 34); // metadata count
+        push_u64(&mut bytes, 34 + u64::from(nextn > 0)); // metadata count
 
         push_str(&mut bytes, "general.architecture");
         push_u32(&mut bytes, 8); // GGUF_TYPE_STRING
         push_str(&mut bytes, "qwen4exp");
         for (key, value) in [
-            ("block_count", 4),
+            ("block_count", 4 + nextn),
             ("embedding_length", 32),
             ("attention.head_count", 4),
             ("attention.head_count_kv", 2),
@@ -2113,6 +2133,9 @@ mod tests {
             ("ple.eos_token_id", 2),
         ] {
             push_u32_metadata(&mut bytes, &format!("qwen4exp.{key}"), value);
+        }
+        if nextn > 0 {
+            push_u32_metadata(&mut bytes, "qwen4exp.nextn_predict_layers", nextn);
         }
         push_u32_array_metadata(
             &mut bytes,
@@ -2167,6 +2190,30 @@ mod tests {
         assert_eq!(cfg.ple_layer_multipliers[0], u32::MAX as u64 + 17);
         assert_eq!(cfg.q35_head_k_dim(), 4);
         assert_eq!(cfg.q35_head_v_dim(), 4);
+    }
+
+    #[test]
+    fn qwen4exp_embedded_nextn_is_not_a_trunk_layer() {
+        let cfg = config_from_fixture(
+            "qwen4exp-nextn",
+            &qwen4exp_fixture_with_nextn(8, 16, 4, &[0, 0, 0, 4, 4], 1),
+        )
+        .expect("Qwen4 GGUF can include one unused trailing NextN block");
+        assert_eq!(cfg.n_layer, 4);
+        assert_eq!(cfg.n_layer_nextn, 1);
+        assert_eq!(cfg.recurrent_layers, [true, true, true, false]);
+        assert_eq!(cfg.compress_ratios, [0, 0, 0, 4]);
+        assert_eq!(cfg.ple_layers, [false, true, false, false]);
+    }
+
+    #[test]
+    fn qwen4exp_rejects_multiple_embedded_nextn_blocks() {
+        let error = config_from_fixture(
+            "qwen4exp-nextn-wide",
+            &qwen4exp_fixture_with_nextn(8, 16, 4, &[0, 0, 0, 4, 4, 4], 2),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("nextn_predict_layers=2 > 1"));
     }
 
     /// The released Qwen3.8-Flash-Next quants declare `compress_ratios` as 48 zeros while their
