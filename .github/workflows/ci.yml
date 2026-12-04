@@ -328,7 +328,9 @@ jobs:
         with:
           cache-write: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       - run: cargo build --workspace --locked
-      - run: cargo test -p infr-metal --locked -- --include-ignored --nocapture
+      # GPU probes share the runner's working-set budget. In particular the
+      # F16/BF16 fallback probes each allocate eight large weight copies.
+      - run: cargo test -p infr-metal --locked -- --include-ignored --nocapture --test-threads=1
       - name: macOS launch wizard and package smoke tests
         run: /bin/zsh scripts/smoke-macos-wizard.zsh
       - name: macOS automatic update and benchmark reminders
