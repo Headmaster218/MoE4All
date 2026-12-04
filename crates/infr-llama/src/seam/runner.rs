@@ -4046,11 +4046,12 @@ fn generate_dense_backend_inner(
         let mut allocation_batch = bind_weight.prepare(&allocation_specs)?;
         let mut wload = |names: &[&str]| -> AResult<()> {
             let info = |name: &str| {
-                g.tensors()
-                    .iter()
-                    .find(|t| t.name == name)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("tensor not found: {name}"))
+                super::weight_upload::resolve(c, g.tensors(), name).map(|view| view.info)
+            };
+            let source_bytes = |name: &str| -> AResult<infr_gguf::TensorBytes> {
+                let view = super::weight_upload::resolve(c, g.tensors(), name)?;
+                let bytes = g.tensor_bytes_arc(&view.source_name)?;
+                Ok(bytes.slice(view.source_offset..view.source_offset + view.info.nbytes)?)
             };
             // Bytes-per-row for the permute: a weight row is `n_embd` elements of the tensor's
             // dtype (block-aligned); a bias "row" is one f32.
@@ -4093,7 +4094,7 @@ fn generate_dense_backend_inner(
                         return Err(anyhow!("wload concat dtype mismatch: {names:?}"));
                     }
                     numel += i.shape.iter().product::<usize>();
-                    let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
+                    let tb = source_bytes(name)?;
                     let f32v = crate::dequant_block(DType::I2S, &tb).map_err(|e| anyhow!("{e}"))?;
                     let f16: Vec<u8> = f32v
                         .iter()
@@ -4117,7 +4118,7 @@ fn generate_dense_backend_inner(
                 // dequant kernel). Without this the kernel indexes ~1M floats into a ~1/5-size
                 // quantized buffer → OOB GPU fault → device lost.
                 if layout.rewrite == super::weight_upload::Rewrite::PleConvF32 {
-                    let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
+                    let tb = source_bytes(name)?;
                     let src = crate::dequant_block(i.dtype, &tb).map_err(|e| anyhow!("{e}"))?;
                     let channels = c.hc_mult * c.n_embd;
                     let src_k = c.ple_conv_kernel;
@@ -4137,13 +4138,13 @@ fn generate_dense_backend_inner(
                     let bytes = expanded.iter().flat_map(|&x| x.to_le_bytes()).collect();
                     (WBytes::Owned(bytes), DType::F32, expanded.len())
                 } else if layout.rewrite == super::weight_upload::Rewrite::AbsorbedF32 {
-                    let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
+                    let tb = source_bytes(name)?;
                     let numel = i.shape.iter().product();
                     let f32v = crate::dequant_block(i.dtype, &tb).map_err(|e| anyhow!("{e}"))?;
                     let bytes: Vec<u8> = f32v.iter().flat_map(|&x| x.to_le_bytes()).collect();
                     (WBytes::Owned(bytes), DType::F32, numel)
                 } else {
-                    let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
+                    let tb = source_bytes(name)?;
                     let numel = i.shape.iter().product();
                     match qk_perm_heads(name) {
                         Some(heads) => {
@@ -4172,7 +4173,7 @@ fn generate_dense_backend_inner(
                         return Err(anyhow!("wload concat dtype mismatch: {names:?}"));
                     }
                     numel += i.shape.iter().product::<usize>();
-                    parts.push(g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?);
+                    parts.push(source_bytes(name)?);
                     permuted |= qk_perm_heads(name).is_some();
                 }
                 if !permuted {
