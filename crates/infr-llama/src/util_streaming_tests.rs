@@ -385,6 +385,10 @@ fn generated_protocol_stream_and_span_restore_reasoning_answers_and_xml_tools() 
                     let mut on_delta = |delta| match delta {
                         Delta::Reasoning(text) => reasoning.push_str(&text),
                         Delta::Content(text) => content.push_str(&text),
+                        // The streamed fragments are advisory; this harness only aggregates the
+                        // finished calls, so the begin/args deltas carry nothing to record.
+                        Delta::ToolCallBegin { .. } => {}
+                        Delta::ToolCallArgs { .. } => {}
                         Delta::ToolCall { name, arguments } => calls.push((name, arguments)),
                     };
                     let mut stream = ChatStream::new(true);
