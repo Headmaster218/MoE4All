@@ -144,7 +144,7 @@ impl SegmentedKvLayout {
                 planes.push(PlaneLayout {
                     layer,
                     kind: PlaneKind::QsaBlock,
-                    dtype: DType::F32,
+                    dtype: DType::F16,
                     row_elems: cfg.indexer_head_size,
                     tokens_per_row: ratio,
                     page_tokens,

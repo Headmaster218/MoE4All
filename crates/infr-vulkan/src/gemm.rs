@@ -4053,6 +4053,30 @@ qsa_spv!(
     "qsa_attention_batch_q8_seg_gqa12_flash"
 );
 qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_p4_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_p4"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_t16_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_t16"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_p4_t16_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_p4_t16"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_t8_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_t8"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_p4_t8_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_p4_t8"
+);
+qsa_spv!(
     qsa_attention_batch_q8_seg_gqa12_flash_cm_qk_spv,
     "qsa_attention_batch_q8_seg_gqa12_flash_cm_qk"
 );

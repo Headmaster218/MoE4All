@@ -1,4 +1,6 @@
 #version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 // Exact score-desc/index-asc top-k, followed by an index-ascending bitonic sort. The latter
 // reproduces scatter-to-mask attention order: selected tokens are consumed chronologically.
 //
@@ -15,7 +17,7 @@ layout(push_constant) uniform PC {
     uint kv_len;
     uint ratio;
 } pc;
-layout(binding = 0) readonly buffer SB { float scores[]; };
+layout(binding = 0) readonly buffer SB { uint16_t scores[]; };
 layout(binding = 1) writeonly buffer DB { uint dst[]; };
 
 #define INVALID 0xffffffffu
@@ -31,9 +33,12 @@ shared uint chosen[512];
 #include "qsa_prefix_scan.glsl"
 #endif
 
-uint ordered_float(float x) {
-    uint bits = floatBitsToUint(x);
-    return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+// Scores are half-precision. Map the 16-bit pattern to a monotone 32-bit radix key: negative
+// halves invert, positives set the top bit, then shift so the existing 4-pass 8-bit radix sees the
+// same byte structure. Ties remain exact (low 16 bits stay zero).
+uint ordered_float(uint h) {
+    uint k = (h & 0x8000u) != 0u ? (~h & 0xffffu) : (h | 0x8000u);
+    return k << 16u;
 }
 
 #ifdef ORDERED_COLLECT

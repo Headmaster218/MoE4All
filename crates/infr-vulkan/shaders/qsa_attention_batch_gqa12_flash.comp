@@ -47,13 +47,28 @@ layout(binding = 4) writeonly buffer DB { float dst[]; };
 
 const uint SUBGROUPS = 4u;
 const uint HEAD_DIM = 256u;
-const uint GQA_HEADS = 12u;
-const uint TILE_KEYS = 32u;
+// Query heads sharing one KV head. 12 is Qwen3.8's width; Qwen4's indexed layers are 16 query
+// heads over 2 KV heads, so the same kernel is built once more with -DGQA_HEADS=8. Every shared
+// array and reduction below is sized from this, and the entry guard rejects any other geometry —
+// the accumulation/merge logic is width-generic, only the LDS budget changes (8 heads = 26 KiB).
+#ifndef GQA_HEADS
+#define GQA_HEADS 12
+#endif
+const uint GQA_HEADS_U = uint(GQA_HEADS);
+#ifndef TILE_KEYS
+#define TILE_KEYS 32u
+#endif
 const uint QUADS = HEAD_DIM / 4u;
 #ifdef COOP_QK
 const uint SCORE_ROWS = 16u;
+#if GQA_HEADS != 12
+// The coopmat QK arm reads ONE 16-row query slab per KV head and assumes those 16 rows all belong
+// to that head's group (true for GQA=12 only after the `min(head_base, n_head-16)` clamp). At
+// GQA=8 the slab would span both KV groups and score rows against the wrong K tile.
+#error COOP_QK requires GQA_HEADS == 12
+#endif
 #else
-const uint SCORE_ROWS = GQA_HEADS;
+const uint SCORE_ROWS = GQA_HEADS_U;
 #endif
 
 shared float16_t kv_tile[TILE_KEYS * HEAD_DIM];
@@ -61,11 +76,11 @@ shared float score_tile[SCORE_ROWS * TILE_KEYS];
 #ifdef COOP_PV
 shared float16_t prob_tile[SCORE_ROWS * TILE_KEYS];
 #endif
-shared float output_state[GQA_HEADS * HEAD_DIM];
-shared float softmax_max[GQA_HEADS];
-shared float softmax_sum[GQA_HEADS];
-shared float tile_max[GQA_HEADS];
-shared float tile_sum[GQA_HEADS];
+shared float output_state[GQA_HEADS_U * HEAD_DIM];
+shared float softmax_max[GQA_HEADS_U];
+shared float softmax_sum[GQA_HEADS_U];
+shared float tile_max[GQA_HEADS_U];
+shared float tile_sum[GQA_HEADS_U];
 shared uvec2 tile_k_address[TILE_KEYS];
 shared uvec2 tile_v_address[TILE_KEYS];
 shared uint tile_local_base[TILE_KEYS];
@@ -114,14 +129,14 @@ void main() {
     uint row = job / pc.n_kv;
     uint kv_head = job - row * pc.n_kv;
     uint group = pc.n_head / pc.n_kv;
-    if (row >= pc.rows || pc.head_dim != HEAD_DIM || group != GQA_HEADS) { return; }
+    if (row >= pc.rows || pc.head_dim != HEAD_DIM || group != GQA_HEADS_U) { return; }
 
-    uint head_base = kv_head * GQA_HEADS;
+    uint head_base = kv_head * GQA_HEADS_U;
     uint q_word_base = ((row * pc.n_head + head_base) * HEAD_DIM) >> 1u;
-    for (uint i = local_id; i < GQA_HEADS * HEAD_DIM; i += 128u) {
+    for (uint i = local_id; i < GQA_HEADS_U * HEAD_DIM; i += 128u) {
         output_state[i] = 0.0;
     }
-    if (local_id < GQA_HEADS) {
+    if (local_id < GQA_HEADS_U) {
         softmax_max[local_id] = -3.402823466e+38;
         softmax_sum[local_id] = 0.0;
     }
@@ -211,7 +226,7 @@ void main() {
             );
         }
 #else
-        for (uint head_batch = 0u; head_batch < GQA_HEADS; head_batch += SUBGROUPS) {
+        for (uint head_batch = 0u; head_batch < GQA_HEADS_U; head_batch += SUBGROUPS) {
             uint query = head_batch + subgroup;
             uint query_word_base = q_word_base + (query * HEAD_DIM) / 2u;
             float qv[8];
@@ -219,6 +234,41 @@ void main() {
                 uint d = lane + component * 32u;
                 qv[component] = qread(query_word_base, d);
             }
+#ifdef QK_PACK4
+            // One `subgroupAdd` serves FOUR keys: each lane accumulates four partial dots and the
+            // single vec4 reduction returns all four sums. The scalar form below pays five shuffles
+            // per key (log2(32)), which RDNA3 issues at a quarter rate — it was ~60% of this loop's
+            // cycles at 150k, where the attention tile is latency- rather than math-bound.
+            for (uint key4 = 0u; key4 + 3u < tile_count; key4 += 4u) {
+                vec4 acc = vec4(0.0);
+                for (uint component = 0u; component < 8u; ++component) {
+                    uint d = lane + component * 32u;
+                    float q = qv[component];
+                    acc.x += q * float(kv_tile[(key4 + 0u) * HEAD_DIM + d]);
+                    acc.y += q * float(kv_tile[(key4 + 1u) * HEAD_DIM + d]);
+                    acc.z += q * float(kv_tile[(key4 + 2u) * HEAD_DIM + d]);
+                    acc.w += q * float(kv_tile[(key4 + 3u) * HEAD_DIM + d]);
+                }
+                vec4 score = subgroupAdd(acc) * pc.scale;
+                if (lane == 0u) {
+                    score_tile[query * TILE_KEYS + key4 + 0u] = score.x;
+                    score_tile[query * TILE_KEYS + key4 + 1u] = score.y;
+                    score_tile[query * TILE_KEYS + key4 + 2u] = score.z;
+                    score_tile[query * TILE_KEYS + key4 + 3u] = score.w;
+                }
+            }
+            for (uint key = (tile_count & ~3u); key < tile_count; ++key) {
+                float dot = 0.0;
+                for (uint component = 0u; component < 8u; ++component) {
+                    uint d = lane + component * 32u;
+                    dot += qv[component] * float(kv_tile[key * HEAD_DIM + d]);
+                }
+                float score = subgroupAdd(dot) * pc.scale;
+                if (lane == 0u) {
+                    score_tile[query * TILE_KEYS + key] = score;
+                }
+            }
+#else
             for (uint key = 0u; key < tile_count; ++key) {
                 float dot = 0.0;
                 for (uint component = 0u; component < 8u; ++component) {
@@ -230,6 +280,7 @@ void main() {
                     score_tile[query * TILE_KEYS + key] = score;
                 }
             }
+#endif
         }
 #endif
         barrier();
@@ -240,7 +291,7 @@ void main() {
         }
         barrier();
 #endif
-        if (local_id < GQA_HEADS) {
+        if (local_id < GQA_HEADS_U) {
 #ifdef COOP_QK
             uint matrix_head = min(head_base, pc.n_head - 16u);
             uint query_row_offset = head_base - matrix_head;
@@ -288,7 +339,7 @@ void main() {
         barrier();
 
 #ifdef COOP_PV
-        if (local_id < GQA_HEADS) {
+        if (local_id < GQA_HEADS_U) {
             float old_max = softmax_max[local_id];
             float old_sum = softmax_sum[local_id];
             float merged_max = max(old_max, tile_max[local_id]);
@@ -336,7 +387,7 @@ void main() {
             }
             barrier();
 
-            for (uint packed = local_id; packed < GQA_HEADS * 32u; packed += 128u) {
+            for (uint packed = local_id; packed < GQA_HEADS_U * 32u; packed += 128u) {
                 uint query = packed / 32u;
                 uint d = packed - query * 32u;
                 uint output_index = query * HEAD_DIM + output_base + d;
@@ -347,7 +398,7 @@ void main() {
             barrier();
         }
 #else
-        for (uint head_batch = 0u; head_batch < GQA_HEADS; head_batch += SUBGROUPS) {
+        for (uint head_batch = 0u; head_batch < GQA_HEADS_U; head_batch += SUBGROUPS) {
             uint query = head_batch + subgroup;
 #ifdef COOP_QK
             uint matrix_head = min(head_base, pc.n_head - 16u);
@@ -388,7 +439,7 @@ void main() {
 #endif
     }
 
-    for (uint i = local_id; i < GQA_HEADS * HEAD_DIM; i += 128u) {
+    for (uint i = local_id; i < GQA_HEADS_U * HEAD_DIM; i += 128u) {
         uint query = i / HEAD_DIM;
         uint d = i - query * HEAD_DIM;
         uint out_base = (row * pc.n_head + head_base + query) * HEAD_DIM;
