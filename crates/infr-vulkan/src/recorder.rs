@@ -11655,12 +11655,11 @@ impl<'a> Recorder<'a> {
             radix_push[4..8].copy_from_slice(&top_blocks.to_ne_bytes());
             radix_push[8..12].copy_from_slice(&groups.to_ne_bytes());
             radix_push[12..16].copy_from_slice(&state_base.to_ne_bytes());
-            // The score plane is f16, and `ordered_float` shifts the 16-bit pattern into the TOP
-            // half of the key (`k << 16`), so the low two bytes of every key are zero. Levels 2
-            // and 3 therefore bucket a constant zero digit: two full scans over every block for
-            // nothing. Two byte-passes resolve the whole key; ties stay exact and are broken by
-            // the index in the collect pass, exactly as they were when the extra passes ran.
-            for level in 0..2u32 {
+            // Four passes, not two: the f16 key's low bytes are always zero, so levels 2/3 bucket
+            // a constant digit. Removing them was measured neutral-to-slightly-negative on the
+            // prefill path (3138.6 vs 3225.4 t/s, two cold samples each) and is unmeasured on the
+            // single-row path, so the extra passes stay until a win is demonstrated.
+            for level in 0..4u32 {
                 radix_push[16..20].copy_from_slice(&level.to_ne_bytes());
                 self.dispatch(
                     hist_k,
