@@ -11849,15 +11849,7 @@ impl<'a> Recorder<'a> {
         let coop_pv = coop_qk && self.vk().qsa_prefill_coopmat_pv;
         // The tuple carries the WIDTH-GENERIC flash flag (valid at 8 and 12); `coop_qk`/`coop_pv`
         // are already false outside GQA 12, so the 12-wide arms keep their exact meaning.
-        let (name, spv) = match (
-            k_q8,
-            v_q8,
-            segmented,
-            grouped,
-            flash_gqa,
-            coop_qk,
-            coop_pv,
-        ) {
+        let (name, spv) = match (k_q8, v_q8, segmented, grouped, flash_gqa, coop_qk, coop_pv) {
             (true, true, true, 12, true, true, true) => (
                 "qsa_attention_batch_q8_seg_gqa12_flash_cm_qk_pv",
                 crate::gemm::qsa_attention_batch_q8_seg_gqa12_flash_cm_qk_pv_spv(),
@@ -20958,7 +20950,8 @@ mod tests {
         rec.finish().unwrap();
 
         let flat_scores2 = download_f16_as_f32(&be, scores2_flat.as_ref(), SCORE_ROWS * blocks);
-        let segmented_scores2 = download_f16_as_f32(&be, scores2_segmented.as_ref(), SCORE_ROWS * blocks);
+        let segmented_scores2 =
+            download_f16_as_f32(&be, scores2_segmented.as_ref(), SCORE_ROWS * blocks);
         for row in 0..SCORE_ROWS {
             let visible_blocks = (kv_len - SCORE_ROWS + row + 1) / RATIO;
             let score_err = flat_scores2[row * blocks..row * blocks + visible_blocks]
