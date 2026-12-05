@@ -292,6 +292,9 @@ fn prefill_runtime_candidates(
 ) -> Vec<(usize, u64)> {
     let mut rows = vec![max_rows];
     if !super::user_pinned_ubatch(ec) {
+        if let Some(taller) = super::prefill_grow_candidate(max_rows) {
+            rows.insert(0, taller);
+        }
         rows.extend(super::ubatch_fallbacks_below(max_rows));
     }
     rows.into_iter()

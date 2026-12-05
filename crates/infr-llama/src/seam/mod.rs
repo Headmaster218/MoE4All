@@ -1733,6 +1733,24 @@ pub(crate) fn user_pinned_ubatch(ec: &EngineConfig) -> bool {
     ec.device.ubatch_specified
 }
 
+/// The one chunk height worth PROBING above the default for MoE prefill.
+///
+/// Every Prefill chunk re-streams the whole host expert store (21.4 GiB for Qwen4-35B on a
+/// 24 GiB card, `resident_layers=0`), and that stream is charged per chunk, not per token: a
+/// 174-token prompt and a 16K prompt both pay ~0.95 s for it. Measured on the RX 7900 XTX with
+/// q8 KV, 12 GiB cache, cold prefixes: 8192-row chunks lift 16K from 3005 to 3409.6 t/s
+/// (+14.3%) and 29K from 3208 to 3435.6 (+7.1%) while 8K is unchanged (2795 vs 2757).
+///
+/// Growth is offered, never assumed: the candidate is only inserted ahead of the configured
+/// height, and `first_successful_moe_ubatch`'s dry-run placement check drops it when the arena
+/// cannot host it, leaving the established shrink ladder to pick 5120 and below. Heights under
+/// 4096 are excluded so a small or integrated GPU never gets a chunk raised past its safe
+/// default (see the `VK_ERROR_DEVICE_LOST` note on `ubatch_candidates`).
+pub(crate) fn prefill_grow_candidate(max_rows: usize) -> Option<usize> {
+    const GROW_ROWS: usize = 8192;
+    (max_rows >= 4096 && max_rows < GROW_ROWS).then_some(GROW_ROWS)
+}
+
 /// The SHRINK ladder the dense placement sweeps walk when the selected prefill chunk's activation
 /// reserve is what tips a model out of residency. It uses 256, 512 and 1024 rows, then 512-row
 /// steps above 1024: 3072 → 2560 → 2048 → 1536 → 1024 → 512 → 256. A shorter chunk shrinks
@@ -1789,7 +1807,17 @@ pub(crate) fn ubatch_candidates(ec: &EngineConfig) -> Vec<usize> {
 /// fallback, not a throughput/residency policy sweep.
 fn moe_ubatch_fallback_candidates(ec: &EngineConfig) -> Vec<usize> {
     let now = ubatch_rows(ec);
-    let mut candidates = vec![now];
+    // The arena is priced HERE, at load, so a taller chunk has to be probed here too: a
+    // request-time 8192 candidate reserves more than a 5120-priced arena can hand out and is
+    // dropped by the placement check (measured: default plans stayed at 5120 until this head
+    // existed). The dry-run check on the ladder rejects it when the card cannot host it.
+    let mut candidates = Vec::new();
+    if !user_pinned_ubatch(ec) {
+        if let Some(taller) = prefill_grow_candidate(now) {
+            candidates.push(taller);
+        }
+    }
+    candidates.push(now);
     candidates.extend(ubatch_fallbacks_below(now));
     candidates
 }
@@ -9757,6 +9785,22 @@ mod seam_helper_tests {
         assert_eq!(
             super::moe_auto_arena_driver_keepout(80 * GIB),
             super::MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX
+        );
+    }
+
+    #[test]
+    fn prefill_grow_candidate_offers_one_taller_chunk_only() {
+        assert_eq!(super::prefill_grow_candidate(5120), Some(8192));
+        assert_eq!(super::prefill_grow_candidate(4096), Some(8192));
+        assert_eq!(
+            super::prefill_grow_candidate(8192),
+            None,
+            "an already-taller chunk has nothing to probe"
+        );
+        assert_eq!(
+            super::prefill_grow_candidate(2048),
+            None,
+            "small/integrated defaults must not be raised past their safe height"
         );
     }
 
