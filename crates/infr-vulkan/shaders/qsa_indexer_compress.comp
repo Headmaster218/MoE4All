@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #ifdef KV_SEGMENTED
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
@@ -39,14 +40,14 @@ layout(binding = 2) readonly buffer PB { int pos4[]; };
 layout(binding = 3) readonly buffer CB { uvec2 block_segments[]; };
 #include "kv_addr.glsl"
 #else
-layout(binding = 3) writeonly buffer CB { float block_k[]; };
+layout(binding = 3) writeonly buffer CB { float16_t block_k[]; };
 #endif
 #else
 #ifdef KV_SEGMENTED
 layout(binding = 2) readonly buffer CB { uvec2 block_segments[]; };
 #include "kv_addr.glsl"
 #else
-layout(binding = 2) writeonly buffer CB { float block_k[]; };
+layout(binding = 2) writeonly buffer CB { float16_t block_k[]; };
 #endif
 #endif
 
@@ -114,8 +115,8 @@ void main() {
 #ifdef KV_SEGMENTED
     uint local = kv_segment_local(out_elem, pc.block_shift);
     uint64_t base = kv_segment_base(block_segments[kv_segment(out_elem, pc.block_shift)]);
-    kv_store_f32(base, local, kn);
+    kv_store_half(base, local, kn);
 #else
-    block_k[out_elem] = kn;
+    block_k[out_elem] = float16_t(kn);
 #endif
 }

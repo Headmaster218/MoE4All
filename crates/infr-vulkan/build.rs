@@ -1091,6 +1091,46 @@ fn main() {
             &[],
         ),
         (
+            // Same flash kernel at Qwen4's width (16 query heads over 2 KV heads = 8 per group).
+            // No coopmat twin: the 16-row QK slab only lines up with one KV group at GQA=12.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash",
+            &["-DGQA_HEADS=8"],
+        ),
+        (
+            // Qwen4-width QK reduction: one `subgroupAdd` per four keys (vec4 accumulation)
+            // instead of one per key — see the QK_PACK4 block in the shader.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_p4",
+            &["-DGQA_HEADS=8", "-DQK_PACK4"],
+        ),
+        (
+            // Half-depth KV tile: `kv_tile` 16 KiB -> 8 KiB, so the 26 KiB workgroup becomes 18 KiB
+            // and an RDNA3 CU (128 KiB LDS) fits 7 workgroups instead of 4.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_t16",
+            &["-DGQA_HEADS=8", "-DTILE_KEYS=16u"],
+        ),
+        (
+            // Both: half-depth tile AND the four-key reduction.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_p4_t16",
+            &["-DGQA_HEADS=8", "-DQK_PACK4", "-DTILE_KEYS=16u"],
+        ),
+        (
+            // Quarter-depth tile: `kv_tile` 4 KiB, workgroup ~14 KiB -> 8-9 workgroups per CU.
+            // The trend so far is monotonic (32 -> 16 gained 6.4%), so measure the next rung before
+            // choosing; barrier count per row quadruples, which is where this stops paying.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_t8",
+            &["-DGQA_HEADS=8", "-DTILE_KEYS=8u"],
+        ),
+        (
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_p4_t8",
+            &["-DGQA_HEADS=8", "-DQK_PACK4", "-DTILE_KEYS=8u"],
+        ),
+        (
             "qsa_attention_batch_gqa12_flash",
             "qsa_attention_batch_q8_seg_gqa12_flash_cm_qk",
             &["-DCOOP_QK"],

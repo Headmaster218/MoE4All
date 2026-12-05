@@ -1435,6 +1435,13 @@ fn parallel_token_attention_scratch_bytes(cfg: &Config, want_ctx: usize) -> u64 
 /// This is one pooled high-water workspace, not one allocation per QSA layer. Its second
 /// dimension grows with context depth, so omitting it from the frozen runtime corridor lets a
 /// short prefill start successfully and then fail when a later chunk crosses a larger score size.
+const MOE_AUTO_ARENA_DRIVER_KEEPOUT_DIVISOR: u64 = 6;
+const MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX: u64 = 3 << 30;
+fn moe_auto_arena_driver_keepout(live_alloc_room: u64) -> u64 {
+    (live_alloc_room / MOE_AUTO_ARENA_DRIVER_KEEPOUT_DIVISOR)
+        .clamp(512 << 20, MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX)
+}
+
 fn qsa_indexer_scratch_bytes(cfg: &Config, want_ctx: usize, ubatch: usize) -> u64 {
     if !cfg.qwen4exp || want_ctx == 0 || ubatch == 0 || cfg.indexer_top_k == 0 {
         return 0;
@@ -1450,9 +1457,12 @@ fn qsa_indexer_scratch_bytes(cfg: &Config, want_ctx: usize, ubatch: usize) -> u6
     if want_ctx <= sparse_threshold {
         return 0;
     }
+    // The indexer score matrix is f16 (the Vulkan adapter allocates `rows * blocks * 2`), so the
+    // VRAM corridor must be priced at 2 bytes/score. At 1M context this is 2 GiB, not 4 GiB —
+    // over-pricing it was one of the reasons a 1M window could not be admitted at any ubatch.
     (ubatch.min(want_ctx) as u64)
         .saturating_mul((want_ctx / ratio) as u64)
-        .saturating_mul(4)
+        .saturating_mul(2)
 }
 
 /// Runtime workspace priced by placement and checked against Vulkan's measured activation peak.
@@ -2366,10 +2376,13 @@ pub(crate) fn qsa_raw_cache_bytes(cfg: &Config, layer: usize, ctx: usize) -> usi
 pub(crate) fn qsa_block_cache_bytes(cfg: &Config, layer: usize, ctx: usize) -> usize {
     if cfg.qwen4exp && cfg.is_qwen_hybrid_attn_layer(layer) {
         let ratio = cfg.layer_compress_ratio(layer).max(1);
+        // The QSA block plane is f16 (see `PlaneKind::QsaBlock`), so the compressed block keys
+        // cost 2 bytes/element — charging 4 here over-priced every full-attention layer and
+        // shrank the admissible context for nothing.
         (ctx / ratio)
             .max(1)
             .saturating_mul(cfg.indexer_head_size)
-            .saturating_mul(4)
+            .saturating_mul(2)
     } else {
         0
     }
@@ -3211,7 +3224,8 @@ fn moe_arena_budget_after_fixed(
     explicit_expert_bytes: Option<u64>,
     elastic_reserve: u64,
 ) -> u64 {
-    let measured = live_alloc_room.saturating_sub(post_load_reserve);
+    let measured = live_alloc_room
+        .saturating_sub(post_load_reserve.max(moe_auto_arena_driver_keepout(live_alloc_room)));
     explicit_expert_bytes
         .map(|bytes| bytes.saturating_add(elastic_reserve).min(measured))
         .unwrap_or(measured)
@@ -8112,19 +8126,19 @@ mod seam_helper_tests {
         assert_eq!(super::qsa_cache_bytes(&cfg, 0, ctx), 0);
         assert_eq!(
             super::qsa_block_cache_bytes(&cfg, 3, 1),
-            128 * 4,
+            128 * 2,
             "a sub-block context still needs a bindable cache placeholder"
         );
         assert_eq!(super::qsa_raw_cache_bytes(&cfg, 3, ctx), ctx * 128 * 2);
         assert_eq!(
             super::qsa_block_cache_bytes(&cfg, 3, ctx),
-            (ctx / 4) * 128 * 4
+            (ctx / 4) * 128 * 2
         );
-        assert_eq!(super::qsa_cache_bytes(&cfg, 3, ctx), 96 * 1024 * 1024);
+        assert_eq!(super::qsa_cache_bytes(&cfg, 3, ctx), 80 * 1024 * 1024);
         let total: usize = (0..cfg.n_layer)
             .map(|l| super::qsa_cache_bytes(&cfg, l, ctx))
             .sum();
-        assert_eq!(total, 1152 * 1024 * 1024);
+        assert_eq!(total, 960 * 1024 * 1024);
     }
 
     #[test]
@@ -8178,7 +8192,7 @@ mod seam_helper_tests {
             (0..cfg.n_layer)
                 .map(|l| super::qsa_cache_bytes(&cfg, l, ctx))
                 .sum::<usize>(),
-            1152 * 1024 * 1024,
+            960 * 1024 * 1024,
             "QSA raw rows and persistent final block keys are independent of main KV dtype"
         );
     }
@@ -8260,11 +8274,11 @@ mod seam_helper_tests {
         assert_eq!(super::qsa_indexer_scratch_bytes(&cfg, 2051, 3072), 0);
         assert_eq!(
             super::qsa_indexer_scratch_bytes(&cfg, 8192, 3072),
-            25_165_824
+            12_582_912
         );
         assert_eq!(
             super::qsa_indexer_scratch_bytes(&cfg, 163_840, 3072),
-            503_316_480
+            251_658_240
         );
     }
 
@@ -9452,14 +9466,17 @@ mod seam_helper_tests {
     fn measured_moe_arena_spends_only_the_post_load_remainder() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
-        let live = 10 * GIB;
+        let live = 12 * GIB;
         let post = 256 * MIB;
         let elastic = 2 * GIB;
 
+        // The automatic arm also holds the driver keep-out back (room/6 here = 2 GiB, which beats
+        // the 256 MiB post-load reserve it replaces) — see MOE_AUTO_ARENA_DRIVER_KEEPOUT_DIVISOR.
         assert_eq!(
             super::moe_arena_budget_after_fixed(live, post, None, elastic),
-            live - post,
-            "dynamic/runtime bytes belong inside the measured arena"
+            live - 2 * GIB,
+            "dynamic/runtime bytes belong inside the measured arena, and the automatic arm must \
+             leave the driver keep-out unallocated"
         );
         assert_eq!(
             super::moe_arena_budget_after_fixed(live, post, Some(4 * GIB), elastic),
@@ -9468,8 +9485,23 @@ mod seam_helper_tests {
         );
         assert_eq!(
             super::moe_arena_budget_after_fixed(live, post, Some(20 * GIB), elastic),
-            live - post,
+            live - 2 * GIB,
             "an explicit request still cannot exceed the live device remainder"
+        );
+    }
+
+    #[test]
+    fn automatic_arena_keepout_scales_with_the_device() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        // Floor: a 2 GiB remainder would compute 341 MiB, below the 512 MiB floor.
+        assert_eq!(super::moe_auto_arena_driver_keepout(2 * GIB), 512 * MIB);
+        // Proportional in the middle: a 12 GiB remainder keeps out 2 GiB (one sixth).
+        assert_eq!(super::moe_auto_arena_driver_keepout(12 * GIB), 2 * GIB);
+        // Cap: an 80 GiB remainder would compute 13.3 GiB and is held at 3 GiB.
+        assert_eq!(
+            super::moe_auto_arena_driver_keepout(80 * GIB),
+            super::MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX
         );
     }
 
