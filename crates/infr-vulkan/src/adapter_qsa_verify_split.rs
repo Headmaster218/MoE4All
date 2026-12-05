@@ -380,11 +380,18 @@ mod tests {
         }
 
         #[test]
-        #[ignore = "requires an explicitly selected idle Vulkan GPU"]
+        #[ignore = "requires MOE4ALL_TEST_DEVICE=1 (an explicitly selected idle Vulkan GPU)"]
         fn verify_split_matches_sequential_scalar_at_ratio_and_32k_boundaries() {
+            // Same discipline as the other device-gated GPU tests: running the whole suite with
+            // `--ignored` on a box where the device was not pinned must not fail the run.
+            let Ok(device) = std::env::var("MOE4ALL_TEST_DEVICE") else {
+                eprintln!(
+                    "skipping: set MOE4ALL_TEST_DEVICE to run the split-vs-scalar GPU comparison"
+                );
+                return;
+            };
             let mut cfg = infr_core::config::Config::default();
-            cfg.device.dev =
-                Some(std::env::var("MOE4ALL_TEST_DEVICE").expect("select the test GPU explicitly"));
+            cfg.device.dev = Some(device);
             cfg.kernels.vulkan.qsa_verify_split = true;
             let be = VulkanBackend::new_with(Arc::new(cfg)).unwrap();
             let _pool = be.init_unified_vram(256 * 1024 * 1024).unwrap();
