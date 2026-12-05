@@ -11655,7 +11655,12 @@ impl<'a> Recorder<'a> {
             radix_push[4..8].copy_from_slice(&top_blocks.to_ne_bytes());
             radix_push[8..12].copy_from_slice(&groups.to_ne_bytes());
             radix_push[12..16].copy_from_slice(&state_base.to_ne_bytes());
-            for level in 0..4u32 {
+            // The score plane is f16, and `ordered_float` shifts the 16-bit pattern into the TOP
+            // half of the key (`k << 16`), so the low two bytes of every key are zero. Levels 2
+            // and 3 therefore bucket a constant zero digit: two full scans over every block for
+            // nothing. Two byte-passes resolve the whole key; ties stay exact and are broken by
+            // the index in the collect pass, exactly as they were when the extra passes ran.
+            for level in 0..2u32 {
                 radix_push[16..20].copy_from_slice(&level.to_ne_bytes());
                 self.dispatch(
                     hist_k,
@@ -21338,6 +21343,11 @@ mod tests {
                 for top in [1usize, 511, 512] {
                     for kind in 0..3usize {
                         let kv_len = blocks * 8 + kind;
+                        // The probe writes into a NON-ZERO destination offset to prove the kernel
+                        // honours it. 64 words = 256 B, the worst-case descriptor alignment
+                        // `vkb_byte_off` enforces; the old 4-word (16 B) padding only passed
+                        // because debug_assert!s are compiled out of the release test profile.
+                        const DST_PAD_WORDS: usize = 64;
                         let scores: Vec<f32> = (0..blocks * rows)
                             .map(|i| match kind {
                                 0 => 0.25,
@@ -21375,7 +21385,7 @@ mod tests {
                             if parallel && (rows != 1 || blocks <= top) {
                                 continue;
                             }
-                            let mut expected = vec![0xa5a5a5a5u32; rows * top + 8];
+                            let mut expected = vec![0xa5a5a5a5u32; DST_PAD_WORDS + rows * top + 8];
                             for row in 0..rows {
                                 let visible = (kv_len - rows + row + 1) / 8;
                                 let mut indices: Vec<usize> = (0..visible).collect();
@@ -21390,7 +21400,7 @@ mod tests {
                                 indices.truncate(top);
                                 indices.sort_unstable();
                                 for (slot, value) in indices.iter().enumerate() {
-                                    expected[4 + row * top + slot] = *value as u32;
+                                    expected[DST_PAD_WORDS + row * top + slot] = *value as u32;
                                 }
                             }
                             for scan in [false, true] {
@@ -21411,7 +21421,7 @@ mod tests {
                                     rows as u32,
                                     kv_len as u32,
                                     8,
-                                    16,
+                                    DST_PAD_WORDS * 4,
                                     scan,
                                 );
                                 rec.finish().unwrap();
