@@ -1743,12 +1743,13 @@ pub(crate) fn user_pinned_ubatch(ec: &EngineConfig) -> bool {
 ///
 /// Growth is offered, never assumed: the candidate is only inserted ahead of the configured
 /// height, and `first_successful_moe_ubatch`'s dry-run placement check drops it when the arena
-/// cannot host it, leaving the established shrink ladder to pick 5120 and below. Heights under
-/// 4096 are excluded so a small or integrated GPU never gets a chunk raised past its safe
-/// default (see the `VK_ERROR_DEVICE_LOST` note on `ubatch_candidates`).
+/// cannot host it, leaving the established shrink ladder to pick 5120 and below. Only the
+/// discrete-quality default (5120) is grown: anything shorter is left alone so a small or
+/// integrated GPU never has its chunk raised past its own safe default (see the
+/// `VK_ERROR_DEVICE_LOST` note on `ubatch_candidates`).
 pub(crate) fn prefill_grow_candidate(max_rows: usize) -> Option<usize> {
     const GROW_ROWS: usize = 8192;
-    (max_rows >= 4096 && max_rows < GROW_ROWS).then_some(GROW_ROWS)
+    (max_rows >= 5120 && max_rows < GROW_ROWS).then_some(GROW_ROWS)
 }
 
 /// The SHRINK ladder the dense placement sweeps walk when the selected prefill chunk's activation
@@ -9791,7 +9792,7 @@ mod seam_helper_tests {
     #[test]
     fn prefill_grow_candidate_offers_one_taller_chunk_only() {
         assert_eq!(super::prefill_grow_candidate(5120), Some(8192));
-        assert_eq!(super::prefill_grow_candidate(4096), Some(8192));
+        assert_eq!(super::prefill_grow_candidate(4096), None);
         assert_eq!(
             super::prefill_grow_candidate(8192),
             None,
