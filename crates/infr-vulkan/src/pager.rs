@@ -62,6 +62,12 @@ use crate::unified::{
     UnifiedVramPool, UnitAllocationRequest, UnitAllocationSpan,
 };
 
+/// Host-RAM floor a Prefill ring must leave free when the plan is sized (`ram_headroom` is the
+/// mem-guard's own water line; the smaller slack covers allocations that land between plan and
+/// claim). A larger slack was measured to refuse plans that would have been safe: with 6.8 GiB
+/// available, a 1 GiB slack rejected the 2.0 GiB one-lane ring that still leaves 4.7 GiB free.
+const PREFILL_HOST_FLOOR_DEFAULT: u64 = 4 << 30;
+const PREFILL_HOST_SLACK: u64 = 256 << 20;
 const MIB_F64: f64 = (1u64 << 20) as f64;
 const GIB_F64: f64 = (1u64 << 30) as f64;
 
@@ -3113,6 +3119,17 @@ impl MoePagerSession {
         self.enter_decode();
         self.park_exchange_spares_in_floor()?;
         let layers = self.packed_prefill_layers()?;
+        // The Prefill ring is allocated from the HOST_VISIBLE unified arena, so a plan that fits
+        // the device can still spend the physical RAM the mem-guard is watching and turn into a
+        // hard exit three seconds later (measured 2026-12-05: 5.7 GiB ring, 4.05 GiB left, exit
+        // 87). Bound every candidate lane by what the host can back while keeping the guard's
+        // floor free; the ladder then picks a smaller chunk instead of killing the service.
+        let host_ring_limit = infr_core::hostmem::available_bytes().map(|available| {
+            let floor = infr_core::memguard::ram_headroom()
+                .max(PREFILL_HOST_FLOOR_DEFAULT)
+                .saturating_add(PREFILL_HOST_SLACK);
+            available.saturating_sub(floor)
+        });
         let mut feasible = Vec::new();
         for &(rows, reserve) in candidates {
             let Ok(reserve_bytes) = usize::try_from(reserve) else {
@@ -3127,6 +3144,22 @@ impl MoePagerSession {
             }
             for lanes in (1..=self.prefill_target_lanes.min(layers.len()).max(1)).rev() {
                 let (requested, _) = self.prefill_unit_requests(&layers, lanes)?;
+                let ring_bytes: u64 = requested
+                    .iter()
+                    .map(|unit| unit.unit_bytes.saturating_mul(unit.units) as u64)
+                    .fold(0u64, u64::saturating_add);
+                if let Some(limit) = host_ring_limit {
+                    if ring_bytes > limit {
+                        tracing::info!(
+                            ubatch = rows,
+                            lanes,
+                            ring_bytes,
+                            host_limit = limit,
+                            "[moe-prefill] candidate skipped: Prefill ring exceeds the host-RAM remainder"
+                        );
+                        continue;
+                    }
+                }
                 if self
                     .unified_pool
                     .plan_unit_owner_claim(&requested, UnifiedVramClass::Prefill, &[])

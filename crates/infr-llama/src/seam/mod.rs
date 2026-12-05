@@ -1507,6 +1507,29 @@ fn moe_auto_arena_driver_keepout(live_alloc_room: u64) -> u64 {
         .clamp(512 << 20, MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX)
 }
 
+/// Slack kept free on top of the mem-guard's own water line when the expert arena is planned.
+const MOE_ARENA_HOST_SLACK: u64 = 1 << 30;
+/// Floor assumed when the physical-RAM axis is disarmed (`ram_headroom == 0`).
+const MOE_ARENA_HOST_FLOOR_DEFAULT: u64 = 4 << 30;
+
+/// Host-RAM floor the expert arena must leave free: the guard's water line plus a plan-time slack.
+fn moe_host_arena_floor() -> u64 {
+    infr_core::memguard::ram_headroom().max(MOE_ARENA_HOST_FLOOR_DEFAULT) + MOE_ARENA_HOST_SLACK
+}
+
+/// Clamp a device-side arena budget to what the host can actually back.
+///
+/// The arena is `HOST_VISIBLE` (ReBAR): on WDDM the driver backs it with the same physical pages
+/// the mem-guard watches, so planning it purely against `live_alloc_room` can pick a ring that
+/// guarantees a later trip. Measured 2026-12-05: an 8.13 GiB runtime reserve planned for a 7.9K
+/// prefill dropped physical-RAM headroom to 4.05 GiB — just under the 4 GiB water line — and the
+/// process exited with 87 three seconds after the plan, on a box with nothing else running.
+/// Clamping here turns that into a smaller plan (the caller walks down the ubatch ladder) or a
+/// clear "no combination fits" error instead of a killed service.
+pub(crate) fn moe_arena_host_clamp(budget: u64, host_available: u64, host_floor: u64) -> u64 {
+    budget.min(host_available.saturating_sub(host_floor))
+}
+
 fn qsa_indexer_scratch_bytes(cfg: &Config, want_ctx: usize, ubatch: usize) -> u64 {
     if !cfg.qwen4exp || want_ctx == 0 || ubatch == 0 || cfg.indexer_top_k == 0 {
         return 0;
@@ -4501,6 +4524,22 @@ pub(crate) fn vulkan_moe_binder<'a>(
                             requested_cache_bytes,
                             elastic_reserve,
                         );
+                        // Device room alone oversells a HOST_VISIBLE arena; see the clamp's doc.
+                        if let Some(available) = infr_core::hostmem::available_bytes() {
+                            let floor = moe_host_arena_floor();
+                            let clamped = moe_arena_host_clamp(candidate_budget, available, floor);
+                            if clamped < candidate_budget {
+                                tracing::info!(
+                                    device_budget = candidate_budget,
+                                    host_clamped = clamped,
+                                    host_available = available,
+                                    host_floor = floor,
+                                    ubatch = rows,
+                                    "moe arena clamped by the host-RAM remainder"
+                                );
+                                candidate_budget = clamped;
+                            }
+                        }
                         let hard_minimum_pager_budget =
                             elastic_reserve.saturating_add(physical_pool_floor);
                         if candidate_budget < hard_minimum_pager_budget {
@@ -9718,6 +9757,23 @@ mod seam_helper_tests {
         assert_eq!(
             super::moe_auto_arena_driver_keepout(80 * GIB),
             super::MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX
+        );
+    }
+
+    #[test]
+    fn host_clamp_keeps_the_guard_floor_free() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // A host already under the floor backs nothing: the caller must walk the ubatch ladder.
+        assert_eq!(super::moe_arena_host_clamp(8 * GIB, 4 * GIB, 5 * GIB), 0);
+        // Under the requested budget: the host remainder wins.
+        assert_eq!(
+            super::moe_arena_host_clamp(8 * GIB, 12 * GIB, 5 * GIB),
+            7 * GIB
+        );
+        // Above it: the device-planned budget is untouched.
+        assert_eq!(
+            super::moe_arena_host_clamp(3 * GIB, 12 * GIB, 5 * GIB),
+            3 * GIB
         );
     }
 

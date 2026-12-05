@@ -115,6 +115,12 @@ pub fn headroom() -> u64 {
     HEADROOM.load(Ordering::Relaxed)
 }
 
+/// The physical-RAM water line the breaker enforces, or `0` when that axis is off. Placement
+/// callers use it to size host-visible allocations so the plan cannot walk the box into a trip.
+pub fn ram_headroom() -> u64 {
+    RAM_HEADROOM.load(Ordering::Relaxed)
+}
+
 /// Inline tripwire for allocation floodgates: one `GlobalMemoryStatusEx`, cheap enough for every
 /// staging allocation. Trips the process when either headroom is under its water line.
 pub fn check() {
