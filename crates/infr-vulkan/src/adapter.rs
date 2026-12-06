@@ -652,7 +652,7 @@ fn qsa_indexer_score_capacity_bytes(
                 .min(capacity_blocks)
                 .max(current_blocks as usize),
         )
-        .saturating_mul(4)
+        .saturating_mul(2)
 }
 
 /// Allocate the `Internal` scratch (activations) for `graph`. The leading (row) dim is padded to a
@@ -5792,7 +5792,7 @@ fn lower_op(
                 pool,
                 be_,
                 "qsa_indexer_scores",
-                *rows as usize * blocks as usize * 4,
+                *rows as usize * blocks as usize * 2,
             )?;
             let topk_work =
                 if qsa_topk_workspace_needed(*rows, blocks, independent_spans, ratio_safe) {
@@ -23525,7 +23525,7 @@ mod tests {
         assert_eq!(qsa_indexer_blocks(65_536, None, 4), 16_384);
         assert_eq!(
             qsa_indexer_score_capacity_bytes(3_072, 16_384, 40_960 * 128, 128, None),
-            3_072 * 40_960 * 4,
+            3_072 * 40_960 * 2,
         );
     }
 
@@ -23536,17 +23536,17 @@ mod tests {
                 let blocks = target / 4;
                 assert_eq!(
                     qsa_indexer_score_capacity_bytes(rows, 1024, 40_960 * 128, 128, Some(blocks)),
-                    rows as usize * blocks * 4
+                    rows as usize * blocks * 2
                 );
             }
         }
         assert_eq!(
             qsa_indexer_score_capacity_bytes(512, 8192, 40_960 * 128, 128, Some(1024)),
-            512 * 8192 * 4
+            512 * 8192 * 2
         );
         assert_eq!(
             qsa_indexer_score_capacity_bytes(512, 8192, 40_960 * 128, 128, Some(80_000)),
-            512 * 40_960 * 4
+            512 * 40_960 * 2
         );
     }
 
@@ -23593,7 +23593,7 @@ mod tests {
                 if let Op::QsaIndexer { kv_len, .. } = &mut graph.ops[0] {
                     *kv_len = depth as u32;
                 }
-                assert_eq!(scores(&graph), rows * (target / 4) * 4);
+                assert_eq!(scores(&graph), rows * (target / 4) * 2);
             }
         }
         graph.independent_rows = true;
@@ -23610,9 +23610,9 @@ mod tests {
             },
         ];
         graph.prefill_target_tokens = Some(90_256);
-        assert_eq!(scores(&graph), rows * (90_256 / 4) * 4);
+        assert_eq!(scores(&graph), rows * (90_256 / 4) * 2);
         graph.prefill_target_tokens = None;
-        assert_eq!(scores(&graph), rows * 40960 * 4);
+        assert_eq!(scores(&graph), rows * 40960 * 2);
     }
 
     #[test]
