@@ -1441,6 +1441,14 @@ const MOE_AUTO_ARENA_DRIVER_KEEPOUT_DIVISOR: u64 = 6;
 /// 1024 rows). Leaves ~2 GiB on the 24 GiB RX 7900 XTX target.
 const MOE_AUTO_ARENA_AGGRESSIVE_KEEPOUT_DIVISOR: u64 = 10;
 const MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX: u64 = 3 << 30;
+/// Floor under the display-driver keep-out when a taller Prefill chunk needs the slack back.
+///
+/// The keep-out is a preference, never an admission gate: the live physical probe is what admits a
+/// chunk. A chunk that clears its arithmetic hard minimum only by borrowing the margin would once
+/// have been silently dropped to the next rung, which at 1M cost a taller expert unit for a margin
+/// it never spent (measured, aggressive 1M `pp4096 @ d1m`: 1024 -> 1536 rows, 664 -> 930 t/s).
+/// Lending stops here so the driver still gets ~1 GiB plus the post-load reserve.
+const MOE_ARENA_LEAN_DRIVER_KEEPOUT: u64 = 1 << 30;
 fn moe_auto_arena_driver_keepout(
     live_alloc_room: u64,
     profile: infr_core::config::AutoProfile,
@@ -1456,6 +1464,20 @@ fn moe_auto_arena_driver_keepout(
         infr_core::config::AutoProfile::Conservative => MOE_AUTO_ARENA_DRIVER_KEEPOUT_DIVISOR,
     };
     (live_alloc_room / divisor).clamp(512 << 20, MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX)
+}
+
+/// The keep-out a Prefill candidate actually keeps, after lending its slack to the arena.
+///
+/// `slack` is everything the device can physically give this chunk beyond its hard minimum, so a
+/// cheap chunk keeps the full [`moe_auto_arena_driver_keepout`] margin while an expensive one
+/// spends the difference on arena space instead of falling to a shorter rung. Never below
+/// [`MOE_ARENA_LEAN_DRIVER_KEEPOUT`]: a chunk whose own hard minimum leaves less than that is
+/// refused here rather than squeezing the display driver out.
+fn moe_arena_lent_keepout(preferred: u64, live_alloc_room: u64, hard_minimum: u64) -> u64 {
+    let slack = live_alloc_room
+        .saturating_sub(POST_KV_DEVICE_RESERVE)
+        .saturating_sub(hard_minimum);
+    preferred.min(slack.max(MOE_ARENA_LEAN_DRIVER_KEEPOUT))
 }
 
 fn qsa_indexer_scratch_bytes(cfg: &Config, want_ctx: usize, ubatch: usize) -> u64 {
@@ -4042,6 +4064,21 @@ pub(crate) fn vulkan_moe_binder<'a>(
                 )
             })
             .collect();
+        if tracing::enabled!(target: "infr_llama::seam", tracing::Level::DEBUG) {
+            for &(rows, reserve) in &measured_moe_ubatch_candidates {
+                tracing::debug!(
+                    target: "infr_llama::seam",
+                    ubatch = rows,
+                    runtime_reserve = reserve,
+                    dense_act = dense_act_reserve_at(cfg, &caps, want_ctx, rows),
+                    q8_prefill = q8_prefill_scratch_bytes(cfg, want_ctx, ring, rows, k_fmt, v_fmt),
+                    parallel_token = parallel_token_attention_scratch_bytes(cfg, want_ctx),
+                    qsa_indexer = qsa_indexer_scratch_bytes(cfg, want_ctx, rows),
+                    ctx = want_ctx,
+                    "MoE placement candidate runtime reserve"
+                );
+            }
+        }
 
         let auto_budget = plan.expert_cache_bytes;
         match cache_override {
@@ -4344,11 +4381,22 @@ pub(crate) fn vulkan_moe_binder<'a>(
                         let measured_room = live_alloc_room.saturating_sub(POST_KV_DEVICE_RESERVE);
                         last_measured_room = measured_room;
                         let elastic_reserve = dynamic_state_reserve.saturating_add(runtime_reserve);
-                        let driver_keepout = if moe_arena_keepout_enabled.get() {
+                        let hard_minimum_pager_budget =
+                            elastic_reserve.saturating_add(physical_pool_floor);
+                        let preferred_keepout = if moe_arena_keepout_enabled.get() {
                             moe_auto_arena_driver_keepout(live_alloc_room, auto_profile)
                         } else {
                             0
                         };
+                        // Lend the keep-out back to a candidate that cannot clear its hard minimum
+                        // with the full margin, down to the lean floor. Every byte above
+                        // `hard_minimum` is arena space this chunk can actually use, so this hands
+                        // a tall chunk the share it needs instead of dropping to the next rung.
+                        let driver_keepout = moe_arena_lent_keepout(
+                            preferred_keepout,
+                            live_alloc_room,
+                            hard_minimum_pager_budget,
+                        );
                         let mut candidate_budget = moe_arena_budget_after_fixed(
                             live_alloc_room,
                             POST_KV_DEVICE_RESERVE,
@@ -4356,9 +4404,18 @@ pub(crate) fn vulkan_moe_binder<'a>(
                             elastic_reserve,
                             driver_keepout,
                         );
-                        let hard_minimum_pager_budget =
-                            elastic_reserve.saturating_add(physical_pool_floor);
                         if candidate_budget < hard_minimum_pager_budget {
+                            tracing::debug!(
+                                target: "infr_llama::seam",
+                                ubatch = rows,
+                                runtime_reserve,
+                                elastic_reserve,
+                                driver_keepout,
+                                candidate_budget,
+                                hard_minimum = hard_minimum_pager_budget,
+                                "MoE placement candidate rejected: arena budget below its hard \
+                                 minimum"
+                            );
                             return Ok(None);
                         }
                         let Some(candidate_slots) = moe_pool_slot_counts(
@@ -4367,6 +4424,13 @@ pub(crate) fn vulkan_moe_binder<'a>(
                             n_expert,
                             size_cache_bias,
                         ) else {
+                            tracing::debug!(
+                                target: "infr_llama::seam",
+                                ubatch = rows,
+                                candidate_budget,
+                                "MoE placement candidate rejected: budget cannot hold one complete \
+                                 Prefill layer"
+                            );
                             return Ok(None);
                         };
                         let specs: Vec<(usize, usize, usize)> = logical_pools
@@ -9580,6 +9644,48 @@ mod seam_helper_tests {
         assert_eq!(
             super::moe_auto_arena_driver_keepout(80 * GIB, aggressive),
             super::MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX
+        );
+    }
+
+    #[test]
+    fn pending_keepout_is_lent_to_the_chunk_that_cannot_afford_it() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let room = 22 * GIB;
+        let preferred = 2 * GIB;
+
+        // A cheap chunk keeps the whole margin: its hard minimum leaves far more slack than that.
+        assert_eq!(
+            super::moe_arena_lent_keepout(preferred, room, 15 * GIB),
+            preferred,
+            "a candidate that can afford the margin must not spend the driver's headroom"
+        );
+        // An expensive chunk spends exactly the slack it needs and no more.
+        assert_eq!(
+            super::moe_arena_lent_keepout(
+                preferred,
+                room,
+                room - super::POST_KV_DEVICE_RESERVE - 1536 * MIB
+            ),
+            1536 * MIB,
+            "the margin shrinks to the slack the chunk actually needs, not further"
+        );
+        // Lending never crosses the lean floor, so a chunk that needs the floor itself is refused
+        // by the hard-minimum gate instead of squeezing the driver out.
+        assert_eq!(
+            super::moe_arena_lent_keepout(
+                preferred,
+                room,
+                room - super::POST_KV_DEVICE_RESERVE - 256 * MIB
+            ),
+            super::MOE_ARENA_LEAN_DRIVER_KEEPOUT,
+            "the lean floor outranks the chunk, so this candidate is refused below"
+        );
+        // The no-keep-out retry arm keeps nothing back at all.
+        assert_eq!(
+            super::moe_arena_lent_keepout(0, room, 15 * GIB),
+            0,
+            "the keep-out-disabled retry arm must stay disabled"
         );
     }
 
