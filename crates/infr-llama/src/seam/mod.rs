@@ -1436,10 +1436,26 @@ fn parallel_token_attention_scratch_bytes(cfg: &Config, want_ctx: usize) -> u64 
 /// dimension grows with context depth, so omitting it from the frozen runtime corridor lets a
 /// short prefill start successfully and then fail when a later chunk crosses a larger score size.
 const MOE_AUTO_ARENA_DRIVER_KEEPOUT_DIVISOR: u64 = 6;
+/// Aggressive keeps a smaller display-driver margin: the live placement probe is the admission
+/// gate, so a conservative-sized margin only forces a lower Prefill chunk (measured 1M: 256 vs
+/// 1024 rows). Leaves ~2 GiB on the 24 GiB RX 7900 XTX target.
+const MOE_AUTO_ARENA_AGGRESSIVE_KEEPOUT_DIVISOR: u64 = 10;
 const MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX: u64 = 3 << 30;
-fn moe_auto_arena_driver_keepout(live_alloc_room: u64) -> u64 {
-    (live_alloc_room / MOE_AUTO_ARENA_DRIVER_KEEPOUT_DIVISOR)
-        .clamp(512 << 20, MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX)
+fn moe_auto_arena_driver_keepout(
+    live_alloc_room: u64,
+    profile: infr_core::config::AutoProfile,
+) -> u64 {
+    // Long-context aggressive sessions size their runtime corridor from the provisional chunk,
+    // which at 1M is tall enough that the conservative 3 GiB startup margin pushes every
+    // >=512-row candidate past its arithmetic hard_minimum and silently lands on 256 rows.
+    // Aggressive already trusts the live physical arena probe for admission (see
+    // `session_load_driver_reserve`), so use a smaller margin here too; the probe still refuses
+    // arenas that leave less than the post-load reserve.
+    let divisor = match profile {
+        infr_core::config::AutoProfile::Aggressive => MOE_AUTO_ARENA_AGGRESSIVE_KEEPOUT_DIVISOR,
+        infr_core::config::AutoProfile::Conservative => MOE_AUTO_ARENA_DRIVER_KEEPOUT_DIVISOR,
+    };
+    (live_alloc_room / divisor).clamp(512 << 20, MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX)
 }
 
 fn qsa_indexer_scratch_bytes(cfg: &Config, want_ctx: usize, ubatch: usize) -> u64 {
@@ -4329,7 +4345,7 @@ pub(crate) fn vulkan_moe_binder<'a>(
                         last_measured_room = measured_room;
                         let elastic_reserve = dynamic_state_reserve.saturating_add(runtime_reserve);
                         let driver_keepout = if moe_arena_keepout_enabled.get() {
-                            moe_auto_arena_driver_keepout(live_alloc_room)
+                            moe_auto_arena_driver_keepout(live_alloc_room, auto_profile)
                         } else {
                             0
                         };
@@ -9492,6 +9508,7 @@ mod seam_helper_tests {
         let live = 12 * GIB;
         let post = 256 * MIB;
         let elastic = 2 * GIB;
+        let profile = infr_core::config::AutoProfile::Conservative;
 
         // The automatic arm also holds the driver keep-out back (room/6 here = 2 GiB, which beats
         // the 256 MiB post-load reserve it replaces) — see MOE_AUTO_ARENA_DRIVER_KEEPOUT_DIVISOR.
@@ -9501,7 +9518,7 @@ mod seam_helper_tests {
                 post,
                 None,
                 elastic,
-                super::moe_auto_arena_driver_keepout(live)
+                super::moe_auto_arena_driver_keepout(live, profile)
             ),
             live - 2 * GIB,
             "dynamic/runtime bytes belong inside the measured arena, and the automatic arm must \
@@ -9513,7 +9530,7 @@ mod seam_helper_tests {
                 post,
                 Some(4 * GIB),
                 elastic,
-                super::moe_auto_arena_driver_keepout(live)
+                super::moe_auto_arena_driver_keepout(live, profile)
             ),
             6 * GIB,
             "an explicit cache caps only the Expert share"
@@ -9524,7 +9541,7 @@ mod seam_helper_tests {
                 post,
                 Some(20 * GIB),
                 elastic,
-                super::moe_auto_arena_driver_keepout(live)
+                super::moe_auto_arena_driver_keepout(live, profile)
             ),
             live - 2 * GIB,
             "an explicit request still cannot exceed the live device remainder"
@@ -9535,13 +9552,33 @@ mod seam_helper_tests {
     fn automatic_arena_keepout_scales_with_the_device() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
-        // Floor: a 2 GiB remainder would compute 341 MiB, below the 512 MiB floor.
-        assert_eq!(super::moe_auto_arena_driver_keepout(2 * GIB), 512 * MIB);
-        // Proportional in the middle: a 12 GiB remainder keeps out 2 GiB (one sixth).
-        assert_eq!(super::moe_auto_arena_driver_keepout(12 * GIB), 2 * GIB);
-        // Cap: an 80 GiB remainder would compute 13.3 GiB and is held at 3 GiB.
+        let conservative = infr_core::config::AutoProfile::Conservative;
+        let aggressive = infr_core::config::AutoProfile::Aggressive;
+        // Floor: a 2 GiB remainder would compute 341/205 MiB, below the 512 MiB floor.
         assert_eq!(
-            super::moe_auto_arena_driver_keepout(80 * GIB),
+            super::moe_auto_arena_driver_keepout(2 * GIB, conservative),
+            512 * MIB
+        );
+        assert_eq!(
+            super::moe_auto_arena_driver_keepout(2 * GIB, aggressive),
+            512 * MIB
+        );
+        // Proportional in the middle: conservative keeps 2 GiB (one sixth); aggressive 1.2 GiB.
+        assert_eq!(
+            super::moe_auto_arena_driver_keepout(12 * GIB, conservative),
+            2 * GIB
+        );
+        assert_eq!(
+            super::moe_auto_arena_driver_keepout(12 * GIB, aggressive),
+            (12 * GIB) / 10
+        );
+        // Cap: both profiles are held at 3 GiB even though the raw divisor would give 13.3/8 GiB.
+        assert_eq!(
+            super::moe_auto_arena_driver_keepout(80 * GIB, conservative),
+            super::MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX
+        );
+        assert_eq!(
+            super::moe_auto_arena_driver_keepout(80 * GIB, aggressive),
             super::MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX
         );
     }
