@@ -2200,6 +2200,11 @@ fn prefill_bank_sizes(layers: &[PrefillLayer], lanes: usize) -> Vec<Vec<usize>> 
 }
 
 fn select_prefill_candidate(candidates: &[(usize, usize, u64)]) -> Option<(usize, usize, u64)> {
+    // LANES OVER ROWS, and the measurement is why. A taller chunk does divide the ring's per-token
+    // traffic (at 1M, 1536@2 lanes moves 14.5 MB/token against 1024@3 lanes' 19.0), but the third
+    // lane is what hides the DMA: dropping to two took the overlap rate from 64% to 56% and the
+    // visible tail to 967 ms, which ate the whole saving (pp4096 @ d1m 933 -> 919 t/s). Prefer the
+    // tallest three-lane chunk, and only trade a lane for rows when the trade is a big one.
     let best = |minimum| {
         candidates
             .iter()
@@ -5038,7 +5043,8 @@ mod tests {
     fn prefill_policy_prefers_three_until_two_gains_1024_rows() {
         assert_eq!(
             select_prefill_candidate(&[(4096, 3, 10), (4608, 2, 20)]),
-            Some((4096, 3, 10))
+            Some((4096, 3, 10)),
+            "a third lane hides DMA; rows only win the trade when they gain a whole rung"
         );
         assert_eq!(
             select_prefill_candidate(&[(4096, 3, 10), (5120, 2, 20)]),

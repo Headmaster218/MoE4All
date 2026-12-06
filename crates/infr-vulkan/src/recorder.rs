@@ -11878,6 +11878,14 @@ impl<'a> Recorder<'a> {
         };
         let push_bytes = if segmented { 44 } else { 40 };
         let kernel = self.be.kernel_sg(name, spv, 5, push_bytes, 32);
+        // Size the grid by the KERNEL's query-head group, not by the model's routing group.
+        // `qsa_attention_batch_q8_seg_gqa2` is compiled with `-DGQA_HEADS=2` and derives its own job
+        // count from that constant (`head_jobs = n_head / GQA_HEADS`), while every flash/GQA12 arm
+        // consumes `grouped` heads per workgroup. Dispatching `rows * n_head / 8` workgroups for the
+        // 2-head kernel therefore wrote only a quarter of the heads and left the rest at whatever
+        // the pool held: at `qsa_prefill_tile=16` the 32k needle set fell from 8/8 to 1/8. The two
+        // numbers agree for every other arm, so this is a no-op there.
+        let head_group = if name.ends_with("_gqa2") { 2 } else { grouped };
         let mut push = [0u8; 44];
         for (i, value) in [
             rows,
@@ -11910,7 +11918,7 @@ impl<'a> Recorder<'a> {
             ],
             1,
             &push[..push_bytes as usize],
-            rows.saturating_mul(n_head / grouped),
+            rows.saturating_mul(n_head / head_group),
         );
     }
 

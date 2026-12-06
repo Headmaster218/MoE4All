@@ -1637,7 +1637,8 @@ const QWEN4_ACT_RESERVE_PAD: (u64, u64) = (4, 3);
 const QWEN4_PLAN_OVERLAP_RESERVE: u64 = 64 * 1024 * 1024;
 
 /// Batched-prefill micro-batch: rows per prefill chunk (`device.ubatch` / `INFR_UBATCH`, default
-/// 4096 on a discrete GPU — but see [`default_ubatch_rows`] for the INTEGRATED-GPU default). ONE
+/// 4096 on a discrete GPU and 8192 under the Aggressive profile — see [`default_ubatch_rows`] for
+/// both that and the INTEGRATED-GPU default). ONE
 /// reader funnel — the prefill loop, the activation reserve, and the SWA ring sizing below all
 /// derive from this, because the ring's correctness bound is "window + one whole prefill chunk".
 ///
@@ -1765,10 +1766,21 @@ fn first_successful_moe_ubatch<T, E>(
 ///
 /// A DISCRETE device (and a CPU/Metal run, where no Vulkan backend was constructed and
 /// `device_class()` is `None`) uses the profile default.
-fn default_ubatch_rows(_profile: infr_core::config::AutoProfile) -> usize {
+///
+/// The Aggressive profile starts two rungs taller (8192). Its whole point is throughput, and the
+/// expert ring is re-streamed once per chunk, so a taller chunk divides the per-token PCIe traffic
+/// of the entire prompt. Measured on the 24 GiB RX 7900 XTX (Q4_K_XL, q8_0 KV, longest-prompt
+/// column held at 262k window): pp8192 3505 -> 4209, pp16384 3456 -> 4048, pp29042 3204 -> 3904
+/// t/s. Conservative keeps 4096 so the author's baseline profile is untouched — and every long
+/// context still walks down this ladder, because a chunk the arena cannot host is rejected
+/// arithmetically before any allocation, so 1M just settles on its usual 1536 rows.
+fn default_ubatch_rows(profile: infr_core::config::AutoProfile) -> usize {
     match infr_vulkan::device_class() {
         Some(d) if d.integrated => infr_core::integrated_ubatch_rows(d.compute_units),
-        _ => 4096,
+        _ => match profile {
+            infr_core::config::AutoProfile::Aggressive => 8192,
+            _ => 4096,
+        },
     }
 }
 
@@ -6869,6 +6881,16 @@ mod seam_helper_tests {
 
     const GIB: usize = 1 << 30;
 
+    /// Every height an un-pinned Aggressive discrete session may settle on, tallest first: the 8192
+    /// default plus each 512-row rung below it. Written out as data rather than derived from the
+    /// ladder so a change to the default has to be restated here instead of silently agreeing.
+    fn aggressive_rungs() -> Vec<usize> {
+        vec![
+            8192, 7680, 7168, 6656, 6144, 5632, 5120, 4608, 4096, 3584, 3072, 2560, 2048, 1536, 1024,
+            512, 256,
+        ]
+    }
+
     #[test]
     fn parallel_placement_prices_state_for_every_slot() {
         let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::for_slots(3)));
@@ -7521,7 +7543,7 @@ mod seam_helper_tests {
         aggressive.device.auto_profile = infr_core::config::AutoProfile::Aggressive;
         assert_eq!(
             super::ubatch_rows(&aggressive),
-            4096,
+            8192,
             "the aggressive discrete default uses a larger prefill chunk"
         );
 
@@ -7563,7 +7585,7 @@ mod seam_helper_tests {
         assert_eq!(super::ubatch_rows_parallel(&ec), 4096);
 
         ec.device.auto_profile = infr_core::config::AutoProfile::Aggressive;
-        assert_eq!(super::ubatch_rows_parallel(&ec), 4096);
+        assert_eq!(super::ubatch_rows_parallel(&ec), 8192);
 
         ec.device.ubatch = Some(3072);
         ec.device.ubatch_specified = true;
@@ -7587,10 +7609,10 @@ mod seam_helper_tests {
         );
 
         automatic.device.auto_profile = infr_core::config::AutoProfile::Aggressive;
-        assert_eq!(super::ubatch_rows(&automatic), 4096);
+        assert_eq!(super::ubatch_rows(&automatic), 8192);
         assert_eq!(
             super::ubatch_candidates(&automatic),
-            vec![4096, 3584, 3072, 2560, 2048, 1536, 1024, 512, 256]
+            aggressive_rungs()
         );
 
         automatic.device.ubatch = Some(3072);
@@ -9125,10 +9147,7 @@ mod seam_helper_tests {
 
         let mut aggressive = EngineConfig::default();
         aggressive.device.auto_profile = infr_core::config::AutoProfile::Aggressive;
-        assert_eq!(
-            super::ubatch_candidates(&aggressive),
-            vec![4096, 3584, 3072, 2560, 2048, 1536, 1024, 512, 256]
-        );
+        assert_eq!(super::ubatch_candidates(&aggressive), aggressive_rungs());
         assert_eq!(
             super::ubatch_fallbacks_below(3072),
             vec![2560, 2048, 1536, 1024, 512, 256]

@@ -640,6 +640,12 @@ cfg_struct! {
         qsa_prefill_gqa: usize = 12,
         /// K/V tile used by the Qwen3.8 LDS GQA12 path. `16` keeps per-key online softmax;
         /// `32` uses a FlashAttention-style tile merge.
+        ///
+        /// Only `32` reaches that path — below it the recorder falls back to
+        /// `qsa_attention_batch_q8_seg_gqa2`, which measures SLOWER on Qwen4 prefill than the flash
+        /// tile it replaces (pp29042 3503 -> 2750, pp8192 in a 262k window 3621 -> 2990,
+        /// pp4096 @ d262144 2341 -> 2007 on the 24 GiB RX 7900 XTX). The 16-wide rung stays for A/B
+        /// on other models; it is exact now that the gqa2 grid is sized by the kernel's head group.
         qsa_prefill_tile: usize = 32,
         /// Use F16 cooperative-matrix QK inside the Qwen3.8 Flash32 QSA Prefill path when the
         /// active Vulkan device exposes the trusted 16x16x16 shape.
