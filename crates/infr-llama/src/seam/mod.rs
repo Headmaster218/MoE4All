@@ -3223,9 +3223,12 @@ fn moe_arena_budget_after_fixed(
     post_load_reserve: u64,
     explicit_expert_bytes: Option<u64>,
     elastic_reserve: u64,
+    driver_keepout: u64,
 ) -> u64 {
-    let measured = live_alloc_room
-        .saturating_sub(post_load_reserve.max(moe_auto_arena_driver_keepout(live_alloc_room)));
+    // `driver_keepout` is this branch's opt-in margin for the display driver during GPU-owned
+    // forwards. It is a PREFERENCE, never an admission gate: the caller retries the whole
+    // chunk ladder with 0 when no Prefill chunk fits with it (upstream behavior).
+    let measured = live_alloc_room.saturating_sub(post_load_reserve.max(driver_keepout));
     explicit_expert_bytes
         .map(|bytes| bytes.saturating_add(elastic_reserve).min(measured))
         .unwrap_or(measured)
@@ -4310,9 +4313,13 @@ pub(crate) fn vulkan_moe_binder<'a>(
                 let mut last_layout_error = None;
                 let mut last_physical_error = None;
                 let mut last_measured_room = 0u64;
-                let measured_choice = first_successful_moe_ubatch(
-                    &measured_moe_ubatch_candidates,
-                    |candidate_index, rows, runtime_reserve| -> AResult<Option<_>> {
+                // The display-driver keep-out is tried FIRST; if it starves every Prefill chunk,
+                // the whole ladder is retried without it so admission always matches upstream.
+                let moe_arena_keepout_enabled = std::cell::Cell::new(true);
+                let mut placement_probe =
+                    |candidate_index: usize, rows: usize, runtime_reserve: u64| -> AResult<
+                        Option<_>,
+                    > {
                         // Every lower ubatch starts from a fresh driver-budget snapshot. A failed
                         // mapped allocation can change WDDM's reported commit even after the empty
                         // probe is dropped, so reusing the first snapshot would only repeat the same
@@ -4321,11 +4328,17 @@ pub(crate) fn vulkan_moe_binder<'a>(
                         let measured_room = live_alloc_room.saturating_sub(POST_KV_DEVICE_RESERVE);
                         last_measured_room = measured_room;
                         let elastic_reserve = dynamic_state_reserve.saturating_add(runtime_reserve);
+                        let driver_keepout = if moe_arena_keepout_enabled.get() {
+                            moe_auto_arena_driver_keepout(live_alloc_room)
+                        } else {
+                            0
+                        };
                         let mut candidate_budget = moe_arena_budget_after_fixed(
                             live_alloc_room,
                             POST_KV_DEVICE_RESERVE,
                             requested_cache_bytes,
                             elastic_reserve,
+                            driver_keepout,
                         );
                         let hard_minimum_pager_budget =
                             elastic_reserve.saturating_add(physical_pool_floor);
@@ -4539,8 +4552,18 @@ pub(crate) fn vulkan_moe_binder<'a>(
                             );
                         }
                         Ok(None)
-                    },
-                )?;
+                    };
+
+                let mut measured_choice =
+                    first_successful_moe_ubatch(&measured_moe_ubatch_candidates, &mut placement_probe)?;
+                if measured_choice.is_none() && moe_arena_keepout_enabled.get() {
+                    moe_arena_keepout_enabled.set(false);
+                    tracing::warn!(
+                        "display-driver keep-out left no Prefill chunk placeable; retrying the                          ladder without it (upstream admission behavior)"
+                    );
+                    measured_choice =
+                        first_successful_moe_ubatch(&measured_moe_ubatch_candidates, &mut placement_probe)?;
+                }
 
                 let Some((
                     final_ubatch,
@@ -9473,18 +9496,36 @@ mod seam_helper_tests {
         // The automatic arm also holds the driver keep-out back (room/6 here = 2 GiB, which beats
         // the 256 MiB post-load reserve it replaces) — see MOE_AUTO_ARENA_DRIVER_KEEPOUT_DIVISOR.
         assert_eq!(
-            super::moe_arena_budget_after_fixed(live, post, None, elastic),
+            super::moe_arena_budget_after_fixed(
+                live,
+                post,
+                None,
+                elastic,
+                super::moe_auto_arena_driver_keepout(live)
+            ),
             live - 2 * GIB,
             "dynamic/runtime bytes belong inside the measured arena, and the automatic arm must \
              leave the driver keep-out unallocated"
         );
         assert_eq!(
-            super::moe_arena_budget_after_fixed(live, post, Some(4 * GIB), elastic),
+            super::moe_arena_budget_after_fixed(
+                live,
+                post,
+                Some(4 * GIB),
+                elastic,
+                super::moe_auto_arena_driver_keepout(live)
+            ),
             6 * GIB,
             "an explicit cache caps only the Expert share"
         );
         assert_eq!(
-            super::moe_arena_budget_after_fixed(live, post, Some(20 * GIB), elastic),
+            super::moe_arena_budget_after_fixed(
+                live,
+                post,
+                Some(20 * GIB),
+                elastic,
+                super::moe_auto_arena_driver_keepout(live)
+            ),
             live - 2 * GIB,
             "an explicit request still cannot exceed the live device remainder"
         );
