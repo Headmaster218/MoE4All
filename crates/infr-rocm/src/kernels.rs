@@ -11021,6 +11021,54 @@ extern "C" __global__ void qwen_hc_down_inject(
     }
 }
 
+extern "C" __global__ void linear_q80_qwen_hc_mix(
+    const float* __restrict__ x,          // [1, 256]
+    const unsigned char* __restrict__ w,  // [4*n_embd, 8] Q8_0
+    const float* __restrict__ hc_x,       // [1, 4, n_embd]
+    float* __restrict__ dst,              // [1, n_embd]
+    int n_embd
+) {
+    int tid = threadIdx.x;
+    int half = tid >> 5;
+    int l32 = tid & 31;
+    int d = blockIdx.x * 2 + half;
+    int h = l32 >> 3;
+    int blk = l32 & 7;
+    float gate_h = 0.0f;
+    if (d < n_embd) {
+        long wrow = (long)h * n_embd + d;
+        const unsigned char* b = w + (wrow * 8 + blk) * 34;
+        float scale = rf16b(b);
+        const unsigned short* wq16 = (const unsigned short*)(b + 2);
+        const float* xb = x + blk * 32;
+        float bdot = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            float4 xv = *((const float4*)(xb + k * 4));
+            unsigned int w0 = (unsigned int)wq16[k * 2];
+            unsigned int w1 = (unsigned int)wq16[k * 2 + 1];
+            bdot = fmaf(xv.x, (float)(signed char)(w0 & 0xffu), bdot);
+            bdot = fmaf(xv.y, (float)(signed char)(w0 >> 8), bdot);
+            bdot = fmaf(xv.z, (float)(signed char)(w1 & 0xffu), bdot);
+            bdot = fmaf(xv.w, (float)(signed char)(w1 >> 8), bdot);
+        }
+        gate_h = scale * bdot;
+    }
+    gate_h += __shfl_xor(gate_h, 4, 64);
+    gate_h += __shfl_xor(gate_h, 2, 64);
+    gate_h += __shfl_xor(gate_h, 1, 64);
+    float contrib = 0.0f;
+    if (d < n_embd && blk == 0) {
+        float sig = 1.0f / (1.0f + expf(-gate_h));
+        contrib = hc_x[(long)h * n_embd + d] * sig;
+    }
+    contrib += __shfl_xor(contrib, 8, 64);
+    contrib += __shfl_xor(contrib, 16, 64);
+    if (l32 == 0 && d < n_embd) {
+        dst[d] = contrib * 0.25f;
+    }
+}
+
 extern "C" __global__ void qwen_ple_gate(
     const float* __restrict__ key,
     const float* __restrict__ query,

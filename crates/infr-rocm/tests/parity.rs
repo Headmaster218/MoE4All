@@ -8059,3 +8059,73 @@ fn qwen_hc_down_inject_matches_split_cpu() {
         }
     }
 }
+
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn linear_q80_qwen_hc_mix_peephole_matches_cpu() {
+    let Some(be) = rocm() else {
+        return;
+    };
+    let cpu = infr_cpu::CpuBackend::new();
+    let (in_f, hc, n_embd) = (256usize, 4usize, 2048usize);
+    let out_f = hc * n_embd;
+    let x = gen(in_f, 37);
+    let hc_x = gen(hc * n_embd, 61);
+    let w_bytes = q80_blocks((out_f * in_f) / 32);
+
+    let run = |b: &dyn Backend| -> Vec<f32> {
+        let mut g = Graph::new();
+        let xid = g.input(f32d(in_f));
+        let wid = g.weight(TensorDesc::new(vec![out_f * in_f], DType::Q8_0));
+        let hxid = g.input(f32d(hc * n_embd));
+        let gate = g.internal(f32d(out_f));
+        let dst = g.output(f32d(n_embd));
+        g.push(Op::Linear {
+            x: xid,
+            weight: wid,
+            dst: gate,
+            m: 1,
+            in_f: in_f as u32,
+            out_f: out_f as u32,
+            w_off: 0,
+        });
+        g.push(Op::QwenHcMix {
+            x: hxid,
+            gate,
+            dst,
+            rows: 1,
+            hc: hc as u32,
+            n_embd: n_embd as u32,
+        });
+        let plan = b.compile(&g).expect("compile");
+        let up = |bytes: &[u8], u| {
+            let buf = b.alloc(bytes.len(), u).unwrap();
+            b.upload(buf.as_ref(), bytes).unwrap();
+            buf
+        };
+        let b_x = up(bytemuck::cast_slice(&x), BufferUsage::Activations);
+        let b_w = up(&w_bytes, BufferUsage::Weights);
+        let b_hx = up(bytemuck::cast_slice(&hc_x), BufferUsage::Activations);
+        let b_out = b.alloc(n_embd * 4, BufferUsage::Readback).unwrap();
+        let mut bd = Bindings::new();
+        bd.bind(xid, b_x.as_ref())
+            .bind(wid, b_w.as_ref())
+            .bind(hxid, b_hx.as_ref())
+            .bind(dst, b_out.as_ref());
+        b.execute(plan.as_ref(), &bd).expect("exec");
+        let mut out = vec![0f32; n_embd];
+        b.download(b_out.as_ref(), bytemuck::cast_slice_mut(&mut out)).unwrap();
+        out
+    };
+    let gpu = run(&be);
+    let ref_cpu = run(&cpu);
+    let err = maxerr(&gpu, &ref_cpu);
+    let mag = maxabs(&ref_cpu).max(1e-3);
+    assert!(mag > 1e-2, "degenerate ref magnitude {mag}");
+    assert!(
+        err / mag < 2e-2,
+        "linear_q80_qwen_hc_mix max_err={err} rel={}",
+        err / mag
+    );
+}

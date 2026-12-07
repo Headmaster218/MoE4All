@@ -1950,6 +1950,15 @@ struct DecodeFusion {
     skip: HashSet<usize>,
     /// E2B per-layer inp_gate: Linear op index → elided GatedAct's payload.
     e2b_gate: HashMap<usize, E2bGateFuse>,
+    /// Qwen4 decode HC mix peephole: Linear(Q8_0, in_f=256, m=1) -> QwenHcMix(hc=4).
+    hc_mix: HashMap<usize, HcMixFuse>,
+}
+
+#[derive(Clone, Copy)]
+struct HcMixFuse {
+    hc_x: TensorId,
+    mix_dst: TensorId,
+    n_embd: u32,
 }
 
 /// The absorbed `WriteKv`'s target, resolved at plan time (F1d).
@@ -2093,12 +2102,86 @@ fn decode_fusion(g: &Graph, rocm: &crate::config::RocmCfg) -> DecodeFusion {
         );
         skip.insert(i + 1);
     }
+    let tensor_dead_after = |after_op: usize, target: TensorId| -> bool {
+        if g.tensors[target.0 as usize].kind != TensorKind::Internal {
+            return false;
+        }
+        for op in &g.ops[(after_op + 1)..] {
+            let (reads, writes) = op.io_inline();
+            if reads.contains(&target) {
+                return false;
+            }
+            if writes.contains(&target) {
+                return true;
+            }
+        }
+        true
+    };
+    let mut hc_mix = HashMap::new();
+    for i in 0..g.ops.len().saturating_sub(1) {
+        if skip.contains(&i)
+            || skip.contains(&(i + 1))
+            || add.contains_key(&i)
+            || plan.rmsnorm_linear.contains_key(&i)
+        {
+            continue;
+        }
+        let Op::Linear {
+            x,
+            weight,
+            dst,
+            m,
+            in_f,
+            out_f,
+            w_off,
+        } = g.ops[i]
+        else {
+            continue;
+        };
+        if m != 1 || w_off != 0 || in_f != 256 || g.desc(weight).dtype != DType::Q8_0 {
+            continue;
+        }
+        let Op::QwenHcMix {
+            x: hc_x,
+            gate,
+            dst: mix_dst,
+            rows,
+            hc,
+            n_embd,
+        } = g.ops[i + 1]
+        else {
+            continue;
+        };
+        if rows != 1
+            || hc != 4
+            || out_f != hc * n_embd
+            || gate != dst
+            || hc_x == gate
+            || x == gate
+            || mix_dst == gate
+            || mix_dst == x
+            || mix_dst == hc_x
+            || !tensor_dead_after(i + 1, gate)
+        {
+            continue;
+        }
+        hc_mix.insert(
+            i,
+            HcMixFuse {
+                hc_x,
+                mix_dst,
+                n_embd,
+            },
+        );
+        skip.insert(i + 1);
+    }
     DecodeFusion {
         norm: plan.rmsnorm_linear,
         add,
         kv,
         skip,
         e2b_gate,
+        hc_mix,
     }
 }
 
@@ -2265,6 +2348,7 @@ impl infr_core::exec::OpDispatch for RocmDispatch<'_, '_, '_> {
             self.fusion.add.get(&i).copied(),
             self.fusion.kv.get(&i).copied(),
             self.fusion.e2b_gate.get(&i).copied(),
+            self.fusion.hc_mix.get(&i).copied(),
         );
         if let Some(p) = self.prof.as_deref_mut() {
             p.end(self.ctx.stream);
@@ -2286,6 +2370,7 @@ fn run_op(
     add_fuse: Option<(TensorId, TensorId)>,
     kv_fuse: Option<KvFuse>,
     e2b_fuse: Option<E2bGateFuse>,
+    hc_mix_fuse: Option<HcMixFuse>,
 ) -> Result<()> {
     // F1b: the sibling-GEMV quant memo is valid only for the op IMMEDIATELY after the pass that
     // published it. Clearing it here and republishing it from the int8 GEMV branch alone means any
@@ -2367,6 +2452,39 @@ fn run_op(
             w_off,
         } => {
             let wdt = g.desc(weight).dtype;
+            if let Some(hm) = hc_mix_fuse {
+                let (wptr, wt_staged) = match weight_staged_ptr(ctx, weight, bindings)? {
+                    Some(p) => (p, true),
+                    None => (ctx.ensure_device(weight, g, bindings)?, false),
+                };
+                ctx.ensure_device(x, g, bindings)?;
+                ctx.ensure_device(hm.hc_x, g, bindings)?;
+                let bx_ptr = ctx.dev[x.0 as usize].as_ref().unwrap().ptr;
+                let bhx_ptr = ctx.dev[hm.hc_x.0 as usize].as_ref().unwrap().ptr;
+                let dd = ctx.uninit_dev(hm.n_embd as usize);
+                if hm.n_embd > 0 {
+                    dispatch_grid(
+                        pipelines,
+                        ctx.stream,
+                        "linear_q80_qwen_hc_mix",
+                        hm.n_embd.div_ceil(2),
+                        1,
+                        64,
+                        args![
+                            arg_ptr(bx_ptr),
+                            arg_ptr(wptr),
+                            arg_ptr(bhx_ptr),
+                            arg_ptr(dd.ptr),
+                            arg_i32(hm.n_embd as i32),
+                        ],
+                    )?;
+                }
+                ctx.dev[hm.mix_dst.0 as usize] = Some(dd);
+                if wt_staged {
+                    weight_staged_done(ctx)?;
+                }
+                return Ok(());
+            }
             if let (Some((qpb, bpb, _, _)), Some((bpb_i8, i8_kernel))) =
                 (native_decode_fmt(wdt), native_i8_fmt(wdt, ctx.rocm))
             {
