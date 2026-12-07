@@ -62,6 +62,47 @@ extern "C" __global__ void hyper_connect_mix(
     for (int i = 0; i < hc * hc; ++i) comb[(long)row * hc * hc + i] = matrix[i];
 }
 
+// A 16-lane subgroup owns one 4x4 matrix, with one register per cell.
+__device__ __forceinline__ float hc4_sum(float cell, int first, int stride) {
+    float sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) sum += __shfl(cell, first + i * stride, 16);
+    return sum;
+}
+
+extern "C" __global__ void hyper_connect_mix_hc4(
+    const float* mixes, const void* scale, int scale_type, const void* base, int base_type,
+    float* pre, float* post, float* comb, int rows, int, float eps, int iterations
+) {
+    int id = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = id >> 4, lane = id & 15;
+    if (row >= rows) return;
+    const float* in = mixes + (long)row * 24;
+    if (lane < 8) {
+        float z = in[lane] * dsv_dense(scale, scale_type, lane >> 2)
+            + dsv_dense(base, base_type, lane);
+        float sig = 1.0f / (1.0f + expf(-z));
+        if (lane < 4) pre[(long)row * 4 + lane] = sig + eps;
+        else post[(long)row * 4 + lane - 4] = 2.0f * sig;
+    }
+
+    int first = lane & ~3, column = lane & 3;
+    float cell = in[8 + lane] * dsv_dense(scale, scale_type, 2)
+        + dsv_dense(base, base_type, 8 + lane);
+    float max_logit = -__builtin_inff();
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) max_logit = fmaxf(max_logit, __shfl(cell, first + i, 16));
+    cell = expf(cell - max_logit);
+    cell = cell / hc4_sum(cell, first, 1) + eps;
+
+    // Keep the serial summation order and the first-pass column-only normalization.
+    for (int pass = 0; pass < iterations; ++pass) {
+        if (pass != 0) cell /= hc4_sum(cell, first, 1) + eps;
+        cell /= hc4_sum(cell, column, 4) + eps;
+    }
+    comb[(long)row * 16 + lane] = cell;
+}
+
 extern "C" __global__ void hyper_connect_pre(
     const float* x, const float* weight, float* dst, int rows, int hc, int dim
 ) {

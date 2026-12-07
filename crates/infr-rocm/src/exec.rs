@@ -6203,11 +6203,17 @@ fn run_op(
                     (p.ptr, c.ptr)
                 });
             if rows != 0 {
-                dispatch_1d(
+                let (kernel, rows_per_block) = if hc == 4 && gates.is_some() {
+                    ("hyper_connect_mix_hc4", 4)
+                } else {
+                    ("hyper_connect_mix", 64)
+                };
+                dispatch_grid(
                     pipelines,
                     ctx.stream,
-                    "hyper_connect_mix",
-                    rows,
+                    kernel,
+                    rows.div_ceil(rows_per_block),
+                    1,
                     64,
                     args![
                         arg_ptr(mixes),

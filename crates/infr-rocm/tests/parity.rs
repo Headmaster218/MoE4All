@@ -8337,8 +8337,8 @@ fn dsv_check_float(reference: Vec<Vec<u8>>, actual: Vec<Vec<u8>>, tolerance: f32
 fn deepseek_group_a_hyper_connection_matches_cpu() {
     let gpu = RocmBackend::new(0).expect("initialize ROCm DeepSeek parity backend");
     let cpu = infr_cpu::CpuBackend::new();
-    for (&hc, &gated) in [1u32, 4, 8].iter().zip(&[false, true, true]) {
-        let (rows, dim) = (3u32, 23u32);
+    for (hc, gated, rows) in [(1u32, false, 3u32), (4, true, 1), (4, true, 7), (8, true, 3)] {
+        let dim = 23u32;
         let mix_dim = if gated { hc * (2 + hc) } else { hc };
         let mut graph = Graph::new();
         let mixed = graph.input(f32d((rows * mix_dim) as usize));
