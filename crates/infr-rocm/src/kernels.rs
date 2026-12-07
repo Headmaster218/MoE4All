@@ -5262,31 +5262,38 @@ extern "C" __global__ void linear_i8_q80(
     const float* __restrict__ resid,       // [m, out_f] residual to fold into the epilogue (null = none)
     int m, int in_f, int out_f
 ) {
+    __shared__ float half_sum[2];
     int o = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
     int nb = in_f >> 5;
-    const signed char* qxr = qx + (long)row * in_f;
-    const float* xsr = xs + (long)row * nb;
     float acc = 0.0f;
-    for (int blk = tid; blk < nb; blk += 32) {
-        const unsigned char* b = w + ((long)o * nb + blk) * 34;
-        float d = rf16b(b);
-        const unsigned char* wq = b + 2;   // 32 signed int8 codes
-        const int* xp = (const int*)(qxr + blk * 32);
-        int idot = 0;
-        for (int k = 0; k < 8; k++) {
-            const unsigned char* q = wq + k * 4;
-            int wpack = (int)q[0] | ((int)q[1] << 8) | ((int)q[2] << 16) | ((int)q[3] << 24);
-            idot = idot4(xp[k], wpack, idot);
+    if (o < out_f && row < m) {
+        const signed char* qxr = qx + (long)row * in_f;
+        const float* xsr = xs + (long)row * nb;
+        for (int blk = tid; blk < nb; blk += 64) {
+            const unsigned char* b = w + ((long)o * nb + blk) * 34;
+            float d = rf16b(b);
+            const unsigned short* wq16 = (const unsigned short*)(b + 2);
+            const int* xp = (const int*)(qxr + blk * 32);
+            int idot = 0;
+            for (int k = 0; k < 8; k++) {
+                int wpack = (int)wq16[k * 2] | ((int)wq16[k * 2 + 1] << 16);
+                idot = idot4(xp[k], wpack, idot);
+            }
+            acc += d * xsr[blk] * (float)idot;
         }
-        acc += d * xsr[blk] * (float)idot;
     }
     acc = wave_sum32(acc);
+    if ((tid & 31) == 0) {
+        half_sum[tid >> 5] = acc;
+    }
+    __syncthreads();
     // Slice-32 fused residual: fold the following Op::Add into the GEMV epilogue when `resid` is
     // bound (null = standalone GEMV, bit-identical to the pre-fusion write). Only lane 0 writes, so
     // the in-place `dst == resid` case is a safe read-then-write of one element (no cross-lane race).
-    if (tid == 0) {
+    if (tid == 0 && o < out_f && row < m) {
+        float total = half_sum[0] + half_sum[1];
         long oi = (long)row * out_f + o;
-        dst[oi] = resid ? (acc + resid[oi]) : acc;
+        dst[oi] = resid ? (total + resid[oi]) : total;
     }
 }
 

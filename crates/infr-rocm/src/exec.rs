@@ -2722,13 +2722,18 @@ fn run_op(
                                         // output rows, activation row). `resid_ptr` (null unless the
                                         // Slice-32 residual Add is fused) folds the add into the
                                         // epilogue.
+                                        let (i8_gx, i8_blk) = if i8_kernel == "linear_i8_q80" {
+                                            (out_f, 64)
+                                        } else {
+                                            (out_f.div_ceil(i8_gemv_mrow(i8_kernel)), 32)
+                                        };
                                         dispatch_grid(
                                             pipelines,
                                             ctx.stream,
                                             i8_kernel,
-                                            out_f.div_ceil(i8_gemv_mrow(i8_kernel)),
+                                            i8_gx,
                                             m,
-                                            32,
+                                            i8_blk,
                                             args![
                                                 arg_ptr(qx_ptr),
                                                 arg_ptr(xs_ptr),
