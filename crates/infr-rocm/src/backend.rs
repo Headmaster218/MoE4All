@@ -886,7 +886,7 @@ impl Backend for RocmBackend {
             gated_rmsnorm: true,
             linear_pair_f32: false,
             linear_pair_q8: false,
-            qwen_hc_down_inject: false,
+            qwen_hc_down_inject: true,
             kv_swa_ring: false,
             graph_input_inplace: false,
         }

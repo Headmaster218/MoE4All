@@ -5574,6 +5574,66 @@ fn run_op(
             }
             ctx.dev[normed_dst.0 as usize] = Some(dd_norm);
         }
+        Op::QwenHcDownInject {
+            x,
+            down_weight,
+            inject_weight,
+            low_dst,
+            inject_dst,
+            rows,
+            in_f,
+            low_rank,
+            hc,
+            silu_scale,
+        } => {
+            let down_dt = g.desc(down_weight).dtype;
+            let inj_dt = g.desc(inject_weight).dtype;
+            if down_dt != DType::Q8_0 {
+                return Err(be(format!(
+                    "rocm: QwenHcDownInject unsupported down_weight dtype {down_dt:?}"
+                )));
+            }
+            let inj_q8 = match inj_dt {
+                DType::Q8_0 => 1i32,
+                DType::F32 => 0i32,
+                other => {
+                    return Err(be(format!(
+                        "rocm: QwenHcDownInject unsupported inject_weight dtype {other:?}"
+                    )));
+                }
+            };
+            ctx.ensure_device(x, g, bindings)?;
+            let dw_ptr = ctx.ensure_device(down_weight, g, bindings)?;
+            let iw_ptr = ctx.ensure_device(inject_weight, g, bindings)?;
+            let bx_ptr = ctx.dev[x.0 as usize].as_ref().unwrap().ptr;
+            let dd_low = ctx.uninit_dev(rows as usize * low_rank as usize);
+            let dd_inj = ctx.uninit_dev(rows as usize * hc as usize);
+            if rows > 0 && low_rank + hc > 0 {
+                dispatch_grid(
+                    pipelines,
+                    ctx.stream,
+                    "qwen_hc_down_inject",
+                    low_rank + hc,
+                    rows,
+                    64,
+                    args![
+                        arg_ptr(bx_ptr),
+                        arg_ptr(dw_ptr),
+                        arg_ptr(iw_ptr),
+                        arg_ptr(dd_low.ptr),
+                        arg_ptr(dd_inj.ptr),
+                        arg_i32(rows as i32),
+                        arg_i32(in_f as i32),
+                        arg_i32(low_rank as i32),
+                        arg_i32(hc as i32),
+                        arg_f32(silu_scale),
+                        arg_i32(inj_q8),
+                    ],
+                )?;
+            }
+            ctx.dev[low_dst.0 as usize] = Some(dd_low);
+            ctx.dev[inject_dst.0 as usize] = Some(dd_inj);
+        }
         Op::QwenPleGate {
             key,
             query,

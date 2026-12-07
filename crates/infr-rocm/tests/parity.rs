@@ -7931,3 +7931,131 @@ fn qsa_batch_attention_matches_cpu() {
     let max_err = maxerr(&rocm_out, &cpu_out);
     assert!(max_err < 1e-3, "QsaBatchAttention max_err={max_err}");
 }
+
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn qwen_hc_down_inject_matches_split_cpu() {
+    let Some(be) = rocm() else {
+        return;
+    };
+    let cpu = infr_cpu::CpuBackend::new();
+    let (in_f, low_rank, hc) = (256usize, 32usize, 4usize);
+    let silu_scale = 1.0f32 / hc as f32;
+    let down_bytes = q80_blocks((low_rank * in_f) / 32);
+    let inj_q8_bytes = q80_blocks((hc * in_f) / 32);
+    let inj_f32 = gen(hc * in_f, 71);
+    let inj_f32_bytes: Vec<u8> = bytemuck::cast_slice(&inj_f32).to_vec();
+
+    for &rows in &[1usize, 4usize] {
+        let x = gen(rows * in_f, 19 + rows);
+        for (inj_dt, inj_bytes) in [
+            (DType::Q8_0, &inj_q8_bytes[..]),
+            (DType::F32, &inj_f32_bytes[..]),
+        ] {
+            let mut g_gpu = Graph::new();
+            let gx = g_gpu.input(f32d(rows * in_f));
+            let gdw = g_gpu.weight(TensorDesc::new(vec![low_rank * in_f], DType::Q8_0));
+            let giw = g_gpu.weight(TensorDesc::new(vec![hc * in_f], inj_dt));
+            let g_low = g_gpu.output(f32d(rows * low_rank));
+            let g_inj = g_gpu.output(f32d(rows * hc));
+            g_gpu.push(Op::QwenHcDownInject {
+                x: gx,
+                down_weight: gdw,
+                inject_weight: giw,
+                low_dst: g_low,
+                inject_dst: g_inj,
+                rows: rows as u32,
+                in_f: in_f as u32,
+                low_rank: low_rank as u32,
+                hc: hc as u32,
+                silu_scale,
+            });
+            let plan_gpu = be.compile(&g_gpu).expect("compile gpu");
+            let up = |b: &dyn Backend, bytes: &[u8], u| {
+                let buf = b.alloc(bytes.len(), u).unwrap();
+                b.upload(buf.as_ref(), bytes).unwrap();
+                buf
+            };
+            let b_x = up(&be, bytemuck::cast_slice(&x), BufferUsage::Activations);
+            let b_dw = up(&be, &down_bytes, BufferUsage::Weights);
+            let b_iw = up(&be, inj_bytes, BufferUsage::Weights);
+            let b_low = be.alloc(rows * low_rank * 4, BufferUsage::Readback).unwrap();
+            let b_inj = be.alloc(rows * hc * 4, BufferUsage::Readback).unwrap();
+            let mut bd = Bindings::new();
+            bd.bind(gx, b_x.as_ref())
+                .bind(gdw, b_dw.as_ref())
+                .bind(giw, b_iw.as_ref())
+                .bind(g_low, b_low.as_ref())
+                .bind(g_inj, b_inj.as_ref());
+            be.execute(plan_gpu.as_ref(), &bd).expect("exec gpu");
+            let mut gpu_low = vec![0f32; rows * low_rank];
+            let mut gpu_inj = vec![0f32; rows * hc];
+            be.download(b_low.as_ref(), bytemuck::cast_slice_mut(&mut gpu_low)).unwrap();
+            be.download(b_inj.as_ref(), bytemuck::cast_slice_mut(&mut gpu_inj)).unwrap();
+
+            let mut g_cpu = Graph::new();
+            let cx = g_cpu.input(f32d(rows * in_f));
+            let cdw = g_cpu.weight(TensorDesc::new(vec![low_rank * in_f], DType::Q8_0));
+            let ciw = g_cpu.weight(TensorDesc::new(vec![hc * in_f], inj_dt));
+            let c_low = g_cpu.output(f32d(rows * low_rank));
+            let c_inj = g_cpu.output(f32d(rows * hc));
+            g_cpu.push(Op::Linear {
+                x: cx,
+                weight: cdw,
+                dst: c_low,
+                m: rows as u32,
+                in_f: in_f as u32,
+                out_f: low_rank as u32,
+                w_off: 0,
+            });
+            g_cpu.push(Op::Silu {
+                x: c_low,
+                dst: c_low,
+                n: (rows * low_rank) as u32,
+                scale: silu_scale,
+            });
+            g_cpu.push(Op::Linear {
+                x: cx,
+                weight: ciw,
+                dst: c_inj,
+                m: rows as u32,
+                in_f: in_f as u32,
+                out_f: hc as u32,
+                w_off: 0,
+            });
+            let plan_cpu = cpu.compile(&g_cpu).expect("compile cpu");
+            let cb_x = up(&cpu, bytemuck::cast_slice(&x), BufferUsage::Activations);
+            let cb_dw = up(&cpu, &down_bytes, BufferUsage::Weights);
+            let cb_iw = up(&cpu, inj_bytes, BufferUsage::Weights);
+            let cb_low = cpu.alloc(rows * low_rank * 4, BufferUsage::Readback).unwrap();
+            let cb_inj = cpu.alloc(rows * hc * 4, BufferUsage::Readback).unwrap();
+            let mut cbd = Bindings::new();
+            cbd.bind(cx, cb_x.as_ref())
+                .bind(cdw, cb_dw.as_ref())
+                .bind(ciw, cb_iw.as_ref())
+                .bind(c_low, cb_low.as_ref())
+                .bind(c_inj, cb_inj.as_ref());
+            cpu.execute(plan_cpu.as_ref(), &cbd).expect("exec cpu");
+            let mut cpu_low = vec![0f32; rows * low_rank];
+            let mut cpu_inj = vec![0f32; rows * hc];
+            cpu.download(cb_low.as_ref(), bytemuck::cast_slice_mut(&mut cpu_low)).unwrap();
+            cpu.download(cb_inj.as_ref(), bytemuck::cast_slice_mut(&mut cpu_inj)).unwrap();
+
+            let err_low = maxerr(&gpu_low, &cpu_low);
+            let rel_low = err_low / maxabs(&cpu_low).max(1e-3);
+            let err_inj = maxerr(&gpu_inj, &cpu_inj);
+            let rel_inj = err_inj / maxabs(&cpu_inj).max(1e-3);
+            assert!(
+                rel_low < 2e-2,
+                "QwenHcDownInject low rows={rows} dt={inj_dt:?} abs={err_low} rel={rel_low}"
+            );
+            let inj_tol = if inj_dt == DType::F32 { 1e-3 } else { 2e-2 };
+            let inj_metric = if inj_dt == DType::F32 { err_inj } else { rel_inj };
+            assert!(
+                inj_metric < inj_tol,
+                "QwenHcDownInject inj rows={rows} dt={inj_dt:?} abs={err_inj} rel={rel_inj}"
+            );
+        }
+    }
+}

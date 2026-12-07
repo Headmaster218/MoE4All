@@ -10930,6 +10930,78 @@ extern "C" __global__ void qwen_hc_inject_norm(
     }
 }
 
+extern "C" __global__ void qwen_hc_down_inject(
+    const float* __restrict__ x,              // [rows, in_f]
+    const unsigned char* __restrict__ down_w, // [low_rank, nb] Q8_0
+    const unsigned char* __restrict__ inj_w,  // [hc, nb] Q8_0 or [hc, in_f] F32
+    float* __restrict__ low_dst,              // [rows, low_rank]
+    float* __restrict__ inj_dst,              // [rows, hc]
+    int rows,
+    int in_f,
+    int low_rank,
+    int hc,
+    float silu_scale,
+    int inject_is_q8
+) {
+    __shared__ float half_sum[2];
+    int o = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    int nb = in_f >> 5;
+    float acc = 0.0f;
+    if (row < rows && o < low_rank + hc) {
+        const float* xr = x + (long)row * in_f;
+        if (o < low_rank || inject_is_q8 != 0) {
+            const unsigned char* qw = (o < low_rank)
+                ? (down_w + (long)o * nb * 34)
+                : (inj_w + (long)(o - low_rank) * nb * 34);
+            for (int blk = tid; blk < nb; blk += 64) {
+                const unsigned char* b = qw + (long)blk * 34;
+                float d = rf16b(b);
+                const unsigned short* wq16 = (const unsigned short*)(b + 2);
+                const float* xb = xr + blk * 32;
+                float bdot = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; k++) {
+                    float4 xv = *((const float4*)(xb + k * 4));
+                    unsigned int w0 = (unsigned int)wq16[k * 2];
+                    unsigned int w1 = (unsigned int)wq16[k * 2 + 1];
+                    bdot = fmaf(xv.x, (float)(signed char)(w0 & 0xffu), bdot);
+                    bdot = fmaf(xv.y, (float)(signed char)(w0 >> 8), bdot);
+                    bdot = fmaf(xv.z, (float)(signed char)(w1 & 0xffu), bdot);
+                    bdot = fmaf(xv.w, (float)(signed char)(w1 >> 8), bdot);
+                }
+                acc += d * bdot;
+            }
+        } else {
+            int h = o - low_rank;
+            const float4* w4 = (const float4*)(((const float*)inj_w) + (long)h * in_f);
+            const float4* x4 = (const float4*)xr;
+            int nv4 = in_f >> 2;
+            for (int i = tid; i < nv4; i += 64) {
+                float4 xv = x4[i];
+                float4 wv = w4[i];
+                acc = fmaf(xv.x, wv.x, acc);
+                acc = fmaf(xv.y, wv.y, acc);
+                acc = fmaf(xv.z, wv.z, acc);
+                acc = fmaf(xv.w, wv.w, acc);
+            }
+        }
+    }
+    acc = wave_sum32(acc);
+    if ((tid & 31) == 0) {
+        half_sum[tid >> 5] = acc;
+    }
+    __syncthreads();
+    if (tid == 0 && row < rows) {
+        float total = half_sum[0] + half_sum[1];
+        if (o < low_rank) {
+            float v = total * silu_scale;
+            low_dst[(long)row * low_rank + o] = v / (1.0f + expf(-v));
+        } else if (o < low_rank + hc) {
+            inj_dst[(long)row * hc + (o - low_rank)] = total;
+        }
+    }
+}
+
 extern "C" __global__ void qwen_ple_gate(
     const float* __restrict__ key,
     const float* __restrict__ query,
