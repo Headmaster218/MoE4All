@@ -87,7 +87,26 @@ const uint HEAD_DIM = 128u;
 const uint LANES_PER_ROW = 32u / uint(ROWS_PER_GROUP);
 const uint QUERY_TILE = 8u * uint(ROWS_PER_GROUP);
 
+#ifdef KTILE_F16
+// The staged key is an f16 read widened to f32 by `kv_half`, so storing it back as f16 is lossless
+// and halves both the LDS footprint (16 KiB -> 8 KiB) and every dot-loop LDS read. The dot itself
+// still runs in f32 after widening.
+shared float16_t ktile[BLOCK_TILE][HEAD_DIM];
+#define KTILE_STORE(v) float16_t(v)
+#else
 shared float ktile[BLOCK_TILE][HEAD_DIM];
+#define KTILE_STORE(v) (v)
+#endif
+
+#ifdef SCORE_BATCH
+// One row's BLOCK_TILE scores, held until the tile's last block finishes. Without this every
+// (row, block) pair stored a single f16 from one lane: 268M scalar stores over the run, each one a
+// partially filled 32-byte sector. Batched, one 64-byte store carries 32 scores per row. MEASURED
+// SLOWER (20.0 vs 17.9 ms): the sector waste was never the cost, and the extra barrier plus the
+// shared round-trip is. Kept only as an `INFR_QSA_SCORE=batch` replay rung.
+#define STILE_ROWS (8 * ROWS_PER_GROUP)
+shared float16_t stile[STILE_ROWS][BLOCK_TILE];
+#endif
 
 float qread(uint i) {
     uint w = q[i >> 1u];
@@ -114,17 +133,40 @@ void main() {
 
     for (uint bs = sg; bs < BLOCK_TILE; bs += 8u) {
         uint block = block_base + bs;
+#ifdef KTILE_VEC4
+        // One 8-byte key read per lane instead of four 2-byte ones: a wave then stages a whole
+        // 128-dim block in a single request, and the four shared stores are adjacent enough to
+        // fuse. The scalar form cost four dependent buffer_reference address builds per block.
+        uint dq = lane * 4u;
+#endif
         if (block < max_blocks) {
             uint elem = block * HEAD_DIM;
             uint64_t base = block_segment_address(kv_segment(elem, pc.block_shift));
             uint local_base = kv_segment_local(elem, pc.block_shift);
+#ifdef KTILE_VEC4
+            uvec2 w = kv_word2(base, (local_base + dq) >> 1u);
+            vec2 lo = unpackHalf2x16(w.x);
+            vec2 hi = unpackHalf2x16(w.y);
+            ktile[bs][dq] = KTILE_STORE(lo.x);
+            ktile[bs][dq + 1u] = KTILE_STORE(lo.y);
+            ktile[bs][dq + 2u] = KTILE_STORE(hi.x);
+            ktile[bs][dq + 3u] = KTILE_STORE(hi.y);
+#else
             for (uint d = lane; d < HEAD_DIM; d += 32u) {
-                ktile[bs][d] = kv_half(base, local_base + d);
+                ktile[bs][d] = KTILE_STORE(kv_half(base, local_base + d));
             }
+#endif
         } else {
+#ifdef KTILE_VEC4
+            ktile[bs][dq] = KTILE_STORE(0.0);
+            ktile[bs][dq + 1u] = KTILE_STORE(0.0);
+            ktile[bs][dq + 2u] = KTILE_STORE(0.0);
+            ktile[bs][dq + 3u] = KTILE_STORE(0.0);
+#else
             for (uint d = lane; d < HEAD_DIM; d += 32u) {
-                ktile[bs][d] = 0.0;
+                ktile[bs][d] = KTILE_STORE(0.0);
             }
+#endif
         }
     }
     barrier();
@@ -185,8 +227,29 @@ void main() {
         sum = max(sum, 0.0);
         sum += subgroupShuffleXor(sum, LANES_PER_HEAD);
         sum += subgroupShuffleXor(sum, 2u * LANES_PER_HEAD);
+#ifdef SCORE_BATCH
+        if (sub == 0u && head == 0u && bs < count) {
+            stile[sg * uint(ROWS_PER_GROUP) + row_in_group][bs] = float16_t(sum * pc.scale);
+        }
+#else
         if (sub == 0u && head == 0u && bs < count) {
             scores[row * max_blocks + block_base + bs] = float16_t(sum * pc.scale);
         }
+#endif
     }
+
+#ifdef SCORE_BATCH
+    barrier();
+    if (row < pc.rows) {
+        // The row's lanes each own two adjacent scores, so the wave's stores land inside one
+        // 64-byte span per row instead of one sector per score.
+        uint sbase = sg * uint(ROWS_PER_GROUP) + row_in_group;
+        uint b0 = (lane % LANES_PER_ROW) * 2u;
+        for (uint b = 0u; b < 2u; ++b) {
+            if (b0 + b < count) {
+                scores[row * max_blocks + block_base + b0 + b] = stile[sbase][b0 + b];
+            }
+        }
+    }
+#endif
 }

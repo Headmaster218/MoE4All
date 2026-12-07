@@ -97,6 +97,11 @@ mod hc_inject_norm_sync_contract;
 pub(crate) const QSA_TOPK_PARALLEL_MIN_BLOCKS: u32 = 4096;
 pub(crate) const QSA_TOPK_PARALLEL_WORK_BYTES: usize = (64 * 256 + 2) * 4;
 const QSA_TOPK_PARALLEL_MAX_GROUPS: u32 = 64;
+/// Byte passes of the score radix on the split histogram/select path. f16 scores carry sixteen
+/// significant bits after the monotone map, so the last two passes only ever read digit zero —
+/// but the same shortening measured 21.3 -> 17.7 ms against it on the prefill collector, so the
+/// four-pass schedule is kept everywhere. See `qsa_indexer_topk.comp`.
+pub(crate) const QSA_TOPK_RADIX_LEVELS: u32 = 4;
 // Shader ABI: five status words, two predicates per checked layer, one immutable seed.
 pub(crate) const RESIDENT_MAX_LAYERS: usize = 128;
 pub(crate) const RESIDENT_SEED_WORD: usize = 5 + 2 * RESIDENT_MAX_LAYERS;
@@ -11428,12 +11433,46 @@ impl<'a> Recorder<'a> {
         let (score_name, score_spv, block_tile, query_tile) =
             if h4 && segmented && (score_tile == 4 || score_tile == 32)
         {
-            (
-                "qsa_indexer_score_h4_t32_seg_lane2",
-                crate::gemm::qsa_indexer_score_h4_t32_seg_lane2_spv(),
-                32,
-                16,
-            )
+            // `INFR_QSA_SCORE=lane2|batch|batchh|vec4h` replays the earlier rungs without a
+            // rebuild; the default is the wide key read (`vec4`).
+            match std::env::var("INFR_QSA_SCORE").as_deref() {
+                Ok("lane2") => (
+                    "qsa_indexer_score_h4_t32_seg_lane2",
+                    crate::gemm::qsa_indexer_score_h4_t32_seg_lane2_spv(),
+                    32,
+                    16,
+                ),
+                Ok("batch") => (
+                    "qsa_indexer_score_h4_t32_seg_lane2b",
+                    crate::gemm::qsa_indexer_score_h4_t32_seg_lane2b_spv(),
+                    32,
+                    16,
+                ),
+                Ok("batchh") => (
+                    "qsa_indexer_score_h4_t32_seg_lane2bh",
+                    crate::gemm::qsa_indexer_score_h4_t32_seg_lane2bh_spv(),
+                    32,
+                    16,
+                ),
+                Ok("vec4") => (
+                    "qsa_indexer_score_h4_t32_seg_lane2v",
+                    crate::gemm::qsa_indexer_score_h4_t32_seg_lane2v_spv(),
+                    32,
+                    16,
+                ),
+                Ok("vec4h") => (
+                    "qsa_indexer_score_h4_t32_seg_lane2hv",
+                    crate::gemm::qsa_indexer_score_h4_t32_seg_lane2hv_spv(),
+                    32,
+                    16,
+                ),
+                _ => (
+                    "qsa_indexer_score_h4_t32_seg_lane2v",
+                    crate::gemm::qsa_indexer_score_h4_t32_seg_lane2v_spv(),
+                    32,
+                    16,
+                ),
+            }
         } else if h4 && segmented && score_tile == 2 {
             (
                 "qsa_indexer_score_h4_t32_seg_lane2r4",
@@ -11618,7 +11657,9 @@ impl<'a> Recorder<'a> {
             radix_push[4..8].copy_from_slice(&top_blocks.to_ne_bytes());
             radix_push[8..12].copy_from_slice(&groups.to_ne_bytes());
             radix_push[12..16].copy_from_slice(&state_base.to_ne_bytes());
-            for level in 0..4u32 {
+            // Four byte passes (see `QSA_TOPK_RADIX_LEVELS`): shortening them to two is exact but
+            // measured slower, and the split histogram/select path only runs for decode rows.
+            for level in 0..QSA_TOPK_RADIX_LEVELS {
                 radix_push[16..20].copy_from_slice(&level.to_ne_bytes());
                 self.dispatch(
                     hist_k,
@@ -11685,12 +11726,18 @@ impl<'a> Recorder<'a> {
                     32,
                 )
             } else {
-                self.be.kernel(
-                    "qsa_indexer_topk",
-                    crate::gemm::qsa_indexer_topk_spv(),
-                    2,
-                    20,
-                )
+                // 262k depth runs 66564 blocks per row, past the 65536-block ordered mask, so the
+                // prefill hot path is THIS kernel. `INFR_QSA_TOPK=plain|g1|g2` replays the
+                // ungrouped histogram or the shorter byte schedules here.
+                let (name, spv) = match std::env::var("INFR_QSA_TOPK").as_deref() {
+                    Ok("plain") => {
+                        ("qsa_indexer_topk", crate::gemm::qsa_indexer_topk_spv())
+                    }
+                    Ok("g1") => ("qsa_indexer_topk_g1", crate::gemm::qsa_indexer_topk_g1_spv()),
+                    Ok("g2") => ("qsa_indexer_topk_g2", crate::gemm::qsa_indexer_topk_g2_spv()),
+                    _ => ("qsa_indexer_topk_g", crate::gemm::qsa_indexer_topk_g_spv()),
+                };
+                self.be.kernel(name, spv, 2, 20)
             };
             let mut topk_push = [0u8; 20];
             topk_push[0..4].copy_from_slice(&blocks.to_ne_bytes());

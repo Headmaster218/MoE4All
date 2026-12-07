@@ -986,6 +986,23 @@ fn main() {
             &["-DQSA_SCORE_DECODE8", "-DQSA_SCORE_H4", "-DKV_SEGMENTED"],
         ),
         ("qsa_indexer_topk", "qsa_indexer_topk", &[]),
+        (
+            // Per-subgroup radix histograms: the DEFAULT prefill collector.
+            "qsa_indexer_topk",
+            "qsa_indexer_topk_g",
+            &["-DRADIX_GROUPED_HIST"],
+        ),
+        (
+            // Byte-pass probes that priced the four-pass schedule against shorter ones.
+            "qsa_indexer_topk",
+            "qsa_indexer_topk_g1",
+            &["-DRADIX_GROUPED_HIST", "-DRADIX_LEVELS=1"],
+        ),
+        (
+            "qsa_indexer_topk",
+            "qsa_indexer_topk_g2",
+            &["-DRADIX_GROUPED_HIST", "-DRADIX_LEVELS=2"],
+        ),
         ("linear_native_q8_pair", "linear_native_q8_pair", &[]),
         ("silu_mul_quant_q8", "silu_mul_quant_q8", &[]),
         ("silu_mul_quant_q8", "silu_mul_quant_q8_gu", &["-DFUSED_GU"]),
@@ -998,6 +1015,40 @@ fn main() {
             "qsa_indexer_topk",
             "qsa_indexer_topk_ordered",
             &["-DORDERED_COLLECT"],
+        ),
+        (
+            // Batch the row's scores into one 64-byte store per tile.
+            "qsa_indexer_score_tile8_lane2",
+            "qsa_indexer_score_h4_t32_seg_lane2b",
+            &["-DBLOCK_TILE=32", "-DKV_SEGMENTED", "-DSCORE_BATCH"],
+        ),
+        (
+            // Batched stores plus the f16 LDS key tile.
+            "qsa_indexer_score_tile8_lane2",
+            "qsa_indexer_score_h4_t32_seg_lane2bh",
+            &[
+                "-DBLOCK_TILE=32",
+                "-DKV_SEGMENTED",
+                "-DSCORE_BATCH",
+                "-DKTILE_F16",
+            ],
+        ),
+        (
+            // One 8-byte key read per lane stages a whole 128-dim block per wave.
+            "qsa_indexer_score_tile8_lane2",
+            "qsa_indexer_score_h4_t32_seg_lane2v",
+            &["-DBLOCK_TILE=32", "-DKV_SEGMENTED", "-DKTILE_VEC4"],
+        ),
+        (
+            // Wide key reads into the half-width LDS tile.
+            "qsa_indexer_score_tile8_lane2",
+            "qsa_indexer_score_h4_t32_seg_lane2hv",
+            &[
+                "-DBLOCK_TILE=32",
+                "-DKV_SEGMENTED",
+                "-DKTILE_VEC4",
+                "-DKTILE_F16",
+            ],
         ),
         (
             "qsa_indexer_topk",
