@@ -2088,12 +2088,14 @@ fn decode_fusion(g: &Graph, rocm: &crate::config::RocmCfg) -> DecodeFusion {
             up_stride,
             gate_stride,
             gate_block_width,
+            swiglu_clamp,
             ..
         } = g.ops[i + 1]
         else {
             continue;
         };
         if act != Activation::Gelu
+            || swiglu_clamp.is_some()
             || gate != dst
             || ga_dst != dst
             || up_stride == 0
@@ -2368,6 +2370,94 @@ impl infr_core::exec::OpDispatch for RocmDispatch<'_, '_, '_> {
 }
 
 macro_rules! args { ($($e:expr),* $(,)?) => { vec![$($e),*] }; }
+
+fn dsv_cache_geometry(format: infr_core::graph::Dsv4CacheFormat) -> (i32, usize, usize) {
+    use infr_core::graph::Dsv4CacheFormat::*;
+    match format {
+        Fp8Kv => (0, 512, 584),
+        Mxfp4 => (1, 128, 68),
+        Fp8Block32 => (2, 512, 528),
+        Mxfp4Block32 => (3, 128, 68),
+        Nvfp4Block16 => (4, 512, 288),
+    }
+}
+
+fn dsv_optional(
+    ctx: &mut ExecCtx<'_>,
+    id: Option<TensorId>,
+    g: &Graph,
+    bindings: &Bindings,
+) -> Result<*mut c_void> {
+    id.map(|id| ctx.ensure_device(id, g, bindings))
+        .unwrap_or(Ok(std::ptr::null_mut()))
+}
+
+fn dsv_rank(
+    pipelines: &Pipelines,
+    ctx: &mut ExecCtx<'_>,
+    scores: *mut c_void,
+    rows: u32,
+    keys: u32,
+    pitch: u32,
+    top: u32,
+    chronological: bool,
+) -> Result<crate::RocmBuffer> {
+    let scratch = ctx.uninit_dev(rows as usize * pitch as usize);
+    let out = ctx.uninit_dev(rows as usize * top as usize);
+    dispatch_grid(
+        pipelines,
+        ctx.stream,
+        "dsv_rank",
+        rows,
+        1,
+        128,
+        args![
+            arg_ptr(scores),
+            arg_ptr(scratch.ptr),
+            arg_ptr(out.ptr),
+            arg_i32(keys as i32),
+            arg_i32(pitch as i32),
+            arg_i32(top as i32),
+            arg_i32(chronological as i32),
+        ],
+    )?;
+    Ok(out)
+}
+
+fn rocm_swiglu_limit(limit: Option<f32>, act: Activation) -> Result<f32> {
+    match limit {
+        Some(v) if v.is_finite() && v >= 0.0 && act != Activation::Sigmoid => Ok(v),
+        Some(_) => Err(be("rocm: invalid SwiGLU clamp")),
+        None => Ok(-1.0),
+    }
+}
+
+fn check_hyper_connect(hc: u32) -> Result<()> {
+    if !(1..=infr_core::graph::HYPER_CONNECT_MAX_MULT).contains(&hc) {
+        return Err(be(format!("rocm: unsupported HyperConnect width {hc}")));
+    }
+    Ok(())
+}
+
+/// Read dense parameters in their original precision, as tagged by the DeepSeek HIP kernels.
+fn dsv_dense_operand(
+    ctx: &mut ExecCtx<'_>,
+    id: TensorId,
+    g: &Graph,
+    bindings: &Bindings,
+) -> Result<(*mut c_void, i32)> {
+    let dtype = match g.desc(id).dtype {
+        DType::F32 => 0,
+        DType::F16 => 1,
+        DType::Bf16 => 2,
+        dt => {
+            return Err(be(format!(
+                "rocm: unsupported DeepSeek dense operand {dt:?}"
+            )))
+        }
+    };
+    Ok((ctx.ensure_device(id, g, bindings)?, dtype))
+}
 
 #[allow(clippy::too_many_arguments)]
 fn run_op(
@@ -3045,21 +3135,13 @@ fn run_op(
             eps,
             x_stride,
         } => {
-            let Some(weight) = weight else {
-                return Err(be("rocm: weightless QkNorm not yet implemented"));
+            let wptr = match weight {
+                Some(id) => ctx.dequant_weight_or_cache(id, g, bindings)?,
+                None => std::ptr::null_mut(),
             };
-            let wptr = ctx.dequant_weight_or_cache(weight, g, bindings)?;
             ctx.ensure_device(x, g, bindings)?;
-            // F5: `qk_norm` writes `dst[off + i]`, and `off` is built from the SOURCE stride —
-            // `r * x_stride + h * head_dim`. Packed (`x_stride == 0`) that is exactly the
-            // `rows * n_head * head_dim` dst, tiled once: fully overwritten. Strided it is not the
-            // dst's own layout at all, so rows>1 would leave inter-row gaps unwritten. Only the
-            // packed case takes the un-cleared draw.
-            let dd = if x_stride == 0 {
-                ctx.uninit_dev(rows as usize * n_head as usize * head_dim as usize)
-            } else {
-                ctx.zero_dev(rows as usize * n_head as usize * head_dim as usize)
-            };
+            // Read a possibly strided source and write packed output heads.
+            let dd = ctx.uninit_dev(rows as usize * n_head as usize * head_dim as usize);
             let bx = ctx.dev[x.0 as usize].as_ref().unwrap();
             dispatch_1d(
                 pipelines,
@@ -3145,9 +3227,6 @@ fn run_op(
             neox,
             backward,
         } => {
-            if neox || backward {
-                return Err(be("rocm: Rope neox/backward not yet implemented"));
-            }
             ctx.ensure_device(x, g, bindings)?;
             ctx.ensure_device(positions, g, bindings)?;
             let ff_ptr = if let Some(fid) = freq_factors {
@@ -3177,6 +3256,8 @@ fn run_op(
                     arg_i32(rope_dim as i32),
                     arg_f32(theta),
                     arg_i32(x_stride as i32),
+                    arg_i32(neox as i32),
+                    arg_i32(backward as i32),
                 ];
                 dispatch_1d(pipelines, ctx.stream, "rope", rows, 256, rope_args)?;
             } else {
@@ -3205,6 +3286,8 @@ fn run_op(
                     arg_i32(rope_dim as i32),
                     arg_f32(theta),
                     arg_i32(x_stride as i32),
+                    arg_i32(neox as i32),
+                    arg_i32(backward as i32),
                 ];
                 dispatch_1d(pipelines, ctx.stream, "rope", rows, 256, dst_args)?;
                 ctx.dev[dst.0 as usize] = Some(dd);
@@ -3391,11 +3474,67 @@ fn run_op(
             scale,
             mask,
             pos,
-            sinks,
+            sinks: Some(sinks),
         } => {
-            if sinks.is_some() {
-                return Err(be("rocm: Attention sinks not yet implemented"));
+            if n_head == 0 || n_kv == 0 || n_head % n_kv != 0 || head_dim == 0 || head_dim > 512 {
+                return Err(be("rocm: invalid attention sink geometry"));
             }
+            let (q, qt) = dsv_dense_operand(ctx, q, g, bindings)?;
+            let (k, kt) = dsv_dense_operand(ctx, k_cache, g, bindings)?;
+            let (v, vt) = dsv_dense_operand(ctx, v_cache, g, bindings)?;
+            let (sink, st) = dsv_dense_operand(ctx, sinks, g, bindings)?;
+            let (mask, window) = match mask {
+                AttnMask::Causal => (0, 0),
+                AttnMask::SlidingWindow(w) => (1, w as i32),
+                AttnMask::Canvas { lo } => (2, lo as i32),
+            };
+            let out = ctx.uninit_dev(rows as usize * n_head as usize * head_dim as usize);
+            if rows != 0 {
+                dispatch_grid(
+                    pipelines,
+                    ctx.stream,
+                    "dsv_attention_sink",
+                    rows * n_head,
+                    1,
+                    64,
+                    args![
+                        arg_ptr(q),
+                        arg_i32(qt),
+                        arg_ptr(k),
+                        arg_i32(kt),
+                        arg_ptr(v),
+                        arg_i32(vt),
+                        arg_ptr(sink),
+                        arg_i32(st),
+                        arg_ptr(out.ptr),
+                        arg_i32(n_head as i32),
+                        arg_i32(n_kv as i32),
+                        arg_i32(head_dim as i32),
+                        arg_i32(kv_len as i32),
+                        arg_i32(pos as i32),
+                        arg_i32(mask),
+                        arg_i32(window),
+                        arg_f32(scale),
+                    ],
+                )?;
+            }
+            ctx.dev[dst.0 as usize] = Some(out);
+        }
+        Op::Attention {
+            q,
+            k_cache,
+            v_cache,
+            dst,
+            rows,
+            kv_len,
+            n_head,
+            n_kv,
+            head_dim,
+            scale,
+            mask,
+            pos,
+            sinks: None,
+        } => {
             ctx.ensure_device(q, g, bindings)?;
             ctx.ensure_device(k_cache, g, bindings)?;
             ctx.ensure_device(v_cache, g, bindings)?;
@@ -3681,9 +3820,7 @@ fn run_op(
             gate_block_width,
             swiglu_clamp,
         } => {
-            if swiglu_clamp.is_some() {
-                return Err(be("rocm: GatedAct swiglu_clamp not yet implemented"));
-            }
+            let clamp = rocm_swiglu_limit(swiglu_clamp, act)?;
             ctx.ensure_device(gate, g, bindings)?;
             ctx.ensure_device(up, g, bindings)?;
             // F5 fully-overwritten: one thread per OUTPUT element, `dst[row*nff + i]`, over a grid
@@ -3696,25 +3833,25 @@ fn run_op(
                 infr_core::graph::Activation::Gelu => 1,
                 infr_core::graph::Activation::Sigmoid => 2,
             };
-            dispatch_1d(
-                pipelines,
-                ctx.stream,
-                "gated_act",
-                rows * nff,
-                256,
-                args![
-                    arg_ptr(bg.ptr),
-                    arg_ptr(bu.ptr),
-                    arg_ptr(dd.ptr),
-                    arg_i32(rows as i32),
-                    arg_i32(nff as i32),
-                    arg_i32(at),
-                    arg_i32(up_off as i32),
-                    arg_i32(up_stride as i32),
-                    arg_i32(gate_stride as i32),
-                    arg_i32(gate_block_width as i32),
-                ],
-            )?;
+            let mut args = args![
+                arg_ptr(bg.ptr),
+                arg_ptr(bu.ptr),
+                arg_ptr(dd.ptr),
+                arg_i32(rows as i32),
+                arg_i32(nff as i32),
+                arg_i32(at),
+                arg_i32(up_off as i32),
+                arg_i32(up_stride as i32),
+                arg_i32(gate_stride as i32),
+                arg_i32(gate_block_width as i32),
+            ];
+            let kernel = if clamp >= 0.0 {
+                args.push(arg_f32(clamp));
+                "gated_act_clamped"
+            } else {
+                "gated_act"
+            };
+            dispatch_1d(pipelines, ctx.stream, kernel, rows * nff, 256, args)?;
             ctx.dev[dst.0 as usize] = Some(dd);
         }
         Op::GatedActFused {
@@ -3725,9 +3862,7 @@ fn run_op(
             act,
             swiglu_clamp,
         } => {
-            if swiglu_clamp.is_some() {
-                return Err(be("rocm: GatedActFused swiglu_clamp not yet implemented"));
-            }
+            let clamp = rocm_swiglu_limit(swiglu_clamp, act)?;
             ctx.ensure_device(gu, g, bindings)?;
             // F5 fully-overwritten: same `gated_act` kernel, same one-thread-per-output tiling.
             let dd = ctx.uninit_dev(rows as usize * nff as usize);
@@ -3737,25 +3872,25 @@ fn run_op(
                 infr_core::graph::Activation::Gelu => 1,
                 infr_core::graph::Activation::Sigmoid => 2,
             };
-            dispatch_1d(
-                pipelines,
-                ctx.stream,
-                "gated_act",
-                rows * nff,
-                256,
-                args![
-                    arg_ptr(bgu.ptr),
-                    arg_ptr(bgu.ptr),
-                    arg_ptr(dd.ptr),
-                    arg_i32(rows as i32),
-                    arg_i32(nff as i32),
-                    arg_i32(at),
-                    arg_i32(nff as i32),
-                    arg_i32((2 * nff) as i32),
-                    arg_i32((2 * nff) as i32),
-                    arg_i32(0),
-                ],
-            )?;
+            let mut args = args![
+                arg_ptr(bgu.ptr),
+                arg_ptr(bgu.ptr),
+                arg_ptr(dd.ptr),
+                arg_i32(rows as i32),
+                arg_i32(nff as i32),
+                arg_i32(at),
+                arg_i32(nff as i32),
+                arg_i32((2 * nff) as i32),
+                arg_i32((2 * nff) as i32),
+                arg_i32(0),
+            ];
+            let kernel = if clamp >= 0.0 {
+                args.push(arg_f32(clamp));
+                "gated_act_clamped"
+            } else {
+                "gated_act"
+            };
+            dispatch_1d(pipelines, ctx.stream, kernel, rows * nff, 256, args)?;
             ctx.dev[dst.0 as usize] = Some(dd);
         }
         Op::Add { a, b, dst, n } => {
@@ -3899,6 +4034,36 @@ fn run_op(
                 .as_ref()
                 .map(|b| b.ptr)
                 .unwrap_or_else(|| ctx.dev[src.0 as usize].as_ref().unwrap().ptr);
+            if g.desc(src).dtype == DType::F32 && g.desc(dst).dtype == DType::F16 {
+                let src_ptr = unsafe { src_ptr.cast::<f32>().add(src_off as usize).cast() };
+                let dst_ptr = unsafe { dst_ptr.cast::<u16>().add(dst_off as usize).cast() };
+                if n != 0 {
+                    dispatch_1d(
+                        pipelines,
+                        ctx.stream,
+                        "convert_f32_to_f16",
+                        n,
+                        256,
+                        args![arg_ptr(src_ptr), arg_ptr(dst_ptr), arg_i32(n as i32),],
+                    )?;
+                }
+                return Ok(());
+            }
+            if g.desc(src).dtype == DType::F16 && g.desc(dst).dtype == DType::F32 {
+                let src_ptr = unsafe { src_ptr.cast::<u16>().add(src_off as usize).cast() };
+                let dst_ptr = unsafe { dst_ptr.cast::<f32>().add(dst_off as usize).cast() };
+                if n != 0 {
+                    dispatch_1d(
+                        pipelines,
+                        ctx.stream,
+                        "dsv_copy_f16_to_f32",
+                        n,
+                        256,
+                        args![arg_ptr(src_ptr), arg_ptr(dst_ptr), arg_i32(n as i32),],
+                    )?;
+                }
+                return Ok(());
+            }
             dispatch_1d(
                 pipelines,
                 ctx.stream,
@@ -4165,14 +4330,23 @@ fn run_op(
             n_expert_groups_used,
             expert_ids,
         } => {
-            if swiglu_clamp.is_some()
-                || exp_probs_b.is_some()
-                || n_expert_groups > 0
-                || n_expert_groups_used > 0
-                || expert_ids.is_some()
+            let clamp = rocm_swiglu_limit(swiglu_clamp, act)?;
+            let grouped = n_expert_groups > 1 && n_expert_groups_used > 0;
+            if n_used == 0
+                || n_used > n_expert
+                || n_expert > 1024
+                || (grouped
+                    && (n_expert % n_expert_groups != 0
+                        || n_expert_groups_used > n_expert_groups
+                        || n_used > n_expert / n_expert_groups * n_expert_groups_used))
+                || (expert_ids.is_some() && (exp_probs_b.is_some() || grouped))
             {
-                return Err(be("rocm: MoeFfn extended routing/clamp not yet implemented"));
+                return Err(be("rocm: invalid MoeFfn routing geometry"));
             }
+            let extended = matches!(gating, infr_core::graph::MoeGating::SqrtSoftplus)
+                || exp_probs_b.is_some()
+                || expert_ids.is_some()
+                || grouped;
             // Router weight [n_expert, ne] (dequantized to f16 and cached — the SAME handle
             // fed to the GEMV below; the previous code discarded it and softmaxed the raw
             // router_x row, selecting bogus "expert" indices out past the expert banks).
@@ -4484,35 +4658,81 @@ fn run_op(
             // expert kernels resolve the per-expert bank pointer from `expert_id` in-kernel. The host
             // loop below issues a FIXED `rows * n_used` grid of dispatches with NO knowledge of which
             // experts were picked, so nothing is read back — removing the per-MoE-layer D2H stall.
-            if !is_paged {
-                let route_ids = ctx.pool_buf((rows * nu * 4).max(4), false);
-                let route_wts = ctx.pool_buf((rows * nu * 4).max(4), false);
-                let gating_flag: i32 = match gating {
+            let routes = if !is_paged || extended {
+                let ids = ctx.pool_buf((rows * nu * 4).max(4), false);
+                let weights = ctx.pool_buf((rows * nu * 4).max(4), false);
+                let gate = match gating {
                     infr_core::graph::MoeGating::Softmax => 0,
                     infr_core::graph::MoeGating::Sigmoid => 1,
-                    infr_core::graph::MoeGating::SqrtSoftplus => {
-                        return Err(be("rocm: MoeGating::SqrtSoftplus not yet implemented"));
-                    }
+                    infr_core::graph::MoeGating::SqrtSoftplus => 2,
                 };
-                let normw_flag: i32 = if norm_w { 1 } else { 0 };
-                dispatch_1d(
-                    pipelines,
-                    ctx.stream,
-                    "moe_topk",
-                    (rows as u32) * 128,
-                    128,
-                    args![
-                        arg_ptr(logits_dev.ptr),
-                        arg_ptr(route_ids.ptr),
-                        arg_ptr(route_wts.ptr),
-                        arg_i32(nexp as i32),
-                        arg_i32(nu as i32),
-                        arg_f32(scale),
-                        arg_i32(gating_flag),
-                        arg_i32(normw_flag),
-                    ],
-                )?;
-
+                if extended {
+                    let (bias, dtype, stride) = match exp_probs_b {
+                        Some(id) => {
+                            let (ptr, dt) = dsv_dense_operand(ctx, id, g, bindings)?;
+                            let desc = g.desc(id);
+                            let stride = if desc.shape.len() == 2 && desc.numel() == rows * nexp {
+                                nexp as i32
+                            } else {
+                                0
+                            };
+                            (ptr, dt, stride)
+                        }
+                        None => (std::ptr::null_mut(), 0, 0),
+                    };
+                    let hash = match expert_ids {
+                        Some(id) => ctx.ensure_device(id, g, bindings)?,
+                        None => std::ptr::null_mut(),
+                    };
+                    dispatch_grid(
+                        pipelines,
+                        ctx.stream,
+                        "dsv_moe_topk",
+                        rows as u32,
+                        1,
+                        128,
+                        args![
+                            arg_ptr(logits_dev.ptr),
+                            arg_ptr(bias),
+                            arg_i32(dtype),
+                            arg_i32(stride),
+                            arg_ptr(hash),
+                            arg_ptr(ids.ptr),
+                            arg_ptr(weights.ptr),
+                            arg_i32(nexp as i32),
+                            arg_i32(nu as i32),
+                            arg_i32(n_expert_groups as i32),
+                            arg_i32(n_expert_groups_used as i32),
+                            arg_f32(scale),
+                            arg_i32(gate),
+                            arg_i32(norm_w as i32),
+                        ],
+                    )?;
+                } else {
+                    dispatch_grid(
+                        pipelines,
+                        ctx.stream,
+                        "moe_topk",
+                        rows as u32,
+                        1,
+                        128,
+                        args![
+                            arg_ptr(logits_dev.ptr),
+                            arg_ptr(ids.ptr),
+                            arg_ptr(weights.ptr),
+                            arg_i32(nexp as i32),
+                            arg_i32(nu as i32),
+                            arg_f32(scale),
+                            arg_i32(gate),
+                            arg_i32(norm_w as i32),
+                        ],
+                    )?;
+                }
+                Some((ids, weights))
+            } else {
+                None
+            };
+            if let Some((route_ids, route_wts)) = routes.as_ref().filter(|_| !is_paged) {
                 // Per-expert down-projection scale on device (diffusion-gemma); null ⇒ all 1.0. The
                 // synchronous copy is tiny (n_expert floats) and only runs for models that carry a
                 // `down_scale` (the coherence-critical qwen3moe has none → null → no copy).
@@ -4592,7 +4812,8 @@ fn run_op(
                     // Each expert's weight column tile decoded ONCE into LDS and reused
                     // across all routing rows, eliminating per-wave re-decode overhead.
                     let mmq_kernel = mmq_up_kernel(gu);
-                    let use_mmq = ctx.rocm.mmq && mmq_kernel.is_some() && fused_gate_up;
+                    let use_mmq =
+                        clamp < 0.0 && ctx.rocm.mmq && mmq_kernel.is_some() && fused_gate_up;
                     let hb = ctx.pool_buf(
                         (max_slots * nfu * if use_mmq { 2 } else { 1 } * 4).max(1),
                         false,
@@ -4633,13 +4854,14 @@ fn run_op(
                     } else {
                         (None, None, None)
                     };
-                    let gate_idb = match (pipelines.gfx942, gu) {
-                        (true, "q4k") => "moe_gate_up_act_i8_idb_tile_q4k",
-                        (true, "q5k") => "moe_gate_up_act_i8_idb_tile_q5k",
-                        (true, "iq2s") => "moe_gate_up_act_i8_idb_tile_iq2s",
-                        (true, "iq3s") => "moe_gate_up_act_i8_idb_tile_iq3s",
-                        (true, "iq4xs") => "moe_gate_up_act_i8_idb_tile_iq4xs",
-                        _ => moe_gate_up_i8_idb_kernel(gu),
+                    let (gate_idb, gate_idb_has_limit) = match (pipelines.gfx942 && clamp < 0.0, gu)
+                    {
+                        (true, "q4k") => ("moe_gate_up_act_i8_idb_tile_q4k", false),
+                        (true, "q5k") => ("moe_gate_up_act_i8_idb_tile_q5k", false),
+                        (true, "iq2s") => ("moe_gate_up_act_i8_idb_tile_iq2s", false),
+                        (true, "iq3s") => ("moe_gate_up_act_i8_idb_tile_iq3s", false),
+                        (true, "iq4xs") => ("moe_gate_up_act_i8_idb_tile_iq4xs", false),
+                        _ => (moe_gate_up_i8_idb_kernel(gu), true),
                     };
                     let down_idb = match (pipelines.gfx942, dn) {
                         (true, "q5k") => "moe_down_i8_idb_tile_q5k",
@@ -4766,6 +4988,30 @@ fn run_op(
                                 ],
                             )?;
                         } else if batched {
+                            let mut args = args![
+                                arg_ptr(qxb.ptr),
+                                arg_ptr(xsb.ptr),
+                                arg_ptr(gw_ptr),
+                                arg_ptr(uw_ptr),
+                                arg_ptr(hb.ptr),
+                                arg_i32(ne as i32),
+                                arg_i32(n_ff_exp as i32),
+                                arg_i32(at),
+                                arg_i32(wb_flag),
+                                arg_ptr(dsc_ptr),
+                                arg_ptr(wts_c),
+                                arg_i32(nu as i32),
+                                arg_i64(gate_bstride),
+                                arg_i64(up_bstride),
+                                arg_i32(fused_flag),
+                                arg_i64(up_half_boff),
+                                arg_ptr(bslot.as_ref().unwrap().ptr),
+                                arg_ptr(eoff.as_ref().unwrap().ptr),
+                                arg_ptr(ecnt.as_ref().unwrap().ptr),
+                            ];
+                            if gate_idb_has_limit {
+                                args.push(arg_f32(clamp));
+                            }
                             dispatch_grid(
                                 pipelines,
                                 ctx.stream,
@@ -4773,36 +5019,44 @@ fn run_op(
                                 n_ff_exp.div_ceil(MOE_IDB_WAVES),
                                 nexp as u32,
                                 32 * MOE_IDB_WAVES,
-                                args![
-                                    arg_ptr(qxb.ptr),
-                                    arg_ptr(xsb.ptr),
-                                    arg_ptr(gw_ptr),
-                                    arg_ptr(uw_ptr),
-                                    arg_ptr(hb.ptr),
-                                    arg_i32(ne as i32),
-                                    arg_i32(n_ff_exp as i32),
-                                    arg_i32(at),
-                                    arg_i32(wb_flag),
-                                    arg_ptr(dsc_ptr),
-                                    arg_ptr(wts_c),
-                                    arg_i32(nu as i32),
-                                    arg_i64(gate_bstride),
-                                    arg_i64(up_bstride),
-                                    arg_i32(fused_flag),
-                                    arg_i64(up_half_boff),
-                                    arg_ptr(bslot.as_ref().unwrap().ptr),
-                                    arg_ptr(eoff.as_ref().unwrap().ptr),
-                                    arg_ptr(ecnt.as_ref().unwrap().ptr),
-                                ],
+                                args,
                             )?;
                         } else {
                             // P7f: Q4_K CN=2 column tiling — two output columns per wave
                             // instead of one, halving the wave count on the idm tier.
-                            let (gu_kernel, gu_grid_x) = if gu == "q4k" {
-                                ("moe_gate_up_act_i8_idm_q4k_cn2", n_ff_exp.div_ceil(4))
-                            } else {
-                                (moe_gate_up_i8_idm_kernel(gu), n_ff_exp.div_ceil(2))
-                            };
+                            let (gu_kernel, gu_grid_x, idm_has_limit) =
+                                if gu == "q4k" && clamp < 0.0 {
+                                    (
+                                        "moe_gate_up_act_i8_idm_q4k_cn2",
+                                        n_ff_exp.div_ceil(4),
+                                        false,
+                                    )
+                                } else {
+                                    (moe_gate_up_i8_idm_kernel(gu), n_ff_exp.div_ceil(2), true)
+                                };
+                            let mut args = args![
+                                arg_ptr(qxb.ptr),
+                                arg_ptr(xsb.ptr),
+                                arg_ptr(gw_ptr),
+                                arg_ptr(uw_ptr),
+                                arg_ptr(hb.ptr),
+                                arg_i32(ne as i32),
+                                arg_i32(n_ff_exp as i32),
+                                arg_i32(at),
+                                arg_i32(wb_flag),
+                                arg_ptr(dsc_ptr),
+                                arg_ptr(ids_c),
+                                arg_ptr(wts_c),
+                                arg_i32(n_slots as i32),
+                                arg_i32(nu as i32),
+                                arg_i64(gate_bstride),
+                                arg_i64(up_bstride),
+                                arg_i32(fused_flag),
+                                arg_i64(up_half_boff),
+                            ];
+                            if idm_has_limit {
+                                args.push(arg_f32(clamp));
+                            }
                             dispatch_grid(
                                 pipelines,
                                 ctx.stream,
@@ -4810,26 +5064,7 @@ fn run_op(
                                 gu_grid_x,
                                 n_slots as u32,
                                 64,
-                                args![
-                                    arg_ptr(qxb.ptr),
-                                    arg_ptr(xsb.ptr),
-                                    arg_ptr(gw_ptr),
-                                    arg_ptr(uw_ptr),
-                                    arg_ptr(hb.ptr),
-                                    arg_i32(ne as i32),
-                                    arg_i32(n_ff_exp as i32),
-                                    arg_i32(at),
-                                    arg_i32(wb_flag),
-                                    arg_ptr(dsc_ptr),
-                                    arg_ptr(ids_c),
-                                    arg_ptr(wts_c),
-                                    arg_i32(n_slots as i32),
-                                    arg_i32(nu as i32),
-                                    arg_i64(gate_bstride),
-                                    arg_i64(up_bstride),
-                                    arg_i32(fused_flag),
-                                    arg_i64(up_half_boff),
-                                ],
+                                args,
                             )?;
                         }
                         let src_act = if use_mmq {
@@ -4977,6 +5212,7 @@ fn run_op(
                                         arg_i64(up_bstride),
                                         arg_i32(fused_flag),
                                         arg_i64(up_half_boff),
+                                        arg_f32(clamp),
                                     ],
                                 )?;
                                 dispatch_1d(
@@ -5045,6 +5281,7 @@ fn run_op(
                                         arg_i64(down_bstride),
                                         arg_i32(fused_flag),
                                         arg_i64(up_half_boff),
+                                        arg_f32(clamp),
                                     ],
                                 )?;
                             } else {
@@ -5078,6 +5315,7 @@ fn run_op(
                                         arg_i64(down_estride),
                                         arg_i32(fused_flag),
                                         arg_i64(up_half_eoff),
+                                        arg_f32(clamp),
                                     ],
                                 )?;
                             }
@@ -5092,40 +5330,65 @@ fn run_op(
                 unsafe {
                     ffi::hipStreamSynchronize(ctx.stream);
                 }
-                let logits_all: Vec<f32> = {
+                let paged_routes = routes.as_ref().map(|(ids, weights)| {
+                    (read_bytes(ids, ctx.stream), read_bytes(weights, ctx.stream))
+                });
+                let logits_all = if paged_routes.is_none() {
                     let raw = read_bytes(&logits_dev, ctx.stream);
                     bytemuck::cast_slice::<u8, f32>(&raw).to_vec()
+                } else {
+                    Vec::new()
                 };
                 for row in 0..rows {
-                    let logits = &logits_all[row * nexp..row * nexp + nexp];
-                    // Gating: softmax over experts (qwen3moe/…) or per-expert sigmoid (llama4).
-                    let probs: Vec<f32> = match gating {
-                        infr_core::graph::MoeGating::Softmax => {
-                            let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                            let exps: Vec<f32> = logits.iter().map(|v| (v - max).exp()).collect();
-                            let sum: f32 = exps.iter().sum();
-                            exps.iter().map(|v| v / sum).collect()
-                        }
-                        infr_core::graph::MoeGating::Sigmoid => {
-                            logits.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect()
-                        }
-                        infr_core::graph::MoeGating::SqrtSoftplus => {
-                            return Err(be("rocm: MoeGating::SqrtSoftplus not yet implemented"));
-                        }
-                    };
-                    let mut idx: Vec<usize> = (0..nexp).collect();
-                    idx.sort_unstable_by(|&a, &b| {
-                        probs[b]
-                            .partial_cmp(&probs[a])
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    idx.truncate(nu);
-                    // `norm_w`: renormalize the selected weights to sum to 1 before scaling
-                    // (softmax MoE); llama4 uses the raw sigmoid prob × scale (no renorm).
-                    let wsum: f32 = if norm_w {
-                        idx.iter().map(|&e| probs[e]).sum::<f32>().max(1e-20)
+                    let expert_weights: Vec<(usize, f32)> = if let Some((ids, weights)) =
+                        &paged_routes
+                    {
+                        let range = row * nu * 4..(row + 1) * nu * 4;
+                        ids[range.clone()]
+                            .chunks_exact(4)
+                            .zip(weights[range].chunks_exact(4))
+                            .map(|(id, wt)| {
+                                (
+                                    u32::from_le_bytes(id.try_into().unwrap()) as usize,
+                                    f32::from_le_bytes(wt.try_into().unwrap()),
+                                )
+                            })
+                            .collect()
                     } else {
-                        1.0
+                        let logits = &logits_all[row * nexp..row * nexp + nexp];
+                        // Gating: softmax over experts (qwen3moe/…) or per-expert sigmoid (llama4).
+                        let probs: Vec<f32> = match gating {
+                            infr_core::graph::MoeGating::Softmax => {
+                                let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                                let exps: Vec<f32> =
+                                    logits.iter().map(|v| (v - max).exp()).collect();
+                                let sum: f32 = exps.iter().sum();
+                                exps.iter().map(|v| v / sum).collect()
+                            }
+                            infr_core::graph::MoeGating::Sigmoid => {
+                                logits.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect()
+                            }
+                            infr_core::graph::MoeGating::SqrtSoftplus => {
+                                unreachable!("extended routing was dispatched on the device");
+                            }
+                        };
+                        let mut idx: Vec<usize> = (0..nexp).collect();
+                        idx.sort_unstable_by(|&a, &b| {
+                            probs[b]
+                                .partial_cmp(&probs[a])
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        idx.truncate(nu);
+                        // `norm_w`: renormalize the selected weights to sum to 1 before scaling
+                        // (softmax MoE); llama4 uses the raw sigmoid prob × scale (no renorm).
+                        let wsum: f32 = if norm_w {
+                            idx.iter().map(|&e| probs[e]).sum::<f32>().max(1e-20)
+                        } else {
+                            1.0
+                        };
+                        idx.into_iter()
+                            .map(|ei| (ei, probs[ei] / wsum * scale))
+                            .collect()
                     };
                     let x_row = unsafe { (x_ptr as *mut u8).add(row * neu * 4) as *mut c_void };
                     let dst_row = unsafe { (dd.ptr as *mut u8).add(row * neu * 4) as *mut c_void };
@@ -5146,8 +5409,7 @@ fn run_op(
                             ],
                         )?;
                     }
-                    for &ei in &idx {
-                        let w = probs[ei] / wsum * scale;
+                    for (ei, w) in expert_weights {
                         // Per-expert pointers. Native path: byte offset = (element_offset / qpb) * bpb
                         // into the RAW quant bank (every element offset is a multiple of the block size,
                         // since the per-expert stride is a whole number of `ne`-wide rows and `ne` is a
@@ -5243,6 +5505,7 @@ fn run_op(
                                     arg_f32(wg),
                                     arg_f32(wo),
                                     arg_f32(dsc),
+                                    arg_f32(clamp),
                                 ],
                             )?;
                             dispatch_1d(
@@ -5296,6 +5559,7 @@ fn run_op(
                                     arg_f32(w),
                                     arg_f32(dsc),
                                     arg_i32(wb_flag),
+                                    arg_f32(clamp),
                                 ],
                             )?;
                         }
@@ -5806,6 +6070,713 @@ fn run_op(
             }
             ctx.dev[low_dst.0 as usize] = Some(dd_low);
             ctx.dev[inject_dst.0 as usize] = Some(dd_inj);
+        }
+        Op::HyperConnectMix {
+            mixes,
+            scale,
+            base,
+            pre,
+            gates,
+            rows,
+            hc,
+            eps,
+            n_iter,
+        } => {
+            check_hyper_connect(hc)?;
+            if gates.is_some() && n_iter == 0 {
+                return Err(be(
+                    "rocm: HyperConnectMix needs at least one Sinkhorn iteration",
+                ));
+            }
+            let (scale_ptr, scale_type) = dsv_dense_operand(ctx, scale, g, bindings)?;
+            let (base_ptr, base_type) = dsv_dense_operand(ctx, base, g, bindings)?;
+            let mixes = ctx.ensure_device(mixes, g, bindings)?;
+            let n = rows as usize * hc as usize;
+            let pre_buf = ctx.uninit_dev(n);
+            let extra = gates.map(|ids| (ids, ctx.uninit_dev(n), ctx.uninit_dev(n * hc as usize)));
+            let (post, comb) = extra
+                .as_ref()
+                .map_or((std::ptr::null_mut(), std::ptr::null_mut()), |(_, p, c)| {
+                    (p.ptr, c.ptr)
+                });
+            if rows != 0 {
+                dispatch_1d(
+                    pipelines,
+                    ctx.stream,
+                    "hyper_connect_mix",
+                    rows,
+                    64,
+                    args![
+                        arg_ptr(mixes),
+                        arg_ptr(scale_ptr),
+                        arg_i32(scale_type),
+                        arg_ptr(base_ptr),
+                        arg_i32(base_type),
+                        arg_ptr(pre_buf.ptr),
+                        arg_ptr(post),
+                        arg_ptr(comb),
+                        arg_i32(rows as i32),
+                        arg_i32(hc as i32),
+                        arg_f32(eps),
+                        arg_i32(n_iter as i32),
+                    ],
+                )?;
+            }
+            ctx.dev[pre.0 as usize] = Some(pre_buf);
+            if let Some((ids, post, comb)) = extra {
+                ctx.dev[ids.post.0 as usize] = Some(post);
+                ctx.dev[ids.comb.0 as usize] = Some(comb);
+            }
+        }
+        Op::HyperConnectPre {
+            x,
+            weights,
+            dst,
+            rows,
+            hc,
+            n_embd,
+        } => {
+            check_hyper_connect(hc)?;
+            let x = ctx.ensure_device(x, g, bindings)?;
+            let w = ctx.ensure_device(weights, g, bindings)?;
+            let n = rows * n_embd;
+            let out = ctx.uninit_dev(n as usize);
+            if n != 0 {
+                dispatch_1d(
+                    pipelines,
+                    ctx.stream,
+                    "hyper_connect_pre",
+                    n,
+                    128,
+                    args![
+                        arg_ptr(x),
+                        arg_ptr(w),
+                        arg_ptr(out.ptr),
+                        arg_i32(rows as i32),
+                        arg_i32(hc as i32),
+                        arg_i32(n_embd as i32),
+                    ],
+                )?;
+            }
+            ctx.dev[dst.0 as usize] = Some(out);
+        }
+        Op::HyperConnectPost {
+            x,
+            residual,
+            post,
+            comb,
+            dst,
+            rows,
+            hc,
+            n_embd,
+        } => {
+            check_hyper_connect(hc)?;
+            let x = ctx.ensure_device(x, g, bindings)?;
+            let residual = ctx.ensure_device(residual, g, bindings)?;
+            let post = ctx.ensure_device(post, g, bindings)?;
+            let comb = ctx.ensure_device(comb, g, bindings)?;
+            let n = rows * hc * n_embd;
+            let out = ctx.uninit_dev(n as usize);
+            if n != 0 {
+                dispatch_1d(
+                    pipelines,
+                    ctx.stream,
+                    "hyper_connect_post",
+                    n,
+                    128,
+                    args![
+                        arg_ptr(x),
+                        arg_ptr(residual),
+                        arg_ptr(post),
+                        arg_ptr(comb),
+                        arg_ptr(out.ptr),
+                        arg_i32(rows as i32),
+                        arg_i32(hc as i32),
+                        arg_i32(n_embd as i32),
+                    ],
+                )?;
+            }
+            ctx.dev[dst.0 as usize] = Some(out);
+        }
+        Op::Dsv4CacheWrite {
+            src,
+            cache,
+            rows,
+            row,
+            cache_off,
+            format,
+        } => {
+            let (mode, width, stride) = dsv_cache_geometry(format);
+            let src_ptr = ctx.ensure_device(src, g, bindings)?;
+            let cache_ptr = ctx.ensure_device(cache, g, bindings)?;
+            let end = row as usize + rows as usize;
+            let bytes = if mode == 0 {
+                end.div_ceil(64) * 37376
+            } else {
+                end * stride
+            };
+            if cache_off % 4 != 0
+                || rows as usize * width * 4 > ctx.dev[src.0 as usize].as_ref().unwrap().len
+                || cache_off as usize + bytes > ctx.dev[cache.0 as usize].as_ref().unwrap().len
+            {
+                return Err(be("rocm: invalid DeepSeek cache write geometry"));
+            }
+            if rows != 0 {
+                dispatch_grid(
+                    pipelines,
+                    ctx.stream,
+                    "dsv_cache_write",
+                    rows,
+                    1,
+                    128,
+                    args![
+                        arg_ptr(src_ptr),
+                        arg_ptr(cache_ptr),
+                        arg_ptr(std::ptr::null_mut()),
+                        arg_i32(rows as i32),
+                        arg_i32(row as i32),
+                        arg_i32(0),
+                        arg_i32(0),
+                        arg_i64(cache_off as i64),
+                        arg_i32(mode),
+                    ],
+                )?;
+            }
+        }
+        Op::PositionedCacheWrite {
+            src,
+            cache,
+            positions,
+            input_rows,
+            ratio,
+            capacity,
+            cache_off,
+            format,
+        } => {
+            let (mode, width, stride) = dsv_cache_geometry(format);
+            if input_rows == 0 || ratio == 0 || capacity == 0 || cache_off % 4 != 0 || mode < 2 {
+                return Err(be("rocm: invalid positioned DeepSeek cache geometry"));
+            }
+            let count = input_rows.div_ceil(ratio);
+            let x = ctx.ensure_device(src, g, bindings)?;
+            let c = ctx.ensure_device(cache, g, bindings)?;
+            let p = ctx.ensure_device(positions, g, bindings)?;
+            if count as usize * width * 4 > ctx.dev[src.0 as usize].as_ref().unwrap().len
+                || cache_off as usize + capacity as usize * stride
+                    > ctx.dev[cache.0 as usize].as_ref().unwrap().len
+            {
+                return Err(be("rocm: positioned DeepSeek cache buffers are too short"));
+            }
+            dispatch_grid(
+                pipelines,
+                ctx.stream,
+                "dsv_cache_write",
+                count,
+                1,
+                128,
+                args![
+                    arg_ptr(x),
+                    arg_ptr(c),
+                    arg_ptr(p),
+                    arg_i32(input_rows as i32),
+                    arg_i32(0),
+                    arg_i32(ratio as i32),
+                    arg_i32(capacity as i32),
+                    arg_i64(cache_off as i64),
+                    arg_i32(mode),
+                ],
+            )?;
+        }
+        Op::PositionMap {
+            positions,
+            dst,
+            rows,
+            divisor,
+            stride,
+            offset,
+        } => {
+            if divisor == 0 {
+                return Err(be("rocm: PositionMap divisor is zero"));
+            }
+            let positions = ctx.ensure_device(positions, g, bindings)?;
+            let out = ctx.uninit_dev(rows as usize);
+            if rows != 0 {
+                dispatch_1d(
+                    pipelines,
+                    ctx.stream,
+                    "dsv_position_map",
+                    rows,
+                    128,
+                    args![
+                        arg_ptr(positions),
+                        arg_ptr(out.ptr),
+                        arg_i32(rows as i32),
+                        arg_i32(divisor as i32),
+                        arg_i32(stride as i32),
+                        arg_i32(offset),
+                    ],
+                )?;
+            }
+            ctx.dev[dst.0 as usize] = Some(out);
+        }
+        Op::CacheRingCopy {
+            src,
+            cache,
+            positions,
+            rows,
+            row_bytes,
+            window,
+        } => {
+            if window == 0 || row_bytes == 0 || row_bytes % 4 != 0 {
+                return Err(be("rocm: invalid packed ring geometry"));
+            }
+            let x = ctx.ensure_device(src, g, bindings)?;
+            let c = ctx.ensure_device(cache, g, bindings)?;
+            let p = ctx.ensure_device(positions, g, bindings)?;
+            if rows as usize * row_bytes as usize > ctx.dev[src.0 as usize].as_ref().unwrap().len
+                || window as usize * row_bytes as usize
+                    > ctx.dev[cache.0 as usize].as_ref().unwrap().len
+            {
+                return Err(be("rocm: packed ring buffers are too short"));
+            }
+            let words = row_bytes / 4;
+            if rows != 0 {
+                dispatch_1d(
+                    pipelines,
+                    ctx.stream,
+                    "dsv_ring_copy",
+                    rows.min(window) * words,
+                    128,
+                    args![
+                        arg_ptr(x),
+                        arg_ptr(c),
+                        arg_ptr(p),
+                        arg_i32(rows as i32),
+                        arg_i32(words as i32),
+                        arg_i32(window as i32),
+                    ],
+                )?;
+            }
+        }
+        Op::Dsv4Compress {
+            rows,
+            positions,
+            values,
+            scores,
+            ape,
+            norm,
+            freq_factors,
+            state,
+            dst,
+            state_values_off,
+            state_scores_off,
+            pos,
+            ratio,
+            dim,
+            rope_dim,
+            theta,
+            eps,
+            overlap,
+        } => {
+            if ratio == 0
+                || dim == 0
+                || dim > 512
+                || rope_dim > dim
+                || rope_dim % 2 != 0
+                || state_values_off % 4 != 0
+                || state_scores_off % 4 != 0
+            {
+                return Err(be("rocm: invalid DeepSeek compressor geometry"));
+            }
+            let (ap, at) = dsv_dense_operand(ctx, ape, g, bindings)?;
+            let (np, nt) = dsv_dense_operand(ctx, norm, g, bindings)?;
+            let v = ctx.ensure_device(values, g, bindings)?;
+            let s = ctx.ensure_device(scores, g, bindings)?;
+            let st = ctx.ensure_device(state, g, bindings)?;
+            let p = dsv_optional(ctx, positions, g, bindings)?;
+            let f = dsv_optional(ctx, freq_factors, g, bindings)?;
+            let out = ctx.zero_dev(g.desc(dst).numel());
+            if rows != 0 {
+                dispatch_grid(
+                    pipelines,
+                    ctx.stream,
+                    "dsv_compress",
+                    1,
+                    1,
+                    128,
+                    args![
+                        arg_ptr(v),
+                        arg_ptr(s),
+                        arg_ptr(ap),
+                        arg_i32(at),
+                        arg_ptr(np),
+                        arg_i32(nt),
+                        arg_ptr(f),
+                        arg_ptr(p),
+                        arg_ptr(st),
+                        arg_ptr(out.ptr),
+                        arg_i64((state_values_off / 4) as i64),
+                        arg_i64((state_scores_off / 4) as i64),
+                        arg_i32(pos as i32),
+                        arg_i32(rows as i32),
+                        arg_i32(ratio as i32),
+                        arg_i32(dim as i32),
+                        arg_i32(rope_dim as i32),
+                        arg_f32(theta),
+                        arg_f32(eps),
+                        arg_i32(overlap as i32),
+                    ],
+                )?;
+            }
+            ctx.dev[dst.0 as usize] = Some(out);
+        }
+        Op::Dsv4Indexer {
+            q,
+            k_cache,
+            weights,
+            dst,
+            cache_off,
+            kv_len,
+            n_head,
+            head_dim,
+            top_k,
+            scale,
+        } => {
+            if head_dim != 128 || n_head == 0 || n_head > 64 || top_k == 0 || top_k > kv_len {
+                return Err(be("rocm: invalid legacy DeepSeek index geometry"));
+            }
+            let query = ctx.ensure_device(q, g, bindings)?;
+            let keys = ctx.ensure_device(k_cache, g, bindings)?;
+            let weights = ctx.ensure_device(weights, g, bindings)?;
+            let pitch = kv_len.next_power_of_two();
+            let scores = ctx.uninit_dev(pitch as usize);
+            dispatch_grid(
+                pipelines,
+                ctx.stream,
+                "dsv_index_score",
+                kv_len,
+                1,
+                128,
+                args![
+                    arg_ptr(query),
+                    arg_ptr(keys),
+                    arg_ptr(weights),
+                    arg_ptr(std::ptr::null_mut()),
+                    arg_ptr(std::ptr::null_mut()),
+                    arg_ptr(scores.ptr),
+                    arg_i32(kv_len as i32),
+                    arg_i32(pitch as i32),
+                    arg_i32(n_head as i32),
+                    arg_i32(1),
+                    arg_i32(1),
+                    arg_i64(cache_off as i64),
+                    arg_f32(scale),
+                ],
+            )?;
+            let ranked = dsv_rank(pipelines, ctx, scores.ptr, 1, kv_len, pitch, top_k, false)?;
+            ctx.dev[dst.0 as usize] = Some(ranked);
+        }
+        Op::IndexedCacheSelect {
+            q,
+            k_cache,
+            weights,
+            positions,
+            candidates,
+            candidate_dst,
+            dst,
+            rows,
+            n_head,
+            kv_len,
+            cache_off,
+            ratio,
+            top_k,
+            candidate_block,
+            candidate_top_k,
+            scale,
+        } => {
+            if rows == 0
+                || n_head == 0
+                || n_head > 64
+                || ratio == 0
+                || top_k == 0
+                || top_k > kv_len
+                || candidate_block == 0
+                || candidate_top_k == 0
+            {
+                return Err(be(
+                    "rocm: invalid indexed DeepSeek cache selection geometry",
+                ));
+            }
+            let query = ctx.ensure_device(q, g, bindings)?;
+            let keys = ctx.ensure_device(k_cache, g, bindings)?;
+            let weights = ctx.ensure_device(weights, g, bindings)?;
+            let pos = ctx.ensure_device(positions, g, bindings)?;
+            let candidates = dsv_optional(ctx, candidates, g, bindings)?;
+            let pitch = kv_len.next_power_of_two();
+            let scores = ctx.uninit_dev(rows as usize * pitch as usize);
+            dispatch_grid(
+                pipelines,
+                ctx.stream,
+                "dsv_index_score",
+                rows * kv_len,
+                1,
+                128,
+                args![
+                    arg_ptr(query),
+                    arg_ptr(keys),
+                    arg_ptr(weights),
+                    arg_ptr(pos),
+                    arg_ptr(candidates),
+                    arg_ptr(scores.ptr),
+                    arg_i32(kv_len as i32),
+                    arg_i32(pitch as i32),
+                    arg_i32(n_head as i32),
+                    arg_i32(ratio as i32),
+                    arg_i32(candidate_block as i32),
+                    arg_i64(cache_off as i64),
+                    arg_f32(scale),
+                ],
+            )?;
+            if let Some(mask) = candidate_dst {
+                let blocks = kv_len.div_ceil(candidate_block);
+                let block_pitch = blocks.next_power_of_two();
+                let top = blocks.min(candidate_top_k);
+                let block_scores = ctx.uninit_dev(rows as usize * block_pitch as usize);
+                dispatch_grid(
+                    pipelines,
+                    ctx.stream,
+                    "dsv_candidate_scores",
+                    blocks.div_ceil(128),
+                    rows,
+                    128,
+                    args![
+                        arg_ptr(scores.ptr),
+                        arg_ptr(pos),
+                        arg_ptr(block_scores.ptr),
+                        arg_i32(kv_len as i32),
+                        arg_i32(pitch as i32),
+                        arg_i32(blocks as i32),
+                        arg_i32(block_pitch as i32),
+                        arg_i32(candidate_block as i32),
+                        arg_i32(ratio as i32),
+                    ],
+                )?;
+                let chosen = dsv_rank(
+                    pipelines,
+                    ctx,
+                    block_scores.ptr,
+                    rows,
+                    blocks,
+                    block_pitch,
+                    top,
+                    false,
+                )?;
+                let out = ctx.zero_dev(rows as usize * blocks as usize);
+                dispatch_grid(
+                    pipelines,
+                    ctx.stream,
+                    "dsv_candidate_mask",
+                    top.div_ceil(128),
+                    rows,
+                    128,
+                    args![
+                        arg_ptr(chosen.ptr),
+                        arg_ptr(out.ptr),
+                        arg_i32(blocks as i32),
+                        arg_i32(top as i32),
+                    ],
+                )?;
+                ctx.dev[mask.0 as usize] = Some(out);
+            }
+            let ranked = dsv_rank(pipelines, ctx, scores.ptr, rows, kv_len, pitch, top_k, true)?;
+            ctx.dev[dst.0 as usize] = Some(ranked);
+        }
+        Op::IndexedCacheAttention {
+            q,
+            raw_cache,
+            raw_chunk,
+            comp_cache,
+            indices,
+            sinks,
+            positions,
+            dst,
+            rows,
+            n_head,
+            head_dim,
+            raw_window,
+            top_k,
+            ratio,
+            comp_off,
+            scale,
+        } => {
+            if rows == 0
+                || n_head == 0
+                || head_dim != 512
+                || raw_window == 0
+                || g.desc(q).dtype != DType::F16
+            {
+                return Err(be(
+                    "rocm: invalid indexed DeepSeek cache attention geometry",
+                ));
+            }
+            let query = ctx.ensure_device(q, g, bindings)?;
+            let raw = ctx.ensure_device(raw_cache, g, bindings)?;
+            let chunk = ctx.ensure_device(raw_chunk, g, bindings)?;
+            let comp = ctx.ensure_device(comp_cache, g, bindings)?;
+            let ids = dsv_optional(ctx, indices, g, bindings)?;
+            let (sink, sink_type) = dsv_dense_operand(ctx, sinks, g, bindings)?;
+            let pos = ctx.ensure_device(positions, g, bindings)?;
+            let compressed = ctx.dev[comp_cache.0 as usize].as_ref().unwrap().len;
+            if comp_off as usize > compressed
+                || raw_window as usize * 528 > ctx.dev[raw_cache.0 as usize].as_ref().unwrap().len
+                || rows as usize * 528 > ctx.dev[raw_chunk.0 as usize].as_ref().unwrap().len
+            {
+                return Err(be("rocm: indexed DeepSeek cache buffers are too short"));
+            }
+            let capacity = (compressed - comp_off as usize) / 288;
+            let out = ctx.uninit_dev(rows as usize * n_head as usize * 512);
+            dispatch_grid(
+                pipelines,
+                ctx.stream,
+                "dsv_index_attention",
+                rows * n_head,
+                1,
+                64,
+                args![
+                    arg_ptr(query),
+                    arg_ptr(raw),
+                    arg_ptr(chunk),
+                    arg_ptr(comp),
+                    arg_ptr(ids),
+                    arg_ptr(sink),
+                    arg_i32(sink_type),
+                    arg_ptr(pos),
+                    arg_ptr(out.ptr),
+                    arg_i32(n_head as i32),
+                    arg_i32(raw_window as i32),
+                    arg_i32(top_k as i32),
+                    arg_i32(ratio as i32),
+                    arg_i64(comp_off as i64),
+                    arg_i32(capacity as i32),
+                    arg_f32(scale),
+                ],
+            )?;
+            ctx.dev[dst.0 as usize] = Some(out);
+        }
+        Op::Dsv4Gather {
+            raw_cache,
+            comp_cache,
+            indices,
+            dst,
+            comp_off,
+            pos,
+            selected,
+            head_dim,
+            raw_window,
+            ..
+        } => {
+            if head_dim != 512 || raw_window == 0 {
+                return Err(be(
+                    "rocm: DeepSeek mixed cache gather needs a 512-wide raw window",
+                ));
+            }
+            let raw = ctx.ensure_device(raw_cache, g, bindings)?;
+            let comp = ctx.ensure_device(comp_cache, g, bindings)?;
+            let ids = dsv_optional(ctx, indices, g, bindings)?;
+            let n = ((pos + 1).min(raw_window) + selected) * head_dim;
+            let out = ctx.pool_buf(n as usize * 2, false);
+            dispatch_1d(
+                pipelines,
+                ctx.stream,
+                "dsv_gather",
+                n,
+                128,
+                args![
+                    arg_ptr(raw),
+                    arg_ptr(comp),
+                    arg_ptr(ids),
+                    arg_ptr(out.ptr),
+                    arg_i32(pos as i32),
+                    arg_i32(selected as i32),
+                    arg_i32(raw_window as i32),
+                    arg_i64(comp_off as i64),
+                ],
+            )?;
+            ctx.dev[dst.0 as usize] = Some(out);
+        }
+        Op::GatherI32 {
+            ids,
+            table,
+            dst,
+            rows,
+            ne,
+        } => {
+            let ids = ctx.ensure_device(ids, g, bindings)?;
+            let table_ptr = ctx.ensure_device(table, g, bindings)?;
+            let n = rows * ne;
+            let out = ctx.uninit_dev(n as usize);
+            if n != 0 {
+                dispatch_1d(
+                    pipelines,
+                    ctx.stream,
+                    "gather_i32",
+                    n,
+                    128,
+                    args![
+                        arg_ptr(ids),
+                        arg_ptr(table_ptr),
+                        arg_ptr(out.ptr),
+                        arg_i32(rows as i32),
+                        arg_i32(ne as i32),
+                        arg_i32((g.desc(table).numel() / ne as usize) as i32),
+                    ],
+                )?;
+            }
+            ctx.dev[dst.0 as usize] = Some(out);
+        }
+        Op::NormalizedLookupInject {
+            x,
+            kv,
+            weight,
+            token_mask,
+            invert_mask,
+            dst,
+            rows,
+            hc,
+            dim,
+            eps,
+        } => {
+            let x = ctx.ensure_device(x, g, bindings)?;
+            let kv = ctx.ensure_device(kv, g, bindings)?;
+            let (weight, weight_type) = dsv_dense_operand(ctx, weight, g, bindings)?;
+            let mask = match token_mask {
+                Some(id) => ctx.ensure_device(id, g, bindings)?,
+                None => std::ptr::null_mut(),
+            };
+            let out = ctx.uninit_dev(rows as usize * hc as usize * dim as usize);
+            if rows != 0 && hc != 0 && dim != 0 {
+                dispatch_grid(
+                    pipelines,
+                    ctx.stream,
+                    "normalized_lookup_inject",
+                    rows * hc,
+                    1,
+                    128,
+                    args![
+                        arg_ptr(x),
+                        arg_ptr(kv),
+                        arg_ptr(weight),
+                        arg_i32(weight_type),
+                        arg_ptr(mask),
+                        arg_i32(invert_mask as i32),
+                        arg_ptr(out.ptr),
+                        arg_i32(hc as i32),
+                        arg_i32(dim as i32),
+                        arg_f32(eps),
+                    ],
+                )?;
+            }
+            ctx.dev[dst.0 as usize] = Some(out);
         }
         Op::QwenPleGate {
             key,

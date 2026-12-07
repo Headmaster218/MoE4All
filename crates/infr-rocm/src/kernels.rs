@@ -280,6 +280,10 @@ const HIP_PARTS: &[&str] = &[
     E2B_GATE,
     QWEN4_OPS,
     QSA_OPS,
+    include_str!("deepseek_hc.hip"),
+    include_str!("deepseek_moe.hip"),
+    include_str!("deepseek_cache.hip"),
+    include_str!("deepseek_attention.hip"),
 ];
 
 // One BLOCK per row (grid.x = rows, blockDim.x = RMS_BLOCK). The sum-of-squares is a strided
@@ -506,7 +510,7 @@ extern "C" __global__ void qk_norm(
     ss /= (float)head_dim;
     float rms = 1.0f / sqrtf(ss + eps);
     for (int i = 0; i < head_dim; i++) {
-        dst[off + i] = x[off + i] * rms * __half2float(weight[i]);
+        dst[(long)head * head_dim + i] = x[off + i] * rms * (weight ? __half2float(weight[i]) : 1.0f);
     }
 }
 "#;
@@ -521,7 +525,8 @@ extern "C" __global__ void rope(
     int head_dim,
     int rope_dim,                       // first rope_dim elements get RoPE
     float theta,
-    int x_stride       // per-row stride in elements; 0 = packed (n_head * head_dim)
+    int x_stride,      // per-row stride in elements; 0 = packed (n_head * head_dim)
+    int neox, int backward
 ) {
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows) return;
@@ -544,11 +549,12 @@ extern "C" __global__ void rope(
             }
             float angle = (float)pos * freq;
             float c = cosf(angle);
-            float s = sinf(angle);
-            float x0 = xh[2 * p];
-            float x1 = xh[2 * p + 1];
-            xh[2 * p]     = x0 * c - x1 * s;
-            xh[2 * p + 1] = x0 * s + x1 * c;
+            float s = backward ? -sinf(angle) : sinf(angle);
+            int i0 = neox ? p : 2 * p;
+            int i1 = neox ? p + half : 2 * p + 1;
+            float x0 = xh[i0], x1 = xh[i1];
+            xh[i0] = x0 * c - x1 * s;
+            xh[i1] = x0 * s + x1 * c;
         }
     }
 }
@@ -687,7 +693,13 @@ extern "C" __global__ void gated_rmsnorm(
 "#;
 
 const GATED_ACT: &str = r#"
-extern "C" __global__ void gated_act(
+__device__ __forceinline__ void swiglu_limit(float& g, float& u, float limit) {
+    if (limit >= 0.0f) {
+        g = fminf(g, limit);
+        u = fmaxf(-limit, fminf(u, limit));
+    }
+}
+__device__ __forceinline__ void gated_act_impl(
     const float* __restrict__ gate, // [rows, nff] or strided
     const float* __restrict__ up,   // [rows, nff] or strided
     float* __restrict__ dst,        // [rows, nff]
@@ -697,7 +709,8 @@ extern "C" __global__ void gated_act(
     int up_off,         // element offset into up
     int up_stride,      // 0 = packed
     int gate_stride,    // 0 = packed
-    int gate_block_width // 0 = no interleave
+    int gate_block_width, // 0 = no interleave
+    float limit
 ) {
     // One thread per OUTPUT element (row, i). Each dst[i] = act(gate[i]) * up[i] is fully
     // independent (no reduction) → bit-exact vs the old per-row serial loop, but at m=1 (decode)
@@ -726,6 +739,7 @@ extern "C" __global__ void gated_act(
         g = gate[gate_off + i];
     }
     float u = up[up_off_base + i];
+    swiglu_limit(g, u, limit);
     float a;
     if (act_type == 0) {
         // SiLU: x * sigmoid(x)
@@ -741,6 +755,23 @@ extern "C" __global__ void gated_act(
     }
     dst[row * nff + i] = a * u;
 }
+extern "C" __global__ void gated_act(
+    const float* gate, const float* up, float* dst, int rows, int nff,
+    int act_type, int up_off, int up_stride, int gate_stride, int gate_block_width
+) {
+    gated_act_impl(gate, up, dst, rows, nff, act_type, up_off, up_stride,
+        gate_stride, gate_block_width, -1.0f);
+}
+
+extern "C" __global__ void gated_act_clamped(
+    const float* gate, const float* up, float* dst, int rows, int nff,
+    int act_type, int up_off, int up_stride, int gate_stride, int gate_block_width,
+    float limit
+) {
+    gated_act_impl(gate, up, dst, rows, nff, act_type, up_off, up_stride,
+        gate_stride, gate_block_width, limit);
+}
+
 "#;
 
 const ADD: &str = r#"
@@ -3276,7 +3307,7 @@ extern "C" __global__ void moe_ffn_expert(
     int act_type,   // 0=SiLU, 1=GeLU, 2=Sigmoid
     float weight,   // routing weight for this expert
     float down_scale, // per-expert down-projection output scale (1 = no scale)
-    int weight_before // 1 = apply `weight` to the gate/up inputs (llama4); 0 = to the output
+    int weight_before, float limit
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     // gate: [n_ff_exp]
@@ -3294,6 +3325,7 @@ extern "C" __global__ void moe_ffn_expert(
         }
         g *= wg;
         u *= wg;
+        swiglu_limit(g, u, limit);
         // activation
         float a;
         if (act_type == 0) {
@@ -5293,7 +5325,7 @@ extern "C" __global__ void moe_ffn_expert_##GU##_##DN( \
     int act_type,   /* 0=SiLU, 1=GeLU, 2=Sigmoid */ \
     float weight,   /* routing weight for this expert */ \
     float down_scale, /* per-expert down-projection output scale (1 = no scale) */ \
-    int weight_before /* 1 = apply `weight` to the gate/up inputs (llama4); 0 = to the output */ \
+    int weight_before /* 1 = apply `weight` to the gate/up inputs (llama4); 0 = to the output */, float limit \
 ) { \
     int i = blockIdx.x * blockDim.x + threadIdx.x; \
     if (i < (int)n_ff_exp) { \
@@ -5307,6 +5339,7 @@ extern "C" __global__ void moe_ffn_expert_##GU##_##DN( \
         } \
         g *= wg; \
         u *= wg; \
+        swiglu_limit(g, u, limit); \
         float a; \
         if (act_type == 0) { \
             a = g / (1.0f + expf(-g)); \
@@ -6885,7 +6918,7 @@ extern "C" __global__ void moe_gate_up_act_i8_##GU( \
     const unsigned char* __restrict__ gate_w, /* raw GU bytes [nff, ne] (pre-advanced) */ \
     const unsigned char* __restrict__ up_w,   /* raw GU bytes [nff, ne] (pre-advanced) */ \
     float* __restrict__ h_out,                /* [nff] */ \
-    int ne, int nff, int act_type, float wg, float wo, float down_scale) { \
+    int ne, int nff, int act_type, float wg, float wo, float down_scale, float limit) { \
     int o = blockIdx.x; \
     int tid = threadIdx.x; \
     if (o >= nff) return; \
@@ -6897,6 +6930,7 @@ extern "C" __global__ void moe_gate_up_act_i8_##GU( \
     if (tid == 0) { \
         g *= wg; \
         u *= wg; \
+        swiglu_limit(g, u, limit); \
         float a; \
         if (act_type == 0) { \
             a = g / (1.0f + expf(-g)); \
@@ -8330,7 +8364,7 @@ extern "C" __global__ void moe_ffn_expert_routed(
     const float* __restrict__ dsc_dev,       /* [n_expert] or null (⇒ 1.0) */
     const int* __restrict__ route_ids, const float* __restrict__ route_wts, int slot,
     long gate_estride, long up_estride, long down_estride,
-    int fused, long fused_up_half_eoff
+    int fused, long fused_up_half_eoff, float limit
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_ff_exp) return;
@@ -8349,6 +8383,7 @@ extern "C" __global__ void moe_ffn_expert_routed(
         u += x[j] * __half2float(up_w[(long)i * ne + j]);
     }
     g *= wg; u *= wg;
+    swiglu_limit(g, u, limit);
     float a;
     if (act_type == 0) { a = g / (1.0f + expf(-g)); }
     else if (act_type == 1) { float x3 = g * g * g; a = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * x3))); }
@@ -8370,7 +8405,7 @@ extern "C" __global__ void moe_ffn_expert_routed_##GU##_##DN( \
     int ne, int n_ff_exp, int act_type, int weight_before, \
     const float* __restrict__ dsc_dev, \
     const int* __restrict__ route_ids, const float* __restrict__ route_wts, int slot, \
-    long gate_bstride, long up_bstride, long down_bstride, int fused, long fused_up_half_boff) { \
+    long gate_bstride, long up_bstride, long down_bstride, int fused, long fused_up_half_boff, float limit) { \
     int i = blockIdx.x * blockDim.x + threadIdx.x; \
     if (i >= n_ff_exp) return; \
     int e = route_ids[slot]; \
@@ -8389,6 +8424,7 @@ extern "C" __global__ void moe_ffn_expert_routed_##GU##_##DN( \
         u += x[j] * deq_##GU(up_w, idx); \
     } \
     g *= wg; u *= wg; \
+    swiglu_limit(g, u, limit); \
     float a; \
     if (act_type == 0) { a = g / (1.0f + expf(-g)); } \
     else if (act_type == 1) { float x3 = g * g * g; a = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * x3))); } \
@@ -8525,7 +8561,7 @@ extern "C" __global__ void moe_gate_up_act_i8_routed_##GU( \
     float* __restrict__ h_out, \
     int ne, int nff, int act_type, int weight_before, const float* __restrict__ dsc_dev, \
     const int* __restrict__ route_ids, const float* __restrict__ route_wts, int slot, \
-    long gate_bstride, long up_bstride, int fused, long fused_up_half_boff) { \
+    long gate_bstride, long up_bstride, int fused, long fused_up_half_boff, float limit) { \
     int o = blockIdx.x; int tid = threadIdx.x; \
     if (o >= nff) return; \
     int e = route_ids[slot]; \
@@ -8542,6 +8578,7 @@ extern "C" __global__ void moe_gate_up_act_i8_routed_##GU( \
     g = wave_sum32(g); u = wave_sum32(u); \
     if (tid == 0) { \
         g *= wg; u *= wg; \
+        swiglu_limit(g, u, limit); \
         float a; \
         if (act_type == 0) { a = g / (1.0f + expf(-g)); } \
         else if (act_type == 1) { float x3 = g * g * g; a = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * x3))); } \
@@ -8661,7 +8698,7 @@ extern "C" __global__ void moe_gate_up_act_i8_idm_##GU( \
     int ne, int nff, int act_type, int weight_before, const float* __restrict__ dsc_dev, \
     const int* __restrict__ route_ids, const float* __restrict__ route_wts, \
     int n_slots, int n_used, \
-    long gate_bstride, long up_bstride, int fused, long fused_up_half_boff) { \
+    long gate_bstride, long up_bstride, int fused, long fused_up_half_boff, float limit) { \
     int sub = threadIdx.x >> 5; int tid = threadIdx.x & 31; \
     int o = blockIdx.x * 2 + sub; int slot = blockIdx.y; \
     if (o >= nff || slot >= n_slots) return; \
@@ -8682,6 +8719,7 @@ extern "C" __global__ void moe_gate_up_act_i8_idm_##GU( \
     g = wave_sum32(g); u = wave_sum32(u); \
     if (tid == 0) { \
         g *= wg; u *= wg; \
+        swiglu_limit(g, u, limit); \
         float a; \
         if (act_type == 0) { a = g / (1.0f + expf(-g)); } \
         else if (act_type == 1) { float x3 = g * g * g; a = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * x3))); } \
@@ -9005,7 +9043,7 @@ extern "C" __global__ void moe_gate_up_act_i8_idb_##GU( \
     int ne, int nff, int act_type, int weight_before, const float* __restrict__ dsc_dev, \
     const float* __restrict__ route_wts, int n_used, \
     long gate_bstride, long up_bstride, int fused, long fused_up_half_boff, \
-    const int* __restrict__ bslot, const int* __restrict__ eoff, const int* __restrict__ ecnt) { \
+    const int* __restrict__ bslot, const int* __restrict__ eoff, const int* __restrict__ ecnt, float limit) { \
     int tid = threadIdx.x & 31; \
     int o = blockIdx.x * MOE_IDB_WAVES + (int)(threadIdx.x >> 5); int e = blockIdx.y; \
     if (o >= nff) return; \
@@ -9030,6 +9068,7 @@ extern "C" __global__ void moe_gate_up_act_i8_idb_##GU( \
         g = wave_sum32(g); u = wave_sum32(u); \
         if (tid == 0) { \
             g *= wg; u *= wg; \
+            swiglu_limit(g, u, limit); \
             float a; \
             if (act_type == 0) { a = g / (1.0f + expf(-g)); } \
             else if (act_type == 1) { float x3 = g * g * g; a = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * x3))); } \

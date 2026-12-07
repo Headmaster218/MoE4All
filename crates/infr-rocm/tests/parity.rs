@@ -8255,3 +8255,868 @@ fn linear_q80_qwen_hc_mix_peephole_matches_cpu() {
         err / mag
     );
 }
+
+// DeepSeek V4 graph cases bind raw bytes so cache-layout tests can share the same runner.
+fn dsv_graph(
+    backend: &dyn Backend,
+    graph: &Graph,
+    inputs: &[(infr_core::TensorId, &[u8])],
+    outputs: &[(infr_core::TensorId, usize)],
+) -> Vec<Vec<u8>> {
+    let plan = backend
+        .compile(graph)
+        .expect("compile DeepSeek parity graph");
+    let mut bindings = Bindings::new();
+    let input_bufs: Vec<_> = inputs
+        .iter()
+        .map(|&(id, bytes)| {
+            let usage = if graph.tensors[id.0 as usize].kind == infr_core::graph::TensorKind::Weight
+            {
+                BufferUsage::Weights
+            } else {
+                BufferUsage::Activations
+            };
+            let buf = backend.alloc(bytes.len(), usage).unwrap();
+            backend.upload(buf.as_ref(), bytes).unwrap();
+            buf
+        })
+        .collect();
+    let output_bufs: Vec<_> = outputs
+        .iter()
+        .map(|&(id, bytes)| {
+            (!inputs.iter().any(|&(src, _)| id == src))
+                .then(|| backend.alloc(bytes, BufferUsage::Readback).unwrap())
+        })
+        .collect();
+    for (&(id, _), buf) in inputs.iter().zip(&input_bufs) {
+        bindings.bind(id, buf.as_ref());
+    }
+    for (&(id, _), buf) in outputs.iter().zip(&output_bufs) {
+        if let Some(buf) = buf {
+            bindings.bind(id, buf.as_ref());
+        }
+    }
+    backend
+        .execute(plan.as_ref(), &bindings)
+        .expect("execute DeepSeek parity graph");
+    outputs
+        .iter()
+        .zip(&output_bufs)
+        .map(|(&(id, size), buf)| {
+            let buf = buf.as_ref().unwrap_or_else(|| {
+                let index = inputs.iter().position(|&(src, _)| id == src).unwrap();
+                &input_bufs[index]
+            });
+            let mut out = vec![0; size];
+            backend.download(buf.as_ref(), &mut out).unwrap();
+            out
+        })
+        .collect()
+}
+
+fn dsv_f32(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+        .collect()
+}
+
+fn dsv_check_float(reference: Vec<Vec<u8>>, actual: Vec<Vec<u8>>, tolerance: f32) {
+    assert_eq!(reference.len(), actual.len());
+    for (expected, actual) in reference.iter().zip(&actual) {
+        let (expected, actual) = (dsv_f32(expected), dsv_f32(actual));
+        assert_eq!(expected.len(), actual.len());
+        assert!(actual.iter().all(|v| v.is_finite()));
+        let err = maxerr(&expected, &actual);
+        assert!(err < tolerance, "DeepSeek graph max absolute error {err:e}");
+    }
+}
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn deepseek_group_a_hyper_connection_matches_cpu() {
+    let gpu = RocmBackend::new(0).expect("initialize ROCm DeepSeek parity backend");
+    let cpu = infr_cpu::CpuBackend::new();
+    for (&hc, &gated) in [1u32, 4, 8].iter().zip(&[false, true, true]) {
+        let (rows, dim) = (3u32, 23u32);
+        let mix_dim = if gated { hc * (2 + hc) } else { hc };
+        let mut graph = Graph::new();
+        let mixed = graph.input(f32d((rows * mix_dim) as usize));
+        let scale = graph.weight(f32d(if gated { 3 } else { 1 }));
+        let bias = graph.weight(f32d(mix_dim as usize));
+        let x = graph.input(f32d((rows * hc * dim) as usize));
+        let pre = graph.output(f32d((rows * hc) as usize));
+        let collapsed = graph.output(f32d((rows * dim) as usize));
+        let gates = gated.then(|| infr_core::graph::HyperGates {
+            post: graph.output(f32d((rows * hc) as usize)),
+            comb: graph.output(f32d((rows * hc * hc) as usize)),
+        });
+        graph.push(Op::HyperConnectMix {
+            mixes: mixed,
+            scale,
+            base: bias,
+            pre,
+            gates,
+            rows,
+            hc,
+            eps: 1e-5,
+            n_iter: 20,
+        });
+        graph.push(Op::HyperConnectPre {
+            x,
+            weights: pre,
+            dst: collapsed,
+            rows,
+            hc,
+            n_embd: dim,
+        });
+        let mut outputs = vec![
+            (pre, (rows * hc * 4) as usize),
+            (collapsed, (rows * dim * 4) as usize),
+        ];
+        if let Some(gates) = gates {
+            let dst = graph.output(f32d((rows * hc * dim) as usize));
+            graph.push(Op::HyperConnectPost {
+                x: collapsed,
+                residual: x,
+                post: gates.post,
+                comb: gates.comb,
+                dst,
+                rows,
+                hc,
+                n_embd: dim,
+            });
+            outputs.extend([
+                (gates.post, (rows * hc * 4) as usize),
+                (gates.comb, (rows * hc * hc * 4) as usize),
+                (dst, (rows * hc * dim * 4) as usize),
+            ]);
+        }
+        let logits = gen((rows * mix_dim) as usize, 19);
+        let scales = [0.7f32, 1.3, -2.0];
+        let bias_data = gen(mix_dim as usize, 11);
+        let x_data = gen((rows * hc * dim) as usize, 7);
+        let inputs = [
+            (mixed, bytemuck::cast_slice(&logits)),
+            (
+                scale,
+                bytemuck::cast_slice(&scales[..if gated { 3 } else { 1 }]),
+            ),
+            (bias, bytemuck::cast_slice(&bias_data)),
+            (x, bytemuck::cast_slice(&x_data)),
+        ];
+        dsv_check_float(
+            dsv_graph(&cpu, &graph, &inputs, &outputs),
+            dsv_graph(&gpu, &graph, &inputs, &outputs),
+            4e-6,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn deepseek_group_a_engram_mask_matches_cpu() {
+    let gpu = RocmBackend::new(0).expect("initialize ROCm DeepSeek parity backend");
+    let cpu = infr_cpu::CpuBackend::new();
+    let (rows, hc, dim) = (3u32, 4u32, 151u32);
+    let n = (rows * hc * dim) as usize;
+    let x_data = gen(n, 3);
+    let lookup = gen((rows * (hc + 1) * dim) as usize, 5);
+    let weighted = gen((hc * dim) as usize, 21);
+    for (with_mask, invert_mask) in [(false, false), (true, false), (true, true)] {
+        let mut graph = Graph::new();
+        let x = graph.input(f32d(n));
+        let kv = graph.input(f32d(lookup.len()));
+        let weight = graph.weight(f32d(weighted.len()));
+        let mask = with_mask.then(|| graph.input(TensorDesc::new(vec![rows as usize], DType::I32)));
+        let dst = graph.output(f32d(n));
+        graph.push(Op::NormalizedLookupInject {
+            x,
+            kv,
+            weight,
+            token_mask: mask,
+            invert_mask,
+            dst,
+            rows,
+            hc,
+            dim,
+            eps: 1e-6,
+        });
+        let mask_data = [0i32, 1, -3];
+        let mut inputs = vec![
+            (x, bytemuck::cast_slice(&x_data)),
+            (kv, bytemuck::cast_slice(&lookup)),
+            (weight, bytemuck::cast_slice(&weighted)),
+        ];
+        if let Some(mask) = mask {
+            inputs.push((mask, bytemuck::cast_slice(&mask_data)));
+        }
+        let outputs = [(dst, n * 4)];
+        dsv_check_float(
+            dsv_graph(&cpu, &graph, &inputs, &outputs),
+            dsv_graph(&gpu, &graph, &inputs, &outputs),
+            4e-6,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn deepseek_group_a_weightless_qknorm_backward_rope_matches_cpu() {
+    let gpu = RocmBackend::new(0).expect("initialize ROCm DeepSeek parity backend");
+    let cpu = infr_cpu::CpuBackend::new();
+    let (rows, heads, width, rotary) = (3u32, 2u32, 12u32, 8u32);
+    let n = (rows * heads * width) as usize;
+    for neox in [false, true] {
+        let mut g = Graph::new();
+        let x = g.input(f32d(n));
+        let pos = g.input(TensorDesc::new(vec![rows as usize], DType::I32));
+        let factors = g.input(f32d((rotary / 2) as usize));
+        let normed = g.internal(f32d(n));
+        let dst = g.output(f32d(n));
+        g.push(Op::QkNorm {
+            x,
+            weight: None,
+            dst: normed,
+            rows,
+            n_head: heads,
+            head_dim: width,
+            eps: 1e-6,
+            x_stride: 0,
+        });
+        g.push(Op::Rope {
+            x: normed,
+            positions: pos,
+            dst,
+            rows,
+            n_head: heads,
+            head_dim: width,
+            rope_dim: rotary,
+            theta: 10000.0,
+            x_stride: 0,
+            neox,
+            backward: true,
+            freq_factors: Some(factors),
+        });
+        let data = gen(n, 13);
+        let positions = [3i32, 11, 23];
+        let frequency = [0.9f32, 1.3, 2.1, 3.2];
+        let inputs = [
+            (x, bytemuck::cast_slice(&data)),
+            (pos, bytemuck::cast_slice(&positions)),
+            (factors, bytemuck::cast_slice(&frequency)),
+        ];
+        let outputs = [(dst, n * 4)];
+        dsv_check_float(
+            dsv_graph(&cpu, &g, &inputs, &outputs),
+            dsv_graph(&gpu, &g, &inputs, &outputs),
+            1e-5,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn deepseek_group_b_clamped_gated_activation_matches_cpu() {
+    let gpu = RocmBackend::new(0).expect("initialize ROCm DeepSeek parity backend");
+    let cpu = infr_cpu::CpuBackend::new();
+    let rows = 2;
+    let nff = 4;
+    let data = [
+        4.0f32, -5.0, 2.0, -0.5, 3.0, 4.0, -3.0, -4.0, 2.0, -4.0, 3.0, -2.0, 5.0, -1.0, -5.0, 0.4,
+    ];
+    let mut g = Graph::new();
+    let input = g.input(f32d(data.len()));
+    let a = g.output(f32d(rows * nff));
+    let b = g.output(f32d(rows * nff));
+    g.push(Op::GatedAct {
+        gate: input,
+        up: input,
+        dst: a,
+        rows: rows as u32,
+        nff: nff as u32,
+        act: Activation::Silu,
+        up_off: nff as u32,
+        up_stride: (nff * 2) as u32,
+        gate_stride: (nff * 2) as u32,
+        gate_block_width: 0,
+        swiglu_clamp: Some(1.25),
+    });
+    g.push(Op::GatedActFused {
+        gu: input,
+        dst: b,
+        rows: rows as u32,
+        nff: nff as u32,
+        act: Activation::Silu,
+        swiglu_clamp: Some(1.25),
+    });
+    let inputs = [(input, bytemuck::cast_slice(&data))];
+    let outputs = [(a, rows * nff * 4), (b, rows * nff * 4)];
+    dsv_check_float(
+        dsv_graph(&cpu, &g, &inputs, &outputs),
+        dsv_graph(&gpu, &g, &inputs, &outputs),
+        2e-6,
+    );
+}
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn deepseek_group_b_hash_and_biased_moe_match_cpu() {
+    let gpu = RocmBackend::new(0).expect("initialize ROCm DeepSeek parity backend");
+    let cpu = infr_cpu::CpuBackend::new();
+    let (ne, nff, experts, used) = (256, 256, 4, 2);
+    let gate_data = iq2xxs_blocks(experts * ne * nff / 256);
+    let up_data = iq2xxs_blocks(experts * ne * nff / 256);
+    let down_data = iq4nl_blocks(experts * ne * nff / 32);
+    let router_data = gen(experts * ne, 3);
+    for (rows, hash, row_bias, grouped) in [
+        (1, true, false, false),
+        (5, true, false, false),
+        (5, false, false, false),
+        (5, false, true, true),
+    ] {
+        let mut g = Graph::new();
+        let x = g.input(f32d(rows * ne));
+        let router = g.weight(f32d(experts * ne));
+        let experts_tensor = |dt| TensorDesc::new(vec![experts * ne * nff], dt);
+        let gate = g.weight(experts_tensor(DType::Iq2Xxs));
+        let up = g.weight(experts_tensor(DType::Iq2Xxs));
+        let down = g.weight(experts_tensor(DType::Iq4Nl));
+        let dst = g.output(f32d(rows * ne));
+        let x_data = gen(rows * ne, 1);
+        let bias_data: Vec<f32> = (0..rows * experts)
+            .map(|i| ((i * 3 + i / experts) % 7) as f32 * 0.3 - 0.9)
+            .collect();
+        let tokens = [2i32, 0, 3, 1, 2];
+        let table_data = [3i32, 0, 2, 1, 0, 1, 1, 3];
+        let mut inputs = vec![
+            (x, bytemuck::cast_slice(&x_data)),
+            (router, bytemuck::cast_slice(&router_data)),
+            (gate, &gate_data),
+            (up, &up_data),
+            (down, &down_data),
+        ];
+        let selection = hash.then(|| {
+            let ids = g.input(TensorDesc::new(vec![rows], DType::I32));
+            let table = g.weight(TensorDesc::new(vec![4, used], DType::I32));
+            let dst = g.internal(TensorDesc::new(vec![rows, used], DType::I32));
+            g.push(Op::GatherI32 {
+                ids,
+                table,
+                dst,
+                rows: rows as u32,
+                ne: used as u32,
+            });
+            inputs.extend([
+                (ids, bytemuck::cast_slice(&tokens[..rows])),
+                (table, bytemuck::cast_slice(&table_data)),
+            ]);
+            dst
+        });
+        let bias = (!hash).then(|| {
+            let shape = if row_bias {
+                vec![rows, experts]
+            } else {
+                vec![experts]
+            };
+            let id = g.weight(TensorDesc::new(shape, DType::F32));
+            let len = if row_bias { rows * experts } else { experts };
+            inputs.push((id, bytemuck::cast_slice(&bias_data[..len])));
+            id
+        });
+        g.push(Op::MoeFfn {
+            x,
+            router_x: x,
+            router,
+            gate_exps: gate,
+            up_exps: up,
+            down_exps: down,
+            down_scale: None,
+            dst,
+            ne: ne as u32,
+            n_expert: experts as u32,
+            n_used: used as u32,
+            n_ff_exp: nff as u32,
+            scale: 1.7,
+            act: Activation::Silu,
+            gating: MoeGating::SqrtSoftplus,
+            norm_w: true,
+            weight_before: false,
+            fused_gate_up: false,
+            ep_band: None,
+            swiglu_clamp: Some(0.25),
+            exp_probs_b: bias,
+            n_expert_groups: if grouped { 2 } else { 0 },
+            n_expert_groups_used: if grouped { 1 } else { 0 },
+            expert_ids: selection,
+        });
+        let outputs = [(dst, rows * ne * 4)];
+        let want = dsv_f32(&dsv_graph(&cpu, &g, &inputs, &outputs)[0]);
+        let got = dsv_f32(&dsv_graph(&gpu, &g, &inputs, &outputs)[0]);
+        let magnitude = maxabs(&want);
+        assert!(magnitude > 1e-3 && got.iter().all(|v| v.is_finite()));
+        let error = maxerr(&want, &got) / magnitude;
+        println!("V4 MoE rows={rows} hash={hash} row_bias={row_bias} grouped={grouped}: {error:e}");
+        assert!(error < 0.04);
+    }
+}
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn deepseek_group_c_cache_formats_match_cpu() {
+    use infr_core::graph::Dsv4CacheFormat::*;
+    let gpu = RocmBackend::new(0).expect("initialize ROCm DeepSeek parity backend");
+    let cpu = infr_cpu::CpuBackend::new();
+    for (format, width, stride, row) in [
+        (Fp8Kv, 512, 74752, 63),
+        (Mxfp4, 128, 204, 1),
+        (Fp8Block32, 512, 1584, 1),
+        (Mxfp4Block32, 128, 204, 1),
+        (Nvfp4Block16, 512, 864, 1),
+    ] {
+        let mut graph = Graph::new();
+        let src = graph.input(f32d(width * 2));
+        let cache = graph.input(TensorDesc::new(vec![(stride + 16) / 4], DType::U32));
+        let values: Vec<f32> = (0..width * 2)
+            .map(|i| ((i * 13 + i / 5) % 51) as f32 * 0.03125 - 0.6)
+            .collect();
+        let initial = vec![0xa5u8; stride + 16];
+        graph.push(Op::Dsv4CacheWrite {
+            src,
+            cache,
+            rows: 2,
+            row,
+            cache_off: 8,
+            format,
+        });
+        let inputs = [
+            (src, bytemuck::cast_slice(&values)),
+            (cache, initial.as_slice()),
+        ];
+        let outputs = [(cache, initial.len())];
+        let expected = dsv_graph(&cpu, &graph, &inputs, &outputs);
+        let actual = dsv_graph(&gpu, &graph, &inputs, &outputs);
+        let diff = expected[0].iter().zip(&actual[0]).position(|(a, b)| a != b);
+        assert_eq!(diff, None, "{format:?}, first differing byte {diff:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn deepseek_group_c_compress_carries_state_and_matches_cpu() {
+    let gpu = RocmBackend::new(0).expect("initialize ROCm DeepSeek parity backend");
+    let cpu = infr_cpu::CpuBackend::new();
+    let (rows, ratio, dim, pos) = (6usize, 4usize, 20usize, 3usize);
+    for overlap in [false, true] {
+        let mut g = Graph::new();
+        let width = dim * if overlap { 2 } else { 1 };
+        let saved = ratio * width * if overlap { 2 } else { 1 };
+        let value = g.input(f32d(rows * width));
+        let score = g.input(f32d(rows * width));
+        let ape = g.weight(f32d(ratio * width));
+        let norm = g.weight(f32d(dim));
+        let state = g.input(TensorDesc::new(vec![saved * 2], DType::U32));
+        let positions = g.input(TensorDesc::new(vec![1], DType::I32));
+        let freq = g.input(f32d(4));
+        let dst = g.output(f32d(2 * dim));
+        g.push(Op::Dsv4Compress {
+            rows: rows as u32,
+            positions: Some(positions),
+            values: value,
+            scores: score,
+            ape,
+            norm,
+            freq_factors: Some(freq),
+            state,
+            dst,
+            state_values_off: 0,
+            state_scores_off: (saved * 4) as u32,
+            pos: 0,
+            ratio: ratio as u32,
+            dim: dim as u32,
+            rope_dim: 8,
+            theta: 10000.0,
+            eps: 1e-6,
+            overlap,
+        });
+        let v = gen(rows * width, 3);
+        let s = gen(rows * width, 4);
+        let a = gen(ratio * width, 5);
+        let n = gen(dim, 7);
+        let init = gen(saved * 2, 13);
+        let pos_data = [pos as i32];
+        let factors = [1.0f32, 2.0, 1.5, 3.0];
+        let data = [
+            (value, bytemuck::cast_slice(&v)),
+            (score, bytemuck::cast_slice(&s)),
+            (ape, bytemuck::cast_slice(&a)),
+            (norm, bytemuck::cast_slice(&n)),
+            (state, bytemuck::cast_slice(&init)),
+            (positions, bytemuck::cast_slice(&pos_data)),
+            (freq, bytemuck::cast_slice(&factors)),
+        ];
+        let outputs = [(dst, dim * 2 * 4), (state, init.len() * 4)];
+        dsv_check_float(
+            dsv_graph(&cpu, &g, &data, &outputs),
+            dsv_graph(&gpu, &g, &data, &outputs),
+            1e-5,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn deepseek_group_c_positions_and_ring_persist_correct_rows() {
+    use infr_core::graph::Dsv4CacheFormat::Nvfp4Block16;
+    let gpu = RocmBackend::new(0).expect("initialize ROCm DeepSeek parity backend");
+    let cpu = infr_cpu::CpuBackend::new();
+    let mut g = Graph::new();
+    let positions = g.input(TensorDesc::new(vec![1], DType::I32));
+    let latent = g.input(f32d(1024));
+    let compressed = g.input(TensorDesc::new(vec![4 * 288 / 4 + 2], DType::U32));
+    let src = g.input(TensorDesc::new(vec![10], DType::U32));
+    let ring = g.input(TensorDesc::new(vec![6], DType::U32));
+    let mapped = g.output(TensorDesc::new(vec![2], DType::I32));
+    let mut reference = g.clone();
+    reference.push(Op::Dsv4CacheWrite {
+        src: latent,
+        cache: compressed,
+        rows: 2,
+        row: 1,
+        cache_off: 8,
+        format: Nvfp4Block16,
+    });
+    g.push(Op::PositionMap {
+        positions,
+        dst: mapped,
+        rows: 2,
+        divisor: 4,
+        stride: 4,
+        offset: -1,
+    });
+    g.push(Op::PositionedCacheWrite {
+        src: latent,
+        cache: compressed,
+        positions,
+        input_rows: 5,
+        ratio: 4,
+        capacity: 4,
+        cache_off: 8,
+        format: Nvfp4Block16,
+    });
+    g.push(Op::CacheRingCopy {
+        src,
+        cache: ring,
+        positions,
+        rows: 5,
+        row_bytes: 8,
+        window: 3,
+    });
+    let pos = [7i32];
+    let values = gen(1024, 7);
+    let cache = vec![0x7du8; 4 * 288 + 8];
+    let raw = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let blank = [0u32; 6];
+    let inputs = [
+        (positions, bytemuck::cast_slice(&pos)),
+        (latent, bytemuck::cast_slice(&values)),
+        (compressed, cache.as_slice()),
+        (src, bytemuck::cast_slice(&raw)),
+        (ring, bytemuck::cast_slice(&blank)),
+    ];
+    let outputs = [(mapped, 8), (compressed, cache.len()), (ring, 24)];
+    let got = dsv_graph(&gpu, &g, &inputs, &outputs);
+    let expected = dsv_graph(&cpu, &reference, &inputs, &[(compressed, cache.len())]);
+    assert_eq!(got[0], bytemuck::cast_slice::<_, u8>(&[3i32, 7]));
+    assert!(
+        got[1] == expected[0],
+        "positioned append differed from static cache write"
+    );
+    assert_eq!(
+        got[2],
+        bytemuck::cast_slice::<_, u8>(&[4u32, 5, 6, 7, 8, 9])
+    );
+}
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn deepseek_group_c_indexed_cache_selection_and_attention() {
+    let gpu = RocmBackend::new(0).expect("initialize ROCm DeepSeek parity backend");
+    let mut g = Graph::new();
+    let packed = |bytes: usize| TensorDesc::new(vec![bytes / 4], DType::U32);
+    let pos = g.input(TensorDesc::new(vec![2], DType::I32));
+    let index_query = g.input(packed(2 * 68));
+    let index_keys = g.input(packed(6 * 68));
+    let weights = g.input(f32d(2));
+    let ranks = g.output(TensorDesc::new(vec![2, 2], DType::I32));
+    let candidates = g.output(TensorDesc::new(vec![2, 3], DType::U32));
+    let restricted = g.output(TensorDesc::new(vec![2, 2], DType::I32));
+    g.push(Op::IndexedCacheSelect {
+        q: index_query,
+        k_cache: index_keys,
+        weights,
+        positions: pos,
+        candidates: None,
+        candidate_dst: Some(candidates),
+        dst: ranks,
+        rows: 2,
+        n_head: 1,
+        kv_len: 6,
+        cache_off: 0,
+        ratio: 2,
+        top_k: 2,
+        candidate_block: 2,
+        candidate_top_k: 1,
+        scale: 1.0,
+    });
+    g.push(Op::IndexedCacheSelect {
+        q: index_query,
+        k_cache: index_keys,
+        weights,
+        positions: pos,
+        candidates: Some(candidates),
+        candidate_dst: None,
+        dst: restricted,
+        rows: 2,
+        n_head: 1,
+        kv_len: 6,
+        cache_off: 0,
+        ratio: 2,
+        top_k: 2,
+        candidate_block: 2,
+        candidate_top_k: 1,
+        scale: 1.0,
+    });
+
+    let fq = g.input(f32d(1024));
+    let q = g.internal(TensorDesc::new(vec![1024], DType::F16));
+    let raw = g.input(packed(1056));
+    let chunk = g.input(packed(1056));
+    let compressed = g.input(packed(3 * 288));
+    let sinks = g.weight(f32d(1));
+    let dst = g.output(f32d(1024));
+    g.push(Op::Copy {
+        src: fq,
+        src_off: 0,
+        dst: q,
+        dst_off: 0,
+        n: 1024,
+    });
+    g.push(Op::IndexedCacheAttention {
+        q,
+        raw_cache: raw,
+        raw_chunk: chunk,
+        comp_cache: compressed,
+        indices: Some(ranks),
+        sinks,
+        positions: pos,
+        dst,
+        rows: 2,
+        n_head: 1,
+        head_dim: 512,
+        raw_window: 2,
+        top_k: 2,
+        ratio: 2,
+        comp_off: 0,
+        scale: 1.0,
+    });
+    let mut qidx = vec![127u8; 2 * 68];
+    let mut kidx = vec![127u8; 6 * 68];
+    for row in qidx.chunks_exact_mut(68) {
+        row[..64].fill(0);
+        row[0] = 2;
+    }
+    for (i, row) in kidx.chunks_exact_mut(68).enumerate() {
+        row[..64].fill(0);
+        row[0] = [2, 5, 4, 7, 7, 7][i];
+    }
+    let mut ring = vec![127u8; 1056];
+    let mut live = ring.clone();
+    ring[528..1040].fill(0x38); // old visible token k/v = 1
+    live[..512].fill(0x40); // current chunk tokens k/v = 2 and 3
+    live[528..1040].fill(0x44);
+    let mut comp = vec![0x38u8; 3 * 288]; // E4M3 scale 1
+    for (i, row) in comp.chunks_exact_mut(288).enumerate() {
+        row[..256].fill([0x22, 0x44, 0x55][i]); // E2M1 values 1, 2, 3
+    }
+    let mut q_values = vec![0.0f32; 1024];
+    q_values[0] = 0.5;
+    q_values[512] = 0.25;
+    let pos_data = [4i32, 5];
+    let w = [1.0f32; 2];
+    let sink_data = [0.0f32];
+    let inputs = [
+        (pos, bytemuck::cast_slice(&pos_data)),
+        (index_query, qidx.as_slice()),
+        (index_keys, kidx.as_slice()),
+        (weights, bytemuck::cast_slice(&w)),
+        (fq, bytemuck::cast_slice(&q_values)),
+        (raw, ring.as_slice()),
+        (chunk, live.as_slice()),
+        (compressed, comp.as_slice()),
+        (sinks, bytemuck::cast_slice(&sink_data)),
+    ];
+    let out = dsv_graph(
+        &gpu,
+        &g,
+        &inputs,
+        &[(ranks, 16), (candidates, 24), (restricted, 16), (dst, 4096)],
+    );
+    assert_eq!(out[0], bytemuck::cast_slice::<_, u8>(&[0i32, 1, 1, 2]));
+    assert_eq!(
+        out[1],
+        bytemuck::cast_slice::<_, u8>(&[1u32, 0, 0, 0, 1, 0])
+    );
+    assert_eq!(out[2], bytemuck::cast_slice::<_, u8>(&[0i32, 1, 2, -1]));
+    for (row, kv) in dsv_f32(&out[3])
+        .chunks_exact(512)
+        .zip([[1.0f32, 2.0, 1.0, 2.0], [2.0, 3.0, 2.0, 3.0]])
+    {
+        let f = if kv[0] == 1.0 { 0.5 } else { 0.25 };
+        let numerator: f32 = kv.iter().map(|&v| v * (f * v).exp()).sum();
+        let denominator = 1.0 + kv.iter().map(|&v| (f * v).exp()).sum::<f32>();
+        assert!(row
+            .iter()
+            .all(|v| (v - numerator / denominator).abs() < 3e-6));
+    }
+}
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn deepseek_group_c_attention_sink_matches_cpu() {
+    let gpu = RocmBackend::new(0).expect("initialize ROCm DeepSeek parity backend");
+    let cpu = infr_cpu::CpuBackend::new();
+    let (heads, kv_heads, dim, keys, rows) = (4u32, 2u32, 37u32, 6u32, 2u32);
+    for mask in [AttnMask::Causal, AttnMask::SlidingWindow(3)] {
+        let mut g = Graph::new();
+        let q = g.input(f32d((rows * heads * dim) as usize));
+        let kd = (keys * kv_heads * dim) as usize;
+        let k = g.input(f32d(kd));
+        let v = g.input(f32d(kd));
+        let sinks = g.weight(f32d(heads as usize));
+        let n = (rows * heads * dim) as usize;
+        let dst = g.output(f32d(n));
+        g.push(Op::Attention {
+            q,
+            k_cache: k,
+            v_cache: v,
+            dst,
+            rows,
+            kv_len: keys,
+            n_head: heads,
+            n_kv: kv_heads,
+            head_dim: dim,
+            scale: 0.17,
+            mask,
+            pos: 3,
+            sinks: Some(sinks),
+        });
+        let qv = gen(n, 1);
+        let kv = gen(kd, 3);
+        let vv = gen(kd, 7);
+        let sink = [-3.0f32, 0.0, 1.5, 5.0];
+        let inputs = [
+            (q, bytemuck::cast_slice(&qv)),
+            (k, bytemuck::cast_slice(&kv)),
+            (v, bytemuck::cast_slice(&vv)),
+            (sinks, bytemuck::cast_slice(&sink)),
+        ];
+        let outputs = [(dst, n * 4)];
+        dsv_check_float(
+            dsv_graph(&cpu, &g, &inputs, &outputs),
+            dsv_graph(&gpu, &g, &inputs, &outputs),
+            3e-6,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn deepseek_group_c_legacy_index_and_gather_match_cpu() {
+    let gpu = RocmBackend::new(0).expect("initialize ROCm DeepSeek parity backend");
+    let cpu = infr_cpu::CpuBackend::new();
+    let mut g = Graph::new();
+    let packed = |n: usize| TensorDesc::new(vec![n / 4], DType::U32);
+    let q_input = g.input(f32d(128));
+    let q = g.internal(packed(68));
+    let k = g.input(packed(4 * 68));
+    let weights = g.input(f32d(1));
+    let raw = g.input(packed(37376));
+    let comp = g.input(packed(37376));
+    let rank = g.output(TensorDesc::new(vec![2], DType::I32));
+    let gathered = g.internal(TensorDesc::new(vec![4, 512], DType::F16));
+    let dst = g.output(f32d(2048));
+    g.push(Op::Dsv4CacheWrite {
+        src: q_input,
+        cache: q,
+        rows: 1,
+        row: 0,
+        cache_off: 0,
+        format: infr_core::graph::Dsv4CacheFormat::Mxfp4,
+    });
+    g.push(Op::Dsv4Indexer {
+        q,
+        k_cache: k,
+        weights,
+        dst: rank,
+        cache_off: 0,
+        kv_len: 4,
+        n_head: 1,
+        head_dim: 128,
+        top_k: 2,
+        scale: 1.0,
+    });
+    g.push(Op::Dsv4Gather {
+        raw_cache: raw,
+        comp_cache: comp,
+        indices: Some(rank),
+        dst: gathered,
+        comp_off: 0,
+        pos: 2,
+        visible: 4,
+        selected: 2,
+        head_dim: 512,
+        raw_window: 2,
+    });
+    g.push(Op::Copy {
+        src: gathered,
+        src_off: 0,
+        dst,
+        dst_off: 0,
+        n: 2048,
+    });
+    let qb = [1.0f32; 128];
+    let mut kb = [0u8; 4 * 68];
+    for (row, code) in kb.chunks_exact_mut(68).zip([2, 6, 4, 5]) {
+        row[0] = code;
+        row[64..].fill(127);
+    }
+    let make_fp8 = |values: &[(u8, f32)]| {
+        let mut bytes = vec![0u8; 37376];
+        for (r, &(code, value)) in values.iter().enumerate() {
+            bytes[r * 576..r * 576 + 448].fill(code);
+            let bf = ((value.to_bits() >> 16) as u16).to_le_bytes();
+            for dest in bytes[r * 576 + 448..(r + 1) * 576].chunks_exact_mut(2) {
+                dest.copy_from_slice(&bf);
+            }
+            bytes[36864 + r * 8..36864 + r * 8 + 7].fill(127);
+        }
+        bytes
+    };
+    let raw_bytes = make_fp8(&[(0x38, 1.0), (0x40, 2.0)]);
+    let comp_bytes = make_fp8(&[(0x44, 3.0), (0x48, 4.0), (0x4a, 5.0), (0x4c, 6.0)]);
+    let wg = [1.0f32];
+    let inputs = [
+        (q_input, bytemuck::cast_slice(&qb)),
+        (k, kb.as_slice()),
+        (weights, bytemuck::cast_slice(&wg)),
+        (raw, raw_bytes.as_slice()),
+        (comp, comp_bytes.as_slice()),
+    ];
+    let outputs = [(rank, 8), (dst, 4 * 512 * 4)];
+    let want = dsv_graph(&cpu, &g, &inputs, &outputs);
+    let got = dsv_graph(&gpu, &g, &inputs, &outputs);
+    assert_eq!(got[0], bytemuck::cast_slice::<_, u8>(&[1i32, 3]));
+    assert_eq!(dsv_f32(&want[0]), &[1.0, 3.0]);
+    assert!(got[1] == want[1], "legacy FP8 gather disagreed with CPU");
+}
