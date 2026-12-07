@@ -47,6 +47,7 @@ impl ExpertBank {
 }
 
 struct Pool {
+    slot_stride: usize,
     arena: RocmBuffer,
     entries: RocmBuffer,
     map: RocmBuffer,
@@ -56,9 +57,10 @@ struct Pool {
 }
 
 impl Pool {
-    fn new(bytes: usize, experts: usize, stream: ffi::hipStream_t) -> Result<Self> {
+    fn new(slot_stride: usize, experts: usize, stream: ffi::hipStream_t) -> Result<Self> {
         Ok(Self {
-            arena: RocmBuffer::try_alloc_uninit(bytes, stream)?,
+            slot_stride,
+            arena: RocmBuffer::try_alloc_uninit(slot_stride * experts, stream)?,
             entries: RocmBuffer::try_alloc(experts * ENTRY_BYTES, stream)?,
             map: RocmBuffer::try_alloc_uninit(experts * 4, stream)?,
             jobs: RocmBuffer::try_alloc_uninit(experts * 8, stream)?,
@@ -66,15 +68,32 @@ impl Pool {
             stats: RocmBuffer::try_alloc(STATS_WORDS * 8, stream)?,
         })
     }
+
+    fn counters(&self) -> Result<[u64; STATS_WORDS]> {
+        let mut words = [0u64; STATS_WORDS];
+        let rc = unsafe {
+            ffi::hipMemcpy(
+                words.as_mut_ptr().cast(),
+                self.stats.ptr,
+                STATS_WORDS * 8,
+                HIP_MEMCPY_DEVICE_TO_HOST,
+            )
+        };
+        if rc != HIP_SUCCESS {
+            return Err(be(format!("ROCm expert cache stats: HIP error {rc}")));
+        }
+        Ok(words)
+    }
 }
 
-type Shape = (Role, usize, usize);
+type ArenaKey = (Role, usize);
 
 pub(crate) struct GpuMoePager {
-    // Role-separated pools allow gate, up and down to coexist. Banks of the same shape
-    // share slots across layers. The floor is one whole bank so no chunk can overbook it.
-    pools: HashMap<Shape, Pool>,
-    unavailable: HashSet<Shape>,
+    // Banks of different quant formats share a role's slots. Each pool covers one
+    // whole bank at the largest required stride so a prefill chunk can route to every expert.
+    pools: HashMap<ArenaKey, Pool>,
+    unavailable: HashSet<(ArenaKey, usize)>,
+    retired_counters: [u64; STATS_WORDS],
     mapped_banks: HashMap<u64, usize>,
     arena_cap: usize,
     arena_bytes: usize,
@@ -86,11 +105,64 @@ impl GpuMoePager {
         Self {
             pools: HashMap::new(),
             unavailable: HashSet::new(),
+            retired_counters: [0; STATS_WORDS],
             mapped_banks: HashMap::new(),
             arena_cap,
             arena_bytes: 0,
             direct_mapped_dispatches: 0,
         }
+    }
+
+    /// Reserve at a graph boundary, when the prior graph's compute stream has drained.
+    /// A larger bank can reuse this role by replacing the arena once outside the op walk.
+    pub(crate) fn reserve(
+        &mut self,
+        role: Role,
+        experts: usize,
+        required_stride: usize,
+        stream: ffi::hipStream_t,
+    ) -> Result<()> {
+        let key = (role, experts);
+        let stride = required_stride.next_multiple_of(16);
+        let old = self.pools.get(&key);
+        if old.is_some_and(|p| p.slot_stride >= stride) || self.unavailable.contains(&(key, stride))
+        {
+            return Ok(());
+        }
+        let old_bytes = old.map_or(0, |pool| pool.arena.len);
+        let bytes = stride.checked_mul(experts);
+        let room = self.arena_cap - self.arena_bytes + old_bytes;
+        if experts > MAX_EXPERTS || bytes.is_none_or(|n| n > room) {
+            eprintln!("[rocm moe paging] {key:?}, stride {stride}: arena budget exhausted; using direct mapped reads for banks that do not fit");
+            self.unavailable.insert((key, stride));
+            return Ok(());
+        }
+        if let Some(pool) = old {
+            for (total, value) in self
+                .retired_counters
+                .iter_mut()
+                .zip(pool.counters()?)
+                .skip(1)
+            {
+                *total += value;
+            }
+            self.pools.remove(&key);
+            self.arena_bytes -= old_bytes;
+            self.unavailable.clear();
+        }
+        match Pool::new(stride, experts, stream) {
+            Ok(pool) => {
+                self.arena_bytes += pool.arena.len;
+                self.pools.insert(key, pool);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[rocm moe paging] {key:?}, stride {stride}: {err}; using direct mapped reads"
+                );
+                self.unavailable.insert((key, stride));
+            }
+        }
+        Ok(())
     }
 
     /// Run before consumers on the same stream. Each call owns its role's map until the
@@ -102,33 +174,19 @@ impl GpuMoePager {
         bank: ExpertBank,
         experts: usize,
         routes: (*mut c_void, usize),
-    ) -> Result<Option<(*mut c_void, *mut c_void)>> {
+    ) -> Result<Option<(*mut c_void, *mut c_void, i64)>> {
         self.mapped_banks.insert(bank.uid, bank.bytes);
-        let shape = (bank.role, bank.stride, experts);
         let Some(bytes) = bank.stride.checked_mul(experts) else {
             return Err(be("ROCm expert slot allocation size overflow"));
         };
         if bytes > bank.bytes || bank.stride == 0 {
             return Err(be("ROCm mapped expert bank is smaller than its layout"));
         }
-        if !self.pools.contains_key(&shape) && !self.unavailable.contains(&shape) {
-            let pool = if experts <= MAX_EXPERTS && bytes <= self.arena_cap - self.arena_bytes {
-                Pool::new(bytes, experts, stream)
-            } else {
-                Err(be("shape exceeds the GPU paging arena budget"))
-            };
-            match pool {
-                Ok(pool) => {
-                    self.pools.insert(shape, pool);
-                    self.arena_bytes += bytes;
-                }
-                Err(err) => {
-                    eprintln!("[rocm moe paging] {shape:?}: {err}; using direct mapped reads");
-                    self.unavailable.insert(shape);
-                }
-            }
-        }
-        let Some(pool) = self.pools.get(&shape) else {
+        let pool = self
+            .pools
+            .get(&(bank.role, experts))
+            .filter(|p| p.slot_stride >= bank.stride);
+        let Some(pool) = pool else {
             self.direct_mapped_dispatches += 1;
             return Ok(None);
         };
@@ -164,11 +222,16 @@ impl GpuMoePager {
                 arg_ptr(bank.ptr),
                 arg_ptr(pool.arena.ptr),
                 arg_i64(bank.stride as i64),
+                arg_i64(pool.slot_stride as i64),
                 arg_ptr(pool.jobs.ptr),
                 arg_ptr(pool.job_count.ptr),
             ],
         )?;
-        Ok(Some((pool.arena.ptr, pool.map.ptr)))
+        Ok(Some((
+            pool.arena.ptr,
+            pool.map.ptr,
+            pool.slot_stride as i64,
+        )))
     }
 
     /// An upload to a previously dispatched buffer can change cached contents even when
@@ -203,30 +266,21 @@ impl GpuMoePager {
 
     /// Caller has drained the compute stream.
     pub(crate) fn stats(&self) -> Result<GpuMoePagingStats> {
-        let mut totals = GpuMoePagingStats {
+        let mut counts = self.retired_counters;
+        for pool in self.pools.values() {
+            for (total, value) in counts.iter_mut().zip(pool.counters()?).skip(1) {
+                *total += value;
+            }
+        }
+        Ok(GpuMoePagingStats {
+            hits: counts[1],
+            misses: counts[2],
+            evictions: counts[3],
+            gpu_self_service_bytes: counts[4],
             mapped_expert_bytes: self.mapped_banks.values().map(|&bytes| bytes as u64).sum(),
             arena_bytes: self.arena_bytes as u64,
             direct_mapped_dispatches: self.direct_mapped_dispatches,
             ..Default::default()
-        };
-        for pool in self.pools.values() {
-            let mut words = [0u64; STATS_WORDS];
-            let rc = unsafe {
-                ffi::hipMemcpy(
-                    words.as_mut_ptr().cast(),
-                    pool.stats.ptr,
-                    STATS_WORDS * 8,
-                    HIP_MEMCPY_DEVICE_TO_HOST,
-                )
-            };
-            if rc != HIP_SUCCESS {
-                return Err(be(format!("ROCm expert cache stats: HIP error {rc}")));
-            }
-            totals.hits += words[1];
-            totals.misses += words[2];
-            totals.evictions += words[3];
-            totals.gpu_self_service_bytes += words[4];
-        }
-        Ok(totals)
+        })
     }
 }

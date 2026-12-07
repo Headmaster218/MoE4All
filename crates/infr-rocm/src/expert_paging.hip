@@ -81,22 +81,22 @@ extern "C" __global__ void expert_page_plan(
 }
 
 extern "C" __global__ void expert_page_copy(
-    const unsigned char* host_alias, unsigned char* arena, long stride,
+    const unsigned char* host_alias, unsigned char* arena, long source_stride, long slot_stride,
     const int2* jobs, const int* job_count
 ) {
     if (blockIdx.y >= *job_count) return;
     const int2 job = jobs[blockIdx.y];
-    const unsigned char* src = host_alias + (long)job.x * stride;
-    unsigned char* dst = arena + (long)job.y * stride;
+    const unsigned char* src = host_alias + (long)job.x * source_stride;
+    unsigned char* dst = arena + (long)job.y * slot_stride;
     const long start = (long)blockIdx.x * blockDim.x + threadIdx.x;
     const long step = (long)gridDim.x * blockDim.x;
     const auto alignment = reinterpret_cast<unsigned long long>(src)
-                         | reinterpret_cast<unsigned long long>(dst) | (unsigned long long)stride;
+                         | reinterpret_cast<unsigned long long>(dst) | (unsigned long long)source_stride;
     if (alignment % sizeof(uint4) == 0) {
         const uint4* in = reinterpret_cast<const uint4*>(src);
         uint4* out = reinterpret_cast<uint4*>(dst);
-        for (long i = start; i < stride / (long)sizeof(uint4); i += step) out[i] = in[i];
+        for (long i = start; i < source_stride / (long)sizeof(uint4); i += step) out[i] = in[i];
     } else {
-        for (long i = start; i < stride; i += step) dst[i] = src[i];
+        for (long i = start; i < source_stride; i += step) dst[i] = src[i];
     }
 }

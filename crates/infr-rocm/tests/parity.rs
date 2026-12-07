@@ -9398,3 +9398,107 @@ fn deepseek_clamped_iq_tiles_match_idm_and_cpu() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn deepseek_paged_hash_and_biased_experts_share_role_arenas() {
+    use infr_core::{config::Config, SizeSpec};
+    use infr_rocm::config::RocmCfg;
+    use std::sync::Arc;
+
+    let full = RocmBackend::new_with_rocm(0, Arc::new(Config::default()), RocmCfg::default())
+        .expect("resident backend");
+    let mut cfg = Config::default();
+    cfg.device.vram_budget = Some(SizeSpec::Bytes(32 << 20));
+    let paged =
+        RocmBackend::new_with_rocm(0, Arc::new(cfg), RocmCfg::default()).expect("tiered backend");
+    // Leave less room than the smallest expert bank while keeping the router resident.
+    let _resident = paged
+        .alloc_uninit((27 << 20) + (400 << 10), BufferUsage::Weights)
+        .unwrap();
+    let (ne, nff, experts, used) = (256, 256, 4, 3);
+    let elems = ne * nff * experts;
+    let banks = [
+        (DType::Iq1M, iq1m_blocks(elems / 256)),
+        (DType::Iq2Xs, iq2xs_blocks(elems / 256)),
+        (DType::Iq2Xxs, iq2xxs_blocks(elems / 256)),
+    ];
+    let router_data = gen(experts * ne, 5);
+    let bias_data = [0.0f32, 0.5, 1.0, 1.5];
+    for rows in [1, 17] {
+        let mut g = Graph::new();
+        let x = g.input(f32d(rows * ne));
+        let router = g.weight(f32d(experts * ne));
+        let bias = g.weight(f32d(experts));
+        let hash = g.input(TensorDesc::new(vec![rows, used], DType::I32));
+        let activations = gen(rows * ne, 3);
+        let hash_data: Vec<i32> = (0..rows)
+            .flat_map(|r| (0..used).map(move |slot| ((r + slot) % experts) as i32))
+            .collect();
+        let mut inputs = vec![
+            (x, bytemuck::cast_slice(&activations)),
+            (router, bytemuck::cast_slice(&router_data)),
+            (bias, bytemuck::cast_slice(&bias_data)),
+            (hash, bytemuck::cast_slice(&hash_data)),
+        ];
+        let mut outputs = Vec::new();
+        for (i, (gu, gate_data)) in banks.iter().enumerate() {
+            let (dn, down_data) = &banks[(i + 1) % banks.len()];
+            let gate = g.weight(TensorDesc::new(vec![elems], *gu));
+            let up = g.weight(TensorDesc::new(vec![elems], *gu));
+            let down = g.weight(TensorDesc::new(vec![elems], *dn));
+            let dst = g.output(f32d(rows * ne));
+            inputs.extend([
+                (gate, gate_data.as_slice()),
+                (up, gate_data.as_slice()),
+                (down, down_data.as_slice()),
+            ]);
+            outputs.push((dst, rows * ne * 4));
+            g.push(Op::MoeFfn {
+                x,
+                router_x: x,
+                router,
+                gate_exps: gate,
+                up_exps: up,
+                down_exps: down,
+                down_scale: None,
+                dst,
+                ne: ne as u32,
+                n_expert: experts as u32,
+                n_used: used as u32,
+                n_ff_exp: nff as u32,
+                scale: 1.7,
+                act: Activation::Silu,
+                gating: MoeGating::SqrtSoftplus,
+                norm_w: true,
+                weight_before: false,
+                fused_gate_up: false,
+                ep_band: None,
+                swiglu_clamp: Some(0.25),
+                exp_probs_b: (i != 0).then_some(bias),
+                n_expert_groups: 0,
+                n_expert_groups_used: 0,
+                expert_ids: (i == 0).then_some(hash),
+            });
+        }
+        let expected = dsv_graph(&full, &g, &inputs, &outputs);
+        let actual = dsv_graph(&paged, &g, &inputs, &outputs);
+        assert_eq!(
+            actual, expected,
+            "tiered DeepSeek must match at rows={rows}"
+        );
+        let stats = paged.gpu_moe_paging_stats().unwrap().unwrap();
+        assert_eq!(stats.arena_bytes, 3 * banks[1].1.len() as u64);
+        assert_eq!(stats.direct_mapped_dispatches, 0);
+        assert_eq!(stats.cpu_fallback_bytes, 0);
+        assert!(stats.gpu_self_service_bytes > 0);
+        if rows == 1 {
+            let total_bank_bytes = banks.iter().map(|(_, b)| b.len() as u64).sum::<u64>();
+            assert_eq!(stats.misses, 27);
+            assert_eq!(
+                stats.gpu_self_service_bytes,
+                9 * total_bank_bytes / experts as u64
+            );
+        }
+    }
+}

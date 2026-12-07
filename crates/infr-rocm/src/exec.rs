@@ -1716,12 +1716,71 @@ fn build_spilled_schedule(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn reserve_mapped_expert_pools(
+    pager: &mut crate::gpu_pager::GpuMoePager,
+    stream: ffi::hipStream_t,
+    g: &Graph,
+    bindings: &Bindings,
+    rocm: &crate::config::RocmCfg,
+) -> Result<()> {
+    use crate::pager::Role;
+    if !moe_i8_enabled(rocm) || MOE_ID_ROWS.clamped(rocm.moe_id_rows) == 0 {
+        return Ok(());
+    }
+    let mut shapes: Vec<((Role, usize), usize)> = Vec::new();
+    for op in &g.ops {
+        let Op::MoeFfn {
+            gate_exps,
+            up_exps,
+            down_exps,
+            n_expert,
+            fused_gate_up,
+            ..
+        } = *op
+        else {
+            continue;
+        };
+        let gate_type = g.desc(gate_exps).dtype;
+        if n_expert == 0
+            || moe_native_fmt(gate_type).is_none()
+            || moe_native_fmt(g.desc(down_exps).dtype).is_none()
+            || (!fused_gate_up && g.desc(up_exps).dtype != gate_type)
+        {
+            continue;
+        }
+        let experts = n_expert as usize;
+        let up = (!fused_gate_up).then_some((Role::Up, up_exps));
+        for (role, id) in [(Role::Gate, gate_exps), (Role::Down, down_exps)]
+            .into_iter()
+            .chain(up)
+        {
+            let Some(buf) = bindings.get(id).map(rocm_buf) else {
+                continue;
+            };
+            let stride = buf.len / experts;
+            if buf.host_ptr.is_null() || stride == 0 {
+                continue;
+            }
+            let key = (role, experts);
+            if let Some((_, max_stride)) = shapes.iter_mut().find(|(shape, _)| *shape == key) {
+                *max_stride = (*max_stride).max(stride);
+            } else {
+                shapes.push((key, stride));
+            }
+        }
+    }
+    for ((role, experts), stride) in shapes {
+        pager.reserve(role, experts, stride, stream)?;
+    }
+    Ok(())
+}
+
 pub fn execute_graph(
     pipelines: &Pipelines,
     weight_cache: &crate::backend::WeightCache,
     pool: &Mutex<BufferPool>,
     moe_pager: &Mutex<Option<crate::pager::RocmMoePager>>,
-    gpu_pager: Option<&mut crate::gpu_pager::GpuMoePager>,
+    mut gpu_pager: Option<&mut crate::gpu_pager::GpuMoePager>,
     weight_ring: &Mutex<Option<crate::weight_pager::RocmWeightRing>>,
     stream: ffi::hipStream_t,
     rocblas: ffi::rocblas_handle,
@@ -1737,6 +1796,9 @@ pub fn execute_graph(
         .expect("rocm backend: plan is not a GraphPlan")
         .graph;
     let n = g.tensors.len();
+    if let Some(pager) = gpu_pager.as_deref_mut() {
+        reserve_mapped_expert_pools(pager, stream, g, bindings, rocm)?;
+    }
 
     // Slice 37: build this forward's spilled-dense-Linear prefetch schedule (needs the fusion skip
     // set so it walks the exact ops the executor dispatches). Lazily build / resize the ring, then
@@ -4907,7 +4969,7 @@ fn run_op(
                             unsafe { (route_ids.ptr as *mut u8).add(r0 * nu * 4) as *mut c_void };
                         let wts_c =
                             unsafe { (route_wts.ptr as *mut u8).add(r0 * nu * 4) as *mut c_void };
-                        let mut page = |bank, original| -> Result<_> {
+                        let mut page = |bank, original, stride| -> Result<_> {
                             if let (Some(pager), Some(bank)) = (ctx.gpu_pager.as_deref_mut(), bank)
                             {
                                 if let Some(staged) = pager.prepare(
@@ -4920,11 +4982,13 @@ fn run_op(
                                     return Ok(staged);
                                 }
                             }
-                            Ok((original, std::ptr::null_mut()))
+                            Ok((original, std::ptr::null_mut(), stride))
                         };
-                        let (gw_ptr, gate_map) = page(gate_bank, gw_ptr)?;
-                        let (uw_ptr, up_map) = page(up_bank, uw_ptr)?;
-                        let (dw_ptr, down_map) = page(down_bank, dw_ptr)?;
+                        let (gw_ptr, gate_map, gate_bstride) =
+                            page(gate_bank, gw_ptr, gate_bstride)?;
+                        let (uw_ptr, up_map, up_bstride) = page(up_bank, uw_ptr, up_bstride)?;
+                        let (dw_ptr, down_map, down_bstride) =
+                            page(down_bank, dw_ptr, down_bstride)?;
                         let paged_gu = !gate_map.is_null() || !up_map.is_null();
                         let paged_dn = !down_map.is_null();
                         // int8 quant of the chunk's WHOLE activation block in one dispatch — the

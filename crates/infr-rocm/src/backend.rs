@@ -714,8 +714,12 @@ impl RocmBackend {
             let total = props.total_global_mem as u64;
             budget.resolve(total).min(total)
         });
-        let working_vram = vram_budget.map_or(7 * GIB, |cap| (cap / 7).min(7 * GIB));
-        let arena_cap = (working_vram / 2).min(3 * GIB) as usize;
+        let working_vram = vram_budget.map_or(7 * GIB, |cap| {
+            // Room for larger expert banks and attention scratch on high-budget models.
+            let extra = cap.saturating_sub(50 * GIB).min(30 * GIB) / 10;
+            (cap / 7).min(7 * GIB) + extra
+        });
+        let arena_cap = (working_vram / 2).min(5 * GIB) as usize;
         let weight_vram_cap = vram_budget
             .map(|cap| cap - working_vram)
             .into_iter()
