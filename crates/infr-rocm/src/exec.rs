@@ -5473,7 +5473,22 @@ fn run_op(
             const DN_CHUNK: usize = 16;
             let smem_bytes =
                 (2 * DN_CHUNK * head_k as usize + 2 * DN_CHUNK * DN_CHUNK + 4 * DN_CHUNK) * 4;
-            if rows > 1 && head_v > 0 && smem_bytes <= 32 * 1024 {
+            if pipelines.gfx942
+                && rows >= DN_CHUNK as u32
+                && head_k == 128
+                && head_v > 0
+                && head_v % 16 == 0
+            {
+                // One Wave64 per 16 value columns, with an FP32 MFMA tile and LDS state.
+                dispatch_1d(
+                    pipelines,
+                    ctx.stream,
+                    "deltanet_chunked_mfma_kd128",
+                    n_vhead * (head_v / 16) * 64,
+                    64,
+                    dn_args,
+                )?;
+            } else if rows > 1 && head_v > 0 && smem_bytes <= 32 * 1024 {
                 // One block per value head; one thread per value dim (≥ DN_CHUNK so Phase-1's
                 // per-token threads and Phase-3's per-column threads are both covered).
                 let block = head_v.clamp(DN_CHUNK as u32, 64);

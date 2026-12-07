@@ -3988,6 +3988,167 @@ extern "C" __global__ void deltanet_chunked(
         __syncthreads();
     }
 }
+// gfx942 Wave64: each wave owns a 16-column value tile. The state stays in LDS
+// across chunks; FP32 MFMA computes the four dot matrices and the state update.
+#if defined(__gfx942__)
+using dn_mfma_vec = float __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ int dn_mfma_qk_index(int feature, int token) {
+    // Swizzle the LDS columns so the per-token normalization writes don't
+    // send all sixteen lanes in a subgroup to the same two banks.
+    return feature * 16 + (token ^ (feature & 15));
+}
+
+extern "C" __global__ void __launch_bounds__(64) deltanet_chunked_mfma_kd128(
+    const float* __restrict__ q, const float* __restrict__ k,
+    const float* __restrict__ v, const float* __restrict__ b,
+    const float* __restrict__ a, const __half* __restrict__ a_coef,
+    const __half* __restrict__ dt_bias, float* __restrict__ state,
+    float* __restrict__ dst, int rows, int n_khead, int n_vhead,
+    int head_k, int vd, float eps, int src_stride
+) {
+    constexpr int C = 16;
+    constexpr int KD = 128;
+    int col = threadIdx.x & 15, group = threadIdx.x >> 4;
+    int value_tiles = vd / C;
+    int vh = blockIdx.x / value_tiles;
+    int d = (blockIdx.x % value_tiles) * C + col;
+    int kh = vh % n_khead;
+    float ac = __half2float(a_coef[vh]), dtb = __half2float(dt_bias[vh]);
+    int qrow = src_stride > 0 ? src_stride : n_khead * KD;
+    int vrow = src_stride > 0 ? src_stride : n_vhead * vd;
+    const float* qbase = q + kh * KD;
+    const float* kbase = (src_stride > 0 ? q + n_khead * KD : k) + kh * KD;
+    const float* vbase = (src_stride > 0 ? q + 2 * n_khead * KD : v) + vh * vd;
+    float* initial_state = state + (long)vh * KD * vd + d;
+    float* out = dst + vh * vd + d;
+
+    __shared__ float sk[KD * C], sq[KD * C], ss[KD * C];
+    __shared__ float kk[C * C], qk[C * C], residual[C * C], output[C * C];
+    __shared__ float beta[C], exponent[C];
+
+    for (int f = group; f < KD; f += 4) ss[f * C + col] = initial_state[(long)f * vd];
+
+    for (int base = 0; base < rows; base += C) {
+        int count = min(rows - base, C);
+        int row = base + col;
+        float log_decay = 0.0f, beta_col = 0.0f;
+        if (col < count) {
+            beta_col = 1.0f / (1.0f + expf(-b[(long)row * n_vhead + vh]));
+            float z = a[(long)row * n_vhead + vh] + dtb;
+            log_decay = ac * (fmaxf(z, 0.0f) + log1pf(expf(-fabsf(z))));
+        }
+        #pragma unroll
+        for (int offset = 1; offset < C; offset *= 2) {
+            float previous = __shfl_up(log_decay, offset, C);
+            if (col >= offset) log_decay += previous;
+        }
+        float last_decay = __shfl(log_decay, C - 1, C);
+        if (group == 0) {
+            beta[col] = beta_col;
+            exponent[col] = log_decay;
+        }
+
+        // Four tokens at a time, with a sixteen-lane reduction for each norm.
+        #pragma unroll
+        for (int start = 0; start < C; start += 4) {
+            int token = start + group;
+            float qv[KD / C] = {}, kv[KD / C] = {};
+            float qsum = 0.0f, ksum = 0.0f;
+            if (token < count) {
+                const float* qr = qbase + (long)(base + token) * qrow;
+                const float* kr = kbase + (long)(base + token) * qrow;
+                #pragma unroll
+                for (int i = 0; i < KD / C; i++) {
+                    int f = i * C + col;
+                    qv[i] = qr[f]; kv[i] = kr[f];
+                    qsum = fmaf(qv[i], qv[i], qsum);
+                    ksum = fmaf(kv[i], kv[i], ksum);
+                }
+            }
+            #pragma unroll
+            for (int offset = C / 2; offset > 0; offset /= 2) {
+                qsum += __shfl_xor(qsum, offset, C);
+                ksum += __shfl_xor(ksum, offset, C);
+            }
+            float qnorm = token < count ? rsqrtf(qsum + eps) * rsqrtf((float)KD) : 0.0f;
+            float knorm = token < count ? rsqrtf(ksum + eps) : 0.0f;
+            #pragma unroll
+            for (int i = 0; i < KD / C; i++) {
+                int index = dn_mfma_qk_index(i * C + col, token);
+                sq[index] = qv[i] * qnorm;
+                sk[index] = kv[i] * knorm;
+            }
+        }
+        __syncthreads();
+
+        dn_mfma_vec kk_dot = {}, qk_dot = {}, ks_dot = {}, qs_dot = {};
+        #pragma unroll 4
+        for (int f = 0; f < KD; f += 4) {
+            int index = dn_mfma_qk_index(f + group, col);
+            float kl = sk[index], ql = sq[index];
+            float sv = ss[(f + group) * C + col];
+            kk_dot = __builtin_amdgcn_mfma_f32_16x16x4f32(kl, kl, kk_dot, 0, 0, 0);
+            qk_dot = __builtin_amdgcn_mfma_f32_16x16x4f32(ql, kl, qk_dot, 0, 0, 0);
+            ks_dot = __builtin_amdgcn_mfma_f32_16x16x4f32(kl, sv, ks_dot, 0, 0, 0);
+            qs_dot = __builtin_amdgcn_mfma_f32_16x16x4f32(ql, sv, qs_dot, 0, 0, 0);
+        }
+        // Lane (col, group) owns rows 4*group..4*group+3 of its MFMA output.
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            int token = group * 4 + r;
+            int index = token * C + col;
+            float decayed = expf(exponent[token] - exponent[col]);
+            kk[index] = beta[token] * decayed * kk_dot[r];
+            qk[index] = decayed * qk_dot[r];
+            float decay = expf(exponent[token]);
+            float value = token < count ? vbase[(long)(base + token) * vrow + d] : 0.0f;
+            residual[index] = beta[token] * (value - decay * ks_dot[r]);
+            output[index] = decay * qs_dot[r];
+        }
+        __syncthreads();
+
+        if (group == 0) {
+            float delta[C];
+            #pragma unroll
+            for (int i = 0; i < C; i++) {
+                float acc = residual[i * C + col];
+                #pragma unroll
+                for (int j = 0; j < i; j++) acc -= kk[i * C + j] * delta[j];
+                delta[i] = acc;
+                float value = output[i * C + col];
+                #pragma unroll
+                for (int j = 0; j <= i; j++) value = fmaf(qk[i * C + j], delta[j], value);
+                if (i < count) out[(long)(base + i) * n_vhead * vd] = value;
+            }
+            #pragma unroll
+            for (int i = 0; i < C; i++) {
+                residual[i * C + col] = i < count ? delta[i] * expf(last_decay - exponent[i]) : 0.0f;
+            }
+        }
+        __syncthreads();
+
+        float carry = expf(last_decay);
+        for (int f = 0; f < KD; f += C) {
+            dn_mfma_vec increment = {};
+            #pragma unroll
+            for (int t = 0; t < C; t += 4) {
+                float key = sk[dn_mfma_qk_index(f + col, t + group)];
+                float delta = residual[(t + group) * C + col];
+                increment = __builtin_amdgcn_mfma_f32_16x16x4f32(key, delta, increment, 0, 0, 0);
+            }
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                int index = (f + group * 4 + r) * C + col;
+                ss[index] = fmaf(carry, ss[index], increment[r]);
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int f = group; f < KD; f += 4) initial_state[(long)f * vd] = ss[f * C + col];
+}
+#endif
 "#;
 
 const MOE_SHARED_EXPERT_ADD: &str = r#"

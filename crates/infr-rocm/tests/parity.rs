@@ -3558,7 +3558,7 @@ fn deltanet_prefill_chunk_boundary_matches_cpu() {
     }
     let cpu = infr_cpu::CpuBackend::new();
     let eps = 1e-6f32;
-    let (n_vhead, n_khead, head_k, head_v) = (16usize, 16usize, 128usize, 128usize);
+    let (n_vhead, n_khead, head_k, head_v) = (16usize, 8usize, 128usize, 128usize);
     let acoef_f32: Vec<f32> = (0..n_vhead).map(|h| -0.02 * (1.0 + h as f32)).collect();
     let dtbias_f32: Vec<f32> = gen(n_vhead, 71);
     let a_coef_f16: Vec<u8> = acoef_f32
@@ -3570,7 +3570,7 @@ fn deltanet_prefill_chunk_boundary_matches_cpu() {
         .flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes())
         .collect();
 
-    for &rows in &[130usize, 96usize, 33usize] {
+    for rows in [130usize, 96, 33, 15] {
         // Fresh backend → exactly one execute on this device, no weight-buffer churn to alias.
         let be = rocm().expect("rocm backend");
         let q = gen(rows * n_khead * head_k, 6);
@@ -3617,6 +3617,7 @@ fn deltanet_prefill_chunk_boundary_matches_cpu() {
             head_v,
             eps,
         );
+        assert!(r_out.iter().chain(&r_state).all(|v| v.is_finite()));
         let eo = maxerr(&c_out, &r_out);
         let out_mag = maxabs(&c_out).max(1e-6);
         let es = maxerr(&c_state, &r_state);
