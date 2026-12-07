@@ -11415,19 +11415,35 @@ impl<'a> Recorder<'a> {
         let h4 = rows > 1 && n_head == 4 && head_dim == 128;
         let decode8_h4 = decode8 && n_head == 4 && head_dim == 128;
         let score_tile = self.vk().qsa_score_tile;
-        let (score_name, score_spv, block_tile, query_tile) = if h4 && segmented && score_tile == 64
+        // `qsa_score_tile` selects the scorer's schedule, not just a tile. 32 (the config default)
+        // and 8 both select the head-per-lane schedule: one query head per 8-lane group, so the
+        // four heads reduce in parallel inside their groups (three xor levels) instead of as four
+        // full-wave trees — 40.0 -> 27.5 ms per call at pp4096 @ d262144. 16 keeps one query row
+        // per subgroup but gives each subgroup two rows (halves the y grid); 64 is the older
+        // 64-block tile; anything else keeps the original 2-query x 4-block path.
+        let (score_name, score_spv, block_tile, query_tile) =
+            if h4 && segmented && (score_tile == 8 || score_tile == 32)
+        {
+            (
+                "qsa_indexer_score_h4_t32_seg_lane4",
+                crate::gemm::qsa_indexer_score_h4_t32_seg_lane4_spv(),
+                32,
+                8,
+            )
+        } else if h4 && segmented && score_tile == 16
+        {
+            (
+                "qsa_indexer_score_h4_t32_seg_q16",
+                crate::gemm::qsa_indexer_score_h4_t32_seg_q16_spv(),
+                32,
+                16,
+            )
+        } else if h4 && segmented && score_tile == 64
         {
             (
                 "qsa_indexer_score_h4_t64_seg",
                 crate::gemm::qsa_indexer_score_h4_t64_seg_spv(),
                 64,
-                8,
-            )
-        } else if h4 && segmented && score_tile == 32 {
-            (
-                "qsa_indexer_score_h4_t32_seg",
-                crate::gemm::qsa_indexer_score_h4_t32_seg_spv(),
-                32,
                 8,
             )
         } else if decode8_h4 && segmented {

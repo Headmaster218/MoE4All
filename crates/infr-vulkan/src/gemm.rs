@@ -3900,6 +3900,14 @@ qsa_spv!(
     "qsa_indexer_score_h4_t64_seg"
 );
 qsa_spv!(
+    qsa_indexer_score_h4_t32_seg_q16_spv,
+    "qsa_indexer_score_h4_t32_seg_q16"
+);
+qsa_spv!(
+    qsa_indexer_score_h4_t32_seg_lane4_spv,
+    "qsa_indexer_score_h4_t32_seg_lane4"
+);
+qsa_spv!(
     qsa_indexer_score_decode8_seg_spv,
     "qsa_indexer_score_decode8_seg"
 );
