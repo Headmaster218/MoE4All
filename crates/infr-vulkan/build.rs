@@ -951,6 +951,21 @@ fn main() {
             &["-DBLOCK_TILE=32", "-DKV_SEGMENTED"],
         ),
         (
+            // Two rows per subgroup, four lanes per head: the per-head dot reduces in two xor
+            // levels and the four-head ReLU sum in two more, i.e. 4 cross-lane shuffles per
+            // (2 rows, block) where lane4 issues 6 per (1 row, block). See the shader header.
+            "qsa_indexer_score_tile8_lane2",
+            "qsa_indexer_score_h4_t32_seg_lane2",
+            &["-DBLOCK_TILE=32", "-DKV_SEGMENTED"],
+        ),
+        (
+            // Same schedule with four rows per subgroup and two lanes per head: 3 shuffles per
+            // (4 rows, block), i.e. 0.75 per (row, block), at 64 query registers per lane.
+            "qsa_indexer_score_tile8_lane2",
+            "qsa_indexer_score_h4_t32_seg_lane2r4",
+            &["-DBLOCK_TILE=32", "-DKV_SEGMENTED", "-DROWS_PER_GROUP=4"],
+        ),
+        (
             "qsa_indexer_score",
             "qsa_indexer_score_decode8",
             &["-DQSA_SCORE_DECODE8"],
@@ -1139,6 +1154,14 @@ fn main() {
             "qsa_attention_batch_gqa12_flash",
             "qsa_attention_batch_q8_seg_gqa8_flash_p4_t8",
             &["-DGQA_HEADS=8", "-DQK_PACK4", "-DTILE_KEYS=8u"],
+        ),
+        (
+            // Eight lanes per key with four keys in flight: three xor levels per key group instead
+            // of five per key (the pack4 arm spends one vec4 subgroupAdd = four five-level trees
+            // per four keys). Same tile, same LDS budget, different reduction.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_t8_l8",
+            &["-DGQA_HEADS=8", "-DQK_LANE8", "-DTILE_KEYS=8u"],
         ),
         (
             "qsa_attention_batch_gqa12_flash",

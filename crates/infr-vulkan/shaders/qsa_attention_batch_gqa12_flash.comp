@@ -1,6 +1,7 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -223,6 +224,54 @@ void main() {
         for (uint head_batch = 0u; head_batch < GQA_HEADS_U; head_batch += SUBGROUPS) {
             uint query = head_batch + subgroup;
             uint query_word_base = q_word_base + (query * HEAD_DIM) / 2u;
+#ifdef QK_LANE8
+            // Eight lanes per key, four keys in flight. Each lane owns 32 of the 256 key elements
+            // (eight 4-wide chunks strided by 32), so a key's dot reduces in THREE xor levels
+            // inside its 8-lane group — and, unlike the pack4 arm, four keys reduce AT THE SAME
+            // TIME on different lanes, with the group leaders storing their own score. That is 3
+            // cross-lane exchanges per four keys where pack4 spends five per key (one vec4
+            // subgroupAdd = four trees of five levels), and on RDNA3 a shuffle costs four issue
+            // slots. `INFR_QSA_FLASH=l8` replays this arm.
+            uint ksub = lane & 7u;
+            uint kslot = lane >> 3u;
+            // Each key group walks the eight 32-element chunks starting at a different chunk, so
+            // the four groups touch four different 16-bank origins instead of all aliasing on one
+            // (the key stride is a whole multiple of the 128-bank LDS width, so without this every
+            // group lands on the same banks). The dot is order-insensitive, so the rotation costs
+            // nothing. The rotation is baked into the Q load order — `qv[jj]` is indexed by a
+            // literal in both loops, which keeps Q in registers; folding `(jj + kslot) & 7` into
+            // the *array index* instead spills the whole vector to scratch memory.
+            vec4 qv[8];
+            for (uint jj = 0u; jj < 8u; ++jj) {
+                uint d = ((jj + kslot) & 7u) * 32u + ksub * 4u;
+                qv[jj] = vec4(
+                    qread(query_word_base, d),
+                    qread(query_word_base, d + 1u),
+                    qread(query_word_base, d + 2u),
+                    qread(query_word_base, d + 3u)
+                );
+            }
+            for (uint key4 = 0u; key4 < tile_count; key4 += 4u) {
+                uint key = key4 + kslot;
+                vec4 acc = vec4(0.0);
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    uint e = key * HEAD_DIM + ((jj + kslot) & 7u) * 32u + ksub * 4u;
+                    acc += qv[jj] * vec4(
+                        kv_tile[e],
+                        kv_tile[e + 1u],
+                        kv_tile[e + 2u],
+                        kv_tile[e + 3u]
+                    );
+                }
+                float score = acc.x + acc.y + acc.z + acc.w;
+                score += subgroupShuffleXor(score, 1u);
+                score += subgroupShuffleXor(score, 2u);
+                score += subgroupShuffleXor(score, 4u);
+                if (ksub == 0u && key < tile_count) {
+                    score_tile[query * TILE_KEYS + key] = score * pc.scale;
+                }
+            }
+#else
             float qv[8];
             for (uint component = 0u; component < 8u; ++component) {
                 uint d = lane + component * 32u;
@@ -274,6 +323,7 @@ void main() {
                     score_tile[query * TILE_KEYS + key] = score;
                 }
             }
+#endif
 #endif
         }
 #endif

@@ -1,0 +1,192 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Score kernel, ROW-PAIRED schedule (BLOCK_TILE=32, QUERY_TILE=8*ROWS_PER_GROUP).
+//
+// The lane4 sibling (`qsa_indexer_score_tile8_lane4.comp`) put one query head per 8-lane group and
+// cut the reduction from four full-wave trees (~40 instructions) to three xor levels plus a
+// three-shuffle collect — 40.0 -> 27.5 ms per call at pp4096 @ d262144. PROFILING THE RESULT shows
+// the wave still spends most of its slots in the reduction, not the dot: per (row, block) pair the
+// subgroup issues 16 FMAs per lane but SIX cross-lane shuffles, and on RDNA3 a shuffle costs about
+// four issue slots (the LDS unit serves one 128-byte wave exchange per clock for the whole CU).
+// Six shuffles against 16 FMAs is why the scorer, at 4096 rows x 66564 blocks, measured 27 ms while
+// its FMA work alone priced at ~4.5 ms.
+//
+// This schedule pairs ROWS_PER_GROUP rows inside one subgroup so each lane owns a FRACTION of one
+// head instead of a whole one. With ROWS_PER_GROUP=2 (the default):
+//   row_in_group = lane >> 4   (two rows)
+//   head         = (lane >> 2) & 3
+//   sub          = lane & 3    (each of the four lanes covers 32 of the 128 key elements)
+// The per-head dot then reduces in TWO xor levels (inside the 4-lane group), the ReLU is applied
+// per head, and two more xor levels sum the four heads — the ReLU sits between them, so the head
+// sum must stay a cross-lane reduce. That is 4 shuffles per (2 rows, block) instead of 6 per
+// (1 row, block): the reduction traffic per output drops 3x.
+//
+// ROWS_PER_GROUP=4 halves it again (two lanes per head, one xor level inside the head, two across
+// heads = 3 shuffles per four rows) at the cost of 64 F32 query registers per lane and a 32-row
+// query tile. 2 was the register-safe rung; 4 is the one that tests whether the shuffle count is
+// still the binding term.
+//
+// Every row in a group reads the SAME staged key vector, so the LDS loads of the dot loop are
+// broadcasts of the addresses the other rows' lanes just read, and the lanes of one head sit
+// LANES_PER_HEAD*4 elements apart with a four-wide vector each — the same conflict-free shape
+// lane4 shipped.
+//
+// Accumulation order inside a head changes once more (contiguous element groups per lane, then a
+// shorter xor tree), which is a ULP-level difference in an F32 sum that is stored as f16 — validate
+// with needle32k before adopting. Select with kernels.vulkan.qsa_score_tile = 4 (two rows) or
+// 2 (four rows); see recorder.rs.
+#ifndef BLOCK_TILE
+#define BLOCK_TILE 32
+#endif
+#if BLOCK_TILE != 32
+#error "row-paired schedule is tuned for BLOCK_TILE=32"
+#endif
+#ifndef ROWS_PER_GROUP
+#define ROWS_PER_GROUP 2
+#endif
+#if ROWS_PER_GROUP != 2 && ROWS_PER_GROUP != 4
+#error "ROWS_PER_GROUP must be 2 (four lanes per head) or 4 (two lanes per head)"
+#endif
+#if ROWS_PER_GROUP == 2
+// Four lanes per head, 32 elements each, eight 4-wide chunks.
+#define LANES_PER_HEAD 4u
+#define CHUNKS 8u
+#else
+// Two lanes per head, 64 elements each, sixteen 4-wide chunks.
+#define LANES_PER_HEAD 2u
+#define CHUNKS 16u
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint kv_len;
+    uint n_head;
+    uint head_dim;
+    uint ratio;
+    float scale;
+    uint block_shift;
+} pc;
+layout(binding = 0) readonly buffer QB { uint q[]; };
+layout(binding = 1) readonly buffer KB { uvec2 block_segments[]; };
+layout(binding = 2) writeonly buffer SB { float16_t scores[]; };
+
+#include "kv_addr.glsl"
+
+const uint HEADS = 4u;
+const uint HEAD_DIM = 128u;
+const uint LANES_PER_ROW = 32u / uint(ROWS_PER_GROUP);
+const uint QUERY_TILE = 8u * uint(ROWS_PER_GROUP);
+
+shared float ktile[BLOCK_TILE][HEAD_DIM];
+
+float qread(uint i) {
+    uint w = q[i >> 1u];
+    uint h = (i & 1u) == 0u ? w & 0xffffu : w >> 16u;
+    return unpackHalf2x16(h).x;
+}
+
+uint64_t block_segment_address(uint segment) {
+    uvec2 address = uvec2(0u);
+    if (subgroupElect()) {
+        address = block_segments[segment];
+    }
+    address.x = subgroupBroadcastFirst(address.x);
+    address.y = subgroupBroadcastFirst(address.y);
+    return kv_segment_base(address);
+}
+
+void main() {
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row_base = gl_WorkGroupID.y * QUERY_TILE;
+    uint block_base = gl_WorkGroupID.x * BLOCK_TILE;
+    uint max_blocks = pc.kv_len / pc.ratio;
+
+    for (uint bs = sg; bs < BLOCK_TILE; bs += 8u) {
+        uint block = block_base + bs;
+        if (block < max_blocks) {
+            uint elem = block * HEAD_DIM;
+            uint64_t base = block_segment_address(kv_segment(elem, pc.block_shift));
+            uint local_base = kv_segment_local(elem, pc.block_shift);
+            for (uint d = lane; d < HEAD_DIM; d += 32u) {
+                ktile[bs][d] = kv_half(base, local_base + d);
+            }
+        } else {
+            for (uint d = lane; d < HEAD_DIM; d += 32u) {
+                ktile[bs][d] = 0.0;
+            }
+        }
+    }
+    barrier();
+
+    uint row_in_group = lane / LANES_PER_ROW;
+    uint head = (lane % LANES_PER_ROW) / LANES_PER_HEAD;
+    uint sub = lane % LANES_PER_HEAD;
+    uint row = row_base + sg * uint(ROWS_PER_GROUP) + row_in_group;
+
+    // Out-of-range rows still run the dot loop (their lanes are needed for nothing — the xor
+    // partners of a row live entirely inside its own lanes — but a clamp keeps the Q read in
+    // bounds and the store is guarded below). `count` collapses to 0 for them.
+    uint qrow = min(row, pc.rows - 1u);
+    uint visible_blocks = 0u;
+    if (row < pc.rows) {
+        uint visible = pc.kv_len - pc.rows + row + 1u;
+        visible_blocks = min(max_blocks, visible / pc.ratio);
+    }
+    uint count = min(BLOCK_TILE, visible_blocks - min(block_base, visible_blocks));
+
+    // The lanes of one head start LANES_PER_HEAD*4 elements apart and together cover 16 of the 32
+    // banks per load, which is the widest conflict-free footprint a vec4 LDS read allows.
+    vec4 query[CHUNKS];
+    uint qbase = qrow * HEADS * HEAD_DIM + head * HEAD_DIM;
+    for (uint j = 0u; j < CHUNKS; ++j) {
+        uint d = j * LANES_PER_HEAD * 4u + sub * 4u;
+        query[j] = vec4(
+            qread(qbase + d),
+            qread(qbase + d + 1u),
+            qread(qbase + d + 2u),
+            qread(qbase + d + 3u)
+        );
+    }
+
+    for (uint bs = 0u; bs < BLOCK_TILE; ++bs) {
+        vec4 part = vec4(0.0);
+        for (uint j = 0u; j < CHUNKS; ++j) {
+            uint d = j * LANES_PER_HEAD * 4u + sub * 4u;
+            part += query[j] * vec4(
+                ktile[bs][d],
+                ktile[bs][d + 1u],
+                ktile[bs][d + 2u],
+                ktile[bs][d + 3u]
+            );
+        }
+        float sum = part.x + part.y + part.z + part.w;
+        // Finish the head inside its own lane group; every lane of the group ends up with its total.
+#if ROWS_PER_GROUP == 2
+        sum += subgroupShuffleXor(sum, 1u);
+        sum += subgroupShuffleXor(sum, 2u);
+#else
+        sum += subgroupShuffleXor(sum, 1u);
+#endif
+        // QSA's per-head positive floor is nonlinear, so heads cannot be folded into the dot: apply
+        // it here, then sum the four heads of THIS row with the two levels above the head field
+        // (2*LANES_PER_HEAD and 4*LANES_PER_HEAD). All of them stay inside the row's lanes; the
+        // bits that select the row are never touched.
+        sum = max(sum, 0.0);
+        sum += subgroupShuffleXor(sum, LANES_PER_HEAD);
+        sum += subgroupShuffleXor(sum, 2u * LANES_PER_HEAD);
+        if (sub == 0u && head == 0u && bs < count) {
+            scores[row * max_blocks + block_base + bs] = float16_t(sum * pc.scale);
+        }
+    }
+}

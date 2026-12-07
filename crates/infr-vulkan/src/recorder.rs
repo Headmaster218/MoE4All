@@ -11415,14 +11415,33 @@ impl<'a> Recorder<'a> {
         let h4 = rows > 1 && n_head == 4 && head_dim == 128;
         let decode8_h4 = decode8 && n_head == 4 && head_dim == 128;
         let score_tile = self.vk().qsa_score_tile;
-        // `qsa_score_tile` selects the scorer's schedule, not just a tile. 32 (the config default)
-        // and 8 both select the head-per-lane schedule: one query head per 8-lane group, so the
-        // four heads reduce in parallel inside their groups (three xor levels) instead of as four
-        // full-wave trees — 40.0 -> 27.5 ms per call at pp4096 @ d262144. 16 keeps one query row
-        // per subgroup but gives each subgroup two rows (halves the y grid); 64 is the older
-        // 64-block tile; anything else keeps the original 2-query x 4-block path.
+        // `qsa_score_tile` selects the scorer's schedule, not just a tile. 4 (and the config
+        // default 32) select the two-row schedule: four lanes per head and two rows per subgroup,
+        // so the head dot reduces in two xor levels and the head ReLU sum in two more — two
+        // cross-lane exchanges per (row, block) against six for the head-per-lane schedule below,
+        // which itself took 40.0 -> 27.5 ms per call at pp4096 @ d262144. Measured on the same probe: lane2 19.0 ms,
+        // lane4 27.2 ms, four-row/two-lane variant 21.0 ms (register-bound), so 32 -> lane2 is the
+        // schedule this engine ships. 8 pins lane4 (one query head per 8-lane group, three xor
+        // levels plus a three-shuffle collect), 2 pins the four-row variant (three shuffles per
+        // four rows, 64 query registers per lane), 16 gives each subgroup two rows with one row of
+        // heads each, 64 is the older 64-block tile; anything else keeps the original path.
         let (score_name, score_spv, block_tile, query_tile) =
-            if h4 && segmented && (score_tile == 8 || score_tile == 32)
+            if h4 && segmented && (score_tile == 4 || score_tile == 32)
+        {
+            (
+                "qsa_indexer_score_h4_t32_seg_lane2",
+                crate::gemm::qsa_indexer_score_h4_t32_seg_lane2_spv(),
+                32,
+                16,
+            )
+        } else if h4 && segmented && score_tile == 2 {
+            (
+                "qsa_indexer_score_h4_t32_seg_lane2r4",
+                crate::gemm::qsa_indexer_score_h4_t32_seg_lane2r4_spv(),
+                32,
+                32,
+            )
+        } else if h4 && segmented && score_tile == 8
         {
             (
                 "qsa_indexer_score_h4_t32_seg_lane4",
@@ -11820,11 +11839,15 @@ impl<'a> Recorder<'a> {
                 "qsa_attention_batch_q8_seg_gqa12",
                 crate::gemm::qsa_attention_batch_q8_seg_gqa12_spv(),
             ),
-            // Default: QK_PACK4 + TILE_KEYS=8. Measured on the 150k prefill of Qwen4-35B-A3B
-            // (RX 7900 XTX): 2579.0 t/s at the original 32-key/no-pack kernel, 2709.0 with pack4,
-            // 2805.5 with 8 keys, 2848.4 with both (+10.4%). The tile shrink is the bigger half —
-            // 26 KiB -> 14 KiB of LDS lifts the CU from 4 to ~8 workgroups, and this kernel was
-            // latency-bound, not math-bound. `INFR_QSA_FLASH` replays any earlier rung for A/B.
+            // Default: TILE_KEYS=8 + QK_LANE8. The earlier ladder was measured on the 150k prefill
+            // of Qwen4-35B-A3B (RX 7900 XTX): 2579.0 t/s at the original 32-key/no-pack kernel,
+            // 2709.0 with pack4, 2805.5 with 8 keys, 2848.4 with both (+10.4%) — the tile shrink
+            // was the bigger half, because 26 KiB -> 14 KiB of LDS lifts the CU from 4 to ~8
+            // workgroups and this kernel was latency-bound, not math-bound. QK_LANE8 then took the
+            // last rung: eight lanes per key with four keys in flight means three cross-lane
+            // exchanges per four keys where pack4 spends one vec4 subgroupAdd (four five-level
+            // trees) on the same four. Measured at pp4096 @ d262144: 25.3 -> 24.4 ms per call,
+            // 2073 -> 2226 t/s. `INFR_QSA_FLASH` replays any earlier rung for A/B.
             (true, true, true, 8, true, _, _) => match std::env::var("INFR_QSA_FLASH").as_deref() {
                 Ok("base") => (
                     "qsa_attention_batch_q8_seg_gqa8_flash",
@@ -11846,9 +11869,13 @@ impl<'a> Recorder<'a> {
                     "qsa_attention_batch_q8_seg_gqa8_flash_t8",
                     crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_t8_spv(),
                 ),
-                _ => (
+                Ok("p4t8") => (
                     "qsa_attention_batch_q8_seg_gqa8_flash_p4_t8",
                     crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_p4_t8_spv(),
+                ),
+                _ => (
+                    "qsa_attention_batch_q8_seg_gqa8_flash_t8_l8",
+                    crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_t8_l8_spv(),
                 ),
             },
             (true, true, true, 8, false, _, _) => (

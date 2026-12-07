@@ -3908,6 +3908,14 @@ qsa_spv!(
     "qsa_indexer_score_h4_t32_seg_lane4"
 );
 qsa_spv!(
+    qsa_indexer_score_h4_t32_seg_lane2_spv,
+    "qsa_indexer_score_h4_t32_seg_lane2"
+);
+qsa_spv!(
+    qsa_indexer_score_h4_t32_seg_lane2r4_spv,
+    "qsa_indexer_score_h4_t32_seg_lane2r4"
+);
+qsa_spv!(
     qsa_indexer_score_decode8_seg_spv,
     "qsa_indexer_score_decode8_seg"
 );
@@ -3976,6 +3984,10 @@ qsa_spv!(
 qsa_spv!(
     qsa_attention_batch_q8_seg_gqa8_flash_p4_t8_spv,
     "qsa_attention_batch_q8_seg_gqa8_flash_p4_t8"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_t8_l8_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_t8_l8"
 );
 qsa_spv!(
     qsa_attention_batch_q8_seg_gqa12_flash_cm_qk_spv,
