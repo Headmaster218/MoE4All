@@ -3607,6 +3607,110 @@ extern "C" __global__ void deltanet_decode(
         }
     }
 }
+
+
+extern "C" __global__ void deltanet_decode_reg_kd128(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ b,
+    const float* __restrict__ a,
+    const __half* __restrict__ a_coef,
+    const __half* __restrict__ dt_bias,
+    float* __restrict__ state,
+    float* __restrict__ dst,
+    int rows,
+    int n_khead,
+    int n_vhead,
+    int head_k,
+    int head_v,
+    float eps,
+    int src_stride
+) {
+    int v_tiles = head_v >> 4;
+    int vh = blockIdx.x / v_tiles;
+    int vt = blockIdx.x % v_tiles;
+    if (vh >= n_vhead) return;
+
+    int tid = threadIdx.x;
+    int d_local = tid & 15;
+    int k_lane = tid >> 4;
+    int d = (vt << 4) + d_local;
+    int kh = vh % n_khead;
+
+    float ac = __half2float(a_coef[vh]);
+    float dtb = __half2float(dt_bias[vh]);
+    float qscale = rsqrtf((float)head_k);
+
+    int koff = (src_stride > 0) ? n_khead * head_k : 0;
+    int voff = (src_stride > 0) ? 2 * n_khead * head_k : 0;
+    const float* qr = q + kh * head_k;
+    const float* kr = ((src_stride > 0) ? q : k) + koff + kh * head_k;
+    const float* vr = ((src_stride > 0) ? q : v) + voff + vh * head_v;
+
+    float beta = 1.0f / (1.0f + expf(-b[vh]));
+    float z = a[vh] + dtb;
+    float sp = fmaxf(z, 0.0f) + log1pf(expf(-fabsf(z)));
+    float decay = expf(ac * sp);
+
+    float* S = state + (long)vh * head_k * head_v;
+    float* dr = dst + (long)vh * head_v;
+
+    float ql = 0.0f, kl = 0.0f;
+    for (int i = tid; i < head_k; i += 64) {
+        float qv = qr[i];
+        float kv_in = kr[i];
+        ql = fmaf(qv, qv, ql);
+        kl = fmaf(kv_in, kv_in, kl);
+    }
+    #pragma unroll
+    for (int s = 32; s > 0; s >>= 1) {
+        ql += __shfl_xor(ql, s, 64);
+        kl += __shfl_xor(kl, s, 64);
+    }
+    float qn = rsqrtf(ql + eps);
+    float kn = rsqrtf(kl + eps);
+    float qns = qn * qscale;
+
+    __shared__ float sk[128];
+    __shared__ float sq[128];
+    for (int i = tid; i < head_k; i += 64) {
+        sk[i] = kr[i] * kn;
+        sq[i] = qr[i] * qns;
+    }
+    __syncthreads();
+
+    float s_reg[32];
+    #pragma unroll
+    for (int r = 0; r < 32; r++) {
+        int kk = r * 4 + k_lane;
+        s_reg[r] = (kk < head_k) ? (S[(long)kk * head_v + d] * decay) : 0.0f;
+    }
+
+    float kv = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 32; r++) {
+        int kk = r * 4 + k_lane;
+        if (kk < head_k) kv = fmaf(s_reg[r], sk[kk], kv);
+    }
+    kv += __shfl_xor(kv, 16, 64);
+    kv += __shfl_xor(kv, 32, 64);
+
+    float delta = (vr[d] - kv) * beta;
+    float o_part = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 32; r++) {
+        int kk = r * 4 + k_lane;
+        if (kk < head_k) {
+            float sn = fmaf(sk[kk], delta, s_reg[r]);
+            S[(long)kk * head_v + d] = sn;
+            o_part = fmaf(sn, sq[kk], o_part);
+        }
+    }
+    o_part += __shfl_xor(o_part, 16, 64);
+    o_part += __shfl_xor(o_part, 32, 64);
+    if (k_lane == 0) dr[d] = o_part;
+}
 "#;
 
 // ── Chunked / parallel gated-DeltaNet PREFILL (qwen35) ────────────────────────

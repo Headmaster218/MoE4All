@@ -5476,6 +5476,21 @@ fn run_op(
                     smem_bytes as u32,
                     dn_args,
                 )?;
+            } else if rows == 1
+                && head_v > 0
+                && head_k <= 128
+                && head_k % 4 == 0
+                && head_v % 16 == 0
+            {
+                let v_tiles = head_v / 16;
+                dispatch_1d(
+                    pipelines,
+                    ctx.stream,
+                    "deltanet_decode_reg_kd128",
+                    n_vhead * v_tiles * 64,
+                    64,
+                    dn_args,
+                )?;
             } else if rows == 1 && head_v > 0 {
                 // Column-parallel decode: grid.x = n_vhead blocks (via total = n_vhead·block), one
                 // thread per value dim d (grid-stride covers head_v > block).
