@@ -8397,7 +8397,8 @@ extern "C" __global__ void moe_gate_up_act_i8_idm_##GU( \
     const int* __restrict__ route_ids, const float* __restrict__ route_wts, \
     int n_slots, int n_used, \
     long gate_bstride, long up_bstride, int fused, long fused_up_half_boff) { \
-    int o = blockIdx.x; int slot = blockIdx.y; int tid = threadIdx.x; \
+    int sub = threadIdx.x >> 5; int tid = threadIdx.x & 31; \
+    int o = blockIdx.x * 2 + sub; int slot = blockIdx.y; \
     if (o >= nff || slot >= n_slots) return; \
     int row = slot / n_used; \
     int e = route_ids[slot]; \
@@ -8462,7 +8463,8 @@ extern "C" __global__ void moe_gate_up_act_i8_idm_q4k_cn2(
     int n_slots, int n_used,
     long gate_bstride, long up_bstride, int fused, long fused_up_half_boff
 ) {
-    int o_pair = blockIdx.x; int slot = blockIdx.y; int tid = threadIdx.x;
+    int sub = threadIdx.x >> 5; int tid = threadIdx.x & 31;
+    int o_pair = blockIdx.x * 2 + sub; int slot = blockIdx.y;
     int o0 = o_pair * 2;
     if (o0 >= nff || slot >= n_slots) return;
     int o1 = o0 + 1;
@@ -8590,7 +8592,8 @@ extern "C" __global__ void moe_down_i8_idm_##DN( \
     const float* __restrict__ hs,             /* h scales [n_slots, nff/32] */ \
     const unsigned char* __restrict__ down_base, float* __restrict__ y, /* [n_slots, ne] */ \
     int ne, int nff, const int* __restrict__ route_ids, int n_slots, long down_bstride) { \
-    int d = blockIdx.x; int slot = blockIdx.y; int tid = threadIdx.x; \
+    int sub = threadIdx.x >> 5; int tid = threadIdx.x & 31; \
+    int d = blockIdx.x * 2 + sub; int slot = blockIdx.y; \
     if (d >= ne || slot >= n_slots) return; \
     int e = route_ids[slot]; \
     const unsigned char* down_w = down_base + (long)e * down_bstride; \

@@ -4785,9 +4785,9 @@ fn run_op(
                             // P7f: Q4_K CN=2 column tiling — two output columns per wave
                             // instead of one, halving the wave count on the idm tier.
                             let (gu_kernel, gu_grid_x) = if gu == "q4k" {
-                                ("moe_gate_up_act_i8_idm_q4k_cn2", n_ff_exp.div_ceil(2))
+                                ("moe_gate_up_act_i8_idm_q4k_cn2", n_ff_exp.div_ceil(4))
                             } else {
-                                (moe_gate_up_i8_idm_kernel(gu), n_ff_exp)
+                                (moe_gate_up_i8_idm_kernel(gu), n_ff_exp.div_ceil(2))
                             };
                             dispatch_grid(
                                 pipelines,
@@ -4795,7 +4795,7 @@ fn run_op(
                                 gu_kernel,
                                 gu_grid_x,
                                 n_slots as u32,
-                                32,
+                                64,
                                 args![
                                     arg_ptr(qxb.ptr),
                                     arg_ptr(xsb.ptr),
@@ -4863,9 +4863,9 @@ fn run_op(
                                 pipelines,
                                 ctx.stream,
                                 moe_down_i8_idm_kernel(dn),
-                                ne,
+                                ne.div_ceil(2),
                                 n_slots as u32,
-                                32,
+                                64,
                                 args![
                                     arg_ptr(hqb.ptr),
                                     arg_ptr(hsb.ptr),
