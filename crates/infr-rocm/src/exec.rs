@@ -4636,12 +4636,15 @@ fn run_op(
                     let gate_idb = match (pipelines.gfx942, gu) {
                         (true, "q4k") => "moe_gate_up_act_i8_idb_tile_q4k",
                         (true, "q5k") => "moe_gate_up_act_i8_idb_tile_q5k",
+                        (true, "iq2s") => "moe_gate_up_act_i8_idb_tile_iq2s",
+                        (true, "iq3s") => "moe_gate_up_act_i8_idb_tile_iq3s",
                         (true, "iq4xs") => "moe_gate_up_act_i8_idb_tile_iq4xs",
                         _ => moe_gate_up_i8_idb_kernel(gu),
                     };
                     let down_idb = match (pipelines.gfx942, dn) {
                         (true, "q5k") => "moe_down_i8_idb_tile_q5k",
                         (true, "q6k") => "moe_down_i8_idb_tile_q6k",
+                        (true, "iq4nl") => "moe_down_i8_idb_tile_iq4nl",
                         _ => moe_down_i8_idb_kernel(dn),
                     };
                     let mut r0 = 0usize;

@@ -2819,6 +2819,67 @@ fn moe_ffn_idb_k_quant_tiles_match_the_id_tier() {
     }
 }
 
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn moe_ffn_idb_iq_tiles_match_idm_and_cpu() {
+    // 51 routed slots over 8 experts guarantee a full four-slot tile and a tail.
+    // ne/32 = 40 also exercises the second K iteration for the first eight lanes.
+    let (rows, ne, n_expert, n_used, nff) = (17, 1280, 8, 3, 640);
+    let cfg = std::sync::Arc::new(infr_core::config::Config::default());
+    let mut rocm = infr_rocm::config::RocmCfg::default();
+    let Ok(idb) = RocmBackend::new_with_rocm(0, cfg.clone(), rocm.clone()) else {
+        return;
+    };
+    rocm.moe_bucket = false;
+    let idm = RocmBackend::new_with_rocm(0, cfg, rocm).expect("IDM backend");
+    let cpu = infr_cpu::CpuBackend::new();
+    let elems = n_expert * ne * nff;
+    let x = gen(rows * ne, 11);
+    let router = gen(n_expert * ne, 23);
+    let down = iq4nl_blocks(elems / 32);
+    for (gate_dt, gate) in [
+        (DType::Iq2S, iq2s_blocks(elems / 256)),
+        (DType::Iq3S, iq3s_blocks(elems / 256)),
+    ] {
+        let run = |backend: &dyn Backend| {
+            run_moe(
+                backend,
+                &x,
+                &router,
+                &gate,
+                &gate,
+                &down,
+                gate_dt,
+                gate_dt,
+                DType::Iq4Nl,
+                rows,
+                ne,
+                n_expert,
+                n_used,
+                nff,
+                MoeGating::Softmax,
+                true,
+            )
+        };
+        let actual = run(&idb);
+        assert!(actual.iter().all(|v| v.is_finite()));
+        for (label, oracle, tolerance) in [
+            ("IDM", &idm as &dyn Backend, 2e-6),
+            ("CPU", &cpu as &dyn Backend, 6e-2),
+        ] {
+            let expected = run(oracle);
+            let magnitude = maxabs(&expected);
+            assert!(magnitude > 1e-3);
+            let error = maxerr(&actual, &expected) / magnitude;
+            println!("IDB {gate_dt:?}/Iq4Nl vs {label}: max relative error {error:e}");
+            assert!(
+                error < tolerance,
+                "IDB {gate_dt:?}/Iq4Nl vs {label}: {error:e}"
+            );
+        }
+    }
+}
+
 /// The id tier must not change what the A/B comparand does. With `kernels.rocm.i8 = false` the
 /// resident path drops back to the pre-R8 per-`(row, slot)` `moe_ffn_expert_routed_*` loop; that
 /// path still has to be there and still has to match the CPU reference, or the switch that exists

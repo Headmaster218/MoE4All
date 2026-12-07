@@ -9203,6 +9203,59 @@ __device__ __forceinline__ void i8acc_tile_q6k(
     }
 }
 
+// IQ2_S and IQ3_S provide two scales per 32-code block. Keep the existing
+// pair of 16-element dots and combine them once for each slot after decoding.
+template<int T, decltype(&wdec_iq2s) Decode>
+__device__ __forceinline__ void i8acc_tile_grid(
+    const signed char* const* qx, const float* const* xs,
+    const unsigned char* w, int o, int nb, int tid, float* sums) {
+    for (int blk = tid; blk < nb; blk += 32) {
+        signed char code[32];
+        float sc0, sc1;
+        Decode(w, (long)o, nb, blk, code, &sc0, &sc1);
+        int words[8];
+        __builtin_memcpy(words, code, sizeof(words));
+        #pragma unroll
+        for (int t = 0; t < T; t++) {
+            const int4* q = (const int4*)(qx[t] + blk * 32);
+            int4 lo = q[0], hi = q[1];
+            int x0[4] = {lo.x, lo.y, lo.z, lo.w};
+            int x1[4] = {hi.x, hi.y, hi.z, hi.w};
+            int d0 = 0, d1 = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                d0 = idot4(x0[k], words[k], d0);
+                d1 = idot4(x1[k], words[k + 4], d1);
+            }
+            float sx = xs[t][blk];
+            sums[t] += sc0 * sx * (float)d0 + sc1 * sx * (float)d1;
+        }
+    }
+}
+
+template<int T>
+__device__ __forceinline__ void i8acc_tile_iq4_block(
+    const signed char* const* qx, const float* const* xs, int blk,
+    const unsigned char* qs, float scale, float* sums) {
+    unsigned int words[8] = {};
+    #pragma unroll
+    for (int j = 0; j < 16; j++) {
+        words[j / 4]     |= (unsigned int)(unsigned char)kv_iq4nl(qs[j] & 0x0F) << ((j & 3) * 8);
+        words[j / 4 + 4] |= (unsigned int)(unsigned char)kv_iq4nl(qs[j] >> 4) << ((j & 3) * 8);
+    }
+    i8acc_tile_dot<T, 8, false>(qx, xs, blk, 0, words, scale, 0.0f, sums);
+}
+
+template<int T>
+__device__ __forceinline__ void i8acc_tile_iq4nl(
+    const signed char* const* qx, const float* const* xs,
+    const unsigned char* w, int o, int nb, int tid, float* sums) {
+    for (int blk = tid; blk < nb; blk += 32) {
+        const unsigned char* b = w + ((long)o * nb + blk) * 18;
+        i8acc_tile_iq4_block<T>(qx, xs, blk, b + 2, rf16b(b), sums);
+    }
+}
+
 template<int T>
 __device__ __forceinline__ void i8acc_tile_iq4xs(
     const signed char* const* qx, const float* const* xs,
@@ -9215,14 +9268,7 @@ __device__ __forceinline__ void i8acc_tile_iq4xs(
         int lo = (b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0x0F;
         int hi = (int)((scales_h >> (2 * ib)) & 3u);
         float scale = rf16b(b) * (float)((lo | (hi << 4)) - 32);
-        const unsigned char* qs = b + 8 + 16 * ib;
-        unsigned int words[8] = {};
-        #pragma unroll
-        for (int j = 0; j < 16; j++) {
-            words[j / 4]     |= (unsigned int)(unsigned char)kv_iq4nl(qs[j] & 0x0F) << ((j & 3) * 8);
-            words[j / 4 + 4] |= (unsigned int)(unsigned char)kv_iq4nl(qs[j] >> 4) << ((j & 3) * 8);
-        }
-        i8acc_tile_dot<T, 8, false>(qx, xs, blk, 0, words, scale, 0.0f, sums);
+        i8acc_tile_iq4_block<T>(qx, xs, blk, b + 8 + 16 * ib, scale, sums);
     }
 }
 
@@ -9301,7 +9347,13 @@ extern "C" __global__ void moe_gate_up_act_i8_idb_tile_##GU( \
 #define IDB_TILE_Q5K i8acc_tile_k45<MOE_IDB_TILE, true>
 GEN_MOE_GATE_UP_IDB_TILE(q4k, IDB_TILE_Q4K)
 GEN_MOE_GATE_UP_IDB_TILE(q5k, IDB_TILE_Q5K)
+#define IDB_TILE_IQ2S i8acc_tile_grid<MOE_IDB_TILE, wdec_iq2s>
+#define IDB_TILE_IQ3S i8acc_tile_grid<MOE_IDB_TILE, wdec_iq3s>
+GEN_MOE_GATE_UP_IDB_TILE(iq2s, IDB_TILE_IQ2S)
+GEN_MOE_GATE_UP_IDB_TILE(iq3s, IDB_TILE_IQ3S)
 GEN_MOE_GATE_UP_IDB_TILE(iq4xs, i8acc_tile_iq4xs<MOE_IDB_TILE>)
+#undef IDB_TILE_IQ2S
+#undef IDB_TILE_IQ3S
 #undef IDB_TILE_Q4K
 
 #define GEN_MOE_DOWN_IDB_TILE(DN, ACC) \
@@ -9346,6 +9398,7 @@ extern "C" __global__ void moe_down_i8_idb_tile_##DN( \
 }
 GEN_MOE_DOWN_IDB_TILE(q5k, IDB_TILE_Q5K)
 GEN_MOE_DOWN_IDB_TILE(q6k, i8acc_tile_q6k<MOE_IDB_TILE>)
+GEN_MOE_DOWN_IDB_TILE(iq4nl, i8acc_tile_iq4nl<MOE_IDB_TILE>)
 #undef IDB_TILE_Q5K
 "#;
 
