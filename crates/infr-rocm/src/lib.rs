@@ -17,7 +17,11 @@ mod exec;
 #[cfg(all(target_os = "linux", feature = "rocm"))]
 mod ffi;
 #[cfg(all(target_os = "linux", feature = "rocm"))]
+mod gpu_pager;
+#[cfg(all(target_os = "linux", feature = "rocm"))]
 mod kernels;
+#[cfg(all(target_os = "linux", feature = "rocm"))]
+pub use gpu_pager::GpuMoePagingStats;
 #[cfg(all(target_os = "linux", feature = "rocm"))]
 pub mod pager;
 #[cfg(all(target_os = "linux", feature = "rocm"))]

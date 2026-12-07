@@ -16,7 +16,7 @@ use infr_core::error::Result;
 use infr_core::graph::Graph;
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Terse local shorthand for the shared backend-error constructor.
 use infr_core::error::backend as be;
@@ -116,25 +116,9 @@ fn kv_overflow_vram_cap(cfg: &Config) -> Option<u64> {
     mib_bytes(cfg.kv.overflow_vram_mb)
 }
 
-/// `INFR_ROCM_WEIGHT_OVERFLOW=1` opt-in (Slice 35): spill dense weight banks to page-locked,
-/// device-mapped HOST RAM (read by the native Linear/EmbedGather GEMV over PCIe) when they would not
-/// fit VRAM. Empty / `0` = off (unchanged VRAM-only weights). The ROCm twin of the Vulkan
-/// `dense_paged` capability, but via the same zero-copy host-visible trick as the KV path — no
-/// prefetch ring, no per-slot weight offsets, no kernel changes: a covered-format (Q2_K/Q3_K/Q4_K/
-/// Q5_K/Q6_K/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL/IQ4_XS/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S) weight in
-/// host RAM is decoded in place exactly like a resident one. The uncovered formats
-/// that dequant→f16 into a VRAM cache do NOT benefit (the f16 copy re-lands in VRAM), so spilling
-/// them saves nothing — this path is meaningful for the native-decode formats.
-fn weight_overflow_enabled(rocm_paging: &crate::config::RocmPagingCfg) -> bool {
-    rocm_paging.rocm_weight_overflow
-}
-
 /// Cumulative cap (MiB) on weight-in-VRAM bytes before spilling the rest to host under
-/// `INFR_ROCM_WEIGHT_OVERFLOW`: `INFR_ROCM_WEIGHT_VRAM_MB`. Unset ⇒ no cap (VRAM-first up to the
-/// real headroom minus the reserve). At 0 it forces the WHOLE weight set to host — makes the spill
-/// path reproducible on a model that would otherwise fit (the sanctioned way to demonstrate the
-/// capability on a card big enough for the weights). Ignored when the flag is off. Twin of
-/// `INFR_KV_OVERFLOW_VRAM_MB`.
+/// Optional diagnostic cap on resident weights, combined with the configured device budget.
+/// Zero forces the entire weight set into mapped host memory.
 fn weight_overflow_vram_cap(rocm_paging: &crate::config::RocmPagingCfg) -> Option<u64> {
     mib_bytes(rocm_paging.rocm_weight_vram_mb)
 }
@@ -210,6 +194,13 @@ pub struct RocmBuffer {
     /// A non-owning VIEW inherits the uid of the allocation it aliases; a fresh pool draw gets a
     /// fresh uid (it is a new logical buffer even when the bytes behind it are recycled).
     pub(crate) uid: u64,
+    pub(crate) weight_placement: Option<Arc<Mutex<WeightPlacement>>>,
+}
+
+#[derive(Default)]
+pub(crate) struct WeightPlacement {
+    vram: u64,
+    host: u64,
 }
 
 // Raw device pointers are Send/Sync (they identify a VRAM region, not a CPU address).
@@ -242,6 +233,7 @@ impl RocmBuffer {
             owned: true,
             host_ptr: std::ptr::null_mut(),
             uid: next_buffer_uid(),
+            weight_placement: None,
         })
     }
 
@@ -262,6 +254,7 @@ impl RocmBuffer {
             owned: true,
             host_ptr: std::ptr::null_mut(),
             uid: next_buffer_uid(),
+            weight_placement: None,
         })
     }
 
@@ -306,6 +299,7 @@ impl RocmBuffer {
             owned: true,
             host_ptr,
             uid: next_buffer_uid(),
+            weight_placement: None,
         })
     }
 
@@ -409,10 +403,27 @@ impl BufferPool {
     /// Get a device pointer for `bucket` bytes (already rounded via [`bucket_bytes`]): reuse a
     /// free one if present, else `hipMalloc` a fresh bucket-sized allocation. Panics on OOM — the
     /// exec-internal scratch path, like [`RocmBuffer::alloc`], is infallible by contract.
-    pub(crate) fn take(&mut self, bucket: usize) -> *mut c_void {
-        if let Some(v) = self.free.get_mut(&bucket) {
-            if let Some(p) = v.pop() {
-                return p;
+    pub(crate) fn take_for_size(
+        &mut self,
+        bucket: usize,
+        reuse_larger: bool,
+    ) -> (*mut c_void, usize) {
+        if let Some(p) = self.free.get_mut(&bucket).and_then(Vec::pop) {
+            return (p, bucket);
+        }
+        if reuse_larger {
+            let limit = bucket.saturating_mul(2);
+            let best = self
+                .free
+                .iter()
+                .filter(|(size, entries)| {
+                    **size >= bucket && **size <= limit && !entries.is_empty()
+                })
+                .map(|(&size, _)| size)
+                .min();
+            if let Some(size) = best {
+                let ptr = self.free.get_mut(&size).unwrap().pop().unwrap();
+                return (ptr, size);
             }
         }
         let mut ptr: *mut c_void = std::ptr::null_mut();
@@ -420,7 +431,7 @@ impl BufferPool {
         if rc != HIP_SUCCESS {
             panic!("BufferPool hipMalloc({bucket}): rc={rc}");
         }
-        ptr
+        (ptr, bucket)
     }
 
     /// Return a pointer to its bucket free-list for reuse by the next op / forward pass.
@@ -452,6 +463,14 @@ impl Drop for RocmBuffer {
             unsafe { ffi::hipHostFree(self.host_ptr) };
         } else if !self.ptr.is_null() {
             unsafe { ffi::hipFree(self.ptr) };
+        }
+        if let Some(placement) = &self.weight_placement {
+            let mut placement = placement.lock().unwrap();
+            if self.host_ptr.is_null() {
+                placement.vram -= self.len as u64;
+            } else {
+                placement.host -= self.len as u64;
+            }
         }
     }
 }
@@ -492,6 +511,10 @@ pub struct RocmBackend {
     /// `None` (the common case) means every expert is resident, zero change. `Backend::moe_paged`
     /// reads this.
     pub(crate) moe_pager: Mutex<Option<crate::pager::RocmMoePager>>,
+    gpu_moe_pager: Option<Mutex<crate::gpu_pager::GpuMoePager>>,
+    weight_vram_cap: Option<u64>,
+    weight_ram_cap: Option<u64>,
+    weight_placement: Arc<Mutex<WeightPlacement>>,
     /// Dense-weight prefetch ring (Slice 37 — see `crate::weight_pager`). Lazily built on the first
     /// `execute` that sees a spilled-native dense Linear bank under `INFR_ROCM_WEIGHT_OVERFLOW`;
     /// `None` (the common case) means no dense bank is spilled, zero change. Streams the NEXT
@@ -684,6 +707,26 @@ impl RocmBackend {
             }
         }
 
+        // Reserve room inside the configured budget for KV, transient allocations and
+        // the expert arenas. Dense prefetch and the GPU expert cache draw from this headroom.
+        const GIB: u64 = 1 << 30;
+        let vram_budget = cfg.device.vram_budget.map(|budget| {
+            let total = props.total_global_mem as u64;
+            budget.resolve(total).min(total)
+        });
+        let working_vram = vram_budget.map_or(7 * GIB, |cap| (cap / 7).min(7 * GIB));
+        let arena_cap = (working_vram / 2).min(3 * GIB) as usize;
+        let weight_vram_cap = vram_budget
+            .map(|cap| cap - working_vram)
+            .into_iter()
+            .chain(weight_overflow_vram_cap(&rocm_paging))
+            .min();
+        let weight_ram_cap = cfg.device.ram_budget.and_then(|budget| {
+            infr_core::hostmem::total_bytes().map(|total| budget.resolve(total))
+        });
+        let gpu_moe_pager = (vram_budget.is_some() || rocm_paging.rocm_weight_overflow)
+            .then(|| Mutex::new(crate::gpu_pager::GpuMoePager::new(arena_cap)));
+
         Ok(Self {
             device,
             stream,
@@ -693,6 +736,10 @@ impl RocmBackend {
             rocblas,
             weight_pb: Arc::new(Mutex::new(None)),
             moe_pager: Mutex::new(None),
+            gpu_moe_pager,
+            weight_vram_cap,
+            weight_ram_cap,
+            weight_placement: Arc::default(),
             weight_ring: Mutex::new(None),
             kv_spill: SpillTally::default(),
             wt_spill: SpillTally::default(),
@@ -728,48 +775,104 @@ impl RocmBackend {
         Ok(Box::new(buf))
     }
 
-    /// Allocate one dense weight bank under `INFR_ROCM_WEIGHT_OVERFLOW`, VRAM-first: keep it
-    /// resident in device-local VRAM while the live free budget (minus
-    /// [`weight_overflow_vram_reserve`], and under the diagnostic `INFR_ROCM_WEIGHT_VRAM_MB`
-    /// cumulative cap) still fits it; otherwise — and for every later bank, since the budget only
-    /// shrinks — place it in page-locked, device-mapped HOST RAM read by the native Linear/
-    /// EmbedGather GEMV over PCIe. A VRAM `hipMalloc` failure at the budget edge ALSO spills rather
-    /// than propagating: overflow mode degrades to host, never hard-errors (mirrors the KV path).
-    /// Weight banks are overwritten in full by the immediate `upload`, so VRAM placement uses the
-    /// UNINIT alloc and the host placement skips the calloc memset. Bumps the resident/spilled tally
-    /// for the one-shot `weight_overflow_report` banner.
-    fn alloc_weight_overflow(&self, bytes: usize) -> Result<Box<dyn Buffer>> {
+    /// Place weights device-first while preserving the runtime reserve. Host allocations
+    /// are pinned and mapped for expert page-ins or existing dense kernels.
+    fn alloc_weight_overflow(&self, bytes: usize, zero: bool) -> Result<Box<dyn Buffer>> {
+        let mut placement = self.weight_placement.lock().unwrap();
         let cap_ok = self
-            .wt_spill
-            .admits(weight_overflow_vram_cap(&self.rocm_paging), bytes as u64);
+            .weight_vram_cap
+            .is_none_or(|cap| cap.saturating_sub(placement.vram) >= bytes as u64);
         let (free, total) = self.vram_info();
-        let reserve = weight_overflow_vram_reserve(&self.rocm_paging, total as u64);
-        let budget_ok = (free as u64) >= bytes as u64 + reserve;
+        let reserve = self.cfg.device.vram_reserve.map_or_else(
+            || weight_overflow_vram_reserve(&self.rocm_paging, total as u64),
+            |spec| spec.resolve(total as u64),
+        );
+        let budget_ok = (free as u64).saturating_sub(reserve) >= bytes as u64;
         if cap_ok && budget_ok {
-            if let Ok(buf) = RocmBuffer::try_alloc_uninit(bytes, self.stream) {
+            let allocated = if zero {
+                RocmBuffer::try_alloc(bytes, self.stream)
+            } else {
+                RocmBuffer::try_alloc_uninit(bytes, self.stream)
+            };
+            if let Ok(mut buf) = allocated {
+                placement.vram += bytes as u64;
+                buf.weight_placement = Some(self.weight_placement.clone());
                 self.wt_spill.record_vram(bytes as u64);
                 return Ok(Box::new(buf));
             }
         }
-        let buf = RocmBuffer::try_alloc_host(bytes, false)?;
+        if self
+            .weight_ram_cap
+            .is_some_and(|cap| cap.saturating_sub(placement.host) < bytes as u64)
+        {
+            return Err(be(format!(
+                "ROCm mapped weights exceed device.ram_budget ({bytes}-byte allocation)"
+            )));
+        }
+        let mut buf = RocmBuffer::try_alloc_host(bytes, zero)?;
+        if bytes > 0 {
+            placement.host += bytes as u64;
+            buf.weight_placement = Some(self.weight_placement.clone());
+        }
         self.wt_spill.record_host(bytes as u64);
         Ok(Box::new(buf))
     }
 
-    /// One-shot weight-placement summary for the `INFR_ROCM_WEIGHT_OVERFLOW` VRAM-first spill
-    /// (mirrors the KV banner): how many weight banks stayed resident in VRAM vs spilled to host
-    /// RAM. Printed lazily on the FIRST `execute`, by which point the whole weight-load walk has
-    /// run. No-op with the flag off (nothing was tallied) so normal runs print nothing.
+    /// Report placement once, after the weight-load walk and before the first forward.
     fn weight_overflow_report(&self) {
-        if !weight_overflow_enabled(&self.rocm_paging) {
+        if self.gpu_moe_pager.is_none() {
             return;
         }
         if self.wt_reported.swap(true, Ordering::Relaxed) {
             return;
         }
-        if let Some(line) = spill_report_line(self.wt_spill.counts(), &WEIGHT_SPILL, fmt_bytes) {
+        let counts = self.wt_spill.counts();
+        if let Some(spec) = self.cfg.device.vram_budget {
+            let budget = spec.resolve(self.vram_info().1 as u64);
+            eprintln!(
+                "[rocm weight placement] vram_budget={} resident_weights={} ({} banks) \
+                 mapped_host_weights={} ({} banks)",
+                fmt_bytes(budget),
+                fmt_bytes(counts.vram_bytes),
+                counts.vram_bufs,
+                fmt_bytes(counts.host_bytes),
+                counts.host_bufs,
+            );
+        } else if let Some(line) = spill_report_line(counts, &WEIGHT_SPILL, fmt_bytes) {
             eprintln!("{line}");
         }
+    }
+
+    fn prepare_mapped_write(
+        &self,
+        buf: &RocmBuffer,
+    ) -> Result<Option<MutexGuard<'_, crate::gpu_pager::GpuMoePager>>> {
+        let pager = if buf.host_ptr.is_null() {
+            None
+        } else {
+            self.gpu_moe_pager.as_ref().map(|p| p.lock().unwrap())
+        };
+        if let Some(pager) = pager.as_ref() {
+            pager.invalidate_upload(buf.uid, self.stream)?;
+        }
+        Ok(pager)
+    }
+
+    /// Snapshot device-owned expert counters after the queued work has completed.
+    pub fn gpu_moe_paging_stats(&self) -> Result<Option<crate::GpuMoePagingStats>> {
+        let Some(pager) = &self.gpu_moe_pager else {
+            return Ok(None);
+        };
+        let pager = pager.lock().unwrap();
+        self.sync()?;
+        let mut stats = pager.stats()?;
+        stats.cpu_fallback_bytes = self
+            .moe_pager
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |p| p.cpu_fallback_bytes());
+        Ok(Some(stats))
     }
 
     /// Read a device property field.
@@ -937,11 +1040,8 @@ impl Backend for RocmBackend {
             return self.alloc_kv_overflow(bytes);
         }
         let is_weight = matches!(_usage, BufferUsage::Weights | BufferUsage::HostWeights);
-        // Opt-in dense WEIGHT overflow (`INFR_ROCM_WEIGHT_OVERFLOW`, Slice 35): place weight banks
-        // VRAM-first, spilling the tail to host RAM read by the native GEMV over PCIe. Off by
-        // default ⇒ unchanged VRAM-only weights below.
-        let buf = if is_weight && weight_overflow_enabled(&self.rocm_paging) {
-            let b = self.alloc_weight_overflow(bytes)?;
+        let buf = if is_weight && self.gpu_moe_pager.is_some() {
+            let b = self.alloc_weight_overflow(bytes, true)?;
             if let Some(pb) = self.weight_pb.lock().unwrap().as_ref() {
                 pb.inc(bytes as u64);
             }
@@ -961,8 +1061,8 @@ impl Backend for RocmBackend {
 
     fn alloc_uninit(&self, bytes: usize, usage: BufferUsage) -> Result<Box<dyn Buffer>> {
         let is_weight = matches!(usage, BufferUsage::Weights | BufferUsage::HostWeights);
-        if is_weight && weight_overflow_enabled(&self.rocm_paging) {
-            let b = self.alloc_weight_overflow(bytes)?;
+        if is_weight && self.gpu_moe_pager.is_some() {
+            let b = self.alloc_weight_overflow(bytes, false)?;
             if let Some(pb) = self.weight_pb.lock().unwrap().as_ref() {
                 pb.inc(bytes as u64);
             }
@@ -987,6 +1087,11 @@ impl Backend for RocmBackend {
             return Ok(());
         }
         let n = src.len().min(buf.len);
+        if !buf.host_ptr.is_null() {
+            let _pager = self.prepare_mapped_write(buf)?;
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), buf.host_ptr.cast(), n) };
+            return Ok(());
+        }
         let rc = unsafe {
             ffi::hipMemcpy(
                 buf.ptr,
@@ -1033,11 +1138,13 @@ impl Backend for RocmBackend {
     fn execute(&self, plan: &dyn Plan, bindings: &Bindings) -> Result<()> {
         // One-shot weight-overflow banner: the whole weight-load walk has run by the first execute.
         self.weight_overflow_report();
-        exec::execute_graph(
+        let mut gpu_pager = self.gpu_moe_pager.as_ref().map(|p| p.lock().unwrap());
+        let result = exec::execute_graph(
             &self.pipelines,
             &self.weight_cache,
             &self.pool,
             &self.moe_pager,
+            gpu_pager.as_deref_mut(),
             &self.weight_ring,
             self.stream,
             self.rocblas,
@@ -1046,7 +1153,14 @@ impl Backend for RocmBackend {
             &self.cfg,
             &self.rocm,
             &self.rocm_paging,
-        )
+        );
+        if let (Err(_), Some(pager)) = (&result, gpu_pager.as_deref_mut()) {
+            // A failed launch can leave a plan queued without its copy. Drain the
+            // stream while bindings are live, then discard any provisional residency.
+            let _ = self.sync();
+            pager.reset_after_failed_forward();
+        }
+        result
     }
 
     /// A paged MoE model (Slice 33 — `crate::pager`) keeps its expert banks in host memory and
@@ -1090,6 +1204,7 @@ impl Backend for RocmBackend {
             .as_any()
             .downcast_ref::<RocmBuffer>()
             .expect("rocm backend: dst is not a RocmBuffer");
+        let _pager = self.prepare_mapped_write(dst_buf)?;
         let rc = unsafe { ffi::hipMemcpyDtoD(dst_buf.ptr, src_buf.ptr, bytes) };
         if rc != HIP_SUCCESS {
             return Err(be(format!("hipMemcpyDtoD: rc={rc}")));
@@ -1131,10 +1246,28 @@ impl Drop for RocmBackend {
             unsafe { ffi::rocblas_destroy_handle(self.rocblas) };
         }
         if !self.stream.is_null() {
-            unsafe {
-                ffi::hipStreamSynchronize(self.stream);
-                ffi::hipStreamDestroy(self.stream);
+            unsafe { ffi::hipStreamSynchronize(self.stream) };
+            if self.cfg.paging.stats {
+                match self.gpu_moe_paging_stats() {
+                    Ok(Some(stats)) if stats.mapped_expert_bytes > 0 => {
+                        let hit_rate =
+                            stats.hits as f64 / (stats.hits + stats.misses).max(1) as f64;
+                        eprintln!(
+                            "[rocm moe paging] hit={} miss={} hit_rate={:.4} evictions={} \
+                             gpu_self_service_bytes={} cpu_fallback_bytes={} \
+                             mapped_expert_bytes={} ({}) arena_bytes={} ({}) direct_mapped_dispatches={}",
+                            stats.hits, stats.misses, hit_rate, stats.evictions,
+                            stats.gpu_self_service_bytes, stats.cpu_fallback_bytes,
+                            stats.mapped_expert_bytes, fmt_bytes(stats.mapped_expert_bytes),
+                            stats.arena_bytes, fmt_bytes(stats.arena_bytes), stats.direct_mapped_dispatches,
+                        );
+                    }
+                    Err(err) => eprintln!("[rocm moe paging] {err}"),
+                    _ => {}
+                }
+                self.print_moe_pager_stats();
             }
+            unsafe { ffi::hipStreamDestroy(self.stream) };
         }
     }
 }

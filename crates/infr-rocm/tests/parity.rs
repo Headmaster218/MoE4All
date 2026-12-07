@@ -9120,3 +9120,195 @@ fn deepseek_group_c_legacy_index_and_gather_match_cpu() {
     assert_eq!(dsv_f32(&want[0]), &[1.0, 3.0]);
     assert!(got[1] == want[1], "legacy FP8 gather disagreed with CPU");
 }
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn gpu_expert_paging_preserves_decode_prefill_and_lru() {
+    use infr_core::config::Config;
+    use infr_rocm::{config::RocmCfg, RocmBuffer};
+    use std::sync::Arc;
+
+    let full = RocmBackend::new_with_rocm(0, Arc::new(Config::default()), RocmCfg::default())
+        .expect("resident ROCm backend");
+    let mut cfg = Config::default();
+    cfg.device.vram_budget = Some(infr_core::SizeSpec::Bytes(32 << 20));
+    let paged = RocmBackend::new_with_rocm(0, Arc::new(cfg), RocmCfg::default())
+        .expect("tiered ROCm backend");
+
+    let (ne, nff, experts, used) = (256, 128, 4, 2);
+    let blocks_per_expert = ne * nff / 32;
+    let bank = |offset| {
+        q80_per_expert_scaled(experts * blocks_per_expert, blocks_per_expert, |e| {
+            expert_scale(e + offset)
+        })
+    };
+    let weights = [bank(0), bank(1), bank(2), bank(3)];
+    let resident = weights.each_ref().map(|bytes| {
+        let buf = full
+            .alloc_uninit(bytes.len(), BufferUsage::Weights)
+            .unwrap();
+        full.upload(buf.as_ref(), bytes).unwrap();
+        buf
+    });
+    let mapped = weights.each_ref().map(|bytes| {
+        let buf = RocmBuffer::try_alloc_host(bytes.len(), false).unwrap();
+        paged.upload(&buf, bytes).unwrap();
+        buf
+    });
+
+    let forward = |be: &RocmBackend, rows: usize, gate, up, down| {
+        let mut g = Graph::new();
+        let x = g.input(f32d(rows * ne));
+        let router = g.weight(f32d(experts * ne));
+        let desc = || TensorDesc::new(vec![experts * nff * ne], DType::Q8_0);
+        let gate_exps = g.weight(desc());
+        let up_exps = g.weight(desc());
+        let down_exps = g.weight(desc());
+        let moe_dst = g.internal(f32d(rows * ne));
+        let dst = g.output(f32d(rows * ne));
+        g.push(Op::MoeFfn {
+            x,
+            router_x: x,
+            router,
+            gate_exps,
+            up_exps,
+            down_exps,
+            dst: moe_dst,
+            down_scale: None,
+            ne: ne as u32,
+            n_expert: experts as u32,
+            n_used: used as u32,
+            n_ff_exp: nff as u32,
+            scale: 1.0,
+            act: Activation::Silu,
+            gating: MoeGating::Softmax,
+            norm_w: true,
+            weight_before: false,
+            fused_gate_up: false,
+            ep_band: None,
+            swiglu_clamp: None,
+            exp_probs_b: None,
+            n_expert_groups: 0,
+            n_expert_groups_used: 0,
+            expert_ids: None,
+        });
+        let skip = g.internal(f32d(rows * ne));
+        for (input, dst, scale) in [(x, skip, 0.25), (moe_dst, dst, 0.5)] {
+            g.push(Op::Scale {
+                x: input,
+                dst,
+                s: scale,
+                n: (rows * ne) as u32,
+            });
+        }
+        let mut inputs = gen(rows * ne, 11);
+        for (i, row) in inputs.chunks_exact_mut(ne).enumerate() {
+            row[0] = (i % 2 == 0) as u8 as f32;
+            row[1] = (i % 2 == 1) as u8 as f32;
+        }
+        let mut route_weights = vec![0.0f32; experts * ne];
+        for e in 0..experts {
+            route_weights[e * ne + e / 2] = 1.0 + e as f32 * 0.25;
+        }
+        let bx = be
+            .alloc_uninit(rows * ne * 4, BufferUsage::Activations)
+            .unwrap();
+        let br = be
+            .alloc_uninit(experts * ne * 4, BufferUsage::Activations)
+            .unwrap();
+        let out = be
+            .alloc_uninit(rows * ne * 4, BufferUsage::Readback)
+            .unwrap();
+        be.upload(bx.as_ref(), bytemuck::cast_slice(&inputs))
+            .unwrap();
+        be.upload(br.as_ref(), bytemuck::cast_slice(&route_weights))
+            .unwrap();
+        let mut bindings = Bindings::new();
+        bindings.bind(x, bx.as_ref());
+        bindings.bind(router, br.as_ref());
+        bindings.bind(gate_exps, gate);
+        bindings.bind(up_exps, up);
+        bindings.bind(down_exps, down);
+        bindings.bind(dst, out.as_ref());
+        be.execute(be.compile(&g).unwrap().as_ref(), &bindings)
+            .unwrap();
+        let mut output = vec![0.0; rows * ne];
+        be.download(out.as_ref(), bytemuck::cast_slice_mut(&mut output))
+            .unwrap();
+        output
+    };
+
+    // Decode routes experts 0/1. Prefill touches all four. A second bank for the down
+    // projection must replace the older 2/3 slots, leaving the newer 0/1 slots intact.
+    for (rows, which) in [(1, 2), (1, 2), (16, 2), (1, 2), (1, 3), (1, 2), (16, 2)] {
+        let expected = forward(
+            &full,
+            rows,
+            resident[0].as_ref(),
+            resident[1].as_ref(),
+            resident[which].as_ref(),
+        );
+        let actual = forward(&paged, rows, &mapped[0], &mapped[1], &mapped[which]);
+        assert!(maxabs(&expected) > 1e-3);
+        assert_eq!(
+            actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "rows={rows} down_bank={which} err={:e}",
+            maxerr(&actual, &expected)
+        );
+    }
+
+    let stats = paged.gpu_moe_paging_stats().unwrap().unwrap();
+    assert_eq!((stats.hits, stats.misses, stats.evictions), (38, 16, 4));
+    assert_eq!(
+        stats.gpu_self_service_bytes,
+        16 * (blocks_per_expert * 34) as u64
+    );
+    assert_eq!(
+        stats.mapped_expert_bytes,
+        weights.iter().map(|w| w.len() as u64).sum::<u64>()
+    );
+    assert_eq!(stats.direct_mapped_dispatches, 0);
+    assert_eq!(stats.cpu_fallback_bytes, 0);
+
+    paged.upload(&mapped[2], &weights[3]).unwrap();
+    let expected = forward(
+        &full,
+        16,
+        resident[0].as_ref(),
+        resident[1].as_ref(),
+        resident[3].as_ref(),
+    );
+    let actual = forward(&paged, 16, &mapped[0], &mapped[1], &mapped[2]);
+    assert_eq!(maxerr(&actual, &expected), 0.0, "overwritten weight bank");
+    let reloaded = paged.gpu_moe_paging_stats().unwrap().unwrap();
+    assert_eq!(
+        (reloaded.hits, reloaded.misses, reloaded.evictions),
+        (38, 28, 4)
+    );
+}
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn tiered_weight_budgets_release_capacity_when_buffers_drop() {
+    let mut cfg = infr_core::config::Config::default();
+    cfg.device.vram_budget = Some(infr_core::SizeSpec::Bytes(32 << 20));
+    cfg.device.ram_budget = Some(infr_core::SizeSpec::Bytes(1 << 20));
+    let be = RocmBackend::new_with_rocm(
+        0,
+        std::sync::Arc::new(cfg),
+        infr_rocm::config::RocmCfg::default(),
+    )
+    .expect("tiered ROCm backend");
+    let resident = be.alloc_uninit(27 << 20, BufferUsage::Weights).unwrap();
+    let host = be.alloc(1 << 20, BufferUsage::Weights).unwrap();
+    let mut readback = vec![1; 64];
+    be.download(host.as_ref(), &mut readback).unwrap();
+    assert_eq!(readback, vec![0; 64], "mapped weight alloc must zero-fill");
+    assert!(be.alloc_uninit(1 << 20, BufferUsage::Weights).is_err());
+    drop(host);
+    be.alloc_uninit(1 << 20, BufferUsage::Weights).unwrap();
+    assert!(be.alloc_uninit(2 << 20, BufferUsage::Weights).is_err());
+    drop(resident);
+    be.alloc_uninit(2 << 20, BufferUsage::Weights).unwrap();
+}

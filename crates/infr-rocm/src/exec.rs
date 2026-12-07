@@ -1027,64 +1027,37 @@ const MOE_ID_ROWS: infr_core::tier::EnvRows = infr_core::tier::EnvRows {
     max: 1024,
 };
 
+// All four ID consumers share the same native format list. Select a static symbol
+// so the ordinary and paged kernels can retain distinct argument lists.
+macro_rules! moe_id_kernel_name {
+    ($prefix:literal, $fmt:expr, $paged:expr) => {
+        moe_id_kernel_name!(
+            @formats $prefix, $fmt, $paged;
+            "q80", "q2k", "q3k", "q4k", "q5k", "q6k", "q40", "q41", "q51",
+            "iq4nl", "iq4xs", "iq2xxs", "iq2xs", "iq2s", "iq3xxs", "iq3s",
+            "iq1s", "iq1m", "tq10", "tq20", "q20", "mxfp4", "nvfp4"
+        )
+    };
+    (@formats $prefix:literal, $fmt:expr, $paged:expr; $($format:literal),+) => {
+        match $fmt {
+            $($format => if $paged {
+                concat!($prefix, "paged_", $format)
+            } else {
+                concat!($prefix, $format)
+            },)+
+            other => unreachable!("{}: unsupported format {other}", $prefix),
+        }
+    };
+}
+
 /// Multi-slot id-indexed twin of [`moe_gate_up_i8_routed_kernel`] (R8).
-fn moe_gate_up_i8_idm_kernel(gu: &str) -> &'static str {
-    match gu {
-        "q80" => "moe_gate_up_act_i8_idm_q80",
-        "q2k" => "moe_gate_up_act_i8_idm_q2k",
-        "q3k" => "moe_gate_up_act_i8_idm_q3k",
-        "q4k" => "moe_gate_up_act_i8_idm_q4k",
-        "q5k" => "moe_gate_up_act_i8_idm_q5k",
-        "q6k" => "moe_gate_up_act_i8_idm_q6k",
-        "q40" => "moe_gate_up_act_i8_idm_q40",
-        "q41" => "moe_gate_up_act_i8_idm_q41",
-        "q51" => "moe_gate_up_act_i8_idm_q51",
-        "iq4nl" => "moe_gate_up_act_i8_idm_iq4nl",
-        "iq4xs" => "moe_gate_up_act_i8_idm_iq4xs",
-        "iq2xxs" => "moe_gate_up_act_i8_idm_iq2xxs",
-        "iq2xs" => "moe_gate_up_act_i8_idm_iq2xs",
-        "iq2s" => "moe_gate_up_act_i8_idm_iq2s",
-        "iq3xxs" => "moe_gate_up_act_i8_idm_iq3xxs",
-        "iq3s" => "moe_gate_up_act_i8_idm_iq3s",
-        "iq1s" => "moe_gate_up_act_i8_idm_iq1s",
-        "iq1m" => "moe_gate_up_act_i8_idm_iq1m",
-        "tq10" => "moe_gate_up_act_i8_idm_tq10",
-        "tq20" => "moe_gate_up_act_i8_idm_tq20",
-        "q20" => "moe_gate_up_act_i8_idm_q20",
-        "mxfp4" => "moe_gate_up_act_i8_idm_mxfp4",
-        "nvfp4" => "moe_gate_up_act_i8_idm_nvfp4",
-        _ => unreachable!("moe_gate_up_i8_idm_kernel: uncovered ({gu})"),
-    }
+fn moe_gate_up_i8_idm_kernel(gu: &str, paged: bool) -> &'static str {
+    moe_id_kernel_name!("moe_gate_up_act_i8_idm_", gu, paged)
 }
 
 /// Multi-slot id-indexed twin of [`moe_down_i8_routed_kernel`] (R8).
-fn moe_down_i8_idm_kernel(dn: &str) -> &'static str {
-    match dn {
-        "q80" => "moe_down_i8_idm_q80",
-        "q2k" => "moe_down_i8_idm_q2k",
-        "q3k" => "moe_down_i8_idm_q3k",
-        "q4k" => "moe_down_i8_idm_q4k",
-        "q5k" => "moe_down_i8_idm_q5k",
-        "q6k" => "moe_down_i8_idm_q6k",
-        "q40" => "moe_down_i8_idm_q40",
-        "q41" => "moe_down_i8_idm_q41",
-        "q51" => "moe_down_i8_idm_q51",
-        "iq4nl" => "moe_down_i8_idm_iq4nl",
-        "iq4xs" => "moe_down_i8_idm_iq4xs",
-        "iq2xxs" => "moe_down_i8_idm_iq2xxs",
-        "iq2xs" => "moe_down_i8_idm_iq2xs",
-        "iq2s" => "moe_down_i8_idm_iq2s",
-        "iq3xxs" => "moe_down_i8_idm_iq3xxs",
-        "iq3s" => "moe_down_i8_idm_iq3s",
-        "iq1s" => "moe_down_i8_idm_iq1s",
-        "iq1m" => "moe_down_i8_idm_iq1m",
-        "tq10" => "moe_down_i8_idm_tq10",
-        "tq20" => "moe_down_i8_idm_tq20",
-        "q20" => "moe_down_i8_idm_q20",
-        "mxfp4" => "moe_down_i8_idm_mxfp4",
-        "nvfp4" => "moe_down_i8_idm_nvfp4",
-        _ => unreachable!("moe_down_i8_idm_kernel: uncovered ({dn})"),
-    }
+fn moe_down_i8_idm_kernel(dn: &str, paged: bool) -> &'static str {
+    moe_id_kernel_name!("moe_down_i8_idm_", dn, paged)
 }
 
 /// Widest `n_expert` the P2 bucket sort's LDS histogram holds — mirrors `MOE_BUCKET_MAX_EXPERT`
@@ -1107,63 +1080,13 @@ const MOE_IDB_WAVES: u32 = 4;
 const MOE_BUCKET_MIN_OCC: usize = 2;
 
 /// Bucket-sorted batched twin of [`moe_gate_up_i8_idm_kernel`] (P2).
-fn moe_gate_up_i8_idb_kernel(gu: &str) -> &'static str {
-    match gu {
-        "q80" => "moe_gate_up_act_i8_idb_q80",
-        "q2k" => "moe_gate_up_act_i8_idb_q2k",
-        "q3k" => "moe_gate_up_act_i8_idb_q3k",
-        "q4k" => "moe_gate_up_act_i8_idb_q4k",
-        "q5k" => "moe_gate_up_act_i8_idb_q5k",
-        "q6k" => "moe_gate_up_act_i8_idb_q6k",
-        "q40" => "moe_gate_up_act_i8_idb_q40",
-        "q41" => "moe_gate_up_act_i8_idb_q41",
-        "q51" => "moe_gate_up_act_i8_idb_q51",
-        "iq4nl" => "moe_gate_up_act_i8_idb_iq4nl",
-        "iq4xs" => "moe_gate_up_act_i8_idb_iq4xs",
-        "iq2xxs" => "moe_gate_up_act_i8_idb_iq2xxs",
-        "iq2xs" => "moe_gate_up_act_i8_idb_iq2xs",
-        "iq2s" => "moe_gate_up_act_i8_idb_iq2s",
-        "iq3xxs" => "moe_gate_up_act_i8_idb_iq3xxs",
-        "iq3s" => "moe_gate_up_act_i8_idb_iq3s",
-        "iq1s" => "moe_gate_up_act_i8_idb_iq1s",
-        "iq1m" => "moe_gate_up_act_i8_idb_iq1m",
-        "tq10" => "moe_gate_up_act_i8_idb_tq10",
-        "tq20" => "moe_gate_up_act_i8_idb_tq20",
-        "q20" => "moe_gate_up_act_i8_idb_q20",
-        "mxfp4" => "moe_gate_up_act_i8_idb_mxfp4",
-        "nvfp4" => "moe_gate_up_act_i8_idb_nvfp4",
-        _ => unreachable!("moe_gate_up_i8_idb_kernel: uncovered ({gu})"),
-    }
+fn moe_gate_up_i8_idb_kernel(gu: &str, paged: bool) -> &'static str {
+    moe_id_kernel_name!("moe_gate_up_act_i8_idb_", gu, paged)
 }
 
 /// Bucket-sorted batched twin of [`moe_down_i8_idm_kernel`] (P2).
-fn moe_down_i8_idb_kernel(dn: &str) -> &'static str {
-    match dn {
-        "q80" => "moe_down_i8_idb_q80",
-        "q2k" => "moe_down_i8_idb_q2k",
-        "q3k" => "moe_down_i8_idb_q3k",
-        "q4k" => "moe_down_i8_idb_q4k",
-        "q5k" => "moe_down_i8_idb_q5k",
-        "q6k" => "moe_down_i8_idb_q6k",
-        "q40" => "moe_down_i8_idb_q40",
-        "q41" => "moe_down_i8_idb_q41",
-        "q51" => "moe_down_i8_idb_q51",
-        "iq4nl" => "moe_down_i8_idb_iq4nl",
-        "iq4xs" => "moe_down_i8_idb_iq4xs",
-        "iq2xxs" => "moe_down_i8_idb_iq2xxs",
-        "iq2xs" => "moe_down_i8_idb_iq2xs",
-        "iq2s" => "moe_down_i8_idb_iq2s",
-        "iq3xxs" => "moe_down_i8_idb_iq3xxs",
-        "iq3s" => "moe_down_i8_idb_iq3s",
-        "iq1s" => "moe_down_i8_idb_iq1s",
-        "iq1m" => "moe_down_i8_idb_iq1m",
-        "tq10" => "moe_down_i8_idb_tq10",
-        "tq20" => "moe_down_i8_idb_tq20",
-        "q20" => "moe_down_i8_idb_q20",
-        "mxfp4" => "moe_down_i8_idb_mxfp4",
-        "nvfp4" => "moe_down_i8_idb_nvfp4",
-        _ => unreachable!("moe_down_i8_idb_kernel: uncovered ({dn})"),
-    }
+fn moe_down_i8_idb_kernel(dn: &str, paged: bool) -> &'static str {
+    moe_id_kernel_name!("moe_down_i8_idb_", dn, paged)
 }
 
 /// MMQ decode-once-reuse gate+up kernel name for a covered format suffix.
@@ -1276,7 +1199,7 @@ fn dispatch_1d(
 
 /// Launch `kernel_name` with an explicit `(grid_x, grid_y)` grid of `block_size`-thread blocks.
 /// Used by the int8 GEMV, whose grid is (out_f output rows, m activation rows).
-fn dispatch_grid(
+pub(crate) fn dispatch_grid(
     pipelines: &Pipelines,
     stream: ffi::hipStream_t,
     kernel_name: &'static str,
@@ -1351,13 +1274,13 @@ fn dispatch_blocks_smem(
     Ok(())
 }
 
-fn arg_ptr(p: *mut c_void) -> Vec<u8> {
+pub(crate) fn arg_ptr(p: *mut c_void) -> Vec<u8> {
     (p as u64).to_le_bytes().to_vec()
 }
-fn arg_i32(v: i32) -> Vec<u8> {
+pub(crate) fn arg_i32(v: i32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
 }
-fn arg_i64(v: i64) -> Vec<u8> {
+pub(crate) fn arg_i64(v: i64) -> Vec<u8> {
     v.to_le_bytes().to_vec()
 }
 fn arg_f32(v: f32) -> Vec<u8> {
@@ -1418,9 +1341,11 @@ struct ExecCtx<'a> {
     /// Paged MoE expert cache (Slice 33 — `crate::pager`), `None` for a resident model. The
     /// `Op::MoeFfn` arm resolves per-expert slot pointers through it instead of the resident bank.
     moe_pager: &'a Mutex<Option<crate::pager::RocmMoePager>>,
-    /// Pool draws made this forward pass: `(ptr, bucket_bytes)`, returned to `pool` on `Drop`
-    /// (both the success path and any early-error return) so nothing is `hipFree`'d per op.
-    pooled: Vec<(*mut c_void, usize)>,
+    gpu_pager: Option<&'a mut crate::gpu_pager::GpuMoePager>,
+    /// Resident execution holds these draws until forward completion. Under an explicit
+    /// budget, expired draws can return to the same-stream pool during the graph.
+    pooled: Vec<ScratchDraw>,
+    reuse_scratch: bool,
     /// Dense-weight prefetch ring (Slice 37 — `crate::weight_pager`), `None` for a model with no
     /// spilled dense bank. The `Op::Linear` arm routes a spilled-native weight through it (staged
     /// VRAM slot) instead of reading the Slice-35 host alias over PCIe.
@@ -1457,6 +1382,12 @@ struct ExecCtx<'a> {
 /// reasoning as `VulkanBackend::alloc_uninit`.
 const POISON_BYTE: c_int = 0xFF;
 
+struct ScratchDraw {
+    ptr: *mut c_void,
+    bucket: usize,
+    uid: u64,
+}
+
 impl<'a> ExecCtx<'a> {
     fn f16_dev(&self, data: &[u8]) -> crate::RocmBuffer {
         // The dequant→f16 weight cache is long-lived (backend lifetime), NOT per-forward scratch,
@@ -1484,8 +1415,11 @@ impl<'a> ExecCtx<'a> {
     /// suite has to be run in DEBUG for the claim to have been tested at all.
     fn pool_buf(&mut self, bytes: usize, zero: bool) -> crate::RocmBuffer {
         let len = bytes.max(1);
-        let bucket = bucket_bytes(len);
-        let ptr = self.pool.lock().unwrap().take(bucket);
+        let (ptr, bucket) = self
+            .pool
+            .lock()
+            .unwrap()
+            .take_for_size(bucket_bytes(len), self.reuse_scratch);
         let fill = if zero {
             Some(0)
         } else if cfg!(debug_assertions) || self.poison {
@@ -1497,15 +1431,17 @@ impl<'a> ExecCtx<'a> {
             let rc = unsafe { ffi::hipMemsetAsync(ptr, byte, len, self.stream) };
             debug_assert_eq!(rc, HIP_SUCCESS, "hipMemsetAsync(pool zero-on-reuse)");
         }
-        self.pooled.push((ptr, bucket));
+        let uid = crate::backend::next_buffer_uid();
+        self.pooled.push(ScratchDraw { ptr, bucket, uid });
         crate::RocmBuffer {
             ptr,
             len,
             owned: false,
+            weight_placement: None,
             host_ptr: std::ptr::null_mut(),
             // A fresh draw is a NEW logical buffer even though the pool recycled the bytes behind
             // it — stamp it accordingly so nothing can memoize across two unrelated draws.
-            uid: crate::backend::next_buffer_uid(),
+            uid,
         }
     }
 
@@ -1580,6 +1516,7 @@ impl<'a> ExecCtx<'a> {
                     ptr: p,
                     len: b.len,
                     owned: false,
+                    weight_placement: None,
                     host_ptr: std::ptr::null_mut(),
                     uid: b.uid,
                 });
@@ -1668,6 +1605,7 @@ impl<'a> ExecCtx<'a> {
                         owned: true,
                         host_ptr: std::ptr::null_mut(),
                         uid: dq_uid,
+                        weight_placement: None,
                     },
                 ),
             );
@@ -1679,6 +1617,7 @@ impl<'a> ExecCtx<'a> {
             ptr,
             len,
             owned: false,
+            weight_placement: None,
             host_ptr: std::ptr::null_mut(),
             uid: dq_uid,
         });
@@ -1693,8 +1632,8 @@ impl Drop for ExecCtx<'_> {
         // this is the sole owner of the reuse lifetime. The caller has already synced the stream
         // before we drop on the success path; on an error path the backend is being torn down.
         let mut pool = self.pool.lock().unwrap();
-        for (ptr, bucket) in self.pooled.drain(..) {
-            pool.give(bucket, ptr);
+        for draw in self.pooled.drain(..) {
+            pool.give(draw.bucket, draw.ptr);
         }
     }
 }
@@ -1782,6 +1721,7 @@ pub fn execute_graph(
     weight_cache: &crate::backend::WeightCache,
     pool: &Mutex<BufferPool>,
     moe_pager: &Mutex<Option<crate::pager::RocmMoePager>>,
+    gpu_pager: Option<&mut crate::gpu_pager::GpuMoePager>,
     weight_ring: &Mutex<Option<crate::weight_pager::RocmWeightRing>>,
     stream: ffi::hipStream_t,
     rocblas: ffi::rocblas_handle,
@@ -1803,6 +1743,11 @@ pub fn execute_graph(
     // prime it. Any failure leaves the ring `None` ⇒ the Linear arm falls back to the Slice-35
     // host-alias read (correct, un-overlapped).
     let fusion = decode_fusion(g, rocm);
+    let mut liveness = cfg
+        .device
+        .vram_budget
+        .is_some()
+        .then(|| ScratchLiveness::new(g, &fusion));
     let prefetch_cap = crate::weight_pager::max_bank_bytes(rocm_paging);
     let schedule = build_spilled_schedule(g, bindings, &fusion.skip, prefetch_cap);
     let weight_ring_active = if schedule.is_empty() {
@@ -1830,10 +1775,12 @@ pub fn execute_graph(
         weight_cache,
         pool,
         moe_pager,
+        gpu_pager,
         weight_ring,
         weight_ring_active,
         weight_prefetch_cap: prefetch_cap,
         pooled: Vec::new(),
+        reuse_scratch: liveness.is_some(),
         stream,
         rocblas,
         rocm,
@@ -1863,6 +1810,7 @@ pub fn execute_graph(
             bindings,
             pipelines,
             fusion: &fusion,
+            liveness: liveness.as_mut(),
             ctx: &mut ctx,
             prof: prof.as_mut(),
         },
@@ -2325,6 +2273,72 @@ impl OpProf {
     }
 }
 
+/// Which graph handles can still reference scratch after each op. Keep original
+/// I/O of skipped ops for conservative lifetimes, and extend raw norm inputs
+/// to their actual consumer after fusion moves the reads forward.
+struct ScratchLiveness {
+    last_use: Vec<usize>,
+    live: HashSet<u64>,
+}
+
+impl ScratchLiveness {
+    fn new(g: &Graph, fusion: &DecodeFusion) -> Self {
+        let mut last_use = vec![0; g.tensors.len()];
+        let mut used_at = |id: TensorId, index: usize| {
+            let last = &mut last_use[id.0 as usize];
+            *last = (*last).max(index);
+        };
+        for (i, op) in g.ops.iter().enumerate() {
+            let (inputs, outputs) = op.io_inline();
+            for id in inputs.into_iter().chain(outputs) {
+                used_at(id, i);
+            }
+            // The shared graph I/O currently omits the optional router bias.
+            if let Op::MoeFfn {
+                exp_probs_b: Some(bias),
+                ..
+            } = op
+            {
+                used_at(*bias, i);
+            }
+        }
+        for (&i, &(input, weight, _)) in &fusion.norm {
+            used_at(input, i);
+            used_at(weight, i);
+        }
+        for id in infr_core::exec::write_back_targets(g) {
+            used_at(id, g.ops.len());
+        }
+        Self {
+            last_use,
+            live: HashSet::new(),
+        }
+    }
+
+    fn recycle(&mut self, i: usize, ctx: &mut ExecCtx<'_>) {
+        self.live.clear();
+        for (slot, &last) in ctx.dev.iter_mut().zip(&self.last_use) {
+            if last <= i {
+                *slot = None;
+            } else if let Some(buf) = slot {
+                self.live.insert(buf.uid);
+            }
+        }
+        let memo = ctx.qmemo;
+        let mut pool = ctx.pool.lock().unwrap();
+        ctx.pooled.retain(|draw| {
+            if self.live.contains(&draw.uid)
+                || memo.is_some_and(|m| draw.ptr == m.qx || draw.ptr == m.xs)
+            {
+                return true;
+            }
+            // All consumers and future writes are enqueued on the same stream.
+            pool.give(draw.bucket, draw.ptr);
+            false
+        });
+    }
+}
+
 // ── Per-op dispatch ──────────────────────────────────────────────────────────
 
 /// This backend's hook into the shared op walk ([`infr_core::exec::run_ops`]): the ambient state
@@ -2337,6 +2351,7 @@ struct RocmDispatch<'a, 'b, 'c> {
     bindings: &'a Bindings<'b>,
     pipelines: &'a Pipelines,
     fusion: &'a DecodeFusion,
+    liveness: Option<&'a mut ScratchLiveness>,
     ctx: &'a mut ExecCtx<'c>,
     /// `Some` only under `kernels.rocm.prof_ops` (P1).
     prof: Option<&'a mut OpProf>,
@@ -2365,7 +2380,11 @@ impl infr_core::exec::OpDispatch for RocmDispatch<'_, '_, '_> {
         if let Some(p) = self.prof.as_deref_mut() {
             p.end(self.ctx.stream);
         }
-        r
+        r?;
+        if let Some(liveness) = self.liveness.as_deref_mut() {
+            liveness.recycle(i, self.ctx);
+        }
+        Ok(())
     }
 }
 
@@ -2743,6 +2762,7 @@ fn run_op(
                                         ptr: b.ptr,
                                         len: b.len,
                                         owned: false,
+                                        weight_placement: None,
                                         host_ptr: std::ptr::null_mut(),
                                         uid: b.uid,
                                     }
@@ -2863,6 +2883,7 @@ fn run_op(
                                         ptr: b.ptr,
                                         len: b.len,
                                         owned: false,
+                                        weight_placement: None,
                                         host_ptr: std::ptr::null_mut(),
                                         uid: b.uid,
                                     }
@@ -4382,15 +4403,18 @@ fn run_op(
             // slot on demand (host routing already happens below). The bound buffer's device
             // pointer is the pager identity. Paging is only installed for native-covered banks
             // (the seam gates on it), so `is_paged` implies `native.is_some()`.
-            let gate_buf_id =
-                rocm_buf(bindings.get(gate_exps).expect("rocm: unbound gate_exps")).ptr as usize;
-            let up_buf_id = if fused_gate_up {
-                gate_buf_id
+            let gate_buf = rocm_buf(bindings.get(gate_exps).expect("rocm: unbound gate_exps"));
+            let up_buf = if fused_gate_up {
+                gate_buf
             } else {
-                rocm_buf(bindings.get(up_exps).expect("rocm: unbound up_exps")).ptr as usize
+                rocm_buf(bindings.get(up_exps).expect("rocm: unbound up_exps"))
             };
-            let down_buf_id =
-                rocm_buf(bindings.get(down_exps).expect("rocm: unbound down_exps")).ptr as usize;
+            let down_buf = rocm_buf(bindings.get(down_exps).expect("rocm: unbound down_exps"));
+            let (gate_buf_id, up_buf_id, down_buf_id) = (
+                gate_buf.ptr as usize,
+                up_buf.ptr as usize,
+                down_buf.ptr as usize,
+            );
             let is_paged = {
                 let mp = ctx.moe_pager.lock().unwrap();
                 mp.as_ref()
@@ -4636,6 +4660,7 @@ fn run_op(
                         ptr: b.ptr,
                         len: b.len,
                         owned: false,
+                        weight_placement: None,
                         host_ptr: std::ptr::null_mut(),
                         uid: b.uid,
                     }
@@ -4769,6 +4794,21 @@ fn run_op(
                     let up_bstride = ((nfu * neu / gu_qpb) * gu_bpb) as i64;
                     let up_half_boff = up_bstride;
                     let down_bstride = ((neu * nfu / dn_qpb) * dn_bpb) as i64;
+                    use crate::gpu_pager::ExpertBank;
+                    use crate::pager::Role;
+                    let (gate_bank, up_bank, down_bank) = if ctx.gpu_pager.is_some() {
+                        (
+                            ExpertBank::mapped(gate_buf, Role::Gate, gate_bstride),
+                            if fused_gate_up {
+                                None
+                            } else {
+                                ExpertBank::mapped(up_buf, Role::Up, up_bstride)
+                            },
+                            ExpertBank::mapped(down_buf, Role::Down, down_bstride),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
                     // Rows are CHUNKED (see `MOE_ID_ROWS`) — the scratch below is sized for ONE
                     // chunk and reused across them, so a 1024-row prefill ubatch costs the same
                     // VRAM as a 128-row one. `rows == 1` (decode) is a single chunk of 1.
@@ -4812,8 +4852,11 @@ fn run_op(
                     // Each expert's weight column tile decoded ONCE into LDS and reused
                     // across all routing rows, eliminating per-wave re-decode overhead.
                     let mmq_kernel = mmq_up_kernel(gu);
-                    let use_mmq =
-                        clamp < 0.0 && ctx.rocm.mmq && mmq_kernel.is_some() && fused_gate_up;
+                    let use_mmq = clamp < 0.0
+                        && ctx.rocm.mmq
+                        && mmq_kernel.is_some()
+                        && fused_gate_up
+                        && gate_bank.is_none();
                     let hb = ctx.pool_buf(
                         (max_slots * nfu * if use_mmq { 2 } else { 1 } * 4).max(1),
                         false,
@@ -4854,21 +4897,6 @@ fn run_op(
                     } else {
                         (None, None, None)
                     };
-                    let (gate_idb, gate_idb_has_limit) = match (pipelines.gfx942 && clamp < 0.0, gu)
-                    {
-                        (true, "q4k") => ("moe_gate_up_act_i8_idb_tile_q4k", false),
-                        (true, "q5k") => ("moe_gate_up_act_i8_idb_tile_q5k", false),
-                        (true, "iq2s") => ("moe_gate_up_act_i8_idb_tile_iq2s", false),
-                        (true, "iq3s") => ("moe_gate_up_act_i8_idb_tile_iq3s", false),
-                        (true, "iq4xs") => ("moe_gate_up_act_i8_idb_tile_iq4xs", false),
-                        _ => (moe_gate_up_i8_idb_kernel(gu), true),
-                    };
-                    let down_idb = match (pipelines.gfx942, dn) {
-                        (true, "q5k") => "moe_down_i8_idb_tile_q5k",
-                        (true, "q6k") => "moe_down_i8_idb_tile_q6k",
-                        (true, "iq4nl") => "moe_down_i8_idb_tile_iq4nl",
-                        _ => moe_down_i8_idb_kernel(dn),
-                    };
                     let mut r0 = 0usize;
                     while r0 < rows {
                         let nr = chunk.min(rows - r0);
@@ -4882,6 +4910,26 @@ fn run_op(
                             unsafe { (route_ids.ptr as *mut u8).add(r0 * nu * 4) as *mut c_void };
                         let wts_c =
                             unsafe { (route_wts.ptr as *mut u8).add(r0 * nu * 4) as *mut c_void };
+                        let mut page = |bank, original| -> Result<_> {
+                            if let (Some(pager), Some(bank)) = (ctx.gpu_pager.as_deref_mut(), bank)
+                            {
+                                if let Some(staged) = pager.prepare(
+                                    pipelines,
+                                    ctx.stream,
+                                    bank,
+                                    nexp,
+                                    (ids_c, n_slots),
+                                )? {
+                                    return Ok(staged);
+                                }
+                            }
+                            Ok((original, std::ptr::null_mut()))
+                        };
+                        let (gw_ptr, gate_map) = page(gate_bank, gw_ptr)?;
+                        let (uw_ptr, up_map) = page(up_bank, uw_ptr)?;
+                        let (dw_ptr, down_map) = page(down_bank, dw_ptr)?;
+                        let paged_gu = !gate_map.is_null() || !up_map.is_null();
+                        let paged_dn = !down_map.is_null();
                         // int8 quant of the chunk's WHOLE activation block in one dispatch — the
                         // per-row loop's `quant_i8_32` with its own `m` finally carrying more
                         // than 1. Skipped when the F1c norm fold already produced these codes.
@@ -4988,6 +5036,40 @@ fn run_op(
                                 ],
                             )?;
                         } else if batched {
+                            let (gate_idb, gate_idb_has_limit) =
+                                match (pipelines.gfx942 && clamp < 0.0, gu, paged_gu) {
+                                    (true, "q4k", false) => {
+                                        ("moe_gate_up_act_i8_idb_tile_q4k", false)
+                                    }
+                                    (true, "q5k", false) => {
+                                        ("moe_gate_up_act_i8_idb_tile_q5k", false)
+                                    }
+                                    (true, "iq2s", false) => {
+                                        ("moe_gate_up_act_i8_idb_tile_iq2s", false)
+                                    }
+                                    (true, "iq3s", false) => {
+                                        ("moe_gate_up_act_i8_idb_tile_iq3s", false)
+                                    }
+                                    (true, "iq4xs", false) => {
+                                        ("moe_gate_up_act_i8_idb_tile_iq4xs", false)
+                                    }
+                                    (true, "q4k", true) => {
+                                        ("moe_gate_up_act_i8_idb_tile_paged_q4k", false)
+                                    }
+                                    (true, "q5k", true) => {
+                                        ("moe_gate_up_act_i8_idb_tile_paged_q5k", false)
+                                    }
+                                    (true, "iq2s", true) => {
+                                        ("moe_gate_up_act_i8_idb_tile_paged_iq2s", false)
+                                    }
+                                    (true, "iq3s", true) => {
+                                        ("moe_gate_up_act_i8_idb_tile_paged_iq3s", false)
+                                    }
+                                    (true, "iq4xs", true) => {
+                                        ("moe_gate_up_act_i8_idb_tile_paged_iq4xs", false)
+                                    }
+                                    _ => (moe_gate_up_i8_idb_kernel(gu, paged_gu), true),
+                                };
                             let mut args = args![
                                 arg_ptr(qxb.ptr),
                                 arg_ptr(xsb.ptr),
@@ -5012,6 +5094,9 @@ fn run_op(
                             if gate_idb_has_limit {
                                 args.push(arg_f32(clamp));
                             }
+                            if paged_gu {
+                                args.extend([arg_ptr(gate_map), arg_ptr(up_map)]);
+                            }
                             dispatch_grid(
                                 pipelines,
                                 ctx.stream,
@@ -5025,14 +5110,18 @@ fn run_op(
                             // P7f: Q4_K CN=2 column tiling — two output columns per wave
                             // instead of one, halving the wave count on the idm tier.
                             let (gu_kernel, gu_grid_x, idm_has_limit) =
-                                if gu == "q4k" && clamp < 0.0 {
+                                if gu == "q4k" && clamp < 0.0 && !paged_gu {
                                     (
                                         "moe_gate_up_act_i8_idm_q4k_cn2",
                                         n_ff_exp.div_ceil(4),
                                         false,
                                     )
                                 } else {
-                                    (moe_gate_up_i8_idm_kernel(gu), n_ff_exp.div_ceil(2), true)
+                                    (
+                                        moe_gate_up_i8_idm_kernel(gu, paged_gu),
+                                        n_ff_exp.div_ceil(2),
+                                        true,
+                                    )
                                 };
                             let mut args = args![
                                 arg_ptr(qxb.ptr),
@@ -5056,6 +5145,9 @@ fn run_op(
                             ];
                             if idm_has_limit {
                                 args.push(arg_f32(clamp));
+                            }
+                            if paged_gu {
+                                args.extend([arg_ptr(gate_map), arg_ptr(up_map)]);
                             }
                             dispatch_grid(
                                 pipelines,
@@ -5086,48 +5178,62 @@ fn run_op(
                                 arg_i32(n_ff_exp as i32),
                             ],
                         )?;
-                        if batched {
-                            dispatch_grid(
-                                pipelines,
-                                ctx.stream,
-                                down_idb,
+                        let mut down_args = Vec::with_capacity(11);
+                        down_args.extend([
+                            arg_ptr(hqb.ptr),
+                            arg_ptr(hsb.ptr),
+                            arg_ptr(dw_ptr),
+                            arg_ptr(yb.ptr),
+                            arg_i32(ne as i32),
+                            arg_i32(n_ff_exp as i32),
+                        ]);
+                        let (down_kernel, grid_x, grid_y, block) = if batched {
+                            down_args.extend([
+                                arg_i64(down_bstride),
+                                arg_ptr(bslot.as_ref().unwrap().ptr),
+                                arg_ptr(eoff.as_ref().unwrap().ptr),
+                                arg_ptr(ecnt.as_ref().unwrap().ptr),
+                            ]);
+                            let kernel = match (pipelines.gfx942, dn, paged_dn) {
+                                (true, "q5k", false) => "moe_down_i8_idb_tile_q5k",
+                                (true, "q6k", false) => "moe_down_i8_idb_tile_q6k",
+                                (true, "iq4nl", false) => "moe_down_i8_idb_tile_iq4nl",
+                                (true, "q5k", true) => "moe_down_i8_idb_tile_paged_q5k",
+                                (true, "q6k", true) => "moe_down_i8_idb_tile_paged_q6k",
+                                (true, "iq4nl", true) => "moe_down_i8_idb_tile_paged_iq4nl",
+                                _ => moe_down_i8_idb_kernel(dn, paged_dn),
+                            };
+                            (
+                                kernel,
                                 ne.div_ceil(MOE_IDB_WAVES),
                                 nexp as u32,
                                 32 * MOE_IDB_WAVES,
-                                args![
-                                    arg_ptr(hqb.ptr),
-                                    arg_ptr(hsb.ptr),
-                                    arg_ptr(dw_ptr),
-                                    arg_ptr(yb.ptr),
-                                    arg_i32(ne as i32),
-                                    arg_i32(n_ff_exp as i32),
-                                    arg_i64(down_bstride),
-                                    arg_ptr(bslot.as_ref().unwrap().ptr),
-                                    arg_ptr(eoff.as_ref().unwrap().ptr),
-                                    arg_ptr(ecnt.as_ref().unwrap().ptr),
-                                ],
-                            )?;
+                            )
                         } else {
-                            dispatch_grid(
-                                pipelines,
-                                ctx.stream,
-                                moe_down_i8_idm_kernel(dn),
+                            down_args.extend([
+                                arg_ptr(ids_c),
+                                arg_i32(n_slots as i32),
+                                arg_i64(down_bstride),
+                            ]);
+                            (
+                                moe_down_i8_idm_kernel(dn, paged_dn),
                                 ne.div_ceil(2),
                                 n_slots as u32,
                                 64,
-                                args![
-                                    arg_ptr(hqb.ptr),
-                                    arg_ptr(hsb.ptr),
-                                    arg_ptr(dw_ptr),
-                                    arg_ptr(yb.ptr),
-                                    arg_i32(ne as i32),
-                                    arg_i32(n_ff_exp as i32),
-                                    arg_ptr(ids_c),
-                                    arg_i32(n_slots as i32),
-                                    arg_i64(down_bstride),
-                                ],
-                            )?;
+                            )
+                        };
+                        if paged_dn {
+                            down_args.push(arg_ptr(down_map));
                         }
+                        dispatch_grid(
+                            pipelines,
+                            ctx.stream,
+                            down_kernel,
+                            grid_x,
+                            grid_y,
+                            block,
+                            down_args,
+                        )?;
                         // Ordered slot reduction — NOT atomics; see MOE_ID_MULTI's header for why
                         // the golden hash depends on it. `res_c` (null unless the F1c residual fold
                         // is on) joins the residual in the epilogue, leaving that order untouched.
@@ -7573,11 +7679,11 @@ mod decode_spec_tests {
             // resident path now, so a format in `moe_native_fmt` without an `_idm_` kernel is a
             // panic on a real model, not a slow fallback.
             assert_eq!(
-                super::moe_gate_up_i8_idm_kernel(s),
+                super::moe_gate_up_i8_idm_kernel(s, false),
                 format!("moe_gate_up_act_i8_idm_{s}")
             );
             assert_eq!(
-                super::moe_down_i8_idm_kernel(s),
+                super::moe_down_i8_idm_kernel(s, false),
                 format!("moe_down_i8_idm_{s}")
             );
             // …and each name is actually INSTANTIATED in the module source (the kernels come out
@@ -7603,11 +7709,11 @@ mod decode_spec_tests {
             // the executor picks it on shape alone (occupancy + `n_expert`), never on format, so a
             // format that reached `use_idb` without an `_idb_` kernel is a panic on a real model.
             assert_eq!(
-                super::moe_gate_up_i8_idb_kernel(s),
+                super::moe_gate_up_i8_idb_kernel(s, false),
                 format!("moe_gate_up_act_i8_idb_{s}")
             );
             assert_eq!(
-                super::moe_down_i8_idb_kernel(s),
+                super::moe_down_i8_idb_kernel(s, false),
                 format!("moe_down_i8_idb_{s}")
             );
             assert!(

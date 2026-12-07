@@ -266,6 +266,7 @@ const HIP_PARTS: &[&str] = &[
     WMMA_PREFILL,
     WMMA_F16_Q4K,
     MOE_ROUTING,
+    include_str!("expert_paging.hip"),
     MOE_ID_MULTI,
     MOE_ID_BUCKET,
     MOE_MMQ_Q4K,
@@ -8688,8 +8689,16 @@ const MOE_ID_MULTI: &str = r#"
 // Int8-activation dp4a gate+up+activation over ALL (row, slot) pairs. Grid: (nff, n_slots), one
 // wave32 block per (output row, slot). `qx`/`xs` are the int8 quantization of the FULL [rows, ne]
 // activation block (one `quant_i8_32` pass for every token); `h_out` is [n_slots, nff].
-#define GEN_MOE_GATE_UP_IDM(GU) \
-extern "C" __global__ void moe_gate_up_act_i8_idm_##GU( \
+// Paged consumers change only the address of the weight bank. Biases, scales, route
+// probabilities and bucket ranges continue to use the logical expert ID.
+#define EXPERT_RESIDENT_ARGS()
+#define EXPERT_PAGED_GU_ARGS() , const int* gate_map, const int* up_map
+#define EXPERT_PAGED_DN_ARGS() , const int* down_map
+#define EXPERT_RESIDENT_INDEX(MAP, EXPERT) (EXPERT)
+#define EXPERT_PAGED_INDEX(MAP, EXPERT) ((MAP) ? (MAP)[EXPERT] : (EXPERT))
+
+#define GEN_MOE_GATE_UP_IDM_IMPL(GU, NAME, MAP_ARGS, INDEX) \
+extern "C" __global__ void NAME( \
     const signed char* __restrict__ qx,       /* int8(x) [rows, ne] */ \
     const float* __restrict__ xs,             /* x scales [rows, ne/32] */ \
     const unsigned char* __restrict__ gate_base, \
@@ -8698,7 +8707,7 @@ extern "C" __global__ void moe_gate_up_act_i8_idm_##GU( \
     int ne, int nff, int act_type, int weight_before, const float* __restrict__ dsc_dev, \
     const int* __restrict__ route_ids, const float* __restrict__ route_wts, \
     int n_slots, int n_used, \
-    long gate_bstride, long up_bstride, int fused, long fused_up_half_boff, float limit) { \
+    long gate_bstride, long up_bstride, int fused, long fused_up_half_boff, float limit MAP_ARGS()) { \
     int sub = threadIdx.x >> 5; int tid = threadIdx.x & 31; \
     int o = blockIdx.x * 2 + sub; int slot = blockIdx.y; \
     if (o >= nff || slot >= n_slots) return; \
@@ -8708,9 +8717,9 @@ extern "C" __global__ void moe_gate_up_act_i8_idm_##GU( \
     float wg = weight_before ? weight : 1.0f; \
     float wo = weight_before ? 1.0f : weight; \
     float dsc = dsc_dev ? dsc_dev[e] : 1.0f; \
-    const unsigned char* gate_w = gate_base + (long)e * gate_bstride; \
-    const unsigned char* up_w = fused ? gate_base + (long)e * gate_bstride + fused_up_half_boff \
-                                      : up_base + (long)e * up_bstride; \
+    const unsigned char* gate_w = gate_base + (long)INDEX(gate_map, e) * gate_bstride; \
+    const unsigned char* up_w = fused ? gate_base + (long)INDEX(gate_map, e) * gate_bstride + fused_up_half_boff \
+                                      : up_base + (long)INDEX(up_map, e) * up_bstride; \
     int nb = ne >> 5; \
     const signed char* qxr = qx + (long)row * ne; \
     const float* xsr = xs + (long)row * nb; \
@@ -8727,6 +8736,9 @@ extern "C" __global__ void moe_gate_up_act_i8_idm_##GU( \
         h_out[(long)slot * nff + o] = a * u * wo * dsc; \
     } \
 }
+#define GEN_MOE_GATE_UP_IDM(GU) \
+    GEN_MOE_GATE_UP_IDM_IMPL(GU, moe_gate_up_act_i8_idm_##GU, EXPERT_RESIDENT_ARGS, EXPERT_RESIDENT_INDEX) \
+    GEN_MOE_GATE_UP_IDM_IMPL(GU, moe_gate_up_act_i8_idm_paged_##GU, EXPERT_PAGED_GU_ARGS, EXPERT_PAGED_INDEX)
 GEN_MOE_GATE_UP_IDM(q80)
 GEN_MOE_GATE_UP_IDM(q2k)
 GEN_MOE_GATE_UP_IDM(q3k)
@@ -8889,17 +8901,17 @@ extern "C" __global__ void moe_gate_up_act_i8_idm_q4k_cn2(
 
 // Int8-activation dp4a down projection over ALL (row, slot) pairs. Grid: (ne, n_slots). Writes
 // y[n_slots, ne] — NOT an atomicAdd into dst; `moe_accum_idm` does the (ordered) reduction.
-#define GEN_MOE_DOWN_IDM(DN) \
-extern "C" __global__ void moe_down_i8_idm_##DN( \
+#define GEN_MOE_DOWN_IDM_IMPL(DN, NAME, MAP_ARGS, INDEX) \
+extern "C" __global__ void NAME( \
     const signed char* __restrict__ hq,       /* int8(h) [n_slots, nff] */ \
     const float* __restrict__ hs,             /* h scales [n_slots, nff/32] */ \
     const unsigned char* __restrict__ down_base, float* __restrict__ y, /* [n_slots, ne] */ \
-    int ne, int nff, const int* __restrict__ route_ids, int n_slots, long down_bstride) { \
+    int ne, int nff, const int* __restrict__ route_ids, int n_slots, long down_bstride MAP_ARGS()) { \
     int sub = threadIdx.x >> 5; int tid = threadIdx.x & 31; \
     int d = blockIdx.x * 2 + sub; int slot = blockIdx.y; \
     if (d >= ne || slot >= n_slots) return; \
     int e = route_ids[slot]; \
-    const unsigned char* down_w = down_base + (long)e * down_bstride; \
+    const unsigned char* down_w = down_base + (long)INDEX(down_map, e) * down_bstride; \
     int nb = nff >> 5; \
     const signed char* hqr = hq + (long)slot * nff; \
     const float* hsr = hs + (long)slot * nb; \
@@ -8907,6 +8919,9 @@ extern "C" __global__ void moe_down_i8_idm_##DN( \
     acc = wave_sum32(acc); \
     if (tid == 0) y[(long)slot * ne + d] = acc; \
 }
+#define GEN_MOE_DOWN_IDM(DN) \
+    GEN_MOE_DOWN_IDM_IMPL(DN, moe_down_i8_idm_##DN, EXPERT_RESIDENT_ARGS, EXPERT_RESIDENT_INDEX) \
+    GEN_MOE_DOWN_IDM_IMPL(DN, moe_down_i8_idm_paged_##DN, EXPERT_PAGED_DN_ARGS, EXPERT_PAGED_INDEX)
 GEN_MOE_DOWN_IDM(q80)
 GEN_MOE_DOWN_IDM(q2k)
 GEN_MOE_DOWN_IDM(q3k)
@@ -9033,8 +9048,8 @@ extern "C" __global__ void moe_bucket_sort(
 // Gate+up+activation, batched over one expert's bucket. Grid: (nff, n_expert); one wave32 block
 // per (output row, expert), looping over the bucket. The expert's gate/up row `o` is loaded once
 // for the whole bucket instead of once per slot.
-#define GEN_MOE_GATE_UP_IDB(GU) \
-extern "C" __global__ void moe_gate_up_act_i8_idb_##GU( \
+#define GEN_MOE_GATE_UP_IDB_IMPL(GU, NAME, MAP_ARGS, INDEX) \
+extern "C" __global__ void NAME( \
     const signed char* __restrict__ qx,       /* int8(x) [rows, ne] */ \
     const float* __restrict__ xs,             /* x scales [rows, ne/32] */ \
     const unsigned char* __restrict__ gate_base, \
@@ -9043,7 +9058,7 @@ extern "C" __global__ void moe_gate_up_act_i8_idb_##GU( \
     int ne, int nff, int act_type, int weight_before, const float* __restrict__ dsc_dev, \
     const float* __restrict__ route_wts, int n_used, \
     long gate_bstride, long up_bstride, int fused, long fused_up_half_boff, \
-    const int* __restrict__ bslot, const int* __restrict__ eoff, const int* __restrict__ ecnt, float limit) { \
+    const int* __restrict__ bslot, const int* __restrict__ eoff, const int* __restrict__ ecnt, float limit MAP_ARGS()) { \
     int tid = threadIdx.x & 31; \
     int o = blockIdx.x * MOE_IDB_WAVES + (int)(threadIdx.x >> 5); int e = blockIdx.y; \
     if (o >= nff) return; \
@@ -9051,9 +9066,9 @@ extern "C" __global__ void moe_gate_up_act_i8_idb_##GU( \
     if (cnt <= 0) return; \
     int off = eoff[e]; \
     float dsc = dsc_dev ? dsc_dev[e] : 1.0f; \
-    const unsigned char* gate_w = gate_base + (long)e * gate_bstride; \
-    const unsigned char* up_w = fused ? gate_base + (long)e * gate_bstride + fused_up_half_boff \
-                                      : up_base + (long)e * up_bstride; \
+    const unsigned char* gate_w = gate_base + (long)INDEX(gate_map, e) * gate_bstride; \
+    const unsigned char* up_w = fused ? gate_base + (long)INDEX(gate_map, e) * gate_bstride + fused_up_half_boff \
+                                      : up_base + (long)INDEX(up_map, e) * up_bstride; \
     int nb = ne >> 5; \
     for (int i = 0; i < cnt; i++) { \
         int slot = bslot[off + i]; \
@@ -9077,6 +9092,9 @@ extern "C" __global__ void moe_gate_up_act_i8_idb_##GU( \
         } \
     } \
 }
+#define GEN_MOE_GATE_UP_IDB(GU) \
+    GEN_MOE_GATE_UP_IDB_IMPL(GU, moe_gate_up_act_i8_idb_##GU, EXPERT_RESIDENT_ARGS, EXPERT_RESIDENT_INDEX) \
+    GEN_MOE_GATE_UP_IDB_IMPL(GU, moe_gate_up_act_i8_idb_paged_##GU, EXPERT_PAGED_GU_ARGS, EXPERT_PAGED_INDEX)
 GEN_MOE_GATE_UP_IDB(q80)
 GEN_MOE_GATE_UP_IDB(q2k)
 GEN_MOE_GATE_UP_IDB(q3k)
@@ -9103,20 +9121,20 @@ GEN_MOE_GATE_UP_IDB(nvfp4)
 
 // Down projection, batched over one expert's bucket. Grid: (ne, n_expert). Writes y[slot] exactly
 // as `moe_down_i8_idm_*` does — `moe_accum_idm` still owns the ordered reduction.
-#define GEN_MOE_DOWN_IDB(DN) \
-extern "C" __global__ void moe_down_i8_idb_##DN( \
+#define GEN_MOE_DOWN_IDB_IMPL(DN, NAME, MAP_ARGS, INDEX) \
+extern "C" __global__ void NAME( \
     const signed char* __restrict__ hq,       /* int8(h) [n_slots, nff] */ \
     const float* __restrict__ hs,             /* h scales [n_slots, nff/32] */ \
     const unsigned char* __restrict__ down_base, float* __restrict__ y, /* [n_slots, ne] */ \
     int ne, int nff, long down_bstride, \
-    const int* __restrict__ bslot, const int* __restrict__ eoff, const int* __restrict__ ecnt) { \
+    const int* __restrict__ bslot, const int* __restrict__ eoff, const int* __restrict__ ecnt MAP_ARGS()) { \
     int tid = threadIdx.x & 31; \
     int d = blockIdx.x * MOE_IDB_WAVES + (int)(threadIdx.x >> 5); int e = blockIdx.y; \
     if (d >= ne) return; \
     int cnt = ecnt[e]; \
     if (cnt <= 0) return; \
     int off = eoff[e]; \
-    const unsigned char* down_w = down_base + (long)e * down_bstride; \
+    const unsigned char* down_w = down_base + (long)INDEX(down_map, e) * down_bstride; \
     int nb = nff >> 5; \
     for (int i = 0; i < cnt; i++) { \
         int slot = bslot[off + i]; \
@@ -9127,6 +9145,9 @@ extern "C" __global__ void moe_down_i8_idb_##DN( \
         if (tid == 0) y[(long)slot * ne + d] = acc; \
     } \
 }
+#define GEN_MOE_DOWN_IDB(DN) \
+    GEN_MOE_DOWN_IDB_IMPL(DN, moe_down_i8_idb_##DN, EXPERT_RESIDENT_ARGS, EXPERT_RESIDENT_INDEX) \
+    GEN_MOE_DOWN_IDB_IMPL(DN, moe_down_i8_idb_paged_##DN, EXPERT_PAGED_DN_ARGS, EXPERT_PAGED_INDEX)
 GEN_MOE_DOWN_IDB(q80)
 GEN_MOE_DOWN_IDB(q2k)
 GEN_MOE_DOWN_IDB(q3k)
@@ -9327,15 +9348,15 @@ __device__ __forceinline__ float moe_idb_activate(
 // A 32-lane subgroup still owns one output row. For each four-slot tile, every lane
 // unpacks its weight blocks once and keeps one accumulator per slot in registers.
 #define MOE_IDB_TILE 4
-#define GEN_MOE_GATE_UP_IDB_TILE(GU, ACC) \
-extern "C" __global__ void moe_gate_up_act_i8_idb_tile_##GU( \
+#define GEN_MOE_GATE_UP_IDB_TILE_IMPL(GU, ACC, NAME, MAP_ARGS, INDEX) \
+extern "C" __global__ void NAME( \
     const signed char* __restrict__ qx, const float* __restrict__ xs, \
     const unsigned char* __restrict__ gate_base, const unsigned char* __restrict__ up_base, \
     float* __restrict__ h_out, \
     int ne, int nff, int act_type, int weight_before, const float* __restrict__ dsc_dev, \
     const float* __restrict__ route_wts, int n_used, \
     long gate_bstride, long up_bstride, int fused, long fused_up_half_boff, \
-    const int* __restrict__ bslot, const int* __restrict__ eoff, const int* __restrict__ ecnt) { \
+    const int* __restrict__ bslot, const int* __restrict__ eoff, const int* __restrict__ ecnt MAP_ARGS()) { \
     int tid = threadIdx.x & 31; \
     int o = blockIdx.x * MOE_IDB_WAVES + (int)(threadIdx.x >> 5); \
     int e = blockIdx.y; \
@@ -9343,8 +9364,8 @@ extern "C" __global__ void moe_gate_up_act_i8_idb_tile_##GU( \
     if (o >= nff || cnt <= 0) return; \
     const int* slots = bslot + eoff[e]; \
     float dsc = dsc_dev ? dsc_dev[e] : 1.0f; \
-    const unsigned char* gate_w = gate_base + (long)e * gate_bstride; \
-    const unsigned char* up_w = fused ? gate_w + fused_up_half_boff : up_base + (long)e * up_bstride; \
+    const unsigned char* gate_w = gate_base + (long)INDEX(gate_map, e) * gate_bstride; \
+    const unsigned char* up_w = fused ? gate_w + fused_up_half_boff : up_base + (long)INDEX(up_map, e) * up_bstride; \
     int nb = ne >> 5; \
     int i = 0; \
     for (; i + MOE_IDB_TILE <= cnt; i += MOE_IDB_TILE) { \
@@ -9384,6 +9405,9 @@ extern "C" __global__ void moe_gate_up_act_i8_idb_tile_##GU( \
 }
 #define IDB_TILE_Q4K i8acc_tile_k45<MOE_IDB_TILE, false>
 #define IDB_TILE_Q5K i8acc_tile_k45<MOE_IDB_TILE, true>
+#define GEN_MOE_GATE_UP_IDB_TILE(GU, ACC) \
+    GEN_MOE_GATE_UP_IDB_TILE_IMPL(GU, (ACC), moe_gate_up_act_i8_idb_tile_##GU, EXPERT_RESIDENT_ARGS, EXPERT_RESIDENT_INDEX) \
+    GEN_MOE_GATE_UP_IDB_TILE_IMPL(GU, (ACC), moe_gate_up_act_i8_idb_tile_paged_##GU, EXPERT_PAGED_GU_ARGS, EXPERT_PAGED_INDEX)
 GEN_MOE_GATE_UP_IDB_TILE(q4k, IDB_TILE_Q4K)
 GEN_MOE_GATE_UP_IDB_TILE(q5k, IDB_TILE_Q5K)
 #define IDB_TILE_IQ2S i8acc_tile_grid<MOE_IDB_TILE, wdec_iq2s>
@@ -9395,19 +9419,19 @@ GEN_MOE_GATE_UP_IDB_TILE(iq4xs, i8acc_tile_iq4xs<MOE_IDB_TILE>)
 #undef IDB_TILE_IQ3S
 #undef IDB_TILE_Q4K
 
-#define GEN_MOE_DOWN_IDB_TILE(DN, ACC) \
-extern "C" __global__ void moe_down_i8_idb_tile_##DN( \
+#define GEN_MOE_DOWN_IDB_TILE_IMPL(DN, ACC, NAME, MAP_ARGS, INDEX) \
+extern "C" __global__ void NAME( \
     const signed char* __restrict__ hq, const float* __restrict__ hs, \
     const unsigned char* __restrict__ down_base, float* __restrict__ y, \
     int ne, int nff, long down_bstride, \
-    const int* __restrict__ bslot, const int* __restrict__ eoff, const int* __restrict__ ecnt) { \
+    const int* __restrict__ bslot, const int* __restrict__ eoff, const int* __restrict__ ecnt MAP_ARGS()) { \
     int tid = threadIdx.x & 31; \
     int d = blockIdx.x * MOE_IDB_WAVES + (int)(threadIdx.x >> 5); \
     int e = blockIdx.y; \
     int cnt = ecnt[e]; \
     if (d >= ne || cnt <= 0) return; \
     const int* slots = bslot + eoff[e]; \
-    const unsigned char* down_w = down_base + (long)e * down_bstride; \
+    const unsigned char* down_w = down_base + (long)INDEX(down_map, e) * down_bstride; \
     int nb = nff >> 5; \
     int i = 0; \
     for (; i + MOE_IDB_TILE <= cnt; i += MOE_IDB_TILE) { \
@@ -9435,6 +9459,9 @@ extern "C" __global__ void moe_down_i8_idb_tile_##DN( \
         if (tid == 0) y[(long)slot * ne + d] = out; \
     } \
 }
+#define GEN_MOE_DOWN_IDB_TILE(DN, ACC) \
+    GEN_MOE_DOWN_IDB_TILE_IMPL(DN, (ACC), moe_down_i8_idb_tile_##DN, EXPERT_RESIDENT_ARGS, EXPERT_RESIDENT_INDEX) \
+    GEN_MOE_DOWN_IDB_TILE_IMPL(DN, (ACC), moe_down_i8_idb_tile_paged_##DN, EXPERT_PAGED_DN_ARGS, EXPERT_PAGED_INDEX)
 GEN_MOE_DOWN_IDB_TILE(q5k, IDB_TILE_Q5K)
 GEN_MOE_DOWN_IDB_TILE(q6k, i8acc_tile_q6k<MOE_IDB_TILE>)
 GEN_MOE_DOWN_IDB_TILE(iq4nl, i8acc_tile_iq4nl<MOE_IDB_TILE>)

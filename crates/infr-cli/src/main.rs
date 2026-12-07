@@ -4804,7 +4804,13 @@ fn cmd_bench_rocm(
         metadata["hardware"]["gpu"]["name"] = caps.name.into();
         metadata["hardware"]["gpu"]["unified_memory"] = caps.unified_memory.into();
         let shape = metal_bench_shape(n_prompt, n_gen, depth, pg);
-        let mut sess = model.backend_session(Box::new(rocm), shape.max_ctx)?;
+        // Include the configured context's KV allocation in tiered-memory benchmarks.
+        let tiered_ctx = cfg.device.ctx.filter(|_| cfg.device.vram_budget.is_some());
+        let max_ctx = tiered_ctx.map_or(shape.max_ctx, |size| {
+            let configured = size.resolve(model.config().n_ctx_train as u64) as usize;
+            configured.max(shape.max_ctx)
+        });
+        let mut sess = model.backend_session(Box::new(rocm), max_ctx)?;
         let warm_tokens: Vec<u32> = (0..8).map(|i| (i % 100) as u32).collect();
         let _ = model.benchmark_backend_ids(&mut sess, &warm_tokens, 2, None)?;
         sess.reset();

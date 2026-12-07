@@ -351,6 +351,13 @@ impl RocmMoePager {
         Ok(())
     }
 
+    pub(crate) fn cpu_fallback_bytes(&self) -> u64 {
+        self.pools
+            .iter()
+            .map(|p| p.pager.stats().misses * p.slot_bytes as u64)
+            .sum()
+    }
+
     /// `INFR_PAGER_STATS=1`: print each pool's hit/miss/eviction counters. Called after
     /// generation finishes.
     pub fn print_stats_if_enabled(&self) {
@@ -361,7 +368,7 @@ impl RocmMoePager {
             let s: PagerStats = p.pager.stats();
             eprintln!(
                 "[rocm moe pager] {}/{:.1}MB: hits={} misses={} evictions={} hit_rate={:.3} \
-                 slots={}",
+                 slots={} gpu_self_service_bytes=0 cpu_fallback_bytes={}",
                 p.role.name(),
                 p.slot_bytes as f64 / 1e6,
                 s.hits,
@@ -369,6 +376,7 @@ impl RocmMoePager {
                 s.evictions,
                 s.hit_rate(),
                 p.n_slots,
+                s.misses * p.slot_bytes as u64,
             );
         }
     }
