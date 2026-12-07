@@ -8465,7 +8465,8 @@ fn deepseek_group_a_engram_mask_matches_cpu() {
 fn deepseek_group_a_weightless_qknorm_backward_rope_matches_cpu() {
     let gpu = RocmBackend::new(0).expect("initialize ROCm DeepSeek parity backend");
     let cpu = infr_cpu::CpuBackend::new();
-    let (rows, heads, width, rotary) = (3u32, 2u32, 12u32, 8u32);
+    // Span several workgroups with a partial head group on the right.
+    let (rows, heads, width, rotary) = (3u32, 13u32, 12u32, 8u32);
     let n = (rows * heads * width) as usize;
     for neox in [false, true] {
         let mut g = Graph::new();

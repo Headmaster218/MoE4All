@@ -3266,51 +3266,48 @@ fn run_op(
             } else {
                 n_head as usize * head_dim as usize
             };
-            if dst == x {
-                let rope_args = args![
-                    arg_ptr(bx_ptr),
-                    arg_ptr(bp_ptr),
-                    arg_ptr(ff_ptr),
-                    arg_i32(rows as i32),
-                    arg_i32(n_head as i32),
-                    arg_i32(head_dim as i32),
-                    arg_i32(rope_dim as i32),
-                    arg_f32(theta),
-                    arg_i32(x_stride as i32),
-                    arg_i32(neox as i32),
-                    arg_i32(backward as i32),
-                ];
-                dispatch_1d(pipelines, ctx.stream, "rope", rows, 256, rope_args)?;
+            let copied = if dst == x {
+                None
             } else {
-                // Copy the FULL (possibly strided) source so both the pass-through dims and the
-                // inter-row gaps survive, then rotate in place. A packed input (x_stride == 0)
-                // allocs the natural rows*n_head*head_dim; a strided view needs rows*stride so the
-                // kernel's off = row*stride + h*head_dim stays in bounds for every row.
-                // F5 PARTIAL WRITE — stays calloc. The clone below copies `min(dd.len, src.len)`
-                // bytes, so a source shorter than `rows * stride_elems` leaves a tail the `rope`
-                // dispatch does not write either (it only touches `[0, rope_dim)` of each head).
+                // Preserve the unrotated dimensions and the gaps in a strided row.
                 let dd = ctx.zero_dev(rows as usize * stride_elems);
-                unsafe {
-                    ffi::hipMemcpyAsync(
-                        dd.ptr, bx_ptr,
-                        dd.len.min(ctx.dev[x.0 as usize].as_ref().unwrap().len),
-                        ffi::HIP_MEMCPY_DEVICE_TO_DEVICE, ctx.stream,
-                    );
+                let src = ctx.dev[x.0 as usize].as_ref().unwrap();
+                let bytes = dd.len.min(src.len);
+                if bytes > 0 {
+                    let rc = unsafe {
+                        ffi::hipMemcpyAsync(
+                            dd.ptr, bx_ptr, bytes, ffi::HIP_MEMCPY_DEVICE_TO_DEVICE, ctx.stream,
+                        )
+                    };
+                    if rc != HIP_SUCCESS {
+                        return Err(be(format!("hipMemcpyAsync Rope D2D: rc={rc}")));
+                    }
                 }
-                let dst_args = args![
-                    arg_ptr(dd.ptr),
-                    arg_ptr(bp_ptr),
-                    arg_ptr(ff_ptr),
-                    arg_i32(rows as i32),
-                    arg_i32(n_head as i32),
-                    arg_i32(head_dim as i32),
-                    arg_i32(rope_dim as i32),
-                    arg_f32(theta),
-                    arg_i32(x_stride as i32),
-                    arg_i32(neox as i32),
-                    arg_i32(backward as i32),
-                ];
-                dispatch_1d(pipelines, ctx.stream, "rope", rows, 256, dst_args)?;
+                Some(dd)
+            };
+            if rows != 0 && n_head != 0 && rope_dim >= 2 {
+                dispatch_grid(
+                    pipelines,
+                    ctx.stream,
+                    "rope",
+                    rows,
+                    n_head.div_ceil(4),
+                    128,
+                    args![
+                        arg_ptr(copied.as_ref().map_or(bx_ptr, |dd| dd.ptr)),
+                        arg_ptr(bp_ptr),
+                        arg_ptr(ff_ptr),
+                        arg_i32(n_head as i32),
+                        arg_i32(head_dim as i32),
+                        arg_i32(rope_dim as i32),
+                        arg_f32(theta),
+                        arg_i32(x_stride as i32),
+                        arg_i32(neox as i32),
+                        arg_i32(backward as i32),
+                    ],
+                )?;
+            }
+            if let Some(dd) = copied {
                 ctx.dev[dst.0 as usize] = Some(dd);
             }
         }
