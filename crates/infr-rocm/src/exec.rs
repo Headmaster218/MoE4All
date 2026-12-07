@@ -1615,7 +1615,10 @@ impl<'a> ExecCtx<'a> {
         let tmp = self.pool_buf(slen.max(1), false);
         if slen > 0 {
             unsafe {
-                ffi::hipMemcpyDtoD(tmp.ptr, sptr, slen);
+                ffi::hipMemcpyAsync(
+                    tmp.ptr, sptr, slen,
+                    ffi::HIP_MEMCPY_DEVICE_TO_DEVICE, self.stream,
+                );
             }
         }
         Some(tmp)
@@ -1865,24 +1868,31 @@ pub fn execute_graph(
         },
     )?;
 
-    // Barrier all queued op work before the writeback: the writeback `hipMemcpyDtoD` runs on the
-    // NULL stream, which is NOT ordered against our non-default work stream, so it must observe a
-    // completed stream first.
-    unsafe { ffi::hipStreamSynchronize(stream) };
-    // P1: the events are all retired now, so this is a pure host-side read of their timestamps.
-    if let Some(p) = prof.take() {
-        p.flush();
+    let has_host_vals = ctx.vals.iter().any(|v| v.is_some());
+    if prof.is_some() || has_host_vals {
+        unsafe { ffi::hipStreamSynchronize(stream) };
+        if let Some(p) = prof.take() {
+            p.flush();
+        }
     }
-    // Outputs + mutated f32 Inputs; the in-place KV caches are already current in their bound
-    // buffers (shared predicate — `infr_core::exec::writes_back`, same set cpu/metal copy back).
     for id in infr_core::exec::write_back_targets(g) {
         let i = id.0 as usize;
         if let Some(b) = bindings.get(id) {
             let dst = rocm_buf(b);
             if let Some(ref dev_buf) = ctx.dev[i] {
-                if dev_buf.len > 0 {
-                    unsafe {
-                        ffi::hipMemcpyDtoD(dst.ptr, dev_buf.ptr, dev_buf.len.min(dst.len));
+                let n = dev_buf.len.min(dst.len);
+                if n > 0 && dev_buf.ptr != dst.ptr {
+                    let rc = unsafe {
+                        ffi::hipMemcpyAsync(
+                            dst.ptr,
+                            dev_buf.ptr,
+                            n,
+                            ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                            stream,
+                        )
+                    };
+                    if rc != HIP_SUCCESS {
+                        return Err(be(format!("hipMemcpyAsync writeback: rc={rc}")));
                     }
                 }
             } else if let Some(ref vals) = ctx.vals[i] {
@@ -3179,10 +3189,10 @@ fn run_op(
                 // dispatch does not write either (it only touches `[0, rope_dim)` of each head).
                 let dd = ctx.zero_dev(rows as usize * stride_elems);
                 unsafe {
-                    ffi::hipMemcpyDtoD(
-                        dd.ptr,
-                        bx_ptr,
+                    ffi::hipMemcpyAsync(
+                        dd.ptr, bx_ptr,
                         dd.len.min(ctx.dev[x.0 as usize].as_ref().unwrap().len),
+                        ffi::HIP_MEMCPY_DEVICE_TO_DEVICE, ctx.stream,
                     );
                 }
                 let dst_args = args![
