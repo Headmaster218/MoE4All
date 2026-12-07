@@ -11839,7 +11839,8 @@ impl<'a> Recorder<'a> {
                 "qsa_attention_batch_q8_seg_gqa12",
                 crate::gemm::qsa_attention_batch_q8_seg_gqa12_spv(),
             ),
-            // Default: TILE_KEYS=8 + QK_LANE8. The earlier ladder was measured on the 150k prefill
+            // Default: TILE_KEYS=16 + QK_LANE8 + fused packed P*V. The earlier ladder was measured
+            // on the 150k prefill
             // of Qwen4-35B-A3B (RX 7900 XTX): 2579.0 t/s at the original 32-key/no-pack kernel,
             // 2709.0 with pack4, 2805.5 with 8 keys, 2848.4 with both (+10.4%) — the tile shrink
             // was the bigger half, because 26 KiB -> 14 KiB of LDS lifts the CU from 4 to ~8
@@ -11848,6 +11849,12 @@ impl<'a> Recorder<'a> {
             // exchanges per four keys where pack4 spends one vec4 subgroupAdd (four five-level
             // trees) on the same four. Measured at pp4096 @ d262144: 25.3 -> 24.4 ms per call,
             // 2073 -> 2226 t/s. `INFR_QSA_FLASH` replays any earlier rung for A/B.
+            //
+            // The P*V half then got its own pass (pp4096 @ d262144, per call): the packed-pair arm
+            // read one 32-bit LDS word per two dims and fed a packed f16 FMA, 24.4 -> 23.1 ms; the
+            // fused arm then gave each lane TWO query rows so one V read fed both and the online
+            // state moved into registers (dropping the 8 KiB output_state slab), 23.1 -> 15.6 ms at
+            // 8 keys and 14.3 ms at 16 keys — the shipped arm. `l8f` replays the 8-key fused arm.
             (true, true, true, 8, true, _, _) => match std::env::var("INFR_QSA_FLASH").as_deref() {
                 Ok("base") => (
                     "qsa_attention_batch_q8_seg_gqa8_flash",
@@ -11873,9 +11880,19 @@ impl<'a> Recorder<'a> {
                     "qsa_attention_batch_q8_seg_gqa8_flash_p4_t8",
                     crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_p4_t8_spv(),
                 ),
-                _ => (
+                // Replay rungs: `l8` is the previous default (8 keys, per-query scalar P*V),
+                // `l8f` the fused arm at 8 keys. The shipped arm is the fused one at 16 keys.
+                Ok("l8") => (
                     "qsa_attention_batch_q8_seg_gqa8_flash_t8_l8",
                     crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_t8_l8_spv(),
+                ),
+                Ok("l8f") => (
+                    "qsa_attention_batch_q8_seg_gqa8_flash_t8_l8f",
+                    crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_t8_l8f_spv(),
+                ),
+                _ => (
+                    "qsa_attention_batch_q8_seg_gqa8_flash_t16_l8f",
+                    crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_t16_l8f_spv(),
                 ),
             },
             (true, true, true, 8, false, _, _) => (

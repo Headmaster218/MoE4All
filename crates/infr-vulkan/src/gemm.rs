@@ -3990,6 +3990,14 @@ qsa_spv!(
     "qsa_attention_batch_q8_seg_gqa8_flash_t8_l8"
 );
 qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_t8_l8f_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_t8_l8f"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_t16_l8f_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_t16_l8f"
+);
+qsa_spv!(
     qsa_attention_batch_q8_seg_gqa12_flash_cm_qk_spv,
     "qsa_attention_batch_q8_seg_gqa12_flash_cm_qk"
 );

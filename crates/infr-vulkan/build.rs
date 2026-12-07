@@ -1164,6 +1164,30 @@ fn main() {
             &["-DGQA_HEADS=8", "-DQK_LANE8", "-DTILE_KEYS=8u"],
         ),
         (
+            // Packed P*V with the two query rows of a subgroup fused: one V read feeds both.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_t8_l8f",
+            &[
+                "-DGQA_HEADS=8",
+                "-DQK_LANE8",
+                "-DTILE_KEYS=8u",
+                "-DPV_PACK2",
+                "-DPV_FUSED"
+            ],
+        ),
+        (
+            // Fused P*V at a taller tile: same bytes per key, half (or a quarter) the barriers.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_t16_l8f",
+            &[
+                "-DGQA_HEADS=8",
+                "-DQK_LANE8",
+                "-DTILE_KEYS=16u",
+                "-DPV_PACK2",
+                "-DPV_FUSED"
+            ],
+        ),
+        (
             "qsa_attention_batch_gqa12_flash",
             "qsa_attention_batch_q8_seg_gqa12_flash_cm_qk",
             &["-DCOOP_QK"],
