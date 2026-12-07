@@ -4383,6 +4383,14 @@ qsa_spv!(
     indexed_cache_attention_split8_gqa2_spv,
     "indexed_cache_attention_split8_gqa2"
 );
+qsa_spv!(
+    indexed_cache_attention_portable_spv,
+    "indexed_cache_attention_portable"
+);
+qsa_spv!(
+    indexed_cache_attention_split8_portable_spv,
+    "indexed_cache_attention_split8_portable"
+);
 qsa_spv!(indexed_cache_combine_spv, "indexed_cache_combine");
 
 qsa_spv!(qsa_attention_batch_kq8_spv, "qsa_attention_batch_kq8");

@@ -1266,6 +1266,16 @@ fn main() {
             "indexed_cache_attention_split8_gqa2",
             &["-DCSA_CACHE", "-DCSA_SPLITS=8", "-DGQA_HEADS=2"],
         ),
+        (
+            "indexed_cache_attention_portable",
+            "indexed_cache_attention_portable",
+            &[],
+        ),
+        (
+            "indexed_cache_attention_portable",
+            "indexed_cache_attention_split8_portable",
+            &["-DCSA_SPLITS=8"],
+        ),
         ("indexed_cache_combine", "indexed_cache_combine", &[]),
         ("qsa_prepare", "qsa_prepare", &[]),
         ("qsa_prepare", "qsa_prepare_mrope", &["-DQSA_MROPE"]),

@@ -1,0 +1,159 @@
+#version 460
+// Correctness-first indexed sparse attention for arbitrary subgroup widths.
+// One workgroup owns one (query row, head) or one split8 slice, reduces QK in LDS,
+// and keeps the 4 components per lane (512 total dims across 128 lanes) in registers.
+#ifndef CSA_SPLITS
+#define CSA_SPLITS 1
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint kv_len;
+    uint n_head;
+    uint n_kv;
+    uint head_dim;
+    uint top_blocks;
+    uint ratio;
+    float scale;
+    uint kcap;
+    uint vcap;
+    uint segment_shift;
+} pc;
+
+layout(binding = 0) readonly buffer QB { uint q[]; };
+layout(binding = 1) readonly buffer KB { uint k[]; };
+layout(binding = 2) readonly buffer VB { uint v[]; };
+layout(binding = 3) readonly buffer IB { uint indices[]; };
+layout(binding = 4) readonly buffer RC { uint current_raw[]; };
+layout(binding = 5) readonly buffer SK { float sinks[]; };
+layout(binding = 6) readonly buffer PB { uint positions[]; };
+layout(binding = 7) writeonly buffer DB { float dst[]; };
+
+shared float dot_parts[128];
+shared float previous_scale;
+shared float value_scale;
+shared float state_sum;
+shared float state_max;
+
+float qread(uint i) {
+    uint w = q[i >> 1u];
+    uint h = (i & 1u) == 0u ? w & 0xffffu : w >> 16u;
+    return unpackHalf2x16(h).x;
+}
+
+uint cache_byte(uint kind, uint off) {
+    uint packed = kind == 0u ? k[off / 4u] : (kind == 1u ? current_raw[off / 4u] : v[off / 4u]);
+    return (packed >> (8u * (off % 4u))) & 255u;
+}
+
+float cache_e4(uint code) {
+    uint mag = code & 127u, e = mag >> 3u, m = mag & 7u;
+    float value = e == 0u ? float(m) * exp2(-9.0) : (1.0 + float(m) * 0.125) * exp2(float(int(e) - 7));
+    return (code & 128u) != 0u ? -value : value;
+}
+
+float selected_value(uint query_row, uint logical, uint raw_live, uint dimension) {
+    uint base_pos = positions[0], visible = base_pos + query_row + 1u;
+    if (logical < raw_live) {
+        uint source = visible - raw_live + logical;
+        uint kind = source >= base_pos ? 1u : 0u;
+        uint row = kind == 1u ? source - base_pos : source % pc.kcap;
+        uint base = row * 528u;
+        uint code = cache_byte(kind, base + dimension);
+        uint scale = cache_byte(kind, base + 512u + dimension / 32u);
+        return cache_e4(code) * exp2(float(int(scale) - 127));
+    }
+    uint source = pc.segment_shift != 0u ? logical - raw_live : indices[query_row * pc.top_blocks + logical - raw_live];
+    uint base = pc.vcap + source * 288u;
+    uint packed = cache_byte(2u, base + dimension / 2u);
+    uint code = (dimension % 2u) == 0u ? packed & 15u : packed >> 4u;
+    const float levels[8] = float[8](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
+    float value = levels[code & 7u] * ((code & 8u) != 0u ? -1.0 : 1.0);
+    return value * cache_e4(cache_byte(2u, base + 256u + dimension / 16u));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint job = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint split = job % uint(CSA_SPLITS);
+    job /= uint(CSA_SPLITS);
+    uint row = job / pc.n_head;
+    uint head = job - row * pc.n_head;
+    if (row >= pc.rows || pc.head_dim != 512u) { return; }
+
+    uint visible = positions[0] + row + 1u;
+    uint raw_live = min(visible, pc.kcap);
+    uint complete = pc.ratio == 0u ? 0u : visible / pc.ratio;
+    uint selected = min(pc.top_blocks, complete);
+    uint keys = raw_live + selected;
+    uint qbase = (row * pc.n_head + head) * pc.head_dim;
+
+    float qv[4];
+    float accum[4];
+    for (uint c = 0u; c < 4u; ++c) {
+        uint d = lane + c * 128u;
+        qv[c] = qread(qbase + d);
+        accum[c] = 0.0;
+    }
+
+    if (lane == 0u) {
+        state_max = sinks[head];
+        state_sum = split == 0u ? 1.0 : 0.0;
+    }
+    barrier();
+
+    for (uint logical = split; logical < keys; logical += uint(CSA_SPLITS)) {
+        if (logical >= raw_live) {
+            uint index = pc.segment_shift != 0u ? logical - raw_live : indices[row * pc.top_blocks + logical - raw_live];
+            if (index >= complete) { continue; }
+        }
+        float cache_values[4];
+        float part = 0.0;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint d = lane + c * 128u;
+            float key = selected_value(row, logical, raw_live, d);
+            cache_values[c] = key;
+            part += qv[c] * key;
+        }
+        dot_parts[lane] = part;
+        barrier();
+        for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { dot_parts[lane] += dot_parts[lane + stride]; }
+            barrier();
+        }
+        if (lane == 0u) {
+            float score = dot_parts[0] * pc.scale;
+            float next_max = max(state_max, score);
+            previous_scale = score > state_max
+                ? (state_sum == 0.0 ? 0.0 : exp(state_max - score))
+                : 1.0;
+            value_scale = score > state_max ? 1.0 : exp(score - state_max);
+            state_sum = state_sum * previous_scale + value_scale;
+            state_max = next_max;
+        }
+        barrier();
+        for (uint c = 0u; c < 4u; ++c) {
+            accum[c] = accum[c] * previous_scale + value_scale * cache_values[c];
+        }
+        barrier();
+    }
+
+#if CSA_SPLITS > 1
+    uint out_base = ((row * pc.n_head + head) * uint(CSA_SPLITS) + split) * (pc.head_dim + 2u);
+    if (lane == 0u) {
+        dst[out_base] = state_max;
+        dst[out_base + 1u] = state_sum;
+    }
+    out_base += 2u;
+    for (uint c = 0u; c < 4u; ++c) {
+        dst[out_base + lane + c * 128u] = accum[c];
+    }
+#else
+    uint out_base = (row * pc.n_head + head) * pc.head_dim;
+    for (uint c = 0u; c < 4u; ++c) {
+        dst[out_base + lane + c * 128u] = accum[c] / state_sum;
+    }
+#endif
+}

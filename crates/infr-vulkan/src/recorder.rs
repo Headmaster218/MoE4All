@@ -12766,24 +12766,44 @@ impl<'a> Recorder<'a> {
         ordered: bool,
         partials: Option<(&dyn Buffer, bool)>,
     ) {
-        let (name, spv, groups) = match partials {
-            Some((_, true)) => (
-                "indexed_cache_attention_split8_gqa2",
-                crate::gemm::indexed_cache_attention_split8_gqa2_spv(),
-                2,
-            ),
-            Some((_, false)) => (
-                "indexed_cache_attention_split8",
-                crate::gemm::indexed_cache_attention_split8_spv(),
-                1,
-            ),
-            None => (
-                "indexed_cache_attention",
-                crate::gemm::indexed_cache_attention_spv(),
-                1,
-            ),
+        let portable = self.portable_subgroup_reductions();
+        let (name, spv, groups) = if portable {
+            match partials {
+                Some(_) => (
+                    "indexed_cache_attention_split8_portable",
+                    crate::gemm::indexed_cache_attention_split8_portable_spv(),
+                    1,
+                ),
+                None => (
+                    "indexed_cache_attention_portable",
+                    crate::gemm::indexed_cache_attention_portable_spv(),
+                    1,
+                ),
+            }
+        } else {
+            match partials {
+                Some((_, true)) => (
+                    "indexed_cache_attention_split8_gqa2",
+                    crate::gemm::indexed_cache_attention_split8_gqa2_spv(),
+                    2,
+                ),
+                Some((_, false)) => (
+                    "indexed_cache_attention_split8",
+                    crate::gemm::indexed_cache_attention_split8_spv(),
+                    1,
+                ),
+                None => (
+                    "indexed_cache_attention",
+                    crate::gemm::indexed_cache_attention_spv(),
+                    1,
+                ),
+            }
         };
-        let kernel = self.kernel_sg(name, spv, 8, 44, 32);
+        let kernel = if portable {
+            self.kernel(name, spv, 8, 44)
+        } else {
+            self.kernel_sg(name, spv, 8, 44, 32)
+        };
         assert!(
             heads.is_multiple_of(groups),
             "indexed attention head grouping"
