@@ -8950,6 +8950,242 @@ GEN_MOE_DOWN_IDB(tq20)
 GEN_MOE_DOWN_IDB(q20)
 GEN_MOE_DOWN_IDB(mxfp4)
 GEN_MOE_DOWN_IDB(nvfp4)
+template<int T, int N, bool Affine>
+__device__ __forceinline__ void i8acc_tile_dot(
+    const signed char* const* qx, const float* const* xs, int blk, int half,
+    const unsigned int (&w)[N], float scale, float offset, float* sums) {
+    #pragma unroll
+    for (int t = 0; t < T; t++) {
+        const int4* x = (const int4*)(qx[t] + blk * 32 + half * 16);
+        int v[N];
+        #pragma unroll
+        for (int j = 0; j < N / 4; j++) {
+            int4 word = x[j];
+            v[4*j] = word.x; v[4*j+1] = word.y;
+            v[4*j+2] = word.z; v[4*j+3] = word.w;
+        }
+        int dot = 0, sum = 0;
+        #pragma unroll
+        for (int k = 0; k < N; k++) {
+            dot = idot4(v[k], (int)w[k], dot);
+            if (Affine) sum = idot4(v[k], 0x01010101, sum);
+        }
+        float sx = xs[t][blk];
+        if (Affine) sums[t] += scale * sx * (float)dot + offset * sx * (float)sum;
+        else sums[t] += scale * sx * (float)dot;
+    }
+}
+
+// Q4_K and Q5_K share the low nibbles and the scale/minimum header.
+template<int T, bool Q5>
+__device__ __forceinline__ void i8acc_tile_k45(
+    const signed char* const* qx, const float* const* xs,
+    const unsigned char* w, int o, int nb, int tid, float* sums) {
+    for (int blk = tid; blk < nb; blk += 32) {
+        long super = (long)o * (nb >> 3) + (blk >> 3);
+        const uint4* b = (const uint4*)(w + super * (Q5 ? 176 : 144));
+        int s = blk & 7;
+        uint4 hdr = b[0];
+        int sc, mm;
+        k4q(hdr, s, &sc, &mm);
+        const uint4* qq = b + (Q5 ? 3 : 1) + (s >> 1) * 2;
+        uint4 lo = qq[0], hi = qq[1];
+        const unsigned int shift = (s & 1) * 4;
+        unsigned int words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+        if (Q5) {
+            uint4 hlo = b[1], hhi = b[2];
+            unsigned int high[8] = {hlo.x, hlo.y, hlo.z, hlo.w, hhi.x, hhi.y, hhi.z, hhi.w};
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {
+                words[j] = ((words[j] >> shift) & 0x0F0F0F0Fu)
+                         | (((high[j] >> s) & 0x01010101u) << 4);
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; j++) words[j] = (words[j] >> shift) & 0x0F0F0F0Fu;
+        }
+        i8acc_tile_dot<T, 8, true>(
+            qx, xs, blk, 0, words, f16q_lo(hdr.x) * (float)sc, f16q_hi(hdr.x) * (float)(-mm), sums);
+    }
+}
+
+template<int T>
+__device__ __forceinline__ void i8acc_tile_q6k(
+    const signed char* const* qx, const float* const* xs,
+    const unsigned char* w, int o, int nb, int tid, float* sums) {
+    for (int blk = tid; blk < nb; blk += 32) {
+        long super = (long)o * (nb >> 3) + (blk >> 3);
+        int w32 = blk & 7;
+        const unsigned char* b = w + super * 210;
+        const signed char* scales = (const signed char*)(b + 192);
+        float d = rf16b(b + 208);
+        int half = w32 >> 2;
+        int region = w32 & 3;
+        unsigned int qlshift = (region >> 1) * 4;
+        unsigned int qhshift = region * 2;
+        // Q6_K blocks are only two-byte aligned.
+        unsigned int ql[8], qh[8];
+        __builtin_memcpy(ql, b + half * 64 + (region & 1) * 32, 32);
+        __builtin_memcpy(qh, b + 128 + half * 32, 32);
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            int sc = (int)scales[w32 * 2 + h];
+            unsigned int words[4];
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                unsigned int lo = ql[4*h+j], hi = qh[4*h+j];
+                words[j] = ((lo >> qlshift) & 0x0F0F0F0Fu)
+                         | (((hi >> qhshift) & 0x03030303u) << 4);
+            }
+            i8acc_tile_dot<T, 4, true>(qx, xs, blk, h, words, d * (float)sc, d * (float)(-32 * sc), sums);
+        }
+    }
+}
+
+template<int T>
+__device__ __forceinline__ void i8acc_tile_iq4xs(
+    const signed char* const* qx, const float* const* xs,
+    const unsigned char* w, int o, int nb, int tid, float* sums) {
+    for (int blk = tid; blk < nb; blk += 32) {
+        long super = (long)o * (nb >> 3) + (blk >> 3);
+        int ib = blk & 7;
+        const unsigned char* b = w + super * 136;
+        unsigned int scales_h = (unsigned int)b[2] | ((unsigned int)b[3] << 8);
+        int lo = (b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0x0F;
+        int hi = (int)((scales_h >> (2 * ib)) & 3u);
+        float scale = rf16b(b) * (float)((lo | (hi << 4)) - 32);
+        const unsigned char* qs = b + 8 + 16 * ib;
+        unsigned int words[8] = {};
+        #pragma unroll
+        for (int j = 0; j < 16; j++) {
+            words[j / 4]     |= (unsigned int)(unsigned char)kv_iq4nl(qs[j] & 0x0F) << ((j & 3) * 8);
+            words[j / 4 + 4] |= (unsigned int)(unsigned char)kv_iq4nl(qs[j] >> 4) << ((j & 3) * 8);
+        }
+        i8acc_tile_dot<T, 8, false>(qx, xs, blk, 0, words, scale, 0.0f, sums);
+    }
+}
+
+__device__ __forceinline__ float moe_idb_activate(
+    float g, float u, float weight, float dsc, int act_type, int weight_before) {
+    float wg = weight_before ? weight : 1.0f;
+    float wo = weight_before ? 1.0f : weight;
+    g *= wg;
+    u *= wg;
+    float a;
+    if (act_type == 0) { a = g / (1.0f + expf(-g)); }
+    else if (act_type == 1) { float x3 = g * g * g; a = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * x3))); }
+    else { a = 1.0f / (1.0f + expf(-g)); }
+    return a * u * wo * dsc;
+}
+
+// A 32-lane subgroup still owns one output row. For each four-slot tile, every lane
+// unpacks its weight blocks once and keeps one accumulator per slot in registers.
+#define MOE_IDB_TILE 4
+#define GEN_MOE_GATE_UP_IDB_TILE(GU, ACC) \
+extern "C" __global__ void moe_gate_up_act_i8_idb_tile_##GU( \
+    const signed char* __restrict__ qx, const float* __restrict__ xs, \
+    const unsigned char* __restrict__ gate_base, const unsigned char* __restrict__ up_base, \
+    float* __restrict__ h_out, \
+    int ne, int nff, int act_type, int weight_before, const float* __restrict__ dsc_dev, \
+    const float* __restrict__ route_wts, int n_used, \
+    long gate_bstride, long up_bstride, int fused, long fused_up_half_boff, \
+    const int* __restrict__ bslot, const int* __restrict__ eoff, const int* __restrict__ ecnt) { \
+    int tid = threadIdx.x & 31; \
+    int o = blockIdx.x * MOE_IDB_WAVES + (int)(threadIdx.x >> 5); \
+    int e = blockIdx.y; \
+    int cnt = ecnt[e]; \
+    if (o >= nff || cnt <= 0) return; \
+    const int* slots = bslot + eoff[e]; \
+    float dsc = dsc_dev ? dsc_dev[e] : 1.0f; \
+    const unsigned char* gate_w = gate_base + (long)e * gate_bstride; \
+    const unsigned char* up_w = fused ? gate_w + fused_up_half_boff : up_base + (long)e * up_bstride; \
+    int nb = ne >> 5; \
+    int i = 0; \
+    for (; i + MOE_IDB_TILE <= cnt; i += MOE_IDB_TILE) { \
+        int slot[MOE_IDB_TILE]; \
+        const signed char* x[MOE_IDB_TILE]; \
+        const float* s[MOE_IDB_TILE]; \
+        float g[MOE_IDB_TILE] = {}, u[MOE_IDB_TILE] = {}; \
+        _Pragma("unroll") \
+        for (int t = 0; t < MOE_IDB_TILE; t++) { \
+            slot[t] = slots[i + t]; \
+            int row = slot[t] / n_used; \
+            x[t] = qx + (long)row * ne; \
+            s[t] = xs + (long)row * nb; \
+        } \
+        ACC(x, s, gate_w, o, nb, tid, g); \
+        ACC(x, s, up_w, o, nb, tid, u); \
+        _Pragma("unroll") \
+        for (int t = 0; t < MOE_IDB_TILE; t++) { \
+            float gt = wave_sum32(g[t]), ut = wave_sum32(u[t]); \
+            if (tid == 0) { \
+                h_out[(long)slot[t] * nff + o] = moe_idb_activate( \
+                    gt, ut, route_wts[slot[t]], dsc, act_type, weight_before); \
+            } \
+        } \
+    } \
+    for (; i < cnt; i++) { \
+        int slot = slots[i], row = slot / n_used; \
+        const signed char* x = qx + (long)row * ne; \
+        const float* s = xs + (long)row * nb; \
+        float g = wave_sum32(i8acc_##GU(x, s, gate_w, o, nb, tid)); \
+        float u = wave_sum32(i8acc_##GU(x, s, up_w, o, nb, tid)); \
+        if (tid == 0) { \
+            h_out[(long)slot * nff + o] = moe_idb_activate( \
+                g, u, route_wts[slot], dsc, act_type, weight_before); \
+        } \
+    } \
+}
+#define IDB_TILE_Q4K i8acc_tile_k45<MOE_IDB_TILE, false>
+#define IDB_TILE_Q5K i8acc_tile_k45<MOE_IDB_TILE, true>
+GEN_MOE_GATE_UP_IDB_TILE(q4k, IDB_TILE_Q4K)
+GEN_MOE_GATE_UP_IDB_TILE(q5k, IDB_TILE_Q5K)
+GEN_MOE_GATE_UP_IDB_TILE(iq4xs, i8acc_tile_iq4xs<MOE_IDB_TILE>)
+#undef IDB_TILE_Q4K
+
+#define GEN_MOE_DOWN_IDB_TILE(DN, ACC) \
+extern "C" __global__ void moe_down_i8_idb_tile_##DN( \
+    const signed char* __restrict__ hq, const float* __restrict__ hs, \
+    const unsigned char* __restrict__ down_base, float* __restrict__ y, \
+    int ne, int nff, long down_bstride, \
+    const int* __restrict__ bslot, const int* __restrict__ eoff, const int* __restrict__ ecnt) { \
+    int tid = threadIdx.x & 31; \
+    int d = blockIdx.x * MOE_IDB_WAVES + (int)(threadIdx.x >> 5); \
+    int e = blockIdx.y; \
+    int cnt = ecnt[e]; \
+    if (d >= ne || cnt <= 0) return; \
+    const int* slots = bslot + eoff[e]; \
+    const unsigned char* down_w = down_base + (long)e * down_bstride; \
+    int nb = nff >> 5; \
+    int i = 0; \
+    for (; i + MOE_IDB_TILE <= cnt; i += MOE_IDB_TILE) { \
+        int slot[MOE_IDB_TILE]; \
+        const signed char* x[MOE_IDB_TILE]; \
+        const float* s[MOE_IDB_TILE]; \
+        float acc[MOE_IDB_TILE] = {}; \
+        _Pragma("unroll") \
+        for (int t = 0; t < MOE_IDB_TILE; t++) { \
+            slot[t] = slots[i + t]; \
+            x[t] = hq + (long)slot[t] * nff; \
+            s[t] = hs + (long)slot[t] * nb; \
+        } \
+        ACC(x, s, down_w, d, nb, tid, acc); \
+        _Pragma("unroll") \
+        for (int t = 0; t < MOE_IDB_TILE; t++) { \
+            float out = wave_sum32(acc[t]); \
+            if (tid == 0) y[(long)slot[t] * ne + d] = out; \
+        } \
+    } \
+    for (; i < cnt; i++) { \
+        int slot = slots[i]; \
+        float out = wave_sum32(i8acc_##DN( \
+            hq + (long)slot * nff, hs + (long)slot * nb, down_w, d, nb, tid)); \
+        if (tid == 0) y[(long)slot * ne + d] = out; \
+    } \
+}
+GEN_MOE_DOWN_IDB_TILE(q5k, IDB_TILE_Q5K)
+GEN_MOE_DOWN_IDB_TILE(q6k, i8acc_tile_q6k<MOE_IDB_TILE>)
+#undef IDB_TILE_Q5K
 "#;
 
 const MOE_MMQ_Q4K: &str = r#"
@@ -11433,6 +11669,7 @@ fn module_cache(device: c_int, src: &str, rocm: &crate::config::RocmCfg) -> Kern
 
 /// Compiled HIP module + kernel-function cache.
 pub struct Pipelines {
+    pub(crate) gfx942: bool,
     module: ffi::hipModule_t,
     /// Kernel name → function handle (lazily fetched).
     cache: Mutex<HashMap<&'static str, ffi::hipFunction_t>>,
@@ -11458,14 +11695,15 @@ impl Pipelines {
     // The active device is already selected via `hipSetDevice` before `build`, and hiprtc targets
     // that arch via the auto-detect below; `device` is used to KEY the cache.
     pub fn build(device: c_int, rocm: &crate::config::RocmCfg) -> Result<Self> {
-        let include_wmma =
-            crate::backend::arch_supports_wmma(&crate::backend::device_arch_name(device));
+        let arch = crate::backend::device_arch_name(device);
+        let include_wmma = crate::backend::arch_supports_wmma(&arch);
+        let gfx942 = arch.split(':').next() == Some("gfx942");
         let src = hip_source_for(include_wmma);
         let disk = module_cache(device, &src, rocm);
 
         if let Some(code) = disk.load() {
             match Self::load_module(&code) {
-                Ok(module) => return Ok(Self::with_module(module, disk)),
+                Ok(module) => return Ok(Self::with_module(module, disk, gfx942)),
                 Err(e) => {
                     // The stack moved under a key that did not see it (or the file is subtly
                     // wrong). Recompiling is the correct answer, not a failure — but say so, since
@@ -11484,11 +11722,12 @@ impl Pipelines {
         // perfectly good freshly-compiled module in hand.
         let _ = disk.store(&code);
         let module = Self::load_module(&code)?;
-        Ok(Self::with_module(module, disk))
+        Ok(Self::with_module(module, disk, gfx942))
     }
 
-    fn with_module(module: ffi::hipModule_t, disk: KernelCache) -> Self {
+    fn with_module(module: ffi::hipModule_t, disk: KernelCache, gfx942: bool) -> Self {
         Self {
+            gfx942,
             module,
             cache: Mutex::new(HashMap::new()),
             disk,
