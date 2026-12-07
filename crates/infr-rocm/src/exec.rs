@@ -3341,18 +3341,18 @@ fn run_op(
                 // The args are identical — only the internal algorithm differs.
                 let use_flash = ctx.rocm.attn_split_flash && hd % 32 == 0;
                 if use_flash {
-                    let flash_kernel = match hd {
-                        128 => "attention_split_partial_flash_hd128",
-                        256 => "attention_split_partial_flash_hd256",
-                        _ => "attention_split_partial_flash",
+                    let (flash_kernel, flash_threads, flash_smem) = match hd {
+                        128 => ("attention_split_partial_flash_hd128", 64u32, ((hd + 8) * 4) as u32),
+                        256 => ("attention_split_partial_flash_hd256", 64u32, ((hd + 8) * 4) as u32),
+                        _ => ("attention_split_partial_flash", 32u32, (hd * 4) as u32),
                     };
                     dispatch_blocks_smem(
                         pipelines,
                         ctx.stream,
                         flash_kernel,
                         (heads * n_chunks) as u32,
-                        32,
-                        (hd * 4) as u32, // smem: head_dim floats for Q staging
+                        flash_threads,
+                        flash_smem,
                         args![
                             arg_ptr(bq_ptr),
                             arg_ptr(bk_ptr),

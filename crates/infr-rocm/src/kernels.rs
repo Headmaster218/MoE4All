@@ -3119,23 +3119,28 @@ static __device__ __forceinline__ void attn_split_flash_body(
     float scale, int pos, int mask_type, int swa_window,
     int chunk_size, int n_chunks
 ) {
+    // Coalesced Wave64 (block=64): 8 key-teams x 8 lanes per team for K dot,
+    // plus 64-lane coalesced V accumulation over compile-time NPL64 = HD/64.
     int gidx = blockIdx.x;
     int total_heads = rows * n_head;
     int chunk = gidx % n_chunks;
     int head = gidx / n_chunks;
     if (head >= total_heads) return;
     int tid = threadIdx.x;
-    int lane = tid & 31;
     int r = head / n_head;
     int h = head % n_head;
     int kv_h = h * n_kv / n_head;
-    int q_off = head * head_dim;
-    int npl = (head_dim + 31) >> 5;
+    int q_off = head * HD;
+    constexpr int NPL64 = HD / 64;
+    constexpr int K_PER_LANE = HD / 8;
 
     extern __shared__ __align__(16) float q_lds[];
+    float* s_score = q_lds + HD;
 
-    for (int i = tid; i < head_dim; i += 32) {
-        q_lds[i] = q[q_off + i];
+    #pragma unroll
+    for (int c = 0; c < NPL64; c++) {
+        int d = (c << 6) + tid;
+        q_lds[d] = q[q_off + d];
     }
     __syncthreads();
 
@@ -3143,21 +3148,23 @@ static __device__ __forceinline__ void attn_split_flash_body(
     int j1 = j0 + chunk_size;
     if (j1 > kv_len) j1 = kv_len;
 
-    int pbase = gidx * head_dim;
+    int pbase = gidx * HD;
 
     float m = -1e30f;
     float l = 0.0f;
-    float acc[ATTN_SPLIT_MAX_PER_LANE];
-    for (int c = 0; c < npl; c++) acc[c] = 0.0f;
+    float acc[NPL64];
+    #pragma unroll
+    for (int c = 0; c < NPL64; c++) acc[c] = 0.0f;
 
-    int bc = 32;
-    for (int j0t = j0; j0t < j1; j0t += bc) {
-        int nj = bc;
-        if (j0t + nj > j1) nj = j1 - j0t;
+    int sub = tid >> 3;
+    int l8 = tid & 7;
+    for (int j0t = j0; j0t < j1; j0t += 8) {
+        int nj = j1 - j0t;
+        if (nj > 8) nj = 8;
 
-        int j = j0t + lane;
-        float my_s = -1e30f;
-        if (lane < nj && j < kv_len) {
+        int j = j0t + sub;
+        bool active = (sub < nj && j < kv_len);
+        if (active) {
             bool masked = false;
             if (mask_type == 0) {
                 masked = (j > pos + r);
@@ -3167,59 +3174,71 @@ static __device__ __forceinline__ void attn_split_flash_body(
             } else if (mask_type == 2) {
                 masked = (j < swa_window);
             }
-            if (!masked) {
-                const __half* kr = k_cache + (long)j * n_kv * head_dim + kv_h * head_dim;
-                float dot = 0.0f;
-                // Vectorized K load: 8 halfs per iteration via uint4, same
-                // pattern as the prefill flash kernel's Q·K dot (rhs read
-                // from LDS there, from global here — same conversion chain).
-                // The compiler unrolls the HD-constant loop and lowers the
-                // four `__half2` dereferences to one `global_load_b128`.
+            if (masked) active = false;
+        }
+        float part = 0.0f;
+        if (active) {
+            const __half* kr = k_cache + (long)j * n_kv * HD + kv_h * HD + l8 * K_PER_LANE;
+            int dbase = l8 * K_PER_LANE;
+            #pragma unroll
+            for (int u = 0; u < K_PER_LANE; u += 8) {
+                uint4 kv = *(const uint4*)(kr + u);
+                const __half2* kh = (const __half2*)&kv;
                 #pragma unroll
-                for (int d = 0; d < HD; d += 8) {
-                    uint4 kblock = *(const uint4*)(kr + d);
-                    float2 k01 = __half22float2(*(const __half2*)(kr + d));
-                    float2 k23 = __half22float2(*(const __half2*)(kr + d + 2));
-                    float2 k45 = __half22float2(*(const __half2*)(kr + d + 4));
-                    float2 k67 = __half22float2(*(const __half2*)(kr + d + 6));
-                    dot += q_lds[d+0] * k01.x + q_lds[d+1] * k01.y
-                         + q_lds[d+2] * k23.x + q_lds[d+3] * k23.y
-                         + q_lds[d+4] * k45.x + q_lds[d+5] * k45.y
-                         + q_lds[d+6] * k67.x + q_lds[d+7] * k67.y;
+                for (int p = 0; p < 4; p++) {
+                    float2 kf = __half22float2(kh[p]);
+                    part = fmaf(q_lds[dbase + u + p * 2], kf.x, part);
+                    part = fmaf(q_lds[dbase + u + p * 2 + 1], kf.y, part);
                 }
-                my_s = dot * scale;
+            }
+            part *= scale;
+        }
+        part += __shfl_xor(part, 4, 64);
+        part += __shfl_xor(part, 2, 64);
+        part += __shfl_xor(part, 1, 64);
+        if (l8 == 0) {
+            s_score[sub] = active ? part : -1e30f;
+        }
+        __syncthreads();
+
+        float tile_max = -1e30f;
+        #pragma unroll
+        for (int jj = 0; jj < 8; jj++) {
+            if (jj < nj && s_score[jj] > tile_max) tile_max = s_score[jj];
+        }
+        if (tile_max > -1e29f) {
+            float nm = fmaxf(m, tile_max);
+            float corr = expf(m - nm);
+            m = nm;
+            l *= corr;
+            #pragma unroll
+            for (int c = 0; c < NPL64; c++) acc[c] *= corr;
+
+            for (int jj = 0; jj < nj; jj++) {
+                float sj = s_score[jj];
+                if (sj <= -1e29f) continue;
+                float w = expf(sj - m);
+                l += w;
+                int kj = j0t + jj;
+                const __half* vr = v_cache + (long)kj * n_kv * HD + kv_h * HD;
+                #pragma unroll
+                for (int c = 0; c < NPL64; c++) {
+                    int d = (c << 6) + tid;
+                    acc[c] = fmaf(w, __half2float(vr[d]), acc[c]);
+                }
             }
         }
-
-        float tile_max = attn_wave_allmax32((lane < nj) ? my_s : -1e30f);
-        float nm = fmaxf(m, tile_max);
-        float corr = expf(m - nm);
-        m = nm;
-        l *= corr;
-        for (int c = 0; c < npl; c++) acc[c] *= corr;
-
-        for (int jj = 0; jj < nj; jj++) {
-            float sj = __shfl(my_s, jj, 32);
-            if (sj <= -1e29f) continue;
-            float w = expf(sj - m);
-            l += w;
-
-            int kj = j0t + jj;
-            const __half* vr = v_cache + (long)kj * n_kv * head_dim + kv_h * head_dim;
-            for (int c = 0; c < npl; c++) {
-                int d = (c << 5) + tid;
-                if (d < head_dim) acc[c] += w * __half2float(vr[d]);
-            }
-        }
+        __syncthreads();
     }
 
     if (tid == 0) {
         pm[gidx] = m;
         pl[gidx] = l;
     }
-    for (int c = 0; c < npl; c++) {
-        int d = (c << 5) + tid;
-        if (d < head_dim) pacc[pbase + d] = acc[c];
+    #pragma unroll
+    for (int c = 0; c < NPL64; c++) {
+        int d = (c << 6) + tid;
+        pacc[pbase + d] = acc[c];
     }
 }
 
