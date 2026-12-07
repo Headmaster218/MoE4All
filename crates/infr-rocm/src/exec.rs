@@ -2519,7 +2519,7 @@ fn run_op(
                 match (norm_fuse.is_none()
                     && add_fuse.is_none()
                     && !ctx.rocblas.is_null()
-                    && (m >= 32 || (m > 1 && ctx.rocm.blas)))
+                    && ((m >= 32 && out_f > 256) || (m > 1 && ctx.rocm.blas)))
                     .then(|| deqf16_fmt(wdt))
                     .flatten()
                 {

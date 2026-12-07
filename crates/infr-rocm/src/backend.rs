@@ -642,6 +642,43 @@ impl RocmBackend {
             let rc = unsafe { ffi::rocblas_create_handle(&mut rocblas) };
             if rc == ffi::ROCBLAS_STATUS_SUCCESS {
                 unsafe { ffi::rocblas_set_stream(rocblas, stream) };
+                if let (Ok(wa), Ok(wb), Ok(wc)) = (
+                    RocmBuffer::try_alloc(16 * 16 * 2, stream),
+                    RocmBuffer::try_alloc(16 * 16 * 2, stream),
+                    RocmBuffer::try_alloc(16 * 16 * 4, stream),
+                ) {
+                    let alpha: f32 = 1.0;
+                    let beta: f32 = 0.0;
+                    unsafe {
+                        let _ = ffi::rocblas_gemm_ex(
+                            rocblas,
+                            ffi::ROCBLAS_OPERATION_TRANSPOSE,
+                            ffi::ROCBLAS_OPERATION_NONE,
+                            16,
+                            16,
+                            16,
+                            &alpha as *const f32 as *const c_void,
+                            wa.ptr,
+                            ffi::ROCBLAS_DATATYPE_F16_R,
+                            16,
+                            wb.ptr,
+                            ffi::ROCBLAS_DATATYPE_F16_R,
+                            16,
+                            &beta as *const f32 as *const c_void,
+                            wc.ptr,
+                            ffi::ROCBLAS_DATATYPE_F32_R,
+                            16,
+                            wc.ptr,
+                            ffi::ROCBLAS_DATATYPE_F32_R,
+                            16,
+                            ffi::ROCBLAS_DATATYPE_F32_R,
+                            ffi::ROCBLAS_GEMM_ALGO_STANDARD,
+                            0,
+                            0,
+                        );
+                        ffi::hipStreamSynchronize(stream);
+                    }
+                }
             } else {
                 rocblas = std::ptr::null_mut();
             }
