@@ -3648,14 +3648,14 @@ const DELTANET_CHUNKED: &str = r#"
 #define DN_CHUNK 16
 
 extern "C" __global__ void deltanet_chunked(
-    const float* __restrict__ q,         // [rows, n_khead*head_k] (or fused src when src_stride>0)
-    const float* __restrict__ k,         // [rows, n_khead*head_k]
-    const float* __restrict__ v,         // [rows, n_vhead*head_v]
-    const float* __restrict__ b,         // [rows, n_vhead]
-    const float* __restrict__ a,         // [rows, n_vhead]
-    const __half* __restrict__ a_coef,   // [n_vhead]
-    const __half* __restrict__ dt_bias,  // [n_vhead]
-    float* __restrict__ state,           // [n_vhead, head_k, head_v] — mutated in-place
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ b,
+    const float* __restrict__ a,
+    const __half* __restrict__ a_coef,
+    const __half* __restrict__ dt_bias,
+    float* __restrict__ state,           // [n_vhead, head_k, head_v]
     float* __restrict__ dst,             // [rows, n_vhead*head_v]
     int rows,
     int n_khead,
@@ -3665,17 +3665,19 @@ extern "C" __global__ void deltanet_chunked(
     float eps,
     int src_stride                       // >0: q/k/v are slices of one buffer with this row stride
 ) {
-    int vh = blockIdx.x;                 // one block == one value head
-    if (vh >= n_vhead) return;
-    int d = threadIdx.x;                 // one thread == one value dim (column of S)
     int nt = blockDim.x;
-    int kh = vh % n_khead;               // GQA: interleaved value→key head map (matches CPU/Metal)
     int kd = head_k, vd = head_v;
+    int v_tiles = (vd + nt - 1) / nt;
+    int vh = blockIdx.x / v_tiles;
+    if (vh >= n_vhead) return;
+    int vt = blockIdx.x % v_tiles;
+    int tid = threadIdx.x;
+    int d = vt * nt + tid;               // column of S owned by this thread
+    int kh = vh % n_khead;               // GQA interleaved value->key head map
     float ac = __half2float(a_coef[vh]);
     float dtb = __half2float(dt_bias[vh]);
     float qscale = rsqrtf((float)kd);
 
-    // Fused (src_stride>0) vs packed (==0) row strides + within-row offsets — same as `deltanet`.
     int qrow = (src_stride > 0) ? src_stride : n_khead * kd;
     int krow = (src_stride > 0) ? src_stride : n_khead * kd;
     int vrow = (src_stride > 0) ? src_stride : n_vhead * vd;
@@ -3685,28 +3687,25 @@ extern "C" __global__ void deltanet_chunked(
     const float* kbase = (src_stride > 0) ? q : k;
     const float* vbase = (src_stride > 0) ? q : v;
 
-    float* S = state + (long)vh * kd * vd;   // [kd, vd] this head's state column-owned by thread d
+    float* S = state + (long)vh * kd * vd;
 
-    // Dynamic shared: d-independent per-chunk tensors.
     extern __shared__ float smem[];
-    float* s_kn = smem;                              // [DN_CHUNK, kd]  normalized k̂
-    float* s_qn = s_kn + DN_CHUNK * kd;              // [DN_CHUNK, kd]  normalized q̂ (×qscale)
-    float* s_KK = s_qn + DN_CHUNK * kd;              // [DN_CHUNK, DN_CHUNK]  k̂_i·k̂_j
-    float* s_QK = s_KK + DN_CHUNK * DN_CHUNK;        // [DN_CHUNK, DN_CHUNK]  q̂_i·k̂_j
-    float* s_gg = s_QK + DN_CHUNK * DN_CHUNK;        // [DN_CHUNK]  inclusive prefix log-decay G
-    float* s_beta = s_gg + DN_CHUNK;                 // [DN_CHUNK]  β
-    float* s_eg = s_beta + DN_CHUNK;                 // [DN_CHUNK]  exp(G_j)
-    float* s_dg = s_eg + DN_CHUNK;                   // [DN_CHUNK]  exp(G_{c-1} - G_j)
-
-    float delta[DN_CHUNK];                           // this thread's column Δ[0..c) (registers)
+    float* s_kn = smem;                              // [DN_CHUNK, kd]
+    float* s_qn = s_kn + DN_CHUNK * kd;              // [DN_CHUNK, kd]
+    float* s_KK = s_qn + DN_CHUNK * kd;              // [DN_CHUNK, DN_CHUNK]
+    float* s_QK = s_KK + DN_CHUNK * DN_CHUNK;        // [DN_CHUNK, DN_CHUNK]
+    float* s_gg = s_QK + DN_CHUNK * DN_CHUNK;        // [DN_CHUNK]
+    float* s_beta = s_gg + DN_CHUNK;                 // [DN_CHUNK]
+    float* s_eg = s_beta + DN_CHUNK;                 // [DN_CHUNK]
+    float* s_dg = s_eg + DN_CHUNK;                   // [DN_CHUNK]
 
     for (int base = 0; base < rows; base += DN_CHUNK) {
         int c = rows - base;
         if (c > DN_CHUNK) c = DN_CHUNK;
 
-        // ── Phase 1: per-token norms, gates, k̂/q̂. Thread j (j<c) owns token j. ──
-        if (d < c) {
-            int j = d;
+        // Phase 1: per-token norms, gates, k_hat / q_hat (tid owns token j).
+        if (tid < c) {
+            int j = tid;
             int t = base + j;
             const float* qr = qbase + (long)t * qrow + kh * kd;
             const float* kr = kbase + (long)t * krow + koff + kh * kd;
@@ -3719,28 +3718,26 @@ extern "C" __global__ void deltanet_chunked(
                 s_kn[j * kd + i] = kr[i] * kn;
             }
             s_beta[j] = 1.0f / (1.0f + expf(-b[t * n_vhead + vh]));
-            // Per-token log-decay g_t = a_coef·softplus(a+dt_bias); STABLE softplus (no overflow).
             float z = a[t * n_vhead + vh] + dtb;
             float sp = fmaxf(z, 0.0f) + log1pf(expf(-fabsf(z)));
             s_gg[j] = ac * sp;
         }
         __syncthreads();
 
-        // Inclusive prefix sum → G_j (serial, ≤32 adds; one thread keeps the order deterministic).
-        if (d == 0) {
+        if (tid == 0) {
             float run = 0.0f;
             for (int j = 0; j < c; j++) { run += s_gg[j]; s_gg[j] = run; }
         }
         __syncthreads();
 
-        if (d < c) {
+        if (tid < c) {
             float gl = s_gg[c - 1];
-            s_eg[d] = expf(s_gg[d]);
-            s_dg[d] = expf(gl - s_gg[d]);
+            s_eg[tid] = expf(s_gg[tid]);
+            s_dg[tid] = expf(gl - s_gg[tid]);
         }
 
-        // ── Phase 2: decayed dot matrices A=β·e^{G_i-G_j}(K̂K̂ᵀ)_{j<i} and W=e^{G_i-G_j}(Q̂K̂ᵀ)_{j<=i}. ──
-        for (int idx = d; idx < c * c; idx += nt) {
+        // Phase 2: decayed dot matrices.
+        for (int idx = tid; idx < c * c; idx += nt) {
             int i = idx / c, j = idx % c;
             if (j < i) {
                 float dkk = 0.0f, dqk = 0.0f;
@@ -3766,60 +3763,124 @@ extern "C" __global__ void deltanet_chunked(
         }
         __syncthreads();
 
-        // ── Phase 3: single-pass S read + precomputed decay matrices (0 inner expf / 1x S HBM read). ──
+        // Phase 3: compile-time unrolled registers (zero scratch spill) + coalesced column d.
         if (d < vd) {
             float ks0[DN_CHUNK];
             float qs0[DN_CHUNK];
+            float delta[DN_CHUNK];
             #pragma unroll
             for (int j = 0; j < DN_CHUNK; j++) {
                 ks0[j] = 0.0f;
                 qs0[j] = 0.0f;
             }
-            for (int kk = 0; kk < kd; kk++) {
-                float sv = S[(long)kk * vd + d];
-                for (int j = 0; j < c; j++) {
-                    ks0[j] = fmaf(s_kn[j * kd + kk], sv, ks0[j]);
-                    qs0[j] = fmaf(s_qn[j * kd + kk], sv, qs0[j]);
+            if (c == DN_CHUNK) {
+                for (int kk = 0; kk < kd; kk++) {
+                    float sv = S[(long)kk * vd + d];
+                    #pragma unroll
+                    for (int j = 0; j < DN_CHUNK; j++) {
+                        ks0[j] = fmaf(s_kn[j * kd + kk], sv, ks0[j]);
+                        qs0[j] = fmaf(s_qn[j * kd + kk], sv, qs0[j]);
+                    }
                 }
-            }
-            // R: Δ_j ← β_j (v_j[d] − e^{G_j}(k̂_jᵀ S₀[:,d])).
-            for (int j = 0; j < c; j++) {
-                int t = base + j;
-                const float* vr = vbase + (long)t * vrow + voff + vh * vd;
-                delta[j] = s_beta[j] * (vr[d] - s_eg[j] * ks0[j]);
-            }
-            // Forward substitution: Δ_j −= Σ_{l<j} A[j][l] Δ_l.
-            for (int j = 1; j < c; j++) {
-                float acc = delta[j];
-                for (int l = 0; l < j; l++) {
-                    acc -= s_KK[j * DN_CHUNK + l] * delta[l];
+                #pragma unroll
+                for (int j = 0; j < DN_CHUNK; j++) {
+                    int t = base + j;
+                    const float* vr = vbase + (long)t * vrow + voff + vh * vd;
+                    delta[j] = s_beta[j] * (vr[d] - s_eg[j] * ks0[j]);
                 }
-                delta[j] = acc;
-            }
-            // O: o_i[d] = e^{G_i}(q̂_iᵀ S₀[:,d]) + Σ_{j≤i} W[i][j] Δ_j[d].
-            for (int i = 0; i < c; i++) {
-                int t = base + i;
-                float o = s_eg[i] * qs0[i];
-                for (int j = 0; j <= i; j++) {
-                    o = fmaf(s_QK[i * DN_CHUNK + j], delta[j], o);
+                #pragma unroll
+                for (int j = 1; j < DN_CHUNK; j++) {
+                    float acc = delta[j];
+                    #pragma unroll
+                    for (int l = 0; l < j; l++) {
+                        acc -= s_KK[j * DN_CHUNK + l] * delta[l];
+                    }
+                    delta[j] = acc;
                 }
-                dst[(long)t * n_vhead * vd + (long)vh * vd + d] = o;
-            }
-            // State update: single pass over S with precomputed w_delta[j].
-            float egl = s_eg[c - 1];
-            float w_delta[DN_CHUNK];
-            for (int j = 0; j < c; j++) {
-                w_delta[j] = s_dg[j] * delta[j];
-            }
-            for (int kk = 0; kk < kd; kk++) {
-                float acc = egl * S[(long)kk * vd + d];
-                for (int j = 0; j < c; j++) {
-                    acc = fmaf(s_kn[j * kd + kk], w_delta[j], acc);
+                #pragma unroll
+                for (int i = 0; i < DN_CHUNK; i++) {
+                    int t = base + i;
+                    float o = s_eg[i] * qs0[i];
+                    #pragma unroll
+                    for (int j = 0; j <= i; j++) {
+                        o = fmaf(s_QK[i * DN_CHUNK + j], delta[j], o);
+                    }
+                    dst[(long)t * n_vhead * vd + (long)vh * vd + d] = o;
                 }
-                S[(long)kk * vd + d] = acc;
+                float egl = s_eg[DN_CHUNK - 1];
+                #pragma unroll
+                for (int j = 0; j < DN_CHUNK; j++) {
+                    delta[j] *= s_dg[j];
+                }
+                for (int kk = 0; kk < kd; kk++) {
+                    float acc = egl * S[(long)kk * vd + d];
+                    #pragma unroll
+                    for (int j = 0; j < DN_CHUNK; j++) {
+                        acc = fmaf(s_kn[j * kd + kk], delta[j], acc);
+                    }
+                    S[(long)kk * vd + d] = acc;
+                }
+            } else {
+                for (int kk = 0; kk < kd; kk++) {
+                    float sv = S[(long)kk * vd + d];
+                    #pragma unroll
+                    for (int j = 0; j < DN_CHUNK; j++) {
+                        if (j < c) {
+                            ks0[j] = fmaf(s_kn[j * kd + kk], sv, ks0[j]);
+                            qs0[j] = fmaf(s_qn[j * kd + kk], sv, qs0[j]);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int j = 0; j < DN_CHUNK; j++) {
+                    if (j < c) {
+                        int t = base + j;
+                        const float* vr = vbase + (long)t * vrow + voff + vh * vd;
+                        delta[j] = s_beta[j] * (vr[d] - s_eg[j] * ks0[j]);
+                    }
+                }
+                #pragma unroll
+                for (int j = 1; j < DN_CHUNK; j++) {
+                    if (j < c) {
+                        float acc = delta[j];
+                        #pragma unroll
+                        for (int l = 0; l < j; l++) {
+                            acc -= s_KK[j * DN_CHUNK + l] * delta[l];
+                        }
+                        delta[j] = acc;
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < DN_CHUNK; i++) {
+                    if (i < c) {
+                        int t = base + i;
+                        float o = s_eg[i] * qs0[i];
+                        #pragma unroll
+                        for (int j = 0; j <= i; j++) {
+                            o = fmaf(s_QK[i * DN_CHUNK + j], delta[j], o);
+                        }
+                        dst[(long)t * n_vhead * vd + (long)vh * vd + d] = o;
+                    }
+                }
+                float egl = s_eg[c - 1];
+                #pragma unroll
+                for (int j = 0; j < DN_CHUNK; j++) {
+                    if (j < c) {
+                        delta[j] *= s_dg[j];
+                    }
+                }
+                for (int kk = 0; kk < kd; kk++) {
+                    float acc = egl * S[(long)kk * vd + d];
+                    #pragma unroll
+                    for (int j = 0; j < DN_CHUNK; j++) {
+                        if (j < c) {
+                            acc = fmaf(s_kn[j * kd + kk], delta[j], acc);
+                        }
+                    }
+                    S[(long)kk * vd + d] = acc;
+                }
             }
         }
-        // Barrier before the next chunk overwrites the shared per-chunk tensors.
         __syncthreads();
     }
 }

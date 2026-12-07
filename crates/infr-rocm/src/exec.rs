@@ -5455,12 +5455,13 @@ fn run_op(
             if rows > 1 && head_v > 0 && smem_bytes <= 32 * 1024 {
                 // One block per value head; one thread per value dim (≥ DN_CHUNK so Phase-1's
                 // per-token threads and Phase-3's per-column threads are both covered).
-                let block = head_v.max(DN_CHUNK as u32);
+                let block = head_v.clamp(DN_CHUNK as u32, 64);
+                let v_tiles = head_v.div_ceil(block);
                 dispatch_blocks_smem(
                     pipelines,
                     ctx.stream,
                     "deltanet_chunked",
-                    n_vhead,
+                    n_vhead * v_tiles,
                     block,
                     smem_bytes as u32,
                     dn_args,
