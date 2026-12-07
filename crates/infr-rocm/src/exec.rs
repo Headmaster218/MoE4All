@@ -4562,7 +4562,7 @@ fn run_op(
                     // weight set plus its KV, and `BufferPool`'s `hipMalloc` fails — which today
                     // aborts the process rather than degrading. The cap makes the knob a ceiling
                     // on rows AND on bytes, so no shape can walk into that through the default.
-                    const MOE_ID_SCRATCH_CAP: usize = 16 << 20;
+                    const MOE_ID_SCRATCH_CAP: usize = 64 << 20;
                     let per_row =
                         nu * (nfu * 4 + neu * 4 + nfu + (nfu / 32) * 4) + neu * 4 + (neu / 32) * 4;
                     let chunk = id_rows

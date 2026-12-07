@@ -71,7 +71,7 @@ impl Default for RocmCfg {
             fuse_norm: true,
             fuse_kv_write: true,
             module_cache: true,
-            moe_id_rows: 128,
+            moe_id_rows: 512,
             moe_bucket: true,
             attn_flash: true,
             attn_pf: true,
