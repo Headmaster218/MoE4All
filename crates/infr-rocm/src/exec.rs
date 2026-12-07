@@ -5034,38 +5034,49 @@ fn run_op(
                             )?;
                         } else if batched {
                             let (gate_idb, gate_idb_has_limit) =
-                                match (pipelines.gfx942 && clamp < 0.0, gu, paged_gu) {
-                                    (true, "q4k", false) => {
-                                        ("moe_gate_up_act_i8_idb_tile_q4k", false)
+                                if pipelines.gfx942 && matches!(gu, "iq1m" | "iq2xs" | "iq2xxs") {
+                                    (
+                                        moe_id_kernel_name!(
+                                            "moe_gate_up_act_i8_idb_tile_",
+                                            gu,
+                                            paged_gu
+                                        ),
+                                        true,
+                                    )
+                                } else {
+                                    match (pipelines.gfx942 && clamp < 0.0, gu, paged_gu) {
+                                        (true, "q4k", false) => {
+                                            ("moe_gate_up_act_i8_idb_tile_q4k", false)
+                                        }
+                                        (true, "q5k", false) => {
+                                            ("moe_gate_up_act_i8_idb_tile_q5k", false)
+                                        }
+                                        (true, "iq2s", false) => {
+                                            ("moe_gate_up_act_i8_idb_tile_iq2s", false)
+                                        }
+                                        (true, "iq3s", false) => {
+                                            ("moe_gate_up_act_i8_idb_tile_iq3s", false)
+                                        }
+                                        (true, "iq4xs", false) => {
+                                            ("moe_gate_up_act_i8_idb_tile_iq4xs", false)
+                                        }
+                                        (true, "q4k", true) => {
+                                            ("moe_gate_up_act_i8_idb_tile_paged_q4k", false)
+                                        }
+                                        (true, "q5k", true) => {
+                                            ("moe_gate_up_act_i8_idb_tile_paged_q5k", false)
+                                        }
+                                        (true, "iq2s", true) => {
+                                            ("moe_gate_up_act_i8_idb_tile_paged_iq2s", false)
+                                        }
+                                        (true, "iq3s", true) => {
+                                            ("moe_gate_up_act_i8_idb_tile_paged_iq3s", false)
+                                        }
+                                        (true, "iq4xs", true) => {
+                                            ("moe_gate_up_act_i8_idb_tile_paged_iq4xs", false)
+                                        }
+                                        _ => (moe_gate_up_i8_idb_kernel(gu, paged_gu), true),
                                     }
-                                    (true, "q5k", false) => {
-                                        ("moe_gate_up_act_i8_idb_tile_q5k", false)
-                                    }
-                                    (true, "iq2s", false) => {
-                                        ("moe_gate_up_act_i8_idb_tile_iq2s", false)
-                                    }
-                                    (true, "iq3s", false) => {
-                                        ("moe_gate_up_act_i8_idb_tile_iq3s", false)
-                                    }
-                                    (true, "iq4xs", false) => {
-                                        ("moe_gate_up_act_i8_idb_tile_iq4xs", false)
-                                    }
-                                    (true, "q4k", true) => {
-                                        ("moe_gate_up_act_i8_idb_tile_paged_q4k", false)
-                                    }
-                                    (true, "q5k", true) => {
-                                        ("moe_gate_up_act_i8_idb_tile_paged_q5k", false)
-                                    }
-                                    (true, "iq2s", true) => {
-                                        ("moe_gate_up_act_i8_idb_tile_paged_iq2s", false)
-                                    }
-                                    (true, "iq3s", true) => {
-                                        ("moe_gate_up_act_i8_idb_tile_paged_iq3s", false)
-                                    }
-                                    (true, "iq4xs", true) => {
-                                        ("moe_gate_up_act_i8_idb_tile_paged_iq4xs", false)
-                                    }
-                                    _ => (moe_gate_up_i8_idb_kernel(gu, paged_gu), true),
                                 };
                             let mut args = args![
                                 arg_ptr(qxb.ptr),
@@ -5198,6 +5209,9 @@ fn run_op(
                                 (true, "q5k", true) => "moe_down_i8_idb_tile_paged_q5k",
                                 (true, "q6k", true) => "moe_down_i8_idb_tile_paged_q6k",
                                 (true, "iq4nl", true) => "moe_down_i8_idb_tile_paged_iq4nl",
+                                (true, "iq1m" | "iq2xs" | "iq2xxs", _) => {
+                                    moe_id_kernel_name!("moe_down_i8_idb_tile_", dn, paged_dn)
+                                }
                                 _ => moe_down_i8_idb_kernel(dn, paged_dn),
                             };
                             (

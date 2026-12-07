@@ -9313,3 +9313,88 @@ fn tiered_weight_budgets_release_capacity_when_buffers_drop() {
     drop(resident);
     be.alloc_uninit(2 << 20, BufferUsage::Weights).unwrap();
 }
+
+#[test]
+#[ignore = "requires a ROCm GPU"]
+fn deepseek_clamped_iq_tiles_match_idm_and_cpu() {
+    let cfg = std::sync::Arc::new(infr_core::config::Config::default());
+    let mut rocm = infr_rocm::config::RocmCfg::default();
+    let idb = RocmBackend::new_with_rocm(0, cfg.clone(), rocm.clone()).expect("IDB backend");
+    rocm.moe_bucket = false;
+    let idm = RocmBackend::new_with_rocm(0, cfg, rocm).expect("IDM backend");
+    let cpu = infr_cpu::CpuBackend::new();
+    let (rows, ne, nff, experts, used) = (17, 1280, 256, 4, 3);
+    let elems = experts * ne * nff;
+    let weights = [
+        (DType::Iq1M, iq1m_blocks(elems / 256)),
+        (DType::Iq2Xs, iq2xs_blocks(elems / 256)),
+        (DType::Iq2Xxs, iq2xxs_blocks(elems / 256)),
+    ];
+    let activations = gen(rows * ne, 3);
+    let router_data = gen(experts * ne, 5);
+    let bias_data = [0.0f32, 0.5, 1.0, 1.5];
+    for (i, (gu, gate_data)) in weights.iter().enumerate() {
+        let (dn, down_data) = &weights[(i + 1) % weights.len()];
+        let mut g = Graph::new();
+        let x = g.input(f32d(rows * ne));
+        let router = g.weight(f32d(experts * ne));
+        let bias = g.weight(f32d(experts));
+        let gate = g.weight(TensorDesc::new(vec![elems], *gu));
+        let up = g.weight(TensorDesc::new(vec![elems], *gu));
+        let down = g.weight(TensorDesc::new(vec![elems], *dn));
+        let dst = g.output(f32d(rows * ne));
+        g.push(Op::MoeFfn {
+            x,
+            router_x: x,
+            router,
+            gate_exps: gate,
+            up_exps: up,
+            down_exps: down,
+            down_scale: None,
+            dst,
+            ne: ne as u32,
+            n_expert: experts as u32,
+            n_used: used as u32,
+            n_ff_exp: nff as u32,
+            scale: 1.7,
+            act: Activation::Silu,
+            gating: MoeGating::SqrtSoftplus,
+            norm_w: true,
+            weight_before: false,
+            fused_gate_up: false,
+            ep_band: None,
+            swiglu_clamp: Some(0.25),
+            exp_probs_b: Some(bias),
+            n_expert_groups: 0,
+            n_expert_groups_used: 0,
+            expert_ids: None,
+        });
+        let inputs = [
+            (x, bytemuck::cast_slice(&activations)),
+            (router, bytemuck::cast_slice(&router_data)),
+            (bias, bytemuck::cast_slice(&bias_data)),
+            (gate, gate_data.as_slice()),
+            (up, gate_data.as_slice()),
+            (down, down_data.as_slice()),
+        ];
+        let run = |backend: &dyn Backend| {
+            dsv_f32(&dsv_graph(backend, &g, &inputs, &[(dst, rows * ne * 4)])[0])
+        };
+        let got = run(&idb);
+        assert!(got.iter().all(|v| v.is_finite()));
+        for (name, backend, limit) in [
+            ("IDM", &idm as &dyn Backend, 2e-6),
+            ("CPU", &cpu as &dyn Backend, 6e-2),
+        ] {
+            let want = run(backend);
+            let magnitude = maxabs(&want);
+            assert!(magnitude > 1e-3);
+            let error = maxerr(&got, &want) / magnitude;
+            println!("clamped IDB {gu:?}/{dn:?} vs {name}: max relative error {error:e}");
+            assert!(
+                error < limit,
+                "clamped IDB {gu:?}/{dn:?} vs {name}: {error:e}"
+            );
+        }
+    }
+}

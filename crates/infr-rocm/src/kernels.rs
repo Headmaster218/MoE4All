@@ -9265,8 +9265,8 @@ __device__ __forceinline__ void i8acc_tile_q6k(
     }
 }
 
-// IQ2_S and IQ3_S provide two scales per 32-code block. Keep the existing
-// pair of 16-element dots and combine them once for each slot after decoding.
+// Grid decoders provide two scales per 32-code block. Keep the existing pair of
+// 16-element dots and combine them once for each slot after decoding.
 template<int T, decltype(&wdec_iq2s) Decode>
 __device__ __forceinline__ void i8acc_tile_grid(
     const signed char* const* qx, const float* const* xs,
@@ -9335,11 +9335,12 @@ __device__ __forceinline__ void i8acc_tile_iq4xs(
 }
 
 __device__ __forceinline__ float moe_idb_activate(
-    float g, float u, float weight, float dsc, int act_type, int weight_before) {
+    float g, float u, float weight, float dsc, int act_type, int weight_before, float clamp) {
     float wg = weight_before ? weight : 1.0f;
     float wo = weight_before ? 1.0f : weight;
     g *= wg;
     u *= wg;
+    swiglu_limit(g, u, clamp);
     float a;
     if (act_type == 0) { a = g / (1.0f + expf(-g)); }
     else if (act_type == 1) { float x3 = g * g * g; a = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * x3))); }
@@ -9350,7 +9351,7 @@ __device__ __forceinline__ float moe_idb_activate(
 // A 32-lane subgroup still owns one output row. For each four-slot tile, every lane
 // unpacks its weight blocks once and keeps one accumulator per slot in registers.
 #define MOE_IDB_TILE 4
-#define GEN_MOE_GATE_UP_IDB_TILE_IMPL(GU, ACC, NAME, MAP_ARGS, INDEX) \
+#define GEN_MOE_GATE_UP_IDB_TILE_IMPL(GU, ACC, NAME, MAP_ARGS, INDEX, LIMIT_ARGS, CLAMP) \
 extern "C" __global__ void NAME( \
     const signed char* __restrict__ qx, const float* __restrict__ xs, \
     const unsigned char* __restrict__ gate_base, const unsigned char* __restrict__ up_base, \
@@ -9358,7 +9359,7 @@ extern "C" __global__ void NAME( \
     int ne, int nff, int act_type, int weight_before, const float* __restrict__ dsc_dev, \
     const float* __restrict__ route_wts, int n_used, \
     long gate_bstride, long up_bstride, int fused, long fused_up_half_boff, \
-    const int* __restrict__ bslot, const int* __restrict__ eoff, const int* __restrict__ ecnt MAP_ARGS()) { \
+    const int* __restrict__ bslot, const int* __restrict__ eoff, const int* __restrict__ ecnt LIMIT_ARGS() MAP_ARGS()) { \
     int tid = threadIdx.x & 31; \
     int o = blockIdx.x * MOE_IDB_WAVES + (int)(threadIdx.x >> 5); \
     int e = blockIdx.y; \
@@ -9389,7 +9390,7 @@ extern "C" __global__ void NAME( \
             float gt = wave_sum32(g[t]), ut = wave_sum32(u[t]); \
             if (tid == 0) { \
                 h_out[(long)slot[t] * nff + o] = moe_idb_activate( \
-                    gt, ut, route_wts[slot[t]], dsc, act_type, weight_before); \
+                    gt, ut, route_wts[slot[t]], dsc, act_type, weight_before, CLAMP); \
             } \
         } \
     } \
@@ -9401,15 +9402,17 @@ extern "C" __global__ void NAME( \
         float u = wave_sum32(i8acc_##GU(x, s, up_w, o, nb, tid)); \
         if (tid == 0) { \
             h_out[(long)slot * nff + o] = moe_idb_activate( \
-                g, u, route_wts[slot], dsc, act_type, weight_before); \
+                g, u, route_wts[slot], dsc, act_type, weight_before, CLAMP); \
         } \
     } \
 }
 #define IDB_TILE_Q4K i8acc_tile_k45<MOE_IDB_TILE, false>
 #define IDB_TILE_Q5K i8acc_tile_k45<MOE_IDB_TILE, true>
+#define IDB_TILE_NO_LIMIT_ARGS()
+#define IDB_TILE_LIMIT_ARGS() , float clamp
 #define GEN_MOE_GATE_UP_IDB_TILE(GU, ACC) \
-    GEN_MOE_GATE_UP_IDB_TILE_IMPL(GU, (ACC), moe_gate_up_act_i8_idb_tile_##GU, EXPERT_RESIDENT_ARGS, EXPERT_RESIDENT_INDEX) \
-    GEN_MOE_GATE_UP_IDB_TILE_IMPL(GU, (ACC), moe_gate_up_act_i8_idb_tile_paged_##GU, EXPERT_PAGED_GU_ARGS, EXPERT_PAGED_INDEX)
+    GEN_MOE_GATE_UP_IDB_TILE_IMPL(GU, (ACC), moe_gate_up_act_i8_idb_tile_##GU, EXPERT_RESIDENT_ARGS, EXPERT_RESIDENT_INDEX, IDB_TILE_NO_LIMIT_ARGS, -1.0f) \
+    GEN_MOE_GATE_UP_IDB_TILE_IMPL(GU, (ACC), moe_gate_up_act_i8_idb_tile_paged_##GU, EXPERT_PAGED_GU_ARGS, EXPERT_PAGED_INDEX, IDB_TILE_NO_LIMIT_ARGS, -1.0f)
 GEN_MOE_GATE_UP_IDB_TILE(q4k, IDB_TILE_Q4K)
 GEN_MOE_GATE_UP_IDB_TILE(q5k, IDB_TILE_Q5K)
 #define IDB_TILE_IQ2S i8acc_tile_grid<MOE_IDB_TILE, wdec_iq2s>
@@ -9420,6 +9423,18 @@ GEN_MOE_GATE_UP_IDB_TILE(iq4xs, i8acc_tile_iq4xs<MOE_IDB_TILE>)
 #undef IDB_TILE_IQ2S
 #undef IDB_TILE_IQ3S
 #undef IDB_TILE_Q4K
+
+#define IDB_TILE_IQ1M i8acc_tile_grid<MOE_IDB_TILE, wdec_iq1m>
+#define IDB_TILE_IQ2XS i8acc_tile_grid<MOE_IDB_TILE, wdec_iq2xs>
+#define IDB_TILE_IQ2XXS i8acc_tile_grid<MOE_IDB_TILE, wdec_iq2xxs>
+#define GEN_MOE_GATE_UP_IDB_TILE_CLAMP(GU, ACC) \
+    GEN_MOE_GATE_UP_IDB_TILE_IMPL(GU, (ACC), moe_gate_up_act_i8_idb_tile_##GU, EXPERT_RESIDENT_ARGS, EXPERT_RESIDENT_INDEX, IDB_TILE_LIMIT_ARGS, clamp) \
+    GEN_MOE_GATE_UP_IDB_TILE_IMPL(GU, (ACC), moe_gate_up_act_i8_idb_tile_paged_##GU, EXPERT_PAGED_GU_ARGS, EXPERT_PAGED_INDEX, IDB_TILE_LIMIT_ARGS, clamp)
+GEN_MOE_GATE_UP_IDB_TILE_CLAMP(iq1m, IDB_TILE_IQ1M)
+GEN_MOE_GATE_UP_IDB_TILE_CLAMP(iq2xs, IDB_TILE_IQ2XS)
+GEN_MOE_GATE_UP_IDB_TILE_CLAMP(iq2xxs, IDB_TILE_IQ2XXS)
+#undef IDB_TILE_NO_LIMIT_ARGS
+#undef IDB_TILE_LIMIT_ARGS
 
 #define GEN_MOE_DOWN_IDB_TILE_IMPL(DN, ACC, NAME, MAP_ARGS, INDEX) \
 extern "C" __global__ void NAME( \
@@ -9467,6 +9482,12 @@ extern "C" __global__ void NAME( \
 GEN_MOE_DOWN_IDB_TILE(q5k, IDB_TILE_Q5K)
 GEN_MOE_DOWN_IDB_TILE(q6k, i8acc_tile_q6k<MOE_IDB_TILE>)
 GEN_MOE_DOWN_IDB_TILE(iq4nl, i8acc_tile_iq4nl<MOE_IDB_TILE>)
+GEN_MOE_DOWN_IDB_TILE(iq1m, IDB_TILE_IQ1M)
+GEN_MOE_DOWN_IDB_TILE(iq2xs, IDB_TILE_IQ2XS)
+GEN_MOE_DOWN_IDB_TILE(iq2xxs, IDB_TILE_IQ2XXS)
+#undef IDB_TILE_IQ1M
+#undef IDB_TILE_IQ2XS
+#undef IDB_TILE_IQ2XXS
 #undef IDB_TILE_Q5K
 "#;
 
