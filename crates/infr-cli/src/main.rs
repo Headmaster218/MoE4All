@@ -202,6 +202,8 @@ enum Backend {
     /// A Vulkan GPU. `Some("Vulkan1")` pins a device (carried as `device.dev`); `None` =
     /// the default "largest discrete GPU by device-local memory, else device 0".
     Vulkan(Option<String>),
+    /// An AMD ROCm/HIP GPU (`rocm`, `rocm0`, `rocm:0`, ...).
+    Rocm(i32),
     /// The Apple GPU (`device.dev = "metal"` / `INFR_DEV=metal`).
     Metal,
     /// The CPU reference backend (`device.dev = "cpu"` / `INFR_DEV=cpu`).
@@ -238,15 +240,24 @@ impl BackendEnv {
 /// for the Vulkan spec (the deep reader re-parses it). Errors carry only the "expected forms" tail;
 /// the caller wraps it with which source (`--dev` vs `INFR_DEV`) was bad.
 fn parse_dev_spec(d: &str) -> anyhow::Result<Backend> {
-    let lower = d.trim().to_ascii_lowercase();
+    let trimmed = d.trim();
+    let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("vulkan") {
-        Ok(Backend::Vulkan(Some(d.trim().to_string())))
+        Ok(Backend::Vulkan(Some(trimmed.to_string())))
+    } else if lower == "rocm" {
+        Ok(Backend::Rocm(0))
+    } else if let Some(rest) = lower.strip_prefix("rocm") {
+        let rest = rest.strip_prefix(':').unwrap_or(rest);
+        let idx: i32 = rest
+            .parse()
+            .map_err(|_| anyhow::anyhow!("expected `rocm` or `rocmN` (e.g. `rocm0`)"))?;
+        Ok(Backend::Rocm(idx))
     } else if lower == "metal" {
         Ok(Backend::Metal)
     } else if lower == "cpu" {
         Ok(Backend::Cpu)
     } else {
-        anyhow::bail!("expected a Vulkan GPU like `Vulkan0`/`Vulkan1`, `metal`, or `cpu`");
+        anyhow::bail!("expected a Vulkan GPU like `Vulkan0`/`Vulkan1`, `rocm`/`rocm0`, `metal`, or `cpu`");
     }
 }
 
@@ -393,6 +404,8 @@ fn dev_spec_of(backend: &Backend) -> String {
         // parser change cannot silently publish the wrong device.
         Backend::Vulkan(None) => "vulkan".to_string(),
 
+        Backend::Rocm(0) => "rocm".to_string(),
+        Backend::Rocm(id) => format!("rocm{id}"),
         Backend::Metal => "metal".to_string(),
         Backend::Cpu => "cpu".to_string(),
     }
@@ -2413,6 +2426,7 @@ fn build_chat_model(
             match backend {
                 Backend::Cpu => "cpu backend",
                 Backend::Metal => "metal backend",
+                Backend::Rocm(_) => "rocm backend",
                 Backend::Vulkan(_) => "vulkan seam",
             }
         );
@@ -2420,6 +2434,7 @@ fn build_chat_model(
         return Ok(match backend {
             Backend::Cpu => Box::new(infr_llama::chat::DiffusionGemmaChat::new_cpu(loaded)),
             Backend::Metal => Box::new(infr_llama::chat::DiffusionGemmaChat::new_metal(loaded)),
+            Backend::Rocm(_) => anyhow::bail!("diffusion-gemma is not supported on --dev rocm"),
             Backend::Vulkan(_) => Box::new(infr_llama::chat::DiffusionGemmaChat::new(loaded)),
         });
     }
@@ -2437,6 +2452,33 @@ fn build_chat_model(
                 Ok(Box::new(infr_llama::chat::CpuDenseChat::new_metal(
                     infr_llama::SeamModel::load_with(gguf, tok, cfg.clone())?,
                 )))
+            }
+        }
+        Backend::Rocm(dev) => {
+            #[cfg(all(target_os = "linux", feature = "rocm"))]
+            {
+                tracing::info!(
+                    "[rocm backend — dense/MoE forward on AMD GPU via HIP compute graph, persistent KV session]"
+                );
+                let rocm = infr_rocm::RocmBackend::new_with(*dev, cfg.clone())
+                    .map_err(|e| anyhow::anyhow!("rocm init: {e}"))?;
+                let model = infr_llama::SeamModel::load_with(gguf, tok, cfg.clone())?;
+                let train = model.config().n_ctx_train;
+                let max_ctx = cfg
+                    .device
+                    .ctx
+                    .map(|s| s.resolve(train as u64) as usize)
+                    .unwrap_or_else(|| train.min(8192));
+                Ok(Box::new(infr_llama::chat::BackendDenseChat::new(
+                    model,
+                    Box::new(rocm),
+                    max_ctx,
+                )?))
+            }
+            #[cfg(not(all(target_os = "linux", feature = "rocm")))]
+            {
+                let _ = dev;
+                anyhow::bail!("ROCm backend not compiled — rebuild with `--features rocm` on Linux with ROCm/HIP")
             }
         }
         Backend::Cpu => {
@@ -3120,7 +3162,7 @@ fn selected_benchmark_device(cfg: &Config) -> anyhow::Result<infr_vulkan::Device
                 }
             }
             Backend::Vulkan(None) => None,
-            Backend::Metal | Backend::Cpu => None,
+            Backend::Metal | Backend::Cpu | Backend::Rocm(_) => None,
         }
     };
     let selected = if let Some(index) = selected_index {
@@ -4186,6 +4228,7 @@ fn cmd_bench(
         Backend::Cpu => "CPU",
         Backend::Metal => "Metal",
         Backend::Vulkan(_) => "Vulkan",
+        Backend::Rocm(_) => "ROCm",
     };
     let collected = benchmark_hardware::collect(
         &gguf,
@@ -4298,6 +4341,21 @@ fn cmd_bench(
     // Metal (set by `--dev metal` or `INFR_DEV=metal`): bench the dense forward on the Metal backend
     // through the agnostic seam — same pp/tg/pg + depth methodology as the CPU arm, directly
     // comparable to `llama-bench` on the Metal build.
+    if let Backend::Rocm(dev) = backend {
+        return cmd_bench_rocm(
+            &gguf,
+            tok.as_deref(),
+            dev,
+            n_prompt,
+            n_gen,
+            depth,
+            pg,
+            reps,
+            json,
+            cfg,
+            &mut metadata,
+        );
+    }
     if matches!(backend, Backend::Metal) {
         return cmd_bench_metal(
             &gguf,
@@ -4660,7 +4718,7 @@ fn print_bench_avg(
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "rocm"), test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MetalBenchMetric {
     Prompt,
@@ -4668,7 +4726,7 @@ enum MetalBenchMetric {
     Turn,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "rocm"), test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct MetalBenchShape {
     max_ctx: usize,
@@ -4679,7 +4737,7 @@ struct MetalBenchShape {
     metric: MetalBenchMetric,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "rocm"), test))]
 fn metal_bench_shape(
     n_prompt: usize,
     n_gen: usize,
@@ -4710,6 +4768,95 @@ fn metal_bench_shape(
 /// Metal twin of [`cmd_bench_cpu`]: same pp/tg/pg + depth methodology on the Apple-GPU seam
 /// backend (`SeamModel::bench_metal`). On non-macOS this arm is unreachable (the backend crate
 /// compiles to nothing), so the whole body is cfg-gated.
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_bench_rocm(
+    gguf: &Path,
+    tok: Option<&Path>,
+    dev: i32,
+    n_prompt: usize,
+    n_gen: usize,
+    depth: usize,
+    pg: Option<(usize, usize)>,
+    reps: usize,
+    json: bool,
+    cfg: &Arc<Config>,
+    metadata: &mut serde_json::Value,
+) -> anyhow::Result<()> {
+    #[cfg(not(all(target_os = "linux", feature = "rocm")))]
+    {
+        let _ = (gguf, tok, dev, n_prompt, n_gen, depth, pg, reps, json, cfg, metadata);
+        anyhow::bail!("rocm bench requires Linux with `--features rocm`");
+    }
+    #[cfg(all(target_os = "linux", feature = "rocm"))]
+    {
+        use infr_core::Backend as _;
+        let watch = infr_llama::WeightWatch::open(gguf)?;
+        let rocm = infr_rocm::RocmBackend::new_with(dev, cfg.clone())
+            .map_err(|e| anyhow::anyhow!("rocm init: {e}"))?;
+        let caps = rocm.capabilities();
+        let model = infr_llama::SeamModel::load_with(gguf, tok, cfg.clone())?;
+        metadata["model"] = benchmark_hardware::model(
+            model.gguf(),
+            gguf.file_name().and_then(|n| n.to_str()).unwrap_or("model"),
+            model_storage_bytes(gguf),
+        );
+        metadata["hardware"]["gpu"]["name"] = caps.name.into();
+        metadata["hardware"]["gpu"]["unified_memory"] = caps.unified_memory.into();
+        let shape = metal_bench_shape(n_prompt, n_gen, depth, pg);
+        // Include the configured context's KV allocation in tiered-memory benchmarks.
+        let tiered_ctx = cfg.device.ctx.filter(|_| cfg.device.vram_budget.is_some());
+        let max_ctx = tiered_ctx.map_or(shape.max_ctx, |size| {
+            let configured = size.resolve(model.config().n_ctx_train as u64) as usize;
+            configured.max(shape.max_ctx)
+        });
+        let mut sess = model.backend_session(Box::new(rocm), max_ctx)?;
+        let warm_tokens: Vec<u32> = (0..8).map(|i| (i % 100) as u32).collect();
+        let _ = model.benchmark_backend_ids(&mut sess, &warm_tokens, 2, None)?;
+        sess.reset();
+
+        let mut samples = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            if let Some(warm_prompt) = shape.depth_warm_prompt {
+                sess.reset();
+                let wp: Vec<u32> = (0..warm_prompt.max(1)).map(|i| (i % 100) as u32).collect();
+                let _ = model.benchmark_backend_ids(&mut sess, &wp, 0, None)?;
+            } else {
+                sess.reset();
+            }
+            let mp: Vec<u32> = (0..shape.measured_prompt.max(1))
+                .map(|i| (i % 100) as u32)
+                .collect();
+            let (_, s) = model.benchmark_backend_ids(&mut sess, &mp, shape.measured_gen, None)?;
+            let secs = match shape.metric {
+                MetalBenchMetric::Prompt => s.prompt_secs,
+                MetalBenchMetric::Decode => s.decode_secs,
+                MetalBenchMetric::Turn => s.prompt_secs + s.decode_secs,
+            };
+            samples.push(shape.tokens as f64 / secs.max(1e-9));
+        }
+        let label = if let Some((p, g)) = pg {
+            format!("pg{p}+{g}")
+        } else if shape.metric == MetalBenchMetric::Decode {
+            format!("tg{n_gen}")
+        } else {
+            format!("pp{n_prompt}")
+        };
+        watch.check()?;
+        print_bench_avg(
+            &samples,
+            &label,
+            depth,
+            " [rocm]",
+            reps,
+            json,
+            None,
+            Some(metadata),
+        );
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_bench_metal(
     gguf: &Path,
@@ -6715,7 +6862,7 @@ fn load_embedding_generator(
                     parallel,
                 )?)
             }
-            (Some(_), Backend::Metal) => anyhow::bail!(
+            (Some(_), Backend::Metal | Backend::Rocm(_)) => anyhow::bail!(
                 "llama.cpp embedding compatibility mode supports --dev cpu and Vulkan only"
             ),
             (None, Backend::Cpu) => {
@@ -6732,8 +6879,8 @@ fn load_embedding_generator(
                     std::time::Duration::from_secs(idle_timeout_secs),
                 )?,
             ),
-            (None, Backend::Metal) => anyhow::bail!(
-            "native embedding currently supports --dev cpu and Vulkan; Metal is not implemented"
+            (None, Backend::Metal | Backend::Rocm(_)) => anyhow::bail!(
+            "native embedding currently supports --dev cpu and Vulkan; Metal/ROCm not implemented"
         ),
         };
     let snapshot = model.resource_snapshot();

@@ -8,6 +8,7 @@ repository.workspace = true
 [features]
 default = []
 tts = ["dep:infr-tts", "infr-server/tts"]
+rocm = ["infr-rocm/rocm"]
 
 [[bin]]
 name = "infr"
@@ -19,6 +20,7 @@ infr-reports.workspace = true
 infr-host.workspace = true
 infr-prof-rt.workspace = true
 infr-vulkan.workspace = true
+infr-rocm.workspace = true
 infr-hub.workspace = true
 infr-engine.workspace = true
 infr-embedding.workspace = true
