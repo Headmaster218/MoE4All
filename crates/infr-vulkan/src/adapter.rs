@@ -11188,15 +11188,14 @@ fn lower_op(
     Ok(())
 }
 
-/// Refuse a stream count wider than the fixed-size private array `hyper_mix.comp` holds a token's
-/// mixing matrix in. The kernel cannot bounds-check itself — an out-of-range private-array write
-/// is undefined — so the refusal has to happen here, before the dispatch.
+/// Refuse a stream count wider than the shader's fixed-size per-token matrix. The kernel cannot
+/// bounds-check its matrix. Reject an invalid stream count before dispatch.
 fn hyper_check_hc(hc: u32, what: &str) -> Result<()> {
     let max = infr_core::graph::HYPER_CONNECT_MAX_MULT;
     if hc < 1 || hc > max {
         return Err(be(format!(
             "{what}: hc_mult {hc} outside the supported 1..={max} (every shipped DeepSeek V4 \
-             config uses 4; hyper_mix.comp holds a token's whole hc*hc matrix in a private array \
+             config uses 4; hyper_mix.comp holds a token's whole hc*hc matrix in a fixed-size array \
              of HC_MAX*HC_MAX floats)"
         )));
     }
