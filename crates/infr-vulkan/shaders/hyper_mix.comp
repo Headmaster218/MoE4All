@@ -9,8 +9,9 @@
 //   comb[t]              = sinkhorn(logits[t])
 //
 // ONE THREAD per token: Sinkhorn iterates over the whole `hc x hc` matrix, so the matrix has to
-// live somewhere, and at `hc <= HC_MAX` that is a fixed-size private array — no shared memory, no
-// barriers, and no cross-lane reduction whose order would have to be matched to the CPU arm's.
+// live somewhere. Keep each invocation's matrix in its own column of shared memory. This avoids
+// dynamically indexed private arrays, which returned zeros on RADV/LLVM on MI300X. No barriers or
+// cross-lane reductions are needed because an invocation only accesses its own column.
 // `rows` is a batch height (a few thousand at prefill), so the token axis alone saturates the GPU.
 //
 // `-DGATES` adds the `post` + `comb` outputs (bindings 4/5). Without it this is `build_hc_head`'s
@@ -35,8 +36,12 @@ layout(binding = 5) writeonly buffer CB { float comb[]; };
 #endif
 
 // Must equal `infr_core::graph::HYPER_CONNECT_MAX_MULT`; the adapter refuses a wider `hc` before
-// dispatching, which is the only thing keeping the indexing below inside `m`.
+// dispatching, which is the only thing keeping the matrix indexing below in bounds.
 #define HC_MAX 8u
+#ifdef GATES
+shared float matrix[HC_MAX * HC_MAX][64];
+#define M(i) matrix[(i)][lane]
+#endif
 
 void main() {
     uint t = gl_GlobalInvocationID.x;
@@ -57,22 +62,22 @@ void main() {
         post[t*hc + h] = 2.0 / (1.0 + exp(-z));
     }
 
-    float m[HC_MAX*HC_MAX];
+    uint lane = gl_LocalInvocationID.x;
     uint n = hc*hc;
     for (uint i = 0u; i < n; ++i) {
         // comb's chunk starts at 2*hc and `dst` is its FAST axis (`dst + hc*src`).
-        m[i] = mixes[mb + 2u*hc + i] * scl[2] + bse[2u*hc + i];
+        M(i) = mixes[mb + 2u*hc + i] * scl[2] + bse[2u*hc + i];
     }
 
     // ggml_soft_max over ne[0] = dst: one softmax per src column (a contiguous run of hc), then
     // the post-softmax + eps applied to every element.
     for (uint src = 0u; src < hc; ++src) {
         uint o = src*hc;
-        float mx = m[o];
-        for (uint d = 1u; d < hc; ++d) { mx = max(mx, m[o + d]); }
+        float mx = M(o);
+        for (uint d = 1u; d < hc; ++d) { mx = max(mx, M(o + d)); }
         float s = 0.0;
-        for (uint d = 0u; d < hc; ++d) { m[o + d] = exp(m[o + d] - mx); s += m[o + d]; }
-        for (uint d = 0u; d < hc; ++d) { m[o + d] = m[o + d] / s + pc.eps; }
+        for (uint d = 0u; d < hc; ++d) { M(o + d) = exp(M(o + d) - mx); s += M(o + d); }
+        for (uint d = 0u; d < hc; ++d) { M(o + d) = M(o + d) / s + pc.eps; }
     }
 
     // The ASYMMETRIC loop: `n_iter` normalisations over src, `n_iter - 1` over dst, starting AND
@@ -83,20 +88,20 @@ void main() {
             for (uint src = 0u; src < hc; ++src) {
                 uint o = src*hc;
                 float s = 0.0;
-                for (uint d = 0u; d < hc; ++d) { s += m[o + d]; }
+                for (uint d = 0u; d < hc; ++d) { s += M(o + d); }
                 s += pc.eps;
-                for (uint d = 0u; d < hc; ++d) { m[o + d] /= s; }
+                for (uint d = 0u; d < hc; ++d) { M(o + d) /= s; }
             }
         }
         // Over src, ascending.
         for (uint d = 0u; d < hc; ++d) {
             float s = 0.0;
-            for (uint src = 0u; src < hc; ++src) { s += m[d + hc*src]; }
+            for (uint src = 0u; src < hc; ++src) { s += M(d + hc*src); }
             s += pc.eps;
-            for (uint src = 0u; src < hc; ++src) { m[d + hc*src] /= s; }
+            for (uint src = 0u; src < hc; ++src) { M(d + hc*src) /= s; }
         }
     }
 
-    for (uint i = 0u; i < n; ++i) { comb[t*n + i] = m[i]; }
+    for (uint i = 0u; i < n; ++i) { comb[t*n + i] = M(i); }
 #endif
 }

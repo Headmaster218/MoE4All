@@ -4709,7 +4709,43 @@ const HC_TOL: f32 = 1e-5;
 #[test]
 fn hyper_connect_mix_parity() {
     let cpu = infr_cpu::CpuBackend::new();
-    for (name, d) in hc_cases() {
+    // Cover DeepSeek's 20 iterations on both the generic and the hc=4 decode paths.
+    let long_sinkhorn = [
+        (
+            "decode hc=2 n_iter=20, 1 token",
+            HcDims {
+                rows: 1,
+                hc: 2,
+                n_embd: 5,
+                eps: 1e-6,
+                n_iter: 20,
+                head: false,
+            },
+        ),
+        (
+            "model hc=4 n_iter=20, 1 token",
+            HcDims {
+                rows: 1,
+                hc: 4,
+                n_embd: 5,
+                eps: 1e-6,
+                n_iter: 20,
+                head: false,
+            },
+        ),
+        (
+            "model hc=4 n_iter=20, 7 tokens",
+            HcDims {
+                rows: 7,
+                hc: 4,
+                n_embd: 5,
+                eps: 1e-6,
+                n_iter: 20,
+                head: false,
+            },
+        ),
+    ];
+    for (name, d) in long_sinkhorn.into_iter().chain(hc_cases()) {
         let mixes = hc_mixes(d.rows, d.mix_dim());
         let (scale, base) = hc_scale_base(d);
         let (wpre, wpost, wcomb) = hc_ref_mix(&mixes, &scale, &base, d, FAITHFUL);
@@ -5292,7 +5328,7 @@ fn hyper_connect_post_parity() {
 }
 
 /// The `hc_mult` bound is the ONLY thing keeping the GPU kernels' fixed-size per-token matrix in
-/// range (an out-of-range private-array write is undefined, and neither kernel can refuse its own
+/// range (an out-of-range write is undefined, and neither kernel can refuse its own
 /// dispatch), so it has to be shown to fire rather than assumed. `HYPER_CONNECT_MAX_MULT + 1`
 /// must be refused — loudly, before anything is dispatched — on every backend.
 ///
