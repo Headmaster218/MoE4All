@@ -1315,6 +1315,7 @@ dependencies = [
  "infr-llama",
  "infr-prof-rt",
  "infr-reports",
+ "infr-rocm",
  "infr-server",
  "infr-tts",
  "infr-vision",
@@ -1535,6 +1536,20 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "infr-rocm"
+version = "1.4.0"
+dependencies = [
+ "bytemuck",
+ "half",
+ "indicatif",
+ "infr-core",
+ "infr-cpu",
+ "infr-gguf",
+ "infr-testkit",
+ "rayon",
 ]
 
 [[package]]
