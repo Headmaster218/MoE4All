@@ -1435,6 +1435,51 @@ fn parallel_token_attention_scratch_bytes(cfg: &Config, want_ctx: usize) -> u64 
 /// This is one pooled high-water workspace, not one allocation per QSA layer. Its second
 /// dimension grows with context depth, so omitting it from the frozen runtime corridor lets a
 /// short prefill start successfully and then fail when a later chunk crosses a larger score size.
+const MOE_AUTO_ARENA_DRIVER_KEEPOUT_DIVISOR: u64 = 6;
+/// Aggressive keeps a smaller display-driver margin: the live placement probe is the admission
+/// gate, so a conservative-sized margin only forces a lower Prefill chunk (measured 1M: 256 vs
+/// 1024 rows). Leaves ~2 GiB on the 24 GiB RX 7900 XTX target.
+const MOE_AUTO_ARENA_AGGRESSIVE_KEEPOUT_DIVISOR: u64 = 10;
+const MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX: u64 = 3 << 30;
+/// Floor under the display-driver keep-out when a taller Prefill chunk needs the slack back.
+///
+/// The keep-out is a preference, never an admission gate: the live physical probe is what admits a
+/// chunk. A chunk that clears its arithmetic hard minimum only by borrowing the margin would once
+/// have been silently dropped to the next rung, which at 1M cost a taller expert unit for a margin
+/// it never spent (measured, aggressive 1M `pp4096 @ d1m`: 1024 -> 1536 rows, 664 -> 930 t/s).
+/// Lending stops here so the driver still gets ~1 GiB plus the post-load reserve.
+const MOE_ARENA_LEAN_DRIVER_KEEPOUT: u64 = 1 << 30;
+fn moe_auto_arena_driver_keepout(
+    live_alloc_room: u64,
+    profile: infr_core::config::AutoProfile,
+) -> u64 {
+    // Long-context aggressive sessions size their runtime corridor from the provisional chunk,
+    // which at 1M is tall enough that the conservative 3 GiB startup margin pushes every
+    // >=512-row candidate past its arithmetic hard_minimum and silently lands on 256 rows.
+    // Aggressive already trusts the live physical arena probe for admission (see
+    // `session_load_driver_reserve`), so use a smaller margin here too; the probe still refuses
+    // arenas that leave less than the post-load reserve.
+    let divisor = match profile {
+        infr_core::config::AutoProfile::Aggressive => MOE_AUTO_ARENA_AGGRESSIVE_KEEPOUT_DIVISOR,
+        infr_core::config::AutoProfile::Conservative => MOE_AUTO_ARENA_DRIVER_KEEPOUT_DIVISOR,
+    };
+    (live_alloc_room / divisor).clamp(512 << 20, MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX)
+}
+
+/// The keep-out a Prefill candidate actually keeps, after lending its slack to the arena.
+///
+/// `slack` is everything the device can physically give this chunk beyond its hard minimum, so a
+/// cheap chunk keeps the full [`moe_auto_arena_driver_keepout`] margin while an expensive one
+/// spends the difference on arena space instead of falling to a shorter rung. Never below
+/// [`MOE_ARENA_LEAN_DRIVER_KEEPOUT`]: a chunk whose own hard minimum leaves less than that is
+/// refused here rather than squeezing the display driver out.
+fn moe_arena_lent_keepout(preferred: u64, live_alloc_room: u64, hard_minimum: u64) -> u64 {
+    let slack = live_alloc_room
+        .saturating_sub(POST_KV_DEVICE_RESERVE)
+        .saturating_sub(hard_minimum);
+    preferred.min(slack.max(MOE_ARENA_LEAN_DRIVER_KEEPOUT))
+}
+
 fn qsa_indexer_scratch_bytes(cfg: &Config, want_ctx: usize, ubatch: usize) -> u64 {
     if !cfg.qwen4exp || want_ctx == 0 || ubatch == 0 || cfg.indexer_top_k == 0 {
         return 0;
@@ -1450,9 +1495,12 @@ fn qsa_indexer_scratch_bytes(cfg: &Config, want_ctx: usize, ubatch: usize) -> u6
     if want_ctx <= sparse_threshold {
         return 0;
     }
+    // The indexer score matrix is f16 (the Vulkan adapter allocates `rows * blocks * 2`), so the
+    // VRAM corridor must be priced at 2 bytes/score. At 1M context this is 2 GiB, not 4 GiB —
+    // over-pricing it was one of the reasons a 1M window could not be admitted at any ubatch.
     (ubatch.min(want_ctx) as u64)
         .saturating_mul((want_ctx / ratio) as u64)
-        .saturating_mul(4)
+        .saturating_mul(2)
 }
 
 /// Runtime workspace priced by placement and checked against Vulkan's measured activation peak.
@@ -1589,7 +1637,8 @@ const QWEN4_ACT_RESERVE_PAD: (u64, u64) = (4, 3);
 const QWEN4_PLAN_OVERLAP_RESERVE: u64 = 64 * 1024 * 1024;
 
 /// Batched-prefill micro-batch: rows per prefill chunk (`device.ubatch` / `INFR_UBATCH`, default
-/// 4096 on a discrete GPU — but see [`default_ubatch_rows`] for the INTEGRATED-GPU default). ONE
+/// 4096 on a discrete GPU and 8192 under the Aggressive profile — see [`default_ubatch_rows`] for
+/// both that and the INTEGRATED-GPU default). ONE
 /// reader funnel — the prefill loop, the activation reserve, and the SWA ring sizing below all
 /// derive from this, because the ring's correctness bound is "window + one whole prefill chunk".
 ///
@@ -1717,10 +1766,21 @@ fn first_successful_moe_ubatch<T, E>(
 ///
 /// A DISCRETE device (and a CPU/Metal run, where no Vulkan backend was constructed and
 /// `device_class()` is `None`) uses the profile default.
-fn default_ubatch_rows(_profile: infr_core::config::AutoProfile) -> usize {
+///
+/// The Aggressive profile starts two rungs taller (8192). Its whole point is throughput, and the
+/// expert ring is re-streamed once per chunk, so a taller chunk divides the per-token PCIe traffic
+/// of the entire prompt. Measured on the 24 GiB RX 7900 XTX (Q4_K_XL, q8_0 KV, longest-prompt
+/// column held at 262k window): pp8192 3505 -> 4209, pp16384 3456 -> 4048, pp29042 3204 -> 3904
+/// t/s. Conservative keeps 4096 so the author's baseline profile is untouched — and every long
+/// context still walks down this ladder, because a chunk the arena cannot host is rejected
+/// arithmetically before any allocation, so 1M just settles on its usual 1536 rows.
+fn default_ubatch_rows(profile: infr_core::config::AutoProfile) -> usize {
     match infr_vulkan::device_class() {
         Some(d) if d.integrated => infr_core::integrated_ubatch_rows(d.compute_units),
-        _ => 4096,
+        _ => match profile {
+            infr_core::config::AutoProfile::Aggressive => 8192,
+            _ => 4096,
+        },
     }
 }
 
@@ -2366,10 +2426,13 @@ pub(crate) fn qsa_raw_cache_bytes(cfg: &Config, layer: usize, ctx: usize) -> usi
 pub(crate) fn qsa_block_cache_bytes(cfg: &Config, layer: usize, ctx: usize) -> usize {
     if cfg.qwen4exp && cfg.is_qwen_hybrid_attn_layer(layer) {
         let ratio = cfg.layer_compress_ratio(layer).max(1);
+        // The QSA block plane is f16 (see `PlaneKind::QsaBlock`), so the compressed block keys
+        // cost 2 bytes/element — charging 4 here over-priced every full-attention layer and
+        // shrank the admissible context for nothing.
         (ctx / ratio)
             .max(1)
             .saturating_mul(cfg.indexer_head_size)
-            .saturating_mul(4)
+            .saturating_mul(2)
     } else {
         0
     }
@@ -3210,8 +3273,12 @@ fn moe_arena_budget_after_fixed(
     post_load_reserve: u64,
     explicit_expert_bytes: Option<u64>,
     elastic_reserve: u64,
+    driver_keepout: u64,
 ) -> u64 {
-    let measured = live_alloc_room.saturating_sub(post_load_reserve);
+    // `driver_keepout` is this branch's opt-in margin for the display driver during GPU-owned
+    // forwards. It is a PREFERENCE, never an admission gate: the caller retries the whole
+    // chunk ladder with 0 when no Prefill chunk fits with it (upstream behavior).
+    let measured = live_alloc_room.saturating_sub(post_load_reserve.max(driver_keepout));
     explicit_expert_bytes
         .map(|bytes| bytes.saturating_add(elastic_reserve).min(measured))
         .unwrap_or(measured)
@@ -4009,6 +4076,21 @@ pub(crate) fn vulkan_moe_binder<'a>(
                 )
             })
             .collect();
+        if tracing::enabled!(target: "infr_llama::seam", tracing::Level::DEBUG) {
+            for &(rows, reserve) in &measured_moe_ubatch_candidates {
+                tracing::debug!(
+                    target: "infr_llama::seam",
+                    ubatch = rows,
+                    runtime_reserve = reserve,
+                    dense_act = dense_act_reserve_at(cfg, &caps, want_ctx, rows),
+                    q8_prefill = q8_prefill_scratch_bytes(cfg, want_ctx, ring, rows, k_fmt, v_fmt),
+                    parallel_token = parallel_token_attention_scratch_bytes(cfg, want_ctx),
+                    qsa_indexer = qsa_indexer_scratch_bytes(cfg, want_ctx, rows),
+                    ctx = want_ctx,
+                    "MoE placement candidate runtime reserve"
+                );
+            }
+        }
 
         let auto_budget = plan.expert_cache_bytes;
         match cache_override {
@@ -4296,9 +4378,13 @@ pub(crate) fn vulkan_moe_binder<'a>(
                 let mut last_layout_error = None;
                 let mut last_physical_error = None;
                 let mut last_measured_room = 0u64;
-                let measured_choice = first_successful_moe_ubatch(
-                    &measured_moe_ubatch_candidates,
-                    |candidate_index, rows, runtime_reserve| -> AResult<Option<_>> {
+                // The display-driver keep-out is tried FIRST; if it starves every Prefill chunk,
+                // the whole ladder is retried without it so admission always matches upstream.
+                let moe_arena_keepout_enabled = std::cell::Cell::new(true);
+                let mut placement_probe =
+                    |candidate_index: usize, rows: usize, runtime_reserve: u64| -> AResult<
+                        Option<_>,
+                    > {
                         // Every lower ubatch starts from a fresh driver-budget snapshot. A failed
                         // mapped allocation can change WDDM's reported commit even after the empty
                         // probe is dropped, so reusing the first snapshot would only repeat the same
@@ -4307,15 +4393,41 @@ pub(crate) fn vulkan_moe_binder<'a>(
                         let measured_room = live_alloc_room.saturating_sub(POST_KV_DEVICE_RESERVE);
                         last_measured_room = measured_room;
                         let elastic_reserve = dynamic_state_reserve.saturating_add(runtime_reserve);
+                        let hard_minimum_pager_budget =
+                            elastic_reserve.saturating_add(physical_pool_floor);
+                        let preferred_keepout = if moe_arena_keepout_enabled.get() {
+                            moe_auto_arena_driver_keepout(live_alloc_room, auto_profile)
+                        } else {
+                            0
+                        };
+                        // Lend the keep-out back to a candidate that cannot clear its hard minimum
+                        // with the full margin, down to the lean floor. Every byte above
+                        // `hard_minimum` is arena space this chunk can actually use, so this hands
+                        // a tall chunk the share it needs instead of dropping to the next rung.
+                        let driver_keepout = moe_arena_lent_keepout(
+                            preferred_keepout,
+                            live_alloc_room,
+                            hard_minimum_pager_budget,
+                        );
                         let mut candidate_budget = moe_arena_budget_after_fixed(
                             live_alloc_room,
                             POST_KV_DEVICE_RESERVE,
                             requested_cache_bytes,
                             elastic_reserve,
+                            driver_keepout,
                         );
-                        let hard_minimum_pager_budget =
-                            elastic_reserve.saturating_add(physical_pool_floor);
                         if candidate_budget < hard_minimum_pager_budget {
+                            tracing::debug!(
+                                target: "infr_llama::seam",
+                                ubatch = rows,
+                                runtime_reserve,
+                                elastic_reserve,
+                                driver_keepout,
+                                candidate_budget,
+                                hard_minimum = hard_minimum_pager_budget,
+                                "MoE placement candidate rejected: arena budget below its hard \
+                                 minimum"
+                            );
                             return Ok(None);
                         }
                         let Some(candidate_slots) = moe_pool_slot_counts(
@@ -4324,6 +4436,13 @@ pub(crate) fn vulkan_moe_binder<'a>(
                             n_expert,
                             size_cache_bias,
                         ) else {
+                            tracing::debug!(
+                                target: "infr_llama::seam",
+                                ubatch = rows,
+                                candidate_budget,
+                                "MoE placement candidate rejected: budget cannot hold one complete \
+                                 Prefill layer"
+                            );
                             return Ok(None);
                         };
                         let specs: Vec<(usize, usize, usize)> = logical_pools
@@ -4525,8 +4644,18 @@ pub(crate) fn vulkan_moe_binder<'a>(
                             );
                         }
                         Ok(None)
-                    },
-                )?;
+                    };
+
+                let mut measured_choice =
+                    first_successful_moe_ubatch(&measured_moe_ubatch_candidates, &mut placement_probe)?;
+                if measured_choice.is_none() && moe_arena_keepout_enabled.get() {
+                    moe_arena_keepout_enabled.set(false);
+                    tracing::warn!(
+                        "display-driver keep-out left no Prefill chunk placeable; retrying the                          ladder without it (upstream admission behavior)"
+                    );
+                    measured_choice =
+                        first_successful_moe_ubatch(&measured_moe_ubatch_candidates, &mut placement_probe)?;
+                }
 
                 let Some((
                     final_ubatch,
@@ -6752,6 +6881,16 @@ mod seam_helper_tests {
 
     const GIB: usize = 1 << 30;
 
+    /// Every height an un-pinned Aggressive discrete session may settle on, tallest first: the 8192
+    /// default plus each 512-row rung below it. Written out as data rather than derived from the
+    /// ladder so a change to the default has to be restated here instead of silently agreeing.
+    fn aggressive_rungs() -> Vec<usize> {
+        vec![
+            8192, 7680, 7168, 6656, 6144, 5632, 5120, 4608, 4096, 3584, 3072, 2560, 2048, 1536, 1024,
+            512, 256,
+        ]
+    }
+
     #[test]
     fn parallel_placement_prices_state_for_every_slot() {
         let _scope = PlacementScope::enter(std::sync::Arc::new(PlacementPins::for_slots(3)));
@@ -7404,7 +7543,7 @@ mod seam_helper_tests {
         aggressive.device.auto_profile = infr_core::config::AutoProfile::Aggressive;
         assert_eq!(
             super::ubatch_rows(&aggressive),
-            4096,
+            8192,
             "the aggressive discrete default uses a larger prefill chunk"
         );
 
@@ -7446,7 +7585,7 @@ mod seam_helper_tests {
         assert_eq!(super::ubatch_rows_parallel(&ec), 4096);
 
         ec.device.auto_profile = infr_core::config::AutoProfile::Aggressive;
-        assert_eq!(super::ubatch_rows_parallel(&ec), 4096);
+        assert_eq!(super::ubatch_rows_parallel(&ec), 8192);
 
         ec.device.ubatch = Some(3072);
         ec.device.ubatch_specified = true;
@@ -7470,10 +7609,10 @@ mod seam_helper_tests {
         );
 
         automatic.device.auto_profile = infr_core::config::AutoProfile::Aggressive;
-        assert_eq!(super::ubatch_rows(&automatic), 4096);
+        assert_eq!(super::ubatch_rows(&automatic), 8192);
         assert_eq!(
             super::ubatch_candidates(&automatic),
-            vec![4096, 3584, 3072, 2560, 2048, 1536, 1024, 512, 256]
+            aggressive_rungs()
         );
 
         automatic.device.ubatch = Some(3072);
@@ -8112,19 +8251,19 @@ mod seam_helper_tests {
         assert_eq!(super::qsa_cache_bytes(&cfg, 0, ctx), 0);
         assert_eq!(
             super::qsa_block_cache_bytes(&cfg, 3, 1),
-            128 * 4,
+            128 * 2,
             "a sub-block context still needs a bindable cache placeholder"
         );
         assert_eq!(super::qsa_raw_cache_bytes(&cfg, 3, ctx), ctx * 128 * 2);
         assert_eq!(
             super::qsa_block_cache_bytes(&cfg, 3, ctx),
-            (ctx / 4) * 128 * 4
+            (ctx / 4) * 128 * 2
         );
-        assert_eq!(super::qsa_cache_bytes(&cfg, 3, ctx), 96 * 1024 * 1024);
+        assert_eq!(super::qsa_cache_bytes(&cfg, 3, ctx), 80 * 1024 * 1024);
         let total: usize = (0..cfg.n_layer)
             .map(|l| super::qsa_cache_bytes(&cfg, l, ctx))
             .sum();
-        assert_eq!(total, 1152 * 1024 * 1024);
+        assert_eq!(total, 960 * 1024 * 1024);
     }
 
     #[test]
@@ -8178,7 +8317,7 @@ mod seam_helper_tests {
             (0..cfg.n_layer)
                 .map(|l| super::qsa_cache_bytes(&cfg, l, ctx))
                 .sum::<usize>(),
-            1152 * 1024 * 1024,
+            960 * 1024 * 1024,
             "QSA raw rows and persistent final block keys are independent of main KV dtype"
         );
     }
@@ -8260,11 +8399,11 @@ mod seam_helper_tests {
         assert_eq!(super::qsa_indexer_scratch_bytes(&cfg, 2051, 3072), 0);
         assert_eq!(
             super::qsa_indexer_scratch_bytes(&cfg, 8192, 3072),
-            25_165_824
+            12_582_912
         );
         assert_eq!(
             super::qsa_indexer_scratch_bytes(&cfg, 163_840, 3072),
-            503_316_480
+            251_658_240
         );
     }
 
@@ -9008,10 +9147,7 @@ mod seam_helper_tests {
 
         let mut aggressive = EngineConfig::default();
         aggressive.device.auto_profile = infr_core::config::AutoProfile::Aggressive;
-        assert_eq!(
-            super::ubatch_candidates(&aggressive),
-            vec![4096, 3584, 3072, 2560, 2048, 1536, 1024, 512, 256]
-        );
+        assert_eq!(super::ubatch_candidates(&aggressive), aggressive_rungs());
         assert_eq!(
             super::ubatch_fallbacks_below(3072),
             vec![2560, 2048, 1536, 1024, 512, 256]
@@ -9452,24 +9588,123 @@ mod seam_helper_tests {
     fn measured_moe_arena_spends_only_the_post_load_remainder() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
-        let live = 10 * GIB;
+        let live = 12 * GIB;
         let post = 256 * MIB;
         let elastic = 2 * GIB;
+        let profile = infr_core::config::AutoProfile::Conservative;
 
+        // The automatic arm also holds the driver keep-out back (room/6 here = 2 GiB, which beats
+        // the 256 MiB post-load reserve it replaces) — see MOE_AUTO_ARENA_DRIVER_KEEPOUT_DIVISOR.
         assert_eq!(
-            super::moe_arena_budget_after_fixed(live, post, None, elastic),
-            live - post,
-            "dynamic/runtime bytes belong inside the measured arena"
+            super::moe_arena_budget_after_fixed(
+                live,
+                post,
+                None,
+                elastic,
+                super::moe_auto_arena_driver_keepout(live, profile)
+            ),
+            live - 2 * GIB,
+            "dynamic/runtime bytes belong inside the measured arena, and the automatic arm must \
+             leave the driver keep-out unallocated"
         );
         assert_eq!(
-            super::moe_arena_budget_after_fixed(live, post, Some(4 * GIB), elastic),
+            super::moe_arena_budget_after_fixed(
+                live,
+                post,
+                Some(4 * GIB),
+                elastic,
+                super::moe_auto_arena_driver_keepout(live, profile)
+            ),
             6 * GIB,
             "an explicit cache caps only the Expert share"
         );
         assert_eq!(
-            super::moe_arena_budget_after_fixed(live, post, Some(20 * GIB), elastic),
-            live - post,
+            super::moe_arena_budget_after_fixed(
+                live,
+                post,
+                Some(20 * GIB),
+                elastic,
+                super::moe_auto_arena_driver_keepout(live, profile)
+            ),
+            live - 2 * GIB,
             "an explicit request still cannot exceed the live device remainder"
+        );
+    }
+
+    #[test]
+    fn automatic_arena_keepout_scales_with_the_device() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let conservative = infr_core::config::AutoProfile::Conservative;
+        let aggressive = infr_core::config::AutoProfile::Aggressive;
+        // Floor: a 2 GiB remainder would compute 341/205 MiB, below the 512 MiB floor.
+        assert_eq!(
+            super::moe_auto_arena_driver_keepout(2 * GIB, conservative),
+            512 * MIB
+        );
+        assert_eq!(
+            super::moe_auto_arena_driver_keepout(2 * GIB, aggressive),
+            512 * MIB
+        );
+        // Proportional in the middle: conservative keeps 2 GiB (one sixth); aggressive 1.2 GiB.
+        assert_eq!(
+            super::moe_auto_arena_driver_keepout(12 * GIB, conservative),
+            2 * GIB
+        );
+        assert_eq!(
+            super::moe_auto_arena_driver_keepout(12 * GIB, aggressive),
+            (12 * GIB) / 10
+        );
+        // Cap: both profiles are held at 3 GiB even though the raw divisor would give 13.3/8 GiB.
+        assert_eq!(
+            super::moe_auto_arena_driver_keepout(80 * GIB, conservative),
+            super::MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX
+        );
+        assert_eq!(
+            super::moe_auto_arena_driver_keepout(80 * GIB, aggressive),
+            super::MOE_AUTO_ARENA_DRIVER_KEEPOUT_MAX
+        );
+    }
+
+    #[test]
+    fn pending_keepout_is_lent_to_the_chunk_that_cannot_afford_it() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let room = 22 * GIB;
+        let preferred = 2 * GIB;
+
+        // A cheap chunk keeps the whole margin: its hard minimum leaves far more slack than that.
+        assert_eq!(
+            super::moe_arena_lent_keepout(preferred, room, 15 * GIB),
+            preferred,
+            "a candidate that can afford the margin must not spend the driver's headroom"
+        );
+        // An expensive chunk spends exactly the slack it needs and no more.
+        assert_eq!(
+            super::moe_arena_lent_keepout(
+                preferred,
+                room,
+                room - super::POST_KV_DEVICE_RESERVE - 1536 * MIB
+            ),
+            1536 * MIB,
+            "the margin shrinks to the slack the chunk actually needs, not further"
+        );
+        // Lending never crosses the lean floor, so a chunk that needs the floor itself is refused
+        // by the hard-minimum gate instead of squeezing the driver out.
+        assert_eq!(
+            super::moe_arena_lent_keepout(
+                preferred,
+                room,
+                room - super::POST_KV_DEVICE_RESERVE - 256 * MIB
+            ),
+            super::MOE_ARENA_LEAN_DRIVER_KEEPOUT,
+            "the lean floor outranks the chunk, so this candidate is refused below"
+        );
+        // The no-keep-out retry arm keeps nothing back at all.
+        assert_eq!(
+            super::moe_arena_lent_keepout(0, room, 15 * GIB),
+            0,
+            "the keep-out-disabled retry arm must stay disabled"
         );
     }
 
