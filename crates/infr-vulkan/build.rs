@@ -941,6 +941,31 @@ fn main() {
             &["-DBLOCK_TILE=64", "-DKV_SEGMENTED"],
         ),
         (
+            "qsa_indexer_score_tile8_q16",
+            "qsa_indexer_score_h4_t32_seg_q16",
+            &["-DBLOCK_TILE=32", "-DKV_SEGMENTED"],
+        ),
+        (
+            "qsa_indexer_score_tile8_lane4",
+            "qsa_indexer_score_h4_t32_seg_lane4",
+            &["-DBLOCK_TILE=32", "-DKV_SEGMENTED"],
+        ),
+        (
+            // Two rows per subgroup, four lanes per head: the per-head dot reduces in two xor
+            // levels and the four-head ReLU sum in two more, i.e. 4 cross-lane shuffles per
+            // (2 rows, block) where lane4 issues 6 per (1 row, block). See the shader header.
+            "qsa_indexer_score_tile8_lane2",
+            "qsa_indexer_score_h4_t32_seg_lane2",
+            &["-DBLOCK_TILE=32", "-DKV_SEGMENTED"],
+        ),
+        (
+            // Same schedule with four rows per subgroup and two lanes per head: 3 shuffles per
+            // (4 rows, block), i.e. 0.75 per (row, block), at 64 query registers per lane.
+            "qsa_indexer_score_tile8_lane2",
+            "qsa_indexer_score_h4_t32_seg_lane2r4",
+            &["-DBLOCK_TILE=32", "-DKV_SEGMENTED", "-DROWS_PER_GROUP=4"],
+        ),
+        (
             "qsa_indexer_score",
             "qsa_indexer_score_decode8",
             &["-DQSA_SCORE_DECODE8"],
@@ -961,6 +986,23 @@ fn main() {
             &["-DQSA_SCORE_DECODE8", "-DQSA_SCORE_H4", "-DKV_SEGMENTED"],
         ),
         ("qsa_indexer_topk", "qsa_indexer_topk", &[]),
+        (
+            // Per-subgroup radix histograms: the DEFAULT prefill collector.
+            "qsa_indexer_topk",
+            "qsa_indexer_topk_g",
+            &["-DRADIX_GROUPED_HIST"],
+        ),
+        (
+            // Byte-pass probes that priced the four-pass schedule against shorter ones.
+            "qsa_indexer_topk",
+            "qsa_indexer_topk_g1",
+            &["-DRADIX_GROUPED_HIST", "-DRADIX_LEVELS=1"],
+        ),
+        (
+            "qsa_indexer_topk",
+            "qsa_indexer_topk_g2",
+            &["-DRADIX_GROUPED_HIST", "-DRADIX_LEVELS=2"],
+        ),
         ("linear_native_q8_pair", "linear_native_q8_pair", &[]),
         ("silu_mul_quant_q8", "silu_mul_quant_q8", &[]),
         ("silu_mul_quant_q8", "silu_mul_quant_q8_gu", &["-DFUSED_GU"]),
@@ -973,6 +1015,40 @@ fn main() {
             "qsa_indexer_topk",
             "qsa_indexer_topk_ordered",
             &["-DORDERED_COLLECT"],
+        ),
+        (
+            // Batch the row's scores into one 64-byte store per tile.
+            "qsa_indexer_score_tile8_lane2",
+            "qsa_indexer_score_h4_t32_seg_lane2b",
+            &["-DBLOCK_TILE=32", "-DKV_SEGMENTED", "-DSCORE_BATCH"],
+        ),
+        (
+            // Batched stores plus the f16 LDS key tile.
+            "qsa_indexer_score_tile8_lane2",
+            "qsa_indexer_score_h4_t32_seg_lane2bh",
+            &[
+                "-DBLOCK_TILE=32",
+                "-DKV_SEGMENTED",
+                "-DSCORE_BATCH",
+                "-DKTILE_F16",
+            ],
+        ),
+        (
+            // One 8-byte key read per lane stages a whole 128-dim block per wave.
+            "qsa_indexer_score_tile8_lane2",
+            "qsa_indexer_score_h4_t32_seg_lane2v",
+            &["-DBLOCK_TILE=32", "-DKV_SEGMENTED", "-DKTILE_VEC4"],
+        ),
+        (
+            // Wide key reads into the half-width LDS tile.
+            "qsa_indexer_score_tile8_lane2",
+            "qsa_indexer_score_h4_t32_seg_lane2hv",
+            &[
+                "-DBLOCK_TILE=32",
+                "-DKV_SEGMENTED",
+                "-DKTILE_VEC4",
+                "-DKTILE_F16",
+            ],
         ),
         (
             "qsa_indexer_topk",
@@ -1089,6 +1165,78 @@ fn main() {
             "qsa_attention_batch_gqa12_flash",
             "qsa_attention_batch_q8_seg_gqa12_flash",
             &[],
+        ),
+        (
+            // Same flash kernel at Qwen4's width (16 query heads over 2 KV heads = 8 per group).
+            // No coopmat twin: the 16-row QK slab only lines up with one KV group at GQA=12.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash",
+            &["-DGQA_HEADS=8"],
+        ),
+        (
+            // Qwen4-width QK reduction: one `subgroupAdd` per four keys (vec4 accumulation)
+            // instead of one per key — see the QK_PACK4 block in the shader.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_p4",
+            &["-DGQA_HEADS=8", "-DQK_PACK4"],
+        ),
+        (
+            // Half-depth KV tile: `kv_tile` 16 KiB -> 8 KiB, so the 26 KiB workgroup becomes 18 KiB
+            // and an RDNA3 CU (128 KiB LDS) fits 7 workgroups instead of 4.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_t16",
+            &["-DGQA_HEADS=8", "-DTILE_KEYS=16u"],
+        ),
+        (
+            // Both: half-depth tile AND the four-key reduction.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_p4_t16",
+            &["-DGQA_HEADS=8", "-DQK_PACK4", "-DTILE_KEYS=16u"],
+        ),
+        (
+            // Quarter-depth tile: `kv_tile` 4 KiB, workgroup ~14 KiB -> 8-9 workgroups per CU.
+            // The trend so far is monotonic (32 -> 16 gained 6.4%), so measure the next rung before
+            // choosing; barrier count per row quadruples, which is where this stops paying.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_t8",
+            &["-DGQA_HEADS=8", "-DTILE_KEYS=8u"],
+        ),
+        (
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_p4_t8",
+            &["-DGQA_HEADS=8", "-DQK_PACK4", "-DTILE_KEYS=8u"],
+        ),
+        (
+            // Eight lanes per key with four keys in flight: three xor levels per key group instead
+            // of five per key (the pack4 arm spends one vec4 subgroupAdd = four five-level trees
+            // per four keys). Same tile, same LDS budget, different reduction.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_t8_l8",
+            &["-DGQA_HEADS=8", "-DQK_LANE8", "-DTILE_KEYS=8u"],
+        ),
+        (
+            // Packed P*V with the two query rows of a subgroup fused: one V read feeds both.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_t8_l8f",
+            &[
+                "-DGQA_HEADS=8",
+                "-DQK_LANE8",
+                "-DTILE_KEYS=8u",
+                "-DPV_PACK2",
+                "-DPV_FUSED"
+            ],
+        ),
+        (
+            // Fused P*V at a taller tile: same bytes per key, half (or a quarter) the barriers.
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa8_flash_t16_l8f",
+            &[
+                "-DGQA_HEADS=8",
+                "-DQK_LANE8",
+                "-DTILE_KEYS=16u",
+                "-DPV_PACK2",
+                "-DPV_FUSED"
+            ],
         ),
         (
             "qsa_attention_batch_gqa12_flash",
@@ -4868,10 +5016,95 @@ fn main() {
             }
         })
         .collect();
+    // ---- content-addressed SPIR-V cache ------------------------------------------------
+    // Editing one shader used to re-run glslc over every variant: on the reference box a release
+    // build spends ~48 min there, nearly all of it in native_gemm_mmq_nvfp4.comp's -O. Key each
+    // blob on its source bytes, its defines and the contents of every include the compiler can
+    // see, then reuse it. A miss falls back to glslc, so a stale entry can only cost disk — the
+    // cache never decides what gets compiled, it only remembers. INFR_SHADER_CACHE=0 disables it.
+    let cache_enabled = std::env::var("INFR_SHADER_CACHE").map_or(true, |v| v != "0");
+    let cache_dir = format!("{out}/spv-cache");
+    if cache_enabled {
+        let _ = std::fs::create_dir_all(&cache_dir);
+    }
+    let mut include_hash: u64 = 0xcbf29ce484222325;
+    {
+        let mut mix = |bytes: &[u8]| {
+            for b in bytes {
+                include_hash ^= *b as u64;
+                include_hash = include_hash.wrapping_mul(0x100000001b3);
+            }
+        };
+        // Everything reachable through `-I`: the shader directory and OUT_DIR (gen_grids output).
+        // File NAME only, never the path — OUT_DIR moves between checkouts and must not key the blob.
+        for dir in ["shaders".to_string(), out.clone()] {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut files: Vec<std::path::PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    matches!(
+                        p.extension().and_then(|s| s.to_str()),
+                        Some("glsl" | "inc" | "h")
+                    )
+                })
+                .collect();
+            files.sort();
+            for p in files {
+                if let (Some(name), Ok(bytes)) = (p.file_name(), std::fs::read(&p)) {
+                    mix(name.to_string_lossy().as_bytes());
+                    mix(&bytes);
+                }
+            }
+        }
+    }
+    let include_stamp = format!("{cache_dir}/includes.sha");
+    // A changed include set invalidates every entry. A missing stamp means the cache has never
+    // run here, so the OUT_DIR blobs may be trusted (see the mtime rule below) — they predate it.
+    let includes_changed = std::fs::read_to_string(&include_stamp)
+        .map(|s| s.trim() != format!("{include_hash:016x}"))
+        .unwrap_or(false);
+
     for (src_stem, dst_stem, defines) in &builds {
         let src = format!("shaders/{src_stem}.comp");
         let dst = format!("{out}/{dst_stem}.spv");
         println!("cargo:rerun-if-changed={src}");
+        let mut key = include_hash;
+        {
+            let mut mix = |bytes: &[u8]| {
+                for b in bytes {
+                    key ^= *b as u64;
+                    key = key.wrapping_mul(0x100000001b3);
+                }
+            };
+            mix(src_stem.as_bytes());
+            for d in defines {
+                mix(d.as_bytes());
+            }
+            if let Ok(bytes) = std::fs::read(&src) {
+                mix(&bytes);
+            }
+        }
+        let cached = format!("{cache_dir}/{key:016x}.spv");
+        if cache_enabled && !includes_changed {
+            if std::fs::metadata(&cached).is_ok_and(|m| m.len() > 0) {
+                std::fs::copy(&cached, &dst).expect("restore cached SPIR-V");
+                continue;
+            }
+            // First run with the cache installed: the existing blob is current when it is at
+            // least as new as the source it came from (the include set is unchanged). Adopt it
+            // instead of paying for a full rebuild on the very build that introduced the cache.
+            let fresh = std::fs::metadata(&dst)
+                .and_then(|d| d.modified())
+                .ok()
+                .zip(std::fs::metadata(&src).and_then(|d| d.modified()).ok())
+                .is_some_and(|(dst_t, src_t)| dst_t >= src_t);
+            if fresh {
+                let _ = std::fs::copy(&dst, &cached);
+                continue;
+            }
+        }
         if src_stem == "gpu_owned_prepare_fused" {
             println!("cargo:rerun-if-changed=shaders/gpu_owned_topk_route.glsl");
             println!("cargo:rerun-if-changed=shaders/gpu_owned_topk_two_row_route.glsl");
@@ -4908,12 +5141,18 @@ fn main() {
         }
         args.push(src.clone());
         args.push("-o".into());
-        args.push(dst);
+        args.push(dst.clone());
         let status = Command::new("glslc")
             .args(&args)
             .status()
             .expect("failed to run glslc — install shaderc (provides glslc)");
         assert!(status.success(), "glslc failed for {src}");
+        if cache_enabled {
+            let _ = std::fs::copy(&dst, &cached);
+        }
+    }
+    if cache_enabled {
+        let _ = std::fs::write(&include_stamp, format!("{include_hash:016x}"));
     }
     // Shader-set fingerprint for the on-disk vkPipelineCache (see src/pcache.rs): FNV-1a over
     // every compiled SPIR-V blob in the (stable) build-list order. Any shader edit, new variant,

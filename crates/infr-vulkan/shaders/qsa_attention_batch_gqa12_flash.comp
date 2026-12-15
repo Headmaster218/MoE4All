@@ -1,6 +1,7 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -47,25 +48,71 @@ layout(binding = 4) writeonly buffer DB { float dst[]; };
 
 const uint SUBGROUPS = 4u;
 const uint HEAD_DIM = 256u;
-const uint GQA_HEADS = 12u;
-const uint TILE_KEYS = 32u;
+// Query heads sharing one KV head. 12 is Qwen3.8's width; Qwen4's indexed layers are 16 query
+// heads over 2 KV heads, so the same kernel is built once more with -DGQA_HEADS=8. Every shared
+// array and reduction below is sized from this, and the entry guard rejects any other geometry —
+// the accumulation/merge logic is width-generic, only the LDS budget changes (8 heads = 26 KiB).
+#ifndef GQA_HEADS
+#define GQA_HEADS 12
+#endif
+const uint GQA_HEADS_U = uint(GQA_HEADS);
+#ifndef TILE_KEYS
+#define TILE_KEYS 32u
+#endif
 const uint QUADS = HEAD_DIM / 4u;
+#ifdef PV_PACK2
+// Packed P*V only exists on the lane8 QK arm: the coopmat arm stages f16 tiles for coopMatLoad and
+// the other QK arms read single halves.
+#if !defined(QK_LANE8) || defined(COOP_QK)
+#error PV_PACK2 requires the QK_LANE8 arm and no coopmat QK
+#endif
+#endif
+#ifdef PV_FUSED
+// The fused arm gives every lane TWO query rows (subgroups cover GQA_HEADS/SUBGROUPS) and keeps
+// their online state in registers, so it only exists for the 8-head geometry.
+#ifndef PV_PACK2
+#error PV_FUSED requires PV_PACK2
+#endif
+#if GQA_HEADS != 8
+#error PV_FUSED is written for GQA_HEADS == 8 (two queries per subgroup)
+#endif
+#endif
 #ifdef COOP_QK
 const uint SCORE_ROWS = 16u;
+#if GQA_HEADS != 12
+// The coopmat QK arm reads ONE 16-row query slab per KV head and assumes those 16 rows all belong
+// to that head's group (true for GQA=12 only after the `min(head_base, n_head-16)` clamp). At
+// GQA=8 the slab would span both KV groups and score rows against the wrong K tile.
+#error COOP_QK requires GQA_HEADS == 12
+#endif
 #else
-const uint SCORE_ROWS = GQA_HEADS;
+const uint SCORE_ROWS = GQA_HEADS_U;
 #endif
 
+#ifdef PV_PACK2
+// V staging kept as packed f16 pairs so the P*V loop reads ONE 32-bit word per two dims: half the
+// LDS issue slots of the scalar arm, and each word feeds a packed f16 FMA (two MACs per
+// instruction) straight into a f16 accumulator, with no f16->f32 conversion in the loop at all.
+// A warp stays conflict-free because a lane's word index is `lane + p*32` inside the key's 128-word
+// row: consecutive words for fixed p, i.e. one bank each.
+shared uint kv_pair[TILE_KEYS * HEAD_DIM / 2u];
+#else
 shared float16_t kv_tile[TILE_KEYS * HEAD_DIM];
+#endif
 shared float score_tile[SCORE_ROWS * TILE_KEYS];
 #ifdef COOP_PV
 shared float16_t prob_tile[SCORE_ROWS * TILE_KEYS];
 #endif
-shared float output_state[GQA_HEADS * HEAD_DIM];
-shared float softmax_max[GQA_HEADS];
-shared float softmax_sum[GQA_HEADS];
-shared float tile_max[GQA_HEADS];
-shared float tile_sum[GQA_HEADS];
+#ifndef PV_FUSED
+shared float output_state[GQA_HEADS_U * HEAD_DIM];
+shared float softmax_max[GQA_HEADS_U];
+shared float softmax_sum[GQA_HEADS_U];
+#endif
+#ifdef PV_PACK2
+shared float16_t weight_tile[GQA_HEADS_U * TILE_KEYS];
+#endif
+shared float tile_max[GQA_HEADS_U];
+shared float tile_sum[GQA_HEADS_U];
 shared uvec2 tile_k_address[TILE_KEYS];
 shared uvec2 tile_v_address[TILE_KEYS];
 shared uint tile_local_base[TILE_KEYS];
@@ -82,10 +129,23 @@ void stage_q8_quad(uint64_t base, uint local, uint segment_elems, uint dst_base)
     uint block = local >> 5u;
     uint scales = kv_word(base, (segment_elems >> 2u) + (block >> 1u));
     float scale = unpackHalf2x16(scales)[block & 1u];
-    kv_tile[dst_base] = float16_t(float(bitfieldExtract(codes, 0, 8)) * scale);
-    kv_tile[dst_base + 1u] = float16_t(float(bitfieldExtract(codes, 8, 8)) * scale);
-    kv_tile[dst_base + 2u] = float16_t(float(bitfieldExtract(codes, 16, 8)) * scale);
-    kv_tile[dst_base + 3u] = float16_t(float(bitfieldExtract(codes, 24, 8)) * scale);
+    vec2 lo = vec2(
+        float(bitfieldExtract(codes, 0, 8)) * scale,
+        float(bitfieldExtract(codes, 8, 8)) * scale
+    );
+    vec2 hi = vec2(
+        float(bitfieldExtract(codes, 16, 8)) * scale,
+        float(bitfieldExtract(codes, 24, 8)) * scale
+    );
+#ifdef PV_PACK2
+    kv_pair[dst_base >> 1u] = packHalf2x16(lo);
+    kv_pair[(dst_base >> 1u) + 1u] = packHalf2x16(hi);
+#else
+    kv_tile[dst_base] = float16_t(lo.x);
+    kv_tile[dst_base + 1u] = float16_t(lo.y);
+    kv_tile[dst_base + 2u] = float16_t(hi.x);
+    kv_tile[dst_base + 3u] = float16_t(hi.y);
+#endif
 }
 
 uint source_row(uint row, uint logical, uint selected, uint complete) {
@@ -106,18 +166,37 @@ void main() {
     uint row = job / pc.n_kv;
     uint kv_head = job - row * pc.n_kv;
     uint group = pc.n_head / pc.n_kv;
-    if (row >= pc.rows || pc.head_dim != HEAD_DIM || group != GQA_HEADS) { return; }
+    if (row >= pc.rows || pc.head_dim != HEAD_DIM || group != GQA_HEADS_U) { return; }
 
-    uint head_base = kv_head * GQA_HEADS;
+    uint head_base = kv_head * GQA_HEADS_U;
     uint q_word_base = ((row * pc.n_head + head_base) * HEAD_DIM) >> 1u;
-    for (uint i = local_id; i < GQA_HEADS * HEAD_DIM; i += 128u) {
+#ifndef PV_FUSED
+    for (uint i = local_id; i < GQA_HEADS_U * HEAD_DIM; i += 128u) {
         output_state[i] = 0.0;
     }
-    if (local_id < GQA_HEADS) {
+    if (local_id < GQA_HEADS_U) {
         softmax_max[local_id] = -3.402823466e+38;
         softmax_sum[local_id] = 0.0;
     }
+#endif
     barrier();
+#ifdef PV_FUSED
+    // Running (f32) state for this lane's two query rows: eight dims each, owned as d = lane*2 +
+    // p*64 in the same pattern the packed V reads use. Nothing of this round-trips shared memory,
+    // so a tile merge is pure register math and the 8 KiB output_state slab disappears entirely.
+    float out_lo[8];
+    float out_hi[8];
+    for (uint c = 0u; c < 8u; ++c) {
+        out_lo[c] = 0.0;
+        out_hi[c] = 0.0;
+    }
+    float max_lo = -3.402823466e+38;
+    float max_hi = -3.402823466e+38;
+    float sum_lo = 0.0;
+    float sum_hi = 0.0;
+    uint query_lo = subgroup;
+    uint query_hi = subgroup + SUBGROUPS;
+#endif
 
     uint visible = pc.kv_len - pc.rows + row + 1u;
     uint complete = visible / pc.ratio;
@@ -205,14 +284,104 @@ void main() {
             );
         }
 #else
-        for (uint head_batch = 0u; head_batch < GQA_HEADS; head_batch += SUBGROUPS) {
+        for (uint head_batch = 0u; head_batch < GQA_HEADS_U; head_batch += SUBGROUPS) {
             uint query = head_batch + subgroup;
             uint query_word_base = q_word_base + (query * HEAD_DIM) / 2u;
+#ifdef QK_LANE8
+            // Eight lanes per key, four keys in flight. Each lane owns 32 of the 256 key elements
+            // (eight 4-wide chunks strided by 32), so a key's dot reduces in THREE xor levels
+            // inside its 8-lane group — and, unlike the pack4 arm, four keys reduce AT THE SAME
+            // TIME on different lanes, with the group leaders storing their own score. That is 3
+            // cross-lane exchanges per four keys where pack4 spends five per key (one vec4
+            // subgroupAdd = four trees of five levels), and on RDNA3 a shuffle costs four issue
+            // slots. `INFR_QSA_FLASH=l8` replays this arm.
+            uint ksub = lane & 7u;
+            uint kslot = lane >> 3u;
+            // Each key group walks the eight 32-element chunks starting at a different chunk, so
+            // the four groups touch four different 16-bank origins instead of all aliasing on one
+            // (the key stride is a whole multiple of the 128-bank LDS width, so without this every
+            // group lands on the same banks). The dot is order-insensitive, so the rotation costs
+            // nothing. The rotation is baked into the Q load order — `qv[jj]` is indexed by a
+            // literal in both loops, which keeps Q in registers; folding `(jj + kslot) & 7` into
+            // the *array index* instead spills the whole vector to scratch memory.
+            vec4 qv[8];
+            for (uint jj = 0u; jj < 8u; ++jj) {
+                uint d = ((jj + kslot) & 7u) * 32u + ksub * 4u;
+                qv[jj] = vec4(
+                    qread(query_word_base, d),
+                    qread(query_word_base, d + 1u),
+                    qread(query_word_base, d + 2u),
+                    qread(query_word_base, d + 3u)
+                );
+            }
+            for (uint key4 = 0u; key4 < tile_count; key4 += 4u) {
+                uint key = key4 + kslot;
+                vec4 acc = vec4(0.0);
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    uint e = key * HEAD_DIM + ((jj + kslot) & 7u) * 32u + ksub * 4u;
+#ifdef PV_PACK2
+                    acc += qv[jj] * vec4(
+                        unpackHalf2x16(kv_pair[e >> 1u]),
+                        unpackHalf2x16(kv_pair[(e >> 1u) + 1u])
+                    );
+#else
+                    acc += qv[jj] * vec4(
+                        kv_tile[e],
+                        kv_tile[e + 1u],
+                        kv_tile[e + 2u],
+                        kv_tile[e + 3u]
+                    );
+#endif
+                }
+                float score = acc.x + acc.y + acc.z + acc.w;
+                score += subgroupShuffleXor(score, 1u);
+                score += subgroupShuffleXor(score, 2u);
+                score += subgroupShuffleXor(score, 4u);
+                if (ksub == 0u && key < tile_count) {
+                    score_tile[query * TILE_KEYS + key] = score * pc.scale;
+                }
+            }
+#else
             float qv[8];
             for (uint component = 0u; component < 8u; ++component) {
                 uint d = lane + component * 32u;
                 qv[component] = qread(query_word_base, d);
             }
+#ifdef QK_PACK4
+            // One `subgroupAdd` serves FOUR keys: each lane accumulates four partial dots and the
+            // single vec4 reduction returns all four sums. The scalar form below pays five shuffles
+            // per key (log2(32)), which RDNA3 issues at a quarter rate — it was ~60% of this loop's
+            // cycles at 150k, where the attention tile is latency- rather than math-bound.
+            for (uint key4 = 0u; key4 + 3u < tile_count; key4 += 4u) {
+                vec4 acc = vec4(0.0);
+                for (uint component = 0u; component < 8u; ++component) {
+                    uint d = lane + component * 32u;
+                    float q = qv[component];
+                    acc.x += q * float(kv_tile[(key4 + 0u) * HEAD_DIM + d]);
+                    acc.y += q * float(kv_tile[(key4 + 1u) * HEAD_DIM + d]);
+                    acc.z += q * float(kv_tile[(key4 + 2u) * HEAD_DIM + d]);
+                    acc.w += q * float(kv_tile[(key4 + 3u) * HEAD_DIM + d]);
+                }
+                vec4 score = subgroupAdd(acc) * pc.scale;
+                if (lane == 0u) {
+                    score_tile[query * TILE_KEYS + key4 + 0u] = score.x;
+                    score_tile[query * TILE_KEYS + key4 + 1u] = score.y;
+                    score_tile[query * TILE_KEYS + key4 + 2u] = score.z;
+                    score_tile[query * TILE_KEYS + key4 + 3u] = score.w;
+                }
+            }
+            for (uint key = (tile_count & ~3u); key < tile_count; ++key) {
+                float dot = 0.0;
+                for (uint component = 0u; component < 8u; ++component) {
+                    uint d = lane + component * 32u;
+                    dot += qv[component] * float(kv_tile[key * HEAD_DIM + d]);
+                }
+                float score = subgroupAdd(dot) * pc.scale;
+                if (lane == 0u) {
+                    score_tile[query * TILE_KEYS + key] = score;
+                }
+            }
+#else
             for (uint key = 0u; key < tile_count; ++key) {
                 float dot = 0.0;
                 for (uint component = 0u; component < 8u; ++component) {
@@ -224,6 +393,8 @@ void main() {
                     score_tile[query * TILE_KEYS + key] = score;
                 }
             }
+#endif
+#endif
         }
 #endif
         barrier();
@@ -234,7 +405,7 @@ void main() {
         }
         barrier();
 #endif
-        if (local_id < GQA_HEADS) {
+        if (local_id < GQA_HEADS_U) {
 #ifdef COOP_QK
             uint matrix_head = min(head_base, pc.n_head - 16u);
             uint query_row_offset = head_base - matrix_head;
@@ -257,7 +428,11 @@ void main() {
 #else
                 float weight = exp(score_tile[score_base + key] - block_max);
 #endif
-#ifdef COOP_PV
+#ifdef PV_PACK2
+                // One f32->f16 conversion per (query, key) here, instead of one per lane inside the
+                // P*V loop (32 lanes all convert the same scalar).
+                weight_tile[score_base + key] = float16_t(weight);
+#elif defined(COOP_PV)
                 prob_tile[score_base + key] = float16_t(weight);
 #else
                 score_tile[score_base + key] = weight;
@@ -282,7 +457,7 @@ void main() {
         barrier();
 
 #ifdef COOP_PV
-        if (local_id < GQA_HEADS) {
+        if (local_id < GQA_HEADS_U) {
             float old_max = softmax_max[local_id];
             float old_sum = softmax_sum[local_id];
             float merged_max = max(old_max, tile_max[local_id]);
@@ -330,7 +505,7 @@ void main() {
             }
             barrier();
 
-            for (uint packed = local_id; packed < GQA_HEADS * 32u; packed += 128u) {
+            for (uint packed = local_id; packed < GQA_HEADS_U * 32u; packed += 128u) {
                 uint query = packed / 32u;
                 uint d = packed - query * 32u;
                 uint output_index = query * HEAD_DIM + output_base + d;
@@ -341,7 +516,72 @@ void main() {
             barrier();
         }
 #else
-        for (uint head_batch = 0u; head_batch < GQA_HEADS; head_batch += SUBGROUPS) {
+#ifdef PV_FUSED
+        {
+            // One V read feeds TWO query rows, and both accumulators see it in the same four
+            // packed words: the shared-memory traffic per tile drops from 8 queries x 32 KiB to
+            // 4 subgroups x 32 KiB, because the subgroup that used to make a second pass over the
+            // tile for its second query now multiplies the same registers by a second weight.
+            f16vec2 pl0 = f16vec2(0.0);
+            f16vec2 pl1 = f16vec2(0.0);
+            f16vec2 pl2 = f16vec2(0.0);
+            f16vec2 pl3 = f16vec2(0.0);
+            f16vec2 ph0 = f16vec2(0.0);
+            f16vec2 ph1 = f16vec2(0.0);
+            f16vec2 ph2 = f16vec2(0.0);
+            f16vec2 ph3 = f16vec2(0.0);
+            uint base_lo = query_lo * TILE_KEYS;
+            uint base_hi = query_hi * TILE_KEYS;
+#ifndef PV_PROBE_SKIP
+            for (uint key = 0u; key < tile_count; ++key) {
+                f16vec2 wl = f16vec2(weight_tile[base_lo + key]);
+                f16vec2 wh = f16vec2(weight_tile[base_hi + key]);
+                uint row = key * (HEAD_DIM / 2u) + lane;
+                f16vec2 v0 = unpackFloat2x16(kv_pair[row]);
+                f16vec2 v1 = unpackFloat2x16(kv_pair[row + 32u]);
+                f16vec2 v2 = unpackFloat2x16(kv_pair[row + 64u]);
+                f16vec2 v3 = unpackFloat2x16(kv_pair[row + 96u]);
+                pl0 = fma(wl, v0, pl0);
+                pl1 = fma(wl, v1, pl1);
+                pl2 = fma(wl, v2, pl2);
+                pl3 = fma(wl, v3, pl3);
+                ph0 = fma(wh, v0, ph0);
+                ph1 = fma(wh, v1, ph1);
+                ph2 = fma(wh, v2, ph2);
+                ph3 = fma(wh, v3, ph3);
+            }
+#endif
+            float merged_lo = max(max_lo, tile_max[query_lo]);
+            float scale_lo = sum_lo == 0.0 ? 0.0 : exp(max_lo - merged_lo);
+            float block_lo = exp(tile_max[query_lo] - merged_lo);
+            sum_lo = sum_lo * scale_lo + tile_sum[query_lo] * block_lo;
+            max_lo = merged_lo;
+            out_lo[0] = out_lo[0] * scale_lo + float(pl0.x) * block_lo;
+            out_lo[1] = out_lo[1] * scale_lo + float(pl0.y) * block_lo;
+            out_lo[2] = out_lo[2] * scale_lo + float(pl1.x) * block_lo;
+            out_lo[3] = out_lo[3] * scale_lo + float(pl1.y) * block_lo;
+            out_lo[4] = out_lo[4] * scale_lo + float(pl2.x) * block_lo;
+            out_lo[5] = out_lo[5] * scale_lo + float(pl2.y) * block_lo;
+            out_lo[6] = out_lo[6] * scale_lo + float(pl3.x) * block_lo;
+            out_lo[7] = out_lo[7] * scale_lo + float(pl3.y) * block_lo;
+
+            float merged_hi = max(max_hi, tile_max[query_hi]);
+            float scale_hi = sum_hi == 0.0 ? 0.0 : exp(max_hi - merged_hi);
+            float block_hi = exp(tile_max[query_hi] - merged_hi);
+            sum_hi = sum_hi * scale_hi + tile_sum[query_hi] * block_hi;
+            max_hi = merged_hi;
+            out_hi[0] = out_hi[0] * scale_hi + float(ph0.x) * block_hi;
+            out_hi[1] = out_hi[1] * scale_hi + float(ph0.y) * block_hi;
+            out_hi[2] = out_hi[2] * scale_hi + float(ph1.x) * block_hi;
+            out_hi[3] = out_hi[3] * scale_hi + float(ph1.y) * block_hi;
+            out_hi[4] = out_hi[4] * scale_hi + float(ph2.x) * block_hi;
+            out_hi[5] = out_hi[5] * scale_hi + float(ph2.y) * block_hi;
+            out_hi[6] = out_hi[6] * scale_hi + float(ph3.x) * block_hi;
+            out_hi[7] = out_hi[7] * scale_hi + float(ph3.y) * block_hi;
+        }
+        barrier();
+#else
+        for (uint head_batch = 0u; head_batch < GQA_HEADS_U; head_batch += SUBGROUPS) {
             uint query = head_batch + subgroup;
 #ifdef COOP_QK
             uint matrix_head = min(head_base, pc.n_head - 16u);
@@ -350,6 +590,55 @@ void main() {
 #else
             uint score_base = query * TILE_KEYS;
 #endif
+#ifdef PV_PACK2
+            // Each lane owns TWO consecutive dims in each of four 64-dim spans (d = lane*2 + p*64),
+            // so the P*V inner loop is four 32-bit LDS reads and four packed f16 FMAs per key —
+            // sixteen MACs per lane per key out of four LDS slots, where the scalar arm spends eight
+            // half-word reads, eight f16->f32 conversions and eight FMAs on the same work. The
+            // accumulator is f16, which is safe at this tile height: it swallows at most TILE_KEYS
+            // additions (8) before the block is merged into the f32 online state.
+            f16vec2 acc0 = f16vec2(0.0);
+            f16vec2 acc1 = f16vec2(0.0);
+            f16vec2 acc2 = f16vec2(0.0);
+            f16vec2 acc3 = f16vec2(0.0);
+#ifndef PV_PROBE_SKIP
+            for (uint key = 0u; key < tile_count; ++key) {
+                f16vec2 weight = f16vec2(weight_tile[score_base + key]);
+                uint row = key * (HEAD_DIM / 2u) + lane;
+                acc0 = fma(weight, unpackFloat2x16(kv_pair[row]), acc0);
+                acc1 = fma(weight, unpackFloat2x16(kv_pair[row + 32u]), acc1);
+                acc2 = fma(weight, unpackFloat2x16(kv_pair[row + 64u]), acc2);
+                acc3 = fma(weight, unpackFloat2x16(kv_pair[row + 96u]), acc3);
+            }
+#endif
+            float tile_output[8];
+            tile_output[0] = float(acc0.x);
+            tile_output[1] = float(acc0.y);
+            tile_output[2] = float(acc1.x);
+            tile_output[3] = float(acc1.y);
+            tile_output[4] = float(acc2.x);
+            tile_output[5] = float(acc2.y);
+            tile_output[6] = float(acc3.x);
+            tile_output[7] = float(acc3.y);
+
+            float old_max = softmax_max[query];
+            float old_sum = softmax_sum[query];
+            float merged_max = max(old_max, tile_max[query]);
+            float old_scale = old_sum == 0.0 ? 0.0 : exp(old_max - merged_max);
+            float block_scale = exp(tile_max[query] - merged_max);
+            for (uint p = 0u; p < 4u; ++p) {
+                uint d = lane * 2u + p * 64u;
+                uint output_index = query * HEAD_DIM + d;
+                output_state[output_index] = output_state[output_index] * old_scale
+                    + tile_output[p * 2u] * block_scale;
+                output_state[output_index + 1u] = output_state[output_index + 1u] * old_scale
+                    + tile_output[p * 2u + 1u] * block_scale;
+            }
+            if (lane == 0u) {
+                softmax_max[query] = merged_max;
+                softmax_sum[query] = old_sum * old_scale + tile_sum[query] * block_scale;
+            }
+#else
             float tile_output[8];
             for (uint component = 0u; component < 8u; ++component) {
                 tile_output[component] = 0.0;
@@ -377,15 +666,29 @@ void main() {
                 softmax_max[query] = merged_max;
                 softmax_sum[query] = old_sum * old_scale + tile_sum[query] * block_scale;
             }
+#endif
         }
         barrier();
+#endif  // PV_FUSED / per-query arms
 #endif
     }
 
-    for (uint i = local_id; i < GQA_HEADS * HEAD_DIM; i += 128u) {
+#ifdef PV_FUSED
+    for (uint p = 0u; p < 4u; ++p) {
+        uint d = lane * 2u + p * 64u;
+        uint out_lo_base = (row * pc.n_head + head_base + query_lo) * HEAD_DIM + d;
+        uint out_hi_base = (row * pc.n_head + head_base + query_hi) * HEAD_DIM + d;
+        dst[out_lo_base] = out_lo[p * 2u] / sum_lo;
+        dst[out_lo_base + 1u] = out_lo[p * 2u + 1u] / sum_lo;
+        dst[out_hi_base] = out_hi[p * 2u] / sum_hi;
+        dst[out_hi_base + 1u] = out_hi[p * 2u + 1u] / sum_hi;
+    }
+#else
+    for (uint i = local_id; i < GQA_HEADS_U * HEAD_DIM; i += 128u) {
         uint query = i / HEAD_DIM;
         uint d = i - query * HEAD_DIM;
         uint out_base = (row * pc.n_head + head_base + query) * HEAD_DIM;
         dst[out_base + d] = output_state[i] / softmax_sum[query];
     }
+#endif
 }
