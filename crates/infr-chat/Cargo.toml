@@ -9,7 +9,7 @@ repository.workspace = true
 infr-core.workspace = true
 infr-gguf.workspace = true
 tokenizers.workspace = true
-minijinja.workspace = true
+minijinja = { workspace = true, features = ["unstable_machinery"] }
 minijinja-contrib.workspace = true
 serde.workspace = true
 serde_json.workspace = true
