@@ -3871,6 +3871,9 @@ qsa_spv!(qsa_prepare_mrope_spv, "qsa_prepare_mrope");
 qsa_spv!(qsa_prepare_seg_spv, "qsa_prepare_seg");
 qsa_spv!(qsa_prepare_mrope_seg_spv, "qsa_prepare_mrope_seg");
 qsa_spv!(qsa_indexer_topk_hist_spv, "qsa_indexer_topk_hist");
+qsa_spv!(qsa_indexer_topk_g_spv, "qsa_indexer_topk_g");
+qsa_spv!(qsa_indexer_topk_g1_spv, "qsa_indexer_topk_g1");
+qsa_spv!(qsa_indexer_topk_g2_spv, "qsa_indexer_topk_g2");
 qsa_spv!(qsa_indexer_topk_select_spv, "qsa_indexer_topk_select");
 qsa_spv!(qsa_indexer_topk_collect_spv, "qsa_indexer_topk_collect");
 qsa_spv!(qsa_indexer_topk_scan_spv, "qsa_indexer_topk_scan");
@@ -3898,6 +3901,38 @@ qsa_spv!(
 qsa_spv!(
     qsa_indexer_score_h4_t64_seg_spv,
     "qsa_indexer_score_h4_t64_seg"
+);
+qsa_spv!(
+    qsa_indexer_score_h4_t32_seg_q16_spv,
+    "qsa_indexer_score_h4_t32_seg_q16"
+);
+qsa_spv!(
+    qsa_indexer_score_h4_t32_seg_lane4_spv,
+    "qsa_indexer_score_h4_t32_seg_lane4"
+);
+qsa_spv!(
+    qsa_indexer_score_h4_t32_seg_lane2_spv,
+    "qsa_indexer_score_h4_t32_seg_lane2"
+);
+qsa_spv!(
+    qsa_indexer_score_h4_t32_seg_lane2r4_spv,
+    "qsa_indexer_score_h4_t32_seg_lane2r4"
+);
+qsa_spv!(
+    qsa_indexer_score_h4_t32_seg_lane2b_spv,
+    "qsa_indexer_score_h4_t32_seg_lane2b"
+);
+qsa_spv!(
+    qsa_indexer_score_h4_t32_seg_lane2bh_spv,
+    "qsa_indexer_score_h4_t32_seg_lane2bh"
+);
+qsa_spv!(
+    qsa_indexer_score_h4_t32_seg_lane2v_spv,
+    "qsa_indexer_score_h4_t32_seg_lane2v"
+);
+qsa_spv!(
+    qsa_indexer_score_h4_t32_seg_lane2hv_spv,
+    "qsa_indexer_score_h4_t32_seg_lane2hv"
 );
 qsa_spv!(
     qsa_indexer_score_decode8_seg_spv,
@@ -3944,6 +3979,42 @@ qsa_spv!(
 qsa_spv!(
     qsa_attention_batch_q8_seg_gqa12_flash_spv,
     "qsa_attention_batch_q8_seg_gqa12_flash"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_p4_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_p4"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_t16_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_t16"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_p4_t16_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_p4_t16"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_t8_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_t8"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_p4_t8_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_p4_t8"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_t8_l8_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_t8_l8"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_t8_l8f_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_t8_l8f"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa8_flash_t16_l8f_spv,
+    "qsa_attention_batch_q8_seg_gqa8_flash_t16_l8f"
 );
 qsa_spv!(
     qsa_attention_batch_q8_seg_gqa12_flash_cm_qk_spv,

@@ -97,6 +97,11 @@ mod hc_inject_norm_sync_contract;
 pub(crate) const QSA_TOPK_PARALLEL_MIN_BLOCKS: u32 = 4096;
 pub(crate) const QSA_TOPK_PARALLEL_WORK_BYTES: usize = (64 * 256 + 2) * 4;
 const QSA_TOPK_PARALLEL_MAX_GROUPS: u32 = 64;
+/// Byte passes of the score radix on the split histogram/select path. f16 scores carry sixteen
+/// significant bits after the monotone map, so the last two passes only ever read digit zero —
+/// but the same shortening measured 21.3 -> 17.7 ms against it on the prefill collector, so the
+/// four-pass schedule is kept everywhere. See `qsa_indexer_topk.comp`.
+pub(crate) const QSA_TOPK_RADIX_LEVELS: u32 = 4;
 // Shader ABI: five status words, two predicates per checked layer, one immutable seed.
 pub(crate) const RESIDENT_MAX_LAYERS: usize = 128;
 pub(crate) const RESIDENT_SEED_WORD: usize = 5 + 2 * RESIDENT_MAX_LAYERS;
@@ -11415,19 +11420,88 @@ impl<'a> Recorder<'a> {
         let h4 = rows > 1 && n_head == 4 && head_dim == 128;
         let decode8_h4 = decode8 && n_head == 4 && head_dim == 128;
         let score_tile = self.vk().qsa_score_tile;
-        let (score_name, score_spv, block_tile, query_tile) = if h4 && segmented && score_tile == 64
+        // `qsa_score_tile` selects the scorer's schedule, not just a tile. 4 (and the config
+        // default 32) select the two-row schedule: four lanes per head and two rows per subgroup,
+        // so the head dot reduces in two xor levels and the head ReLU sum in two more — two
+        // cross-lane exchanges per (row, block) against six for the head-per-lane schedule below,
+        // which itself took 40.0 -> 27.5 ms per call at pp4096 @ d262144. Measured on the same probe: lane2 19.0 ms,
+        // lane4 27.2 ms, four-row/two-lane variant 21.0 ms (register-bound), so 32 -> lane2 is the
+        // schedule this engine ships. 8 pins lane4 (one query head per 8-lane group, three xor
+        // levels plus a three-shuffle collect), 2 pins the four-row variant (three shuffles per
+        // four rows, 64 query registers per lane), 16 gives each subgroup two rows with one row of
+        // heads each, 64 is the older 64-block tile; anything else keeps the original path.
+        let (score_name, score_spv, block_tile, query_tile) =
+            if h4 && segmented && (score_tile == 4 || score_tile == 32)
+        {
+            // `INFR_QSA_SCORE=lane2|batch|batchh|vec4h` replays the earlier rungs without a
+            // rebuild; the default is the wide key read (`vec4`).
+            match std::env::var("INFR_QSA_SCORE").as_deref() {
+                Ok("lane2") => (
+                    "qsa_indexer_score_h4_t32_seg_lane2",
+                    crate::gemm::qsa_indexer_score_h4_t32_seg_lane2_spv(),
+                    32,
+                    16,
+                ),
+                Ok("batch") => (
+                    "qsa_indexer_score_h4_t32_seg_lane2b",
+                    crate::gemm::qsa_indexer_score_h4_t32_seg_lane2b_spv(),
+                    32,
+                    16,
+                ),
+                Ok("batchh") => (
+                    "qsa_indexer_score_h4_t32_seg_lane2bh",
+                    crate::gemm::qsa_indexer_score_h4_t32_seg_lane2bh_spv(),
+                    32,
+                    16,
+                ),
+                Ok("vec4") => (
+                    "qsa_indexer_score_h4_t32_seg_lane2v",
+                    crate::gemm::qsa_indexer_score_h4_t32_seg_lane2v_spv(),
+                    32,
+                    16,
+                ),
+                Ok("vec4h") => (
+                    "qsa_indexer_score_h4_t32_seg_lane2hv",
+                    crate::gemm::qsa_indexer_score_h4_t32_seg_lane2hv_spv(),
+                    32,
+                    16,
+                ),
+                _ => (
+                    "qsa_indexer_score_h4_t32_seg_lane2v",
+                    crate::gemm::qsa_indexer_score_h4_t32_seg_lane2v_spv(),
+                    32,
+                    16,
+                ),
+            }
+        } else if h4 && segmented && score_tile == 2 {
+            (
+                "qsa_indexer_score_h4_t32_seg_lane2r4",
+                crate::gemm::qsa_indexer_score_h4_t32_seg_lane2r4_spv(),
+                32,
+                32,
+            )
+        } else if h4 && segmented && score_tile == 8
+        {
+            (
+                "qsa_indexer_score_h4_t32_seg_lane4",
+                crate::gemm::qsa_indexer_score_h4_t32_seg_lane4_spv(),
+                32,
+                8,
+            )
+        } else if h4 && segmented && score_tile == 16
+        {
+            (
+                "qsa_indexer_score_h4_t32_seg_q16",
+                crate::gemm::qsa_indexer_score_h4_t32_seg_q16_spv(),
+                32,
+                16,
+            )
+        } else if h4 && segmented && score_tile == 64
         {
             (
                 "qsa_indexer_score_h4_t64_seg",
                 crate::gemm::qsa_indexer_score_h4_t64_seg_spv(),
                 64,
-                8,
-            )
-        } else if h4 && segmented && score_tile == 32 {
-            (
-                "qsa_indexer_score_h4_t32_seg",
-                crate::gemm::qsa_indexer_score_h4_t32_seg_spv(),
-                32,
                 8,
             )
         } else if decode8_h4 && segmented {
@@ -11583,7 +11657,9 @@ impl<'a> Recorder<'a> {
             radix_push[4..8].copy_from_slice(&top_blocks.to_ne_bytes());
             radix_push[8..12].copy_from_slice(&groups.to_ne_bytes());
             radix_push[12..16].copy_from_slice(&state_base.to_ne_bytes());
-            for level in 0..4u32 {
+            // Four byte passes (see `QSA_TOPK_RADIX_LEVELS`): shortening them to two is exact but
+            // measured slower, and the split histogram/select path only runs for decode rows.
+            for level in 0..QSA_TOPK_RADIX_LEVELS {
                 radix_push[16..20].copy_from_slice(&level.to_ne_bytes());
                 self.dispatch(
                     hist_k,
@@ -11650,12 +11726,18 @@ impl<'a> Recorder<'a> {
                     32,
                 )
             } else {
-                self.be.kernel(
-                    "qsa_indexer_topk",
-                    crate::gemm::qsa_indexer_topk_spv(),
-                    2,
-                    20,
-                )
+                // 262k depth runs 66564 blocks per row, past the 65536-block ordered mask, so the
+                // prefill hot path is THIS kernel. `INFR_QSA_TOPK=plain|g1|g2` replays the
+                // ungrouped histogram or the shorter byte schedules here.
+                let (name, spv) = match std::env::var("INFR_QSA_TOPK").as_deref() {
+                    Ok("plain") => {
+                        ("qsa_indexer_topk", crate::gemm::qsa_indexer_topk_spv())
+                    }
+                    Ok("g1") => ("qsa_indexer_topk_g1", crate::gemm::qsa_indexer_topk_g1_spv()),
+                    Ok("g2") => ("qsa_indexer_topk_g2", crate::gemm::qsa_indexer_topk_g2_spv()),
+                    _ => ("qsa_indexer_topk_g", crate::gemm::qsa_indexer_topk_g_spv()),
+                };
+                self.be.kernel(name, spv, 2, 20)
             };
             let mut topk_push = [0u8; 20];
             topk_push[0..4].copy_from_slice(&blocks.to_ne_bytes());
@@ -11750,26 +11832,41 @@ impl<'a> Recorder<'a> {
         let requested_gqa = self.vk().qsa_prefill_gqa;
         let grouped = if k_q8 && v_q8 && segmented {
             let group = n_head / n_kv.max(1);
-            match requested_gqa {
-                12 if group == 12 && head_dim == 256 => 12,
-                2 if group.is_multiple_of(2) => 2,
-                _ => 1,
+            // 12 is the Qwen3.8-wide LDS path, 8 its Qwen4 twin (16 query heads over 2 KV heads),
+            // 2 the register-pair path. An even group that cannot use either wide kernel must not
+            // fall all the way back to one head per workgroup: the 2-wide kernel halves the
+            // workgroups AND shares every K read between the pair, which measured +22% on Qwen4
+            // prefill (pp8192 2366 -> 2885 t/s) versus the 1-wide fallback. `requested_gqa` still
+            // gates each width, so an explicit 2 or 1 pins the old behaviour for A/B.
+            if requested_gqa >= 12 && group == 12 && head_dim == 256 {
+                12
+            } else if requested_gqa >= 8 && group == 8 && head_dim == 256 {
+                8
+            } else if requested_gqa >= 2 && group.is_multiple_of(2) {
+                2
+            } else {
+                1
             }
         } else {
             1
         };
-        let flash_gqa12 = grouped == 12 && self.vk().qsa_prefill_tile >= 32;
+        // The flash arm (32-key LDS tile reused for K then V, whole tile merged into the online
+        // softmax once) exists at both wide widths; the coopmat QK slab is GQA=12-only.
+        let flash_gqa = (grouped == 12 || grouped == 8) && self.vk().qsa_prefill_tile >= 32;
+        let flash_gqa12 = flash_gqa && grouped == 12;
         let coop_qk = flash_gqa12
             && self.vk().qsa_prefill_coopmat
             && self.be.caps().f16_coopmat()
             && n_head >= 16;
         let coop_pv = coop_qk && self.vk().qsa_prefill_coopmat_pv;
+        // The tuple carries the WIDTH-GENERIC flash flag (valid at 8 and 12); `coop_qk`/`coop_pv`
+        // are already false outside GQA 12, so the 12-wide arms keep their exact meaning.
         let (name, spv) = match (
             k_q8,
             v_q8,
             segmented,
             grouped,
-            flash_gqa12,
+            flash_gqa,
             coop_qk,
             coop_pv,
         ) {
@@ -11788,6 +11885,66 @@ impl<'a> Recorder<'a> {
             (true, true, true, 12, false, _, _) => (
                 "qsa_attention_batch_q8_seg_gqa12",
                 crate::gemm::qsa_attention_batch_q8_seg_gqa12_spv(),
+            ),
+            // Default: TILE_KEYS=16 + QK_LANE8 + fused packed P*V. The earlier ladder was measured
+            // on the 150k prefill
+            // of Qwen4-35B-A3B (RX 7900 XTX): 2579.0 t/s at the original 32-key/no-pack kernel,
+            // 2709.0 with pack4, 2805.5 with 8 keys, 2848.4 with both (+10.4%) — the tile shrink
+            // was the bigger half, because 26 KiB -> 14 KiB of LDS lifts the CU from 4 to ~8
+            // workgroups and this kernel was latency-bound, not math-bound. QK_LANE8 then took the
+            // last rung: eight lanes per key with four keys in flight means three cross-lane
+            // exchanges per four keys where pack4 spends one vec4 subgroupAdd (four five-level
+            // trees) on the same four. Measured at pp4096 @ d262144: 25.3 -> 24.4 ms per call,
+            // 2073 -> 2226 t/s. `INFR_QSA_FLASH` replays any earlier rung for A/B.
+            //
+            // The P*V half then got its own pass (pp4096 @ d262144, per call): the packed-pair arm
+            // read one 32-bit LDS word per two dims and fed a packed f16 FMA, 24.4 -> 23.1 ms; the
+            // fused arm then gave each lane TWO query rows so one V read fed both and the online
+            // state moved into registers (dropping the 8 KiB output_state slab), 23.1 -> 15.6 ms at
+            // 8 keys and 14.3 ms at 16 keys — the shipped arm. `l8f` replays the 8-key fused arm.
+            (true, true, true, 8, true, _, _) => match std::env::var("INFR_QSA_FLASH").as_deref() {
+                Ok("base") => (
+                    "qsa_attention_batch_q8_seg_gqa8_flash",
+                    crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_spv(),
+                ),
+                Ok("p4") => (
+                    "qsa_attention_batch_q8_seg_gqa8_flash_p4",
+                    crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_p4_spv(),
+                ),
+                Ok("t16") => (
+                    "qsa_attention_batch_q8_seg_gqa8_flash_t16",
+                    crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_t16_spv(),
+                ),
+                Ok("p4t16") => (
+                    "qsa_attention_batch_q8_seg_gqa8_flash_p4_t16",
+                    crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_p4_t16_spv(),
+                ),
+                Ok("t8") => (
+                    "qsa_attention_batch_q8_seg_gqa8_flash_t8",
+                    crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_t8_spv(),
+                ),
+                Ok("p4t8") => (
+                    "qsa_attention_batch_q8_seg_gqa8_flash_p4_t8",
+                    crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_p4_t8_spv(),
+                ),
+                // Replay rungs: `l8` is the previous default (8 keys, per-query scalar P*V),
+                // `l8f` the fused arm at 8 keys. The shipped arm is the fused one at 16 keys.
+                Ok("l8") => (
+                    "qsa_attention_batch_q8_seg_gqa8_flash_t8_l8",
+                    crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_t8_l8_spv(),
+                ),
+                Ok("l8f") => (
+                    "qsa_attention_batch_q8_seg_gqa8_flash_t8_l8f",
+                    crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_t8_l8f_spv(),
+                ),
+                _ => (
+                    "qsa_attention_batch_q8_seg_gqa8_flash_t16_l8f",
+                    crate::gemm::qsa_attention_batch_q8_seg_gqa8_flash_t16_l8f_spv(),
+                ),
+            },
+            (true, true, true, 8, false, _, _) => (
+                "qsa_attention_batch_q8_seg_gqa2",
+                crate::gemm::qsa_attention_batch_q8_seg_gqa2_spv(),
             ),
             (true, true, true, 2, _, _, _) => (
                 "qsa_attention_batch_q8_seg_gqa2",
@@ -11828,6 +11985,14 @@ impl<'a> Recorder<'a> {
         };
         let push_bytes = if segmented { 44 } else { 40 };
         let kernel = self.be.kernel_sg(name, spv, 5, push_bytes, 32);
+        // Size the grid by the KERNEL's query-head group, not by the model's routing group.
+        // `qsa_attention_batch_q8_seg_gqa2` is compiled with `-DGQA_HEADS=2` and derives its own job
+        // count from that constant (`head_jobs = n_head / GQA_HEADS`), while every flash/GQA12 arm
+        // consumes `grouped` heads per workgroup. Dispatching `rows * n_head / 8` workgroups for the
+        // 2-head kernel therefore wrote only a quarter of the heads and left the rest at whatever
+        // the pool held: at `qsa_prefill_tile=16` the 32k needle set fell from 8/8 to 1/8. The two
+        // numbers agree for every other arm, so this is a no-op there.
+        let head_group = if name.ends_with("_gqa2") { 2 } else { grouped };
         let mut push = [0u8; 44];
         for (i, value) in [
             rows,
@@ -11860,7 +12025,7 @@ impl<'a> Recorder<'a> {
             ],
             1,
             &push[..push_bytes as usize],
-            rows.saturating_mul(n_head / grouped),
+            rows.saturating_mul(n_head / head_group),
         );
     }
 
@@ -20536,6 +20701,15 @@ mod tests {
         bytemuck::cast_slice(&bytes).to_vec()
     }
 
+    /// Indexer scores are f16 now; read them back as f32 so the f32 reference code stays readable.
+    fn download_f16_as_f32(be: &VulkanBackend, b: &dyn Buffer, n: usize) -> Vec<f32> {
+        let mut bits = vec![0u16; n];
+        be.download(b, bytemuck::cast_slice_mut(&mut bits)).unwrap();
+        bits.iter()
+            .map(|b| half::f16::from_bits(*b).to_f32())
+            .collect()
+    }
+
     /// Qwen3.8 uses 32K physical KV segments and rewrites a non-block-aligned suffix when a chat
     /// turn restores its recurrent checkpoint. Keep the real geometry here: a reduced segment
     /// size would miss address-shift and boundary bugs that only appear at the production cut.
@@ -20558,7 +20732,7 @@ mod tests {
         let raw_segment_elements = SEGMENT_ROWS * HD;
         let block_segment_elements = (SEGMENT_ROWS / RATIO) * HD;
         let raw_segment_bytes = raw_segment_elements * 2;
-        let block_segment_bytes = block_segment_elements * 4;
+        let block_segment_bytes = block_segment_elements * 2;
 
         let raw_segmented = be
             .alloc_segmented_kv(SegmentedKvSpec {
@@ -20591,15 +20765,15 @@ mod tests {
             .map(|i| half::f16::from_f32(((i * 53 + 7) % 127) as f32 / 96.0 - 0.65).to_bits())
             .collect();
         let raw_flat = be.alloc(raw_bits.len() * 2, BufferUsage::KvCache).unwrap();
-        let block_flat = be.alloc(blocks * HD * 4, BufferUsage::KvCache).unwrap();
+        let block_flat = be.alloc(blocks * HD * 2, BufferUsage::KvCache).unwrap();
         let qv: Vec<f32> = (0..HEADS * HD)
             .map(|i| ((i * 37 + 11) % 101) as f32 / 70.0 - 0.7)
             .collect();
         let norm: Vec<f32> = (0..HD).map(|i| 0.8 + (i % 13) as f32 * 0.01).collect();
         let q = upf16(&be, &qv);
         let nw = upf32(&be, &norm);
-        let scores_flat = be.alloc(blocks * 4, BufferUsage::Readback).unwrap();
-        let scores_segmented = be.alloc(blocks * 4, BufferUsage::Readback).unwrap();
+        let scores_flat = be.alloc(blocks * 2, BufferUsage::Readback).unwrap();
+        let scores_segmented = be.alloc(blocks * 2, BufferUsage::Readback).unwrap();
         let ids_flat = be.alloc(TOP * 4, BufferUsage::Readback).unwrap();
         let ids_segmented = be.alloc(TOP * 4, BufferUsage::Readback).unwrap();
         let work_flat = be
@@ -20683,8 +20857,8 @@ mod tests {
             );
             rec.finish().unwrap();
 
-            let flat_scores = download_f32(&be, scores_flat.as_ref(), blocks);
-            let segmented_scores = download_f32(&be, scores_segmented.as_ref(), blocks);
+            let flat_scores = download_f16_as_f32(&be, scores_flat.as_ref(), blocks);
+            let segmented_scores = download_f16_as_f32(&be, scores_segmented.as_ref(), blocks);
             let score_err = flat_scores
                 .iter()
                 .zip(&segmented_scores)
@@ -20720,11 +20894,11 @@ mod tests {
                 "phase {phase}: parallel QSA top-k differs from score ordering"
             );
 
-            let flat_blocks = download_f32(&be, block_flat.as_ref(), blocks * HD);
+            let flat_blocks = download_f16_as_f32(&be, block_flat.as_ref(), blocks * HD);
             let physical = block_virtual.segments.lock().unwrap();
             let mut segmented_blocks = Vec::with_capacity(2 * block_segment_elements);
             for segment in physical.iter() {
-                segmented_blocks.extend(download_f32(&be, segment, block_segment_elements));
+                segmented_blocks.extend(download_f16_as_f32(&be, segment, block_segment_elements));
             }
             let block_err = flat_blocks
                 .iter()
@@ -20748,10 +20922,10 @@ mod tests {
             .collect::<Vec<_>>();
         let q2 = upf16(&be, &q2v);
         let scores2_flat = be
-            .alloc(SCORE_ROWS * blocks * 4, BufferUsage::Readback)
+            .alloc(SCORE_ROWS * blocks * 2, BufferUsage::Readback)
             .unwrap();
         let scores2_segmented = be
-            .alloc(SCORE_ROWS * blocks * 4, BufferUsage::Readback)
+            .alloc(SCORE_ROWS * blocks * 2, BufferUsage::Readback)
             .unwrap();
         let ids2_flat = be
             .alloc(SCORE_ROWS * TOP * 4, BufferUsage::Readback)
@@ -20801,8 +20975,8 @@ mod tests {
         }
         rec.finish().unwrap();
 
-        let flat_scores2 = download_f32(&be, scores2_flat.as_ref(), SCORE_ROWS * blocks);
-        let segmented_scores2 = download_f32(&be, scores2_segmented.as_ref(), SCORE_ROWS * blocks);
+        let flat_scores2 = download_f16_as_f32(&be, scores2_flat.as_ref(), SCORE_ROWS * blocks);
+        let segmented_scores2 = download_f16_as_f32(&be, scores2_segmented.as_ref(), SCORE_ROWS * blocks);
         for row in 0..SCORE_ROWS {
             let visible_blocks = (kv_len - SCORE_ROWS + row + 1) / RATIO;
             let score_err = flat_scores2[row * blocks..row * blocks + visible_blocks]
@@ -21208,10 +21382,14 @@ mod tests {
                                 },
                             })
                             .collect();
+                        let half_bits: Vec<u16> = scores
+                            .iter()
+                            .map(|v| half::f16::from_f32(*v).to_bits())
+                            .collect();
                         let sb = be
-                            .alloc(scores.len() * 4, BufferUsage::Activations)
+                            .alloc(half_bits.len() * 2, BufferUsage::Activations)
                             .unwrap();
-                        be.upload(sb.as_ref(), bytemuck::cast_slice(&scores))
+                        be.upload(sb.as_ref(), bytemuck::cast_slice(&half_bits))
                             .unwrap();
                         let work = be
                             .alloc(QSA_TOPK_PARALLEL_WORK_BYTES, BufferUsage::Activations)
@@ -21225,8 +21403,11 @@ mod tests {
                                 let visible = (kv_len - rows + row + 1) / 8;
                                 let mut indices: Vec<usize> = (0..visible).collect();
                                 indices.sort_unstable_by(|&a, &b| {
-                                    scores[row * blocks + b]
-                                        .total_cmp(&scores[row * blocks + a])
+                                    half::f16::from_f32(scores[row * blocks + b])
+                                        .to_f32()
+                                        .total_cmp(
+                                            &half::f16::from_f32(scores[row * blocks + a]).to_f32(),
+                                        )
                                         .then_with(|| a.cmp(&b))
                                 });
                                 indices.truncate(top);

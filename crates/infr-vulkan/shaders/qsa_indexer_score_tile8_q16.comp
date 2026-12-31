@@ -1,0 +1,145 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// A/B sibling of qsa_indexer_score_tile8 (BLOCK_TILE=32). Same math, same F32 dot order, same
+// block tile and LDS budget — the only change is that each subgroup owns TWO query rows instead
+// of one, so QUERY_TILE goes 8 -> 16 and every staged block tile is amortized over twice as many
+// rows. The kernel is dominated by staging K/LDS workgroup-over-workgroup (each y group re-reads
+// the whole block sequence), so halving the y grid halves that traffic; the price is a second
+// subgroupAdd per block. Enable with kernels.vulkan.qsa_score_tile = 16 (see recorder.rs).
+#ifndef BLOCK_TILE
+#define BLOCK_TILE 32
+#endif
+#if BLOCK_TILE != 32
+#error "q16 is tuned for BLOCK_TILE=32"
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint kv_len;
+    uint n_head;
+    uint head_dim;
+    uint ratio;
+    float scale;
+    uint block_shift;
+} pc;
+layout(binding = 0) readonly buffer QB { uint q[]; };
+layout(binding = 1) readonly buffer KB { uvec2 block_segments[]; };
+layout(binding = 2) writeonly buffer SB { float16_t scores[]; };
+
+#include "kv_addr.glsl"
+
+const uint QUERY_TILE = 16u;
+const uint HEADS = 4u;
+const uint HEAD_DIM = 128u;
+
+shared float ktile[BLOCK_TILE][HEAD_DIM];
+
+float qread(uint i) {
+    uint w = q[i >> 1u];
+    uint h = (i & 1u) == 0u ? w & 0xffffu : w >> 16u;
+    return unpackHalf2x16(h).x;
+}
+
+uint64_t block_segment_address(uint segment) {
+    uvec2 address = uvec2(0u);
+    if (subgroupElect()) {
+        address = block_segments[segment];
+    }
+    address.x = subgroupBroadcastFirst(address.x);
+    address.y = subgroupBroadcastFirst(address.y);
+    return kv_segment_base(address);
+}
+
+// QSA keeps only the positive-query-head contribution: each head's dot is floored at zero
+// before they are summed, so the four lanes of the vec4 reduction cannot be merged early.
+float positive_sum(vec4 v) {
+    return max(v.x, 0.0) + max(v.y, 0.0) + max(v.z, 0.0) + max(v.w, 0.0);
+}
+
+void main() {
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row_base = gl_WorkGroupID.y * QUERY_TILE;
+    uint block_base = gl_WorkGroupID.x * BLOCK_TILE;
+    uint max_blocks = pc.kv_len / pc.ratio;
+
+    for (uint bs = sg; bs < BLOCK_TILE; bs += 8u) {
+        uint block = block_base + bs;
+        if (block < max_blocks) {
+            uint elem = block * HEAD_DIM;
+            uint64_t base = block_segment_address(kv_segment(elem, pc.block_shift));
+            uint local_base = kv_segment_local(elem, pc.block_shift);
+            for (uint d = lane; d < HEAD_DIM; d += 32u) {
+                ktile[bs][d] = kv_half(base, local_base + d);
+            }
+        } else {
+            for (uint d = lane; d < HEAD_DIM; d += 32u) {
+                ktile[bs][d] = 0.0;
+            }
+        }
+    }
+    barrier();
+
+    uint row0 = row_base + sg * 2u;
+    if (row0 >= pc.rows) { return; }
+    uint row1 = row0 + 1u;
+    bool has1 = row1 < pc.rows;
+
+    vec4 q0[4];
+    vec4 q1[4];
+    uint qbase = row0 * HEADS * HEAD_DIM;
+    for (uint component = 0u; component < 4u; ++component) {
+        uint d = lane + component * 32u;
+        q0[component] = vec4(
+            qread(qbase + d),
+            qread(qbase + HEAD_DIM + d),
+            qread(qbase + 2u * HEAD_DIM + d),
+            qread(qbase + 3u * HEAD_DIM + d)
+        );
+        q1[component] = has1
+            ? vec4(
+                qread(qbase + HEADS * HEAD_DIM + d),
+                qread(qbase + HEADS * HEAD_DIM + HEAD_DIM + d),
+                qread(qbase + HEADS * HEAD_DIM + 2u * HEAD_DIM + d),
+                qread(qbase + HEADS * HEAD_DIM + 3u * HEAD_DIM + d)
+            )
+            : vec4(0.0);
+    }
+
+    uint visible0 = pc.kv_len - pc.rows + row0 + 1u;
+    uint visible1 = has1 ? pc.kv_len - pc.rows + row1 + 1u : 0u;
+    uint blocks0 = visible0 / pc.ratio;
+    uint blocks1 = visible1 / pc.ratio;
+    uint limit = min(max_blocks, max(blocks0, blocks1));
+    uint count = limit > block_base ? min(BLOCK_TILE, limit - block_base) : 0u;
+    for (uint bs = 0u; bs < count; ++bs) {
+        vec4 part0 = vec4(0.0);
+        vec4 part1 = vec4(0.0);
+        for (uint component = 0u; component < 4u; ++component) {
+            uint d = lane + component * 32u;
+            float key = ktile[bs][d];
+            part0 += q0[component] * key;
+            part1 += q1[component] * key;
+        }
+        vec4 heads0 = subgroupAdd(part0);
+        vec4 heads1 = subgroupAdd(part1);
+        if (lane == 0u) {
+            uint block = block_base + bs;
+            if (block < blocks0) {
+                scores[row0 * max_blocks + block] = float16_t(positive_sum(heads0) * pc.scale);
+            }
+            if (has1 && block < blocks1) {
+                scores[row1 * max_blocks + block] = float16_t(positive_sum(heads1) * pc.scale);
+            }
+        }
+    }
+}

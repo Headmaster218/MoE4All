@@ -1,4 +1,6 @@
 #version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
@@ -30,7 +32,7 @@ layout(push_constant) uniform PC {
 } pc;
 layout(binding = 0) readonly buffer QB { uint q[]; };
 layout(binding = 1) readonly buffer KB { uvec2 block_segments[]; };
-layout(binding = 2) writeonly buffer SB { float scores[]; };
+layout(binding = 2) writeonly buffer SB { float16_t scores[]; };
 
 #include "kv_addr.glsl"
 
@@ -70,7 +72,7 @@ void main() {
             uint64_t base = block_segment_address(kv_segment(elem, pc.block_shift));
             uint local_base = kv_segment_local(elem, pc.block_shift);
             for (uint d = lane; d < HEAD_DIM; d += 32u) {
-                ktile[bs][d] = kv_f32(base, local_base + d);
+                ktile[bs][d] = kv_half(base, local_base + d);
             }
         } else {
             for (uint d = lane; d < HEAD_DIM; d += 32u) {
@@ -107,10 +109,10 @@ void main() {
         vec4 heads = subgroupAdd(part);
         if (lane == 0u) {
             uint block = block_base + bs;
-            scores[row * max_blocks + block] = (
+            scores[row * max_blocks + block] = float16_t((
                 max(heads.x, 0.0) + max(heads.y, 0.0)
                     + max(heads.z, 0.0) + max(heads.w, 0.0)
-            ) * pc.scale;
+            ) * pc.scale);
         }
     }
 }

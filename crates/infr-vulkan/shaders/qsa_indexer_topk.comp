@@ -1,11 +1,24 @@
 #version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 // Exact score-desc/index-asc top-k, followed by an index-ascending bitonic sort. The latter
 // reproduces scatter-to-mask attention order: selected tokens are consumed chronologically.
 //
-// Select the k-th score with a 4-pass 8-bit radix search, then resolve the lower-index tie break
-// with one parallel count and one collection pass. This preserves the original total order while
-// scanning the score vector 6 times instead of 17 (16 radix + collection). Qwen3.8 selects 512
-// of up to 65536 blocks, so avoiding twelve full index-radix scans matters at long context.
+// Select the k-th score with an 8-bit radix search over the monotone key, then resolve the
+// lower-index tie break with one parallel count and one collection pass. This preserves the
+// original total order while scanning the score vector a handful of times instead of 17.
+//
+// Four byte passes, not two. Scores are f16, so the key built below only carries sixteen
+// significant bits: passes 2 and 3 always read digit 0 and only the tie entries survive their
+// masks, so dropping them is exact. It MEASURED SLOWER anyway — 21.3 ms against 17.7 with the
+// single histogram, 14.9 against 12.4 with the per-subgroup histograms, same probe (pp4096 @
+// d262144, 10 calls, three interleaved rounds each). The two nearly-empty passes are cheaper
+// than whatever the shorter kernel costs in concurrency. `qsa_indexer_topk_g1/g2` are the probes.
+//
+// What DOES pay is the histogram: f16 indexer scores are non-negative and cluster on a handful
+// of exponent bins, so all eight waves of a workgroup hammer the same shared addresses and the
+// LDS atomics serialize on them. One bucket array per subgroup, merged at the end, took the
+// collector from 17.3 to 12.7 ms per call (-27%).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PC {
@@ -15,13 +28,30 @@ layout(push_constant) uniform PC {
     uint kv_len;
     uint ratio;
 } pc;
-layout(binding = 0) readonly buffer SB { float scores[]; };
+layout(binding = 0) readonly buffer SB { uint16_t scores[]; };
 layout(binding = 1) writeonly buffer DB { uint dst[]; };
 
 #define INVALID 0xffffffffu
+#ifndef RADIX_LEVELS
+#define RADIX_LEVELS 4
+#endif
+#ifdef RADIX_GROUPED_HIST
+// One histogram per subgroup. Eight private copies cut the contending set to a single wave; the
+// merge at the end is 8 * 256 shared reads, i.e. nothing against a full score rescan.
+shared uint bucket[8][256];
+#else
 shared uint bucket[256];
+#endif
 shared uint selected_digit;
 shared uint remaining_rank;
+
+uint bucket_get(uint bin) {
+#ifdef RADIX_GROUPED_HIST
+    return bucket[0][bin];
+#else
+    return bucket[bin];
+#endif
+}
 #ifndef ORDERED_COLLECT
 shared uint selected_count;
 shared uint tie_prefix[256];
@@ -31,9 +61,12 @@ shared uint chosen[512];
 #include "qsa_prefix_scan.glsl"
 #endif
 
-uint ordered_float(float x) {
-    uint bits = floatBitsToUint(x);
-    return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+// Scores are half-precision. Map the 16-bit pattern to a monotone 32-bit radix key: negative
+// halves invert, positives set the top bit, then shift so the 8-bit radix reads the sixteen
+// significant bits as its top two bytes. Ties remain exact (low 16 bits stay zero).
+uint ordered_float(uint h) {
+    uint k = (h & 0x8000u) != 0u ? (~h & 0xffffu) : (h | 0x8000u);
+    return k << 16u;
 }
 
 #ifdef ORDERED_COLLECT
@@ -64,8 +97,12 @@ void main() {
     uint prefix_score = 0u;
     uint rank = pc.top_k;
 
-    for (uint level = 0u; level < 4u; ++level) {
+    for (uint level = 0u; level < uint(RADIX_LEVELS); ++level) {
+#ifdef RADIX_GROUPED_HIST
+        for (uint b = t; b < 2048u; b += 256u) { bucket[b >> 8u][b & 0xffu] = 0u; }
+#else
         bucket[t] = 0u;
+#endif
         barrier();
 
         for (uint j = t; j < blocks; j += 256u) {
@@ -74,12 +111,23 @@ void main() {
             uint mask = done == 0u ? 0u : 0xffffffffu << (32u - done);
             if ((score_key & mask) != (prefix_score & mask)) { continue; }
             uint digit = (score_key >> (24u - done)) & 0xffu;
+#ifdef RADIX_GROUPED_HIST
+            atomicAdd(bucket[gl_LocalInvocationIndex >> 5u][digit], 1u);
+#else
             atomicAdd(bucket[digit], 1u);
+#endif
         }
         barrier();
 
+#ifdef RADIX_GROUPED_HIST
+        uint merged = 0u;
+        for (uint g = 0u; g < 8u; ++g) { merged += bucket[g][t]; }
+        bucket[0][t] = merged;
+        barrier();
+#endif
+
 #ifdef PARALLEL_SCAN
-        uint count = bucket[255u - t];
+        uint count = bucket_get(255u - t);
         uint above = exclusive_count_prefix(count);
         if (above < rank && above + count >= rank) {
             selected_digit = 255u - t;
@@ -91,7 +139,7 @@ void main() {
             uint digit = 0u;
             uint next_rank = rank;
             for (int b = 255; b >= 0; --b) {
-                uint count = bucket[uint(b)];
+                uint count = bucket_get(uint(b));
                 if (above + count >= rank) {
                     digit = uint(b);
                     next_rank = rank - above;

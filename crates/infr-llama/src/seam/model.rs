@@ -446,6 +446,32 @@ impl SeamModel {
                 );
             }
         }
+            // Make the SPARSE attention geometry observable at startup. Qwen4's full-attention
+            // layers run the QSA block indexer (top-k over compressed blocks) instead of dense
+            // attention, and the mechanism is structural — `Config` refuses a full-attention layer
+            // with ratio 0 and the loader refuses a layer missing its `indexer.*` tensors — so a
+            // silent fallback to dense is not possible. What IS worth printing is the threshold:
+            // below `top_k + ratio - 1` cached tokens every layer legitimately runs dense (top-k
+            // over fewer than k keys is all of them), which is why a short prompt shows no
+            // sparsity at all.
+            let ratio = cfg
+                .compress_ratios
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let indexer_layers = (0..cfg.n_layer)
+                .filter(|&l| cfg.is_qwen_hybrid_attn_layer(l))
+                .count();
+            tracing::info!(
+                "qwen4exp sparse attention (QSA): {indexer_layers} indexed full-attention layers, \
+                 block ratio {ratio}, top-{} keys ({} blocks), dense only while the cached \
+                 context is <= {} tokens",
+                cfg.indexer_top_k,
+                cfg.indexer_top_k / ratio,
+                cfg.indexer_top_k.saturating_add(ratio).saturating_sub(1),
+            );
         // `token_embd.weight` is NOT dequantized here — see the field's doc. `Config::from_gguf`
         // above already read its shape, so a model missing the tensor still fails at load, not on
         // the lazy path below.

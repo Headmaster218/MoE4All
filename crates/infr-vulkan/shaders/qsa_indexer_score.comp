@@ -1,4 +1,6 @@
 #version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
@@ -27,9 +29,9 @@ layout(binding = 0) readonly buffer QB { uint q[]; };
 layout(binding = 1) readonly buffer KB { uvec2 block_segments[]; };
 #include "kv_addr.glsl"
 #else
-layout(binding = 1) readonly buffer KB { float block_k[]; };
+layout(binding = 1) readonly buffer KB { float16_t block_k[]; };
 #endif
-layout(binding = 2) writeonly buffer SB { float scores[]; };
+layout(binding = 2) writeonly buffer SB { float16_t scores[]; };
 
 #ifdef QSA_SCORE_DECODE8
 #define QUERY_TILE 1u
@@ -60,7 +62,7 @@ uint64_t block_segment_address(uint segment) {
 }
 
 float block_read_local(uint64_t base, uint local) {
-    return kv_f32(base, local);
+    return kv_half(base, local);
 }
 #else
 float block_read(uint i) {
@@ -155,6 +157,6 @@ void main() {
     }
 #endif
     if (lane == 0u) {
-        scores[row * max_blocks + block] = score * pc.scale;
+        scores[row * max_blocks + block] = float16_t(score * pc.scale);
     }
 }

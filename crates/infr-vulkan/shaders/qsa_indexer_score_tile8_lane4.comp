@@ -1,0 +1,151 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// A/B sibling of qsa_indexer_score_tile8 (BLOCK_TILE=32, QUERY_TILE=8). Same math, same F32 dot
+// order per head, same block tile — only the intra-subgroup mapping changes.
+//
+// The stock scorer points all 32 lanes at one head and reduces a vec4 across the full wave:
+// four scalar trees of five DPP levels each, ~40 reduction instructions per (row, block) pair,
+// against only 16 FMAs of actual work. That reduction is the kernel's dominant cost at long
+// context. Here the wave is split into four 8-lane groups, one per query head; each group covers
+// the full 128-dim key in 16 elements, so the dot reduces in three xor levels inside the group
+// and the four heads reduce *simultaneously* on different lanes. Lane 0 then collects the four
+// group totals with three shuffles and applies QSA's per-head positive floor.
+//
+// The four groups read the same key vector, so every LDS load is a broadcast; the reduction goes
+// from ~40 instructions to ~9 per pair. Accumulation order inside a head changes (contiguous 16
+// elements instead of a 32-stride interleave), which is a ULP-level difference in an F32 sum that
+// is stored as f16 — validate with needle32k before adopting. Enable with
+// kernels.vulkan.qsa_score_tile = 8 (see recorder.rs).
+#ifndef BLOCK_TILE
+#define BLOCK_TILE 32
+#endif
+#if BLOCK_TILE != 32
+#error "lane4 is tuned for BLOCK_TILE=32"
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint kv_len;
+    uint n_head;
+    uint head_dim;
+    uint ratio;
+    float scale;
+    uint block_shift;
+} pc;
+layout(binding = 0) readonly buffer QB { uint q[]; };
+layout(binding = 1) readonly buffer KB { uvec2 block_segments[]; };
+layout(binding = 2) writeonly buffer SB { float16_t scores[]; };
+
+#include "kv_addr.glsl"
+
+const uint QUERY_TILE = 8u;
+const uint HEADS = 4u;
+const uint HEAD_DIM = 128u;
+const uint LANES_PER_HEAD = 8u;
+
+shared float ktile[BLOCK_TILE][HEAD_DIM];
+
+float qread(uint i) {
+    uint w = q[i >> 1u];
+    uint h = (i & 1u) == 0u ? w & 0xffffu : w >> 16u;
+    return unpackHalf2x16(h).x;
+}
+
+uint64_t block_segment_address(uint segment) {
+    uvec2 address = uvec2(0u);
+    if (subgroupElect()) {
+        address = block_segments[segment];
+    }
+    address.x = subgroupBroadcastFirst(address.x);
+    address.y = subgroupBroadcastFirst(address.y);
+    return kv_segment_base(address);
+}
+
+void main() {
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row_base = gl_WorkGroupID.y * QUERY_TILE;
+    uint block_base = gl_WorkGroupID.x * BLOCK_TILE;
+    uint max_blocks = pc.kv_len / pc.ratio;
+
+    for (uint bs = sg; bs < BLOCK_TILE; bs += 8u) {
+        uint block = block_base + bs;
+        if (block < max_blocks) {
+            uint elem = block * HEAD_DIM;
+            uint64_t base = block_segment_address(kv_segment(elem, pc.block_shift));
+            uint local_base = kv_segment_local(elem, pc.block_shift);
+            for (uint d = lane; d < HEAD_DIM; d += 32u) {
+                ktile[bs][d] = kv_half(base, local_base + d);
+            }
+        } else {
+            for (uint d = lane; d < HEAD_DIM; d += 32u) {
+                ktile[bs][d] = 0.0;
+            }
+        }
+    }
+    barrier();
+
+    uint row = row_base + sg;
+    if (row >= pc.rows) { return; }
+
+    // head = which query head this lane owns (identical for the whole 8-lane group);
+    // sub  = the group position. Each lane covers 16 of the 128 key elements in four 4-wide
+    // chunks strided by LANES_PER_HEAD*4: a lane-contiguous 16-element span would start at
+    // sub*16 words, and eight such spans only ever touch two LDS bank origins (0 and 16),
+    // quadrupling the conflict on every load. The strided split lands all eight spans on
+    // distinct banks, which measured 61.7 -> (see the commit message) once corrected.
+    uint head = lane / LANES_PER_HEAD;
+    uint sub = lane % LANES_PER_HEAD;
+
+    vec4 query[4];
+    uint qbase = row * HEADS * HEAD_DIM + head * HEAD_DIM;
+    for (uint j = 0u; j < 4u; ++j) {
+        uint d = j * LANES_PER_HEAD * 4u + sub * 4u;
+        query[j] = vec4(
+            qread(qbase + d),
+            qread(qbase + d + 1u),
+            qread(qbase + d + 2u),
+            qread(qbase + d + 3u)
+        );
+    }
+
+    uint visible = pc.kv_len - pc.rows + row + 1u;
+    uint visible_blocks = visible / pc.ratio;
+    uint count = min(BLOCK_TILE, min(max_blocks, visible_blocks) - min(block_base, visible_blocks));
+    for (uint bs = 0u; bs < count; ++bs) {
+        vec4 part = vec4(0.0);
+        for (uint j = 0u; j < 4u; ++j) {
+            uint d = j * LANES_PER_HEAD * 4u + sub * 4u;
+            part += query[j] * vec4(
+                ktile[bs][d],
+                ktile[bs][d + 1u],
+                ktile[bs][d + 2u],
+                ktile[bs][d + 3u]
+            );
+        }
+        float sum = part.x + part.y + part.z + part.w;
+        // Three xor levels stay inside the 8-lane group, so all four heads reduce at once.
+        sum += subgroupShuffleXor(sum, 1u);
+        sum += subgroupShuffleXor(sum, 2u);
+        sum += subgroupShuffleXor(sum, 4u);
+        // Every lane holds head `head/8`; lane 0 gathers the other three group totals.
+        float h0 = sum;
+        float h1 = subgroupShuffle(sum, 8u);
+        float h2 = subgroupShuffle(sum, 16u);
+        float h3 = subgroupShuffle(sum, 24u);
+        if (lane == 0u) {
+            float score = max(h0, 0.0) + max(h1, 0.0) + max(h2, 0.0) + max(h3, 0.0);
+            scores[row * max_blocks + block_base + bs] = float16_t(score * pc.scale);
+        }
+    }
+}
