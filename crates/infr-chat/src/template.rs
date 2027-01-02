@@ -9,6 +9,7 @@ use infr_core::config::{Config, ReasoningEffort};
 use infr_core::loader::MetaValue;
 use infr_core::WeightSource; // brings `Gguf::metadata()` into scope
 use infr_gguf::Gguf;
+use minijinja::machinery::ast::{Expr, Stmt};
 use serde_json::Value;
 use tokenizers::Tokenizer;
 
@@ -217,6 +218,31 @@ fn build_env(template: &str) -> Result<minijinja::Environment<'static>, minijinj
     Ok(env)
 }
 
+/// MiniJinja 2.21 marks a set target as assigned before visiting its initializer, missing
+/// Qwen4's `set x = x | default(...)`. Check only the first binding on each if/else path.
+/// None means still unbound. Stop at ambiguous assignments and skip nested local scopes.
+fn first_binding_uses_default(body: &[Stmt<'_>], name: &str) -> Option<bool> {
+    body.iter().find_map(|stmt| match stmt {
+        Stmt::Set(set) => match &set.target {
+            Expr::Var(target) if target.id != name => None,
+            Expr::Var(_) => Some(matches!(&set.expr, Expr::Filter(filter)
+                if filter.name == "default"
+                    && matches!(&filter.expr, Some(Expr::Var(input)) if input.id == name))),
+            _ => Some(false),
+        },
+        // A read in either branch counts. Continue past the if only if neither branch binds.
+        Stmt::IfCond(branch) => first_binding_uses_default(&branch.true_body, name)
+            .max(first_binding_uses_default(&branch.false_body, name)),
+        Stmt::Macro(m) if m.name != name => None,
+        Stmt::EmitExpr(_)
+        | Stmt::EmitRaw(_)
+        | Stmt::ForLoop(_)
+        | Stmt::WithBlock(_)
+        | Stmt::Do(_) => None,
+        _ => Some(false),
+    })
+}
+
 /// Fetch (or build + cache) the compiled `Environment` for `template`.
 ///
 /// ONE lock acquisition covers both the lookup and the insert. Split across two (get, drop, build,
@@ -239,7 +265,21 @@ fn cached_env(template: &str) -> Result<SharedEnv, minijinja::Error> {
     let env = build_env(template)?;
     // MiniJinja's static analysis reparses the source. Do it once per cached template, not twice
     // on every render (and again for the stable prefix) during a conversation.
-    let variables = env.get_template("chat")?.undeclared_variables(false);
+    let tmpl = env.get_template("chat")?;
+    let mut variables = tmpl.undeclared_variables(false);
+    let controls = ["reasoning_effort", "preserve_thinking"];
+    if controls.iter().any(|name| !variables.contains(*name)) {
+        let source = tmpl.source();
+        let ast =
+            minijinja::machinery::parse(source, "chat", Default::default(), Default::default())?;
+        if let Stmt::Template(root) = ast {
+            for name in controls {
+                if first_binding_uses_default(&root.children, name) == Some(true) {
+                    variables.insert(name.to_owned());
+                }
+            }
+        }
+    }
     let env = Arc::new(CachedTemplate {
         env,
         supports_effort: variables.contains("reasoning_effort"),
@@ -652,6 +692,72 @@ pub fn render_chat_user(
 #[cfg(test)]
 mod template_tests {
     use super::*;
+
+    #[test]
+    fn self_defaulted_controls_use_request_values_and_template_defaults() {
+        let render = |source, reasoning_effort, preserve_thinking| {
+            let options = ChatTemplateOptions {
+                reasoning_effort,
+                preserve_thinking,
+                ..Default::default()
+            };
+            render_template_with_options(source, vec![], Value::Null, "", "", true, &options)
+        };
+        let high = Some(ReasoningEffort::High);
+        let source = "{%- set reasoning_effort = reasoning_effort | default(none) -%}\
+                      {%- set preserve_thinking = preserve_thinking | default(true) -%}\
+                      {{ reasoning_effort or 'medium' }}:{{ preserve_thinking }}";
+        assert_eq!(render(source, None, None).unwrap(), "medium:true");
+        assert_eq!(render(source, high, Some(false)).unwrap(), "high:false");
+
+        let preserve = "{% if add_generation_prompt %}\
+                        {% set preserve_thinking = preserve_thinking | default(false) %}\
+                        {{ preserve_thinking }}{% endif %}";
+        assert_eq!(render(preserve, None, None).unwrap(), "false");
+        assert_eq!(render(preserve, None, Some(true)).unwrap(), "true");
+        assert!(
+            TemplateError::Render(render(preserve, high, None).unwrap_err()).is_invalid_input()
+        );
+
+        let effort = "{% if messages %}{% set reasoning_effort = 'low' %}{% else %}\
+                      {% set reasoning_effort = reasoning_effort | default('medium') %}\
+                      {{ reasoning_effort }}{% endif %}";
+        assert_eq!(render(effort, None, None).unwrap(), "medium");
+        assert_eq!(render(effort, high, None).unwrap(), "high");
+        assert!(
+            TemplateError::Render(render(effort, None, Some(false)).unwrap_err())
+                .is_invalid_input()
+        );
+    }
+
+    #[test]
+    fn local_bindings_and_text_do_not_enable_reasoning_effort() {
+        let explicit = ChatTemplateOptions {
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..Default::default()
+        };
+        for source in [
+            "{% set reasoning_effort = 'low' %}",
+            "{% set reasoning_effort = 'low' %}{{ reasoning_effort }}",
+            "{% set reasoning_effort = 'low' %}{% set reasoning_effort = reasoning_effort | default('medium') %}",
+            "{% set reasoning_effort, x = ('low', 1) %}{% set reasoning_effort = reasoning_effort | default('medium') %}",
+            "{# {% set reasoning_effort = reasoning_effort | default('medium') %} #}",
+            "{% raw %}{% set reasoning_effort = reasoning_effort | default('medium') %}{% endraw %}",
+            "{{ 'reasoning_effort' }}",
+            "{% set reasoning_effort = tools.reasoning_effort | default('medium') %}",
+            "{% macro m(reasoning_effort) %}{% set reasoning_effort = reasoning_effort | default('medium') %}{% endmacro %}",
+            "{% for reasoning_effort in [] %}{% set reasoning_effort = reasoning_effort | default('medium') %}{% endfor %}",
+        ] {
+            let render = |options: &ChatTemplateOptions| {
+                render_template_with_options(source, vec![], Value::Null, "", "", true, options)
+            };
+            render(&ChatTemplateOptions::default()).unwrap();
+            assert!(
+                TemplateError::Render(render(&explicit).unwrap_err()).is_invalid_input(),
+                "{source}"
+            );
+        }
+    }
 
     #[test]
     fn generation_annotations_render_the_same_body_and_whitespace() {
